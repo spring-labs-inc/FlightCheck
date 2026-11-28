@@ -10,7 +10,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from card_fixture import complete
+from card_fixture import complete, STAGES as LEGACY_STAGES
 
 CARD = Path(__file__).resolve().parents[1] / "status-card"
 
@@ -312,13 +312,13 @@ class TaskStatusTests(unittest.TestCase):
         details.write_text(json.dumps({"stages": stage_states, "stage_updated_at": times}))
         self.publish("--candidate", "first", "--details", str(details))
         initial = json.loads(self.snapshot.read_text())
-        self.assertEqual([name.upper() for name in initial["stages"]], expected)
+        self.assertEqual([initial["stage_labels"].get(name, name).upper() for name in initial["stages"]], expected)
         stage_states.update({"Plan": "current", "Authoritative Gates": "completed"})
         details.write_text(json.dumps({"stages": stage_states}))
         self.publish("--candidate", "first", "--details", str(details))
         changed = json.loads(self.snapshot.read_text())
         self.assertEqual(next(iter(changed["stages"])), "Plan")
-        self.assertEqual([name.upper() for name in changed["stages"]], expected)
+        self.assertEqual([changed["stage_labels"].get(name, name).upper() for name in changed["stages"]], expected)
         self.assertTrue(all(state == "pending" for name, state in changed["stages"].items() if name != "Plan"))
         self.assertGreater(changed["stage_updated_at"]["Implement"], initial["stage_updated_at"]["Implement"])
         self.publish("--candidate", "first", "--details", str(details))
@@ -328,10 +328,12 @@ class TaskStatusTests(unittest.TestCase):
         self.assertNotIn("stage_updated_at", json.loads(self.snapshot.read_text()))
 
     def test_old_snapshots_preserve_stage_definitions_and_hide_future_completions(self):
-        readme = (CARD.parent / "README.md").read_text()
-        expected = [name for _, name in re.findall(r"^[ \t]*(\d{2}) ([A-Z][A-Z &]+?)[ \t]*$", readme, re.MULTILINE)]
+        expected = [name.upper() for name in LEGACY_STAGES]
         self.publish("--candidate", "first")
         snapshot = json.loads(self.snapshot.read_text())
+        # This witness is a genuine markerless historical snapshot.
+        snapshot.pop("workflow_version", None)
+        snapshot.pop("stage_labels", None)
         snapshot.update(verdict="APPROVE", verdict_candidate="first",
                         stages={"PR & Merge": "completed", "Final Verdict": "completed",
                                 "Implement": "current", "Plan": "completed",

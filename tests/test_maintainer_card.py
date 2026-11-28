@@ -299,7 +299,7 @@ class MaintainerCardTests(unittest.TestCase):
         self.addCleanup(self.stop_listener, upgraded_pid)
         self.assertNotEqual(upgraded_pid, legacy_pid)
         snapshot = json.loads(self.request(footer, "status.json"))
-        self.assertEqual(list(snapshot["stages"])[:2], ["Plan", "Implement"])
+        self.assertEqual(list(snapshot["stages"])[:2], ["Plan", "Interactive UI Approval"])
 
     def test_same_candidate_repair_clears_approval_and_does_not_restore_it_on_advance(self):
         details = self.state.parent / "repair-details.json"

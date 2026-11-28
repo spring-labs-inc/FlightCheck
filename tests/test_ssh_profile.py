@@ -41,7 +41,9 @@ class SSHProfileTests(unittest.TestCase):
             self.skipTest('Real OpenSSH client, keygen and server are required for this integration fixture')
         self.ssh_directory = self.root / 'real-ssh'
         self.ssh_directory.mkdir(mode=0o700)
-        short = tempfile.TemporaryDirectory(prefix='fc-sock-', dir='/tmp')
+        # Keep control sockets short; a bounded runner may supply its exact private root.
+        short = tempfile.TemporaryDirectory(prefix='fc-sock-',
+                                            dir=os.environ.get('FLIGHTCHECK_SSH_SOCKET_DIR') or '/tmp')
         self.addCleanup(short.cleanup)
         control = Path(short.name) / 'c'
         d = self.ssh_directory
@@ -103,7 +105,11 @@ class SSHProfileTests(unittest.TestCase):
         deadline = time.monotonic()+5
         while time.monotonic()<deadline and not control.exists():
             if self.master.poll() is not None:
-                self.fail((d/'master.log').read_text())
+                server_error = (d/'server.log').read_text()
+                if (sys.platform == 'darwin' and
+                        'ssh_sandbox_child: sandbox_init: Operation not permitted [preauth]' in server_error):
+                    self.skipTest('Native OpenSSH fixture unavailable: Darwin rejects its nested sandbox_init')
+                self.fail((d/'master.log').read_text() + '\nServer: ' + server_error)
             time.sleep(.05)
         self.assertTrue(control.exists(), 'SSH master control socket did not appear')
         binary = self.root/'bin'
