@@ -288,6 +288,10 @@ def check_plan(task, root):
 
 
 def implementation_brief(task, root=None):
+    if "workflow_version" not in task and (root is None or not (root / "acceptance-contract.json").is_file()):
+        reason = "Captured workflow is unresolved; pass --evidence-dir for the retained preflight evidence root"
+        return {"action": "blocked", "next_action": "resolve_evidence", "implementation_allowed": False,
+                "reason": reason, "blockers": [reason]}
     brief = {"scope": task["scope"], "acceptance": task["acceptance"], "delivery": task["delivery"]}
     brief.update(implementation_route(task, root))
     checks = []

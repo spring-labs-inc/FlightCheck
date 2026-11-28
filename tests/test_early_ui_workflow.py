@@ -127,6 +127,40 @@ class EarlyUIWorkflowTests(unittest.TestCase):
         resumed = self.cli(fresh, 'resume')
         self.assertEqual(resumed['blockers'], [])
         self.assertEqual(resumed['route'], 'final_review')
+        # A captured version needs its real root when the default task is elsewhere.
+        original_evidence, original_taskfile = self.evidence, self.taskfile
+        try:
+            legacy_root = self.root/'bare-legacy'; legacy_root.mkdir(mode=0o700)
+            legacy = self.task(); legacy.pop('workflow_version'); legacy['preview'] = None
+            contract = json.loads((self.evidence/'acceptance-contract.json').read_text())
+            contract.pop('workflow_version', None)
+            (legacy_root/'acceptance-contract.json').write_text(json.dumps(contract))
+            self.taskfile = legacy_root/'task.json'; self.taskfile.write_text(json.dumps(legacy))
+            saved = self.taskfile.read_bytes()
+            base = [sys.executable, '-B', str(SCRIPTS/'handoff.py'), 'brief', '--task']
+            compatible = subprocess.run(base+[str(self.taskfile)], cwd=self.project, env=self.env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(compatible.returncode, 0, compatible.stdout+compatible.stderr)
+            self.assertEqual(tuple(json.loads(compatible.stdout)['stages']), OLD)
+            self.assertTrue(json.loads(compatible.stdout)['implementation_allowed'])
+            self.assertEqual(self.taskfile.read_bytes(), saved)
+            self.taskfile = original_taskfile
+            self.evidence = self.root/'separate-fresh-capture'; self.evidence.mkdir(mode=0o700)
+            unmarked = self.task(); unmarked.pop('workflow_version')
+            self.cli(unmarked, 'preflight')
+            self.assertNotEqual(self.taskfile.parent, self.evidence)
+            self.assertNotIn('workflow_version', json.loads(self.taskfile.read_text()))
+            self.assertEqual(json.loads((self.evidence/'acceptance-contract.json').read_text())['workflow_version'], NEW)
+            with self.subTest(caller='bare-separate-root'):
+                bare = subprocess.run(base+[str(self.taskfile)], cwd=self.project, env=self.env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(bare.returncode, 1, bare.stdout+bare.stderr)
+                self.assertFalse(json.loads(bare.stdout)['implementation_allowed'])
+                self.assertIn('--evidence-dir', json.loads(bare.stdout)['reason'])
+            pending = self.cli(unmarked, expected=1)
+            self.assertEqual(pending['stage'], 'Interactive UI Approval')
+            unmarked['preview'].update(approved_surface='prototype-v1', decision_reference='synthetic-separate-owner')
+            self.assertTrue(self.cli(unmarked)['implementation_allowed'])
+        finally:
+            self.evidence, self.taskfile = original_evidence, original_taskfile
 
     def test_material_change_preserves_unaffected_approval(self):
         task = self.task()
@@ -275,3 +309,25 @@ except ValueError:print('IMMUTABLE')
         self.assertEqual(after.returncode,0,after.stdout+after.stderr)
         self.assertTrue(json.loads(after.stdout)['implementation_allowed'])
         self.assertEqual(json.loads(after.stdout)['ui_approval']['status'],'not-applicable')
+        # Exercise the actual shared field-table examples, not a parallel recipe.
+        preview_row = next(line for line in instructions.splitlines() if line.startswith('| `preview` |'))
+        examples = [json.loads(raw) for raw in re.findall(r'`(\{[^`]+\})`', preview_row)]
+        non_ui = examples[0] if examples else None
+        waiver = examples[1] if len(examples)>1 else {'surface':'current-ui', 'waiver':'synthetic-guide-owner'}
+        original_evidence = self.evidence
+        try:
+            for label, version, preview in [('legacy-null','legacy-v1',None), ('fresh-non-ui',NEW,non_ui), ('fresh-waiver',NEW,waiver)]:
+                with self.subTest(guide=label):
+                    self.evidence = self.root/('guide-'+label); self.evidence.mkdir(mode=0o700)
+                    documented = self.decision_fixture(version)
+                    documented['preview'] = copy.deepcopy(preview)
+                    self.fixture_access(self.packet(documented))
+                    self.assertEqual(self.cli(documented,'resume')['route'],'final_review')
+                    if label=='fresh-non-ui':
+                        self.assertEqual(self.cli(documented)['ui_approval']['status'],'not-applicable')
+                    if label=='fresh-waiver':
+                        documented['preview']['waived_surface']='different-guide-surface'
+                        self.assertFalse(self.cli(documented,'resume',expected=1)['implementation_allowed'])
+        finally:
+            self.evidence = original_evidence
+        self.assertIn('captured legacy',preview_row.lower())
