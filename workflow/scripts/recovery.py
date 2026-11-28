@@ -143,7 +143,10 @@ def _plan(task, root, checks, target):
     for gate in sorted(required):
         check = statuses[gate]
         status = check["status"]
-        if status == "pending" and check.get("reason") not in ("interrupted", "unavailable"):
+        if status == "pending" and check.get("reason") == "unavailable":
+            add("restore_environment", "Required runtime or capability is unavailable; not a product failure or pass",
+                gate=gate)
+        elif status == "pending" and check.get("reason") != "interrupted":
             add("wait", "Reconcile the newest active attempt before continuing", gate=gate)
         elif check.get("current_failure"):
             add("repair", "The current required check failed", gate=gate)
@@ -161,12 +164,18 @@ def _plan(task, root, checks, target):
         add("repair_proof", "Retained obligations are unresolved despite passing gates",
             obligations=obligations["blockers"])
     result["actions"] = actions
+    if target == "final":
+        result["review_route"] = review_route(task, actions)
+        result["remaining_blockers"] = remaining_blockers(task, obligations, behavior, statuses, required,
+                                                          result["review_route"])
     result["blockers"] = obligations["blockers"] + sorted(
         gate for gate in required if statuses[gate]["status"] not in ("passed", "reused"))
     result["blockers"].extend(behavior["blockers"] if target == "final" else plan_blockers)
     if actions:
         if any(a["action"] == "wait" for a in actions):
             result.update(state="waiting", action="wait")
+        elif any(a["action"] == "restore_environment" for a in actions):
+            result.update(state="needs_environment", action="restore_environment")
         elif any(a["action"] == "plan_challenges" for a in actions):
             result.update(state="needs_plan", action="plan_challenges")
         elif any(a["action"] in ("configure_proof", "reproduce", "repair_proof", "repair", "qualify_control", "repair_evidence") for a in actions):
@@ -176,3 +185,56 @@ def _plan(task, root, checks, target):
         else:
             result.update(state="needs_checks", action="run_checks")
     return result
+
+
+def review_route(task, actions):
+    """Route a repaired flight proportionately, using the recorded early-CODE decision.
+
+    A final-review repair returns to the same independent final reviewer unless
+    the recorded assessment of the standard criteria requires CODE. A current
+    failed check goes straight back to repair before any review.
+    """
+    if any(a["action"] == "repair" for a in actions):
+        return {"next": "repair", "reason": "A current required check failed; repair before any review"}
+    prior = task.get("final_review")
+    if not (isinstance(prior, dict) and prior.get("verdict") == "REVISE"
+            and all(isinstance(prior.get(key), str) and prior[key].strip() for key in ("session", "candidate"))):
+        return {"next": "final", "session": None, "reason": "No prior final REVISE to continue; use an independent final reviewer"}
+    assessment = task.get("repair_assessment")
+    if (not isinstance(assessment, dict) or not isinstance(assessment.get("early_code"), bool)
+            or not isinstance(assessment.get("reason"), str) or not assessment["reason"].strip()):
+        return {"next": "assess_early_code", "reason": "Record the early CODE decision and reason for this repair",
+                "criteria": task.get("early_code")}
+    if assessment["early_code"]:
+        return {"next": "code", "reason": assessment["reason"], "criteria": task.get("early_code")}
+    return {"next": "final", "session": prior["session"], "reviewed_candidate": prior["candidate"],
+            "reason": assessment["reason"]}
+
+
+def remaining_blockers(task, obligations, behavior, statuses, required, route):
+    """Finite landing blockers: requirement, actual failure/impact and closing evidence."""
+    rows = []
+    for row in obligations["obligations"]:
+        if row["verified"] or row.get("withdrawn"):
+            continue
+        spec = row.get("spec", {})
+        rows.append({"requirement": row["kind"] + ":" + row["id"],
+                     "criterion": spec.get("criterion") or spec.get("dependency_ids"),
+                     "failure": spec.get("impact") or spec.get("expected") or "Retained obligation unresolved",
+                     "closing_evidence": ("Identical-test before-failure/after-pass controller receipts"
+                                          if row["kind"] == "functional-finding"
+                                          else "Controller receipt for the mapped request check executed after the request")})
+    for gate in sorted(required):
+        check = statuses[gate]
+        if check["status"] not in ("passed", "reused"):
+            rows.append({"requirement": "gate:" + gate, "failure": check["status"] + ": " + str(check.get("reason", "")),
+                         "closing_evidence": "Current candidate controller pass or reuse receipt for " + gate})
+    for case in behavior["cases"]:
+        if not case["verified"]:
+            rows.append({"requirement": "case:" + case["id"], "criterion": case.get("criterion"),
+                         "failure": case.get("reason", "Case evidence unverified"),
+                         "closing_evidence": "Qualified control and current witness " + ", ".join(case.get("tests", []))})
+    if route["next"] == "assess_early_code":
+        rows.append({"requirement": "repair-routing", "failure": route["reason"],
+                     "closing_evidence": "task.repair_assessment with early_code and reason"})
+    return rows

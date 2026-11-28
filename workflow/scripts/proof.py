@@ -555,6 +555,114 @@ def accepted_context(root, configuration):
     return context
 
 
+BLOCKING = ("BLOCKER", "CONCERN")
+
+
+def checkpoint_claims(review, basis):
+    """Independently sufficient claims a bound final REVISE leaves unaffected.
+
+    Conservative by construction: every criterion needs an explicit assessment,
+    a blocking finding or request without dependency_ids could affect any claim
+    and therefore prevents a checkpoint, and each claim needs all of its cases
+    assessed sufficient and every governing gate verified in the bound basis.
+    """
+    ids = [item["id"] for item in basis["acceptance"]]
+    assessments = review.get("criteria")
+    if (not isinstance(assessments, list) or len(assessments) != len(ids)
+            or any(not isinstance(row, dict) or not isinstance(row.get("sufficient"), bool)
+                   or not nonempty_text(row.get("reason")) for row in assessments)
+            or {row["id"] for row in assessments} != set(ids)):
+        return None, "Every criterion needs an explicit independent assessment"
+    linked = set()
+    for item in [f for f in review.get("findings", []) if f.get("severity") in BLOCKING] + review.get("test_requests", []):
+        dependencies = item.get("dependency_ids") or []
+        if not dependencies:
+            return None, "A blocking finding or request is not linked to specific claims"
+        linked.update(dependencies)
+        if item.get("criterion"):
+            linked.add("criterion-" + item["criterion"])
+    cases = {row["id"]: row for row in review.get("case_assessments", []) if isinstance(row, dict)}
+    verified = {row["id"]: row["verified"] for row in basis["governing_checks"]}
+    rows = {row["criterion"]: row for row in basis["dependencies"]}
+    claims, claimed_cases = [], []
+    for row in assessments:
+        criterion = row["id"]
+        own = [case["id"] for case in basis["cases"] if case.get("criterion") == criterion]
+        if (row["sufficient"] is not True or "criterion-" + criterion in linked
+                or any(cases.get(case, {}).get("sufficient") is not True for case in own)
+                or any(verified.get(gate) is not True for gate in rows[criterion]["gates"])):
+            continue
+        claims.append(criterion)
+        claimed_cases.extend(own)
+    if not claims:
+        return None, "No independently sufficient unaffected claim"
+    return {"claims": sorted(claims), "cases": sorted(claimed_cases)}, None
+
+
+def nonempty_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def claim_checkpoint(task, root, packet, review, native_review_sha256):
+    """Record sufficient claims from a properly bound final REVISE; never an approval."""
+    evidence = packet.get("incremental_evidence") or {}
+    if (review.get("role") != "EVIDENCE" or review.get("verdict") != "REVISE"
+            or review.get("candidate") != task["candidate"] or review.get("phase") in ("code", "disposition")):
+        return None, "Only a current independent final REVISE can leave a claim checkpoint"
+    if review.get("decision_basis_sha256") != evidence.get("decision_basis_sha256"):
+        return None, "Review is not bound to the current decision basis"
+    if evidence.get("access_status") not in ("verified", "reused"):
+        return None, "Actual reviewer access for this packet is unverified"
+    selected, reason = checkpoint_claims(review, evidence["decision_basis"])
+    if selected is None:
+        return None, reason
+    report = inside(root, evidence["access_report"])
+    raw = report.read_bytes()
+    access_sha = hashlib.sha256(raw).hexdigest()
+    retained = root / "reviews" / ("access-" + access_sha + ".json")
+    if not retained.exists():
+        retained.write_bytes(raw)
+    return {"kind": "claim-checkpoint", "candidate": task["candidate"], "verdict": "REVISE",
+            "ready_for_approval": False, **selected,
+            "unresolved_obligations": sorted(row["kind"] + ":" + row["id"] for row in evidence["unresolved_obligations"]),
+            "access": {"reference": "reviews/access-" + access_sha + ".json", "sha256": access_sha,
+                       "session": json.loads(raw)["session"]},
+            "incremental_context": {"decision_basis": evidence["decision_basis"],
+                                    "decision_basis_sha256": evidence["decision_basis_sha256"],
+                                    "native_review": {"reference": "reviews/" + native_review_sha256 + ".json",
+                                                      "sha256": native_review_sha256}}}, None
+
+
+def checkpoint_context(root, record):
+    """Validate a retained claim checkpoint against its original native review."""
+    if record.get("kind") != "claim-checkpoint" or record.get("verdict") != "REVISE" or record.get("ready_for_approval") is not False:
+        raise ValueError("Claim checkpoint is not a recorded final REVISE checkpoint")
+    context = record["incremental_context"]
+    basis = context["decision_basis"]
+    native = context["native_review"]
+    original = inside(root, native["reference"])
+    review = read(original)
+    access = inside(root, record["access"]["reference"])
+    report = read(access)
+    if (record["candidate"] != basis["candidate"] or basis["target"] != "final"
+            or content_hash(basis) != context["decision_basis_sha256"]
+            or native["reference"] != "reviews/" + native["sha256"] + ".json" or digest(original) != native["sha256"]
+            or review.get("decision_basis_sha256") != context["decision_basis_sha256"]
+            or review.get("candidate") != basis["candidate"] or review.get("role") != "EVIDENCE"
+            or review.get("verdict") != "REVISE" or review.get("phase") in ("code", "disposition")
+            or record["access"]["reference"] != "reviews/access-" + record["access"]["sha256"] + ".json"
+            or digest(access) != record["access"]["sha256"] or report.get("session") != record["access"]["session"]
+            or not nonempty_text(report.get("session"))
+            or report.get("boundary", {}).get("read_only") is not True
+            or report.get("boundary", {}).get("write_rejected") is not True):
+        raise ValueError("Claim checkpoint is not bound to its original native final review, session and basis")
+    selected, _ = checkpoint_claims(review, basis)
+    if selected is None or selected != {"claims": record["claims"], "cases": record["cases"]}:
+        raise ValueError("Claim checkpoint claims do not match the original independent assessments")
+    return dict(context, claims=record["claims"], cases=record["cases"], session=record["access"]["session"],
+                verdict="REVISE")
+
+
 def incremental_status(task, root, packet, target="final"):
     """Derive current proof dependencies and a bounded actual-client access contract.
 
@@ -593,18 +701,33 @@ def incremental_status(task, root, packet, target="final"):
             return sha
 
     prior = None
+    checkpoint = task.get("review_checkpoint")
     try:
         if contract_status(task, root)[1] is None:
-            prior = accepted_context(root, configuration)
-    except (OSError, KeyError, TypeError, ValueError) as error:
-        blockers.append("incremental accepted validation:" + str(error))
+            if checkpoint is not None:
+                # The newest independent final judgment is a REVISE checkpoint.
+                prior = checkpoint_context(root, checkpoint)
+            else:
+                prior = accepted_context(root, configuration)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+        prior = None
+        blockers.append(("incremental claim checkpoint:" if checkpoint is not None
+                         else "incremental accepted validation:") + str(error))
+    damaged_checkpoint = checkpoint is not None and prior is None
     accepted = configuration.get("accepted_validation")
-    if accepted:
+    if accepted and checkpoint is None:
         if "reference" in accepted:
             require(accepted["reference"])
         if prior:
             require(prior["native_review"]["reference"])
+    if checkpoint is not None and prior:
+        require(prior["native_review"]["reference"])
+        require(checkpoint["access"]["reference"])
     previous = {row["id"]: row for row in (prior or {}).get("decision_basis", {}).get("dependencies", [])}
+    reopened_by_checkpoint = set()
+    if prior and "claims" in prior:
+        reopened_by_checkpoint = {key for key, row in previous.items() if row["criterion"] not in prior["claims"]}
+        previous = {key: row for key, row in previous.items() if key not in reopened_by_checkpoint}
     all_checks = {row["id"]: row for row in packet.get("checks", [])}
     state = ledger(root)
     obligations = packet.get("review_obligations", {}).get("obligations", [])
@@ -678,7 +801,8 @@ def incremental_status(task, root, packet, target="final"):
         unchanged = old is not None and all(old.get(key) == value for key, value in row.items())
         linked = [obligation for obligation in unresolved
                   if row["id"] in obligation.get("spec", {}).get("dependency_ids", [])]
-        status = "reopened" if linked else "accepted" if unchanged else "changed" if old else "new"
+        status = ("reopened" if linked or damaged_checkpoint or row["id"] in reopened_by_checkpoint
+                  else "accepted" if unchanged else "changed" if old else "new")
         current.append(dict(row, state=status))
         for gate_id in gate_ids:
             if gate_id not in relevant:
@@ -741,18 +865,33 @@ def incremental_status(task, root, packet, target="final"):
                 "files": [files[key] for key in sorted(files)]}
     manifest_sha = content_hash(manifest)
     access_status = "pending"
+    access_delta = [row["path"] for row in manifest["files"]]
     try:
         report = read(inside(root, configuration["access_report"]))
         entries = report["files"]
         access = {entry["path"]: entry for entry in entries}
-        if (report["manifest_sha256"] != manifest_sha or not nonempty(report["session"])
-                or report["boundary"]["read_only"] is not True or report["boundary"]["write_rejected"] is not True
-                or len(access) != len(entries)
-                or any(not row["sha256"] or access.get(row["path"], {}).get("readable") is not True
-                       or access.get(row["path"], {}).get("sha256") != row["sha256"]
-                       for row in manifest["files"])):
+        if (not nonempty(report["session"]) or report["boundary"]["read_only"] is not True
+                or report["boundary"]["write_rejected"] is not True or len(access) != len(entries)):
+            raise ValueError("Actual reviewer access report is incomplete")
+        access_delta = [row["path"] for row in manifest["files"]
+                        if not row["sha256"] or access.get(row["path"], {}).get("readable") is not True
+                        or access.get(row["path"], {}).get("sha256") != row["sha256"]]
+        if report["manifest_sha256"] != manifest_sha:
+            # An earlier actual observation is reusable only by the same
+            # declared current reviewer session and effective boundary, for
+            # identical paths and bytes. Anything else needs a fresh probe.
+            declared = task.get("reviewer_access")
+            if (not isinstance(declared, dict) or declared.get("session") != report["session"]
+                    or declared.get("boundary") != report["boundary"]):
+                access_delta = [row["path"] for row in manifest["files"]]
+                raise ValueError("Reviewer session or boundary changed or is undeclared")
+            if access_delta:
+                raise ValueError("Changed or new required files need a fresh actual probe")
+            access_status = "reused"
+        elif access_delta:
             raise ValueError("Actual reviewer access does not cover the current manifest")
-        access_status = "verified"
+        else:
+            access_status = "verified"
     except (OSError, KeyError, TypeError, ValueError):
         blockers.append("incremental reviewer access")
     return {"accepted_context": prior, "access_report": configuration["access_report"],
@@ -760,4 +899,5 @@ def incremental_status(task, root, packet, target="final"):
             "unresolved_obligations": unresolved, "decision_basis": basis,
             "decision_basis_sha256": content_hash(basis), "access_manifest": manifest,
             "access_manifest_sha256": manifest_sha, "access_status": access_status,
+            "access_delta": access_delta if access_status == "pending" else [],
             "blockers": sorted(set(blockers)), "navigation": configuration.get("navigation", [])}
