@@ -13,7 +13,7 @@ For an installed project, use `.flightcheck/examples/evidence-bootstrap/prepare.
 
 Run `handoff.py preflight --task EVIDENCE/task.json --evidence-dir EVIDENCE` with the printed paths. Obtain a real independent scope-only challenge using `challenge-brief`; use `challenge-review --review PROPOSAL` for early discussion of its grounding. Register the actual agreed proposal using `challenges`, then bind its IDs to the exact native witnesses. Keep the proposal original; do not fabricate a reviewer response to make this example green.
 
-The following controller recipe records the original failure and proposed implementation with identical test fixtures. Run it after preparation, replacing only the two paths:
+The following controller recipe records the original failure and proposed implementation with identical test fixtures. Run it after preparation, preflight and the actual independent Plan challenge, replacing only the two paths. Record Plan completion before the first implementation handoff; this non-UI example already has an explicit Not applicable reason and needs no UI approval pause.
 
 ```python
 import json, shutil, subprocess
@@ -23,6 +23,9 @@ project = Path('/private/tmp/flightcheck-toy')
 evidence = Path('/private/tmp/flightcheck-toy-evidence')
 task_file = evidence / 'task.json'
 task = json.loads(task_file.read_text())
+# Plan and the independent challenge are complete; retain this private transition.
+task['plan']['complete'] = True
+task_file.write_text(json.dumps(task, indent=2))
 # Use the shared scripts path printed by prepare.py.
 scripts = Path('/absolute/path/to/shared/scripts')
 request = task['gates'][0]['request']

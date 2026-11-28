@@ -18,6 +18,21 @@ IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]+")
 PASS = {"passed", "reused", "reusable"}
 OUTCOMES = {"passed", "skipped", "expected_failures", "failed"}
 INCREMENTAL_PROTOCOL = "incremental-v1"
+LEGACY_WORKFLOW = "legacy-v1"
+CURRENT_WORKFLOW = "ui-after-plan-v1"
+
+
+def workflow_version(task, root=None, *, fresh=False):
+    """A captured contract wins over mutable task defaults, including old flights."""
+    path = root / "acceptance-contract.json" if root is not None else None
+    captured = read(path) if path is not None and path.exists() else None
+    version = (captured.get("workflow_version", LEGACY_WORKFLOW) if captured is not None
+               else task.get("workflow_version", CURRENT_WORKFLOW if fresh else LEGACY_WORKFLOW))
+    if version not in (LEGACY_WORKFLOW, CURRENT_WORKFLOW):
+        raise ValueError("Unknown captured workflow_version")
+    if task.get("workflow_version", version) != version:
+        raise ValueError("Captured workflow order cannot change during a flight; retain it on resume")
+    return version
 
 
 def identifier(value):
@@ -157,6 +172,9 @@ def freeze(task, root, amendment=None):
         raise ValueError("Legacy flight needs its retained original baseline_candidate for explicit contract migration")
     contract = {"acceptance": criteria(task), "required_gates": sorted(g["id"] for g in task["gates"]),
                 "gates": gate_contracts(task), "baseline_candidate": baseline}
+    version = workflow_version(task, root, fresh=True)
+    if previous is None or "workflow_version" in previous:
+        contract["workflow_version"] = version
     if previous is None:
         contract["review_protocol"] = INCREMENTAL_PROTOCOL
     elif "review_protocol" in previous:
@@ -189,6 +207,7 @@ def contract_status(task, root):
         items = criteria(task)
         contract = read(root / "acceptance-contract.json")
         review_protocol(root)
+        workflow_version(task, root)
         valid = (contract["acceptance"] == items
                  and preserves_gates(contract, gate_contracts(task))
                  and isinstance(contract.get("baseline_candidate"), str)

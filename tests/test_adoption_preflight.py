@@ -235,6 +235,7 @@ class AdoptionPreflightTests(unittest.TestCase):
         initialized=ctl('preflight')
         self.assertEqual(initialized['review_protocol'],'incremental-v1')
         self.assertEqual(initialized['dependency_map'][0]['id'],'criterion-labels')
+        task['plan']['complete'] = True  # Explicit non-UI fixture Plan is complete.
         original, before=record('original-control', info['original_candidate'], 1)
         self.assertIn(info['native_test'],json.loads((original/'artifact-0').read_text())['failed'])
         shutil.copyfile(project/'proposed/product.py',project/'product.py')

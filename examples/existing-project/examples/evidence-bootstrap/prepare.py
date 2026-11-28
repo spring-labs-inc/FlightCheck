@@ -41,7 +41,7 @@ case = {"id": "label-contract", "dimension": "New input contract", "input": "Whi
         "expectation": {"kind": "specification", "reference": "Owner's new label-normalization requirement"},
         "gate": "labels", "tests": [identity]}
 task = {"scope": "Add label normalization to a new project", "candidate": original, "saved_candidate": original,
-        "baseline_candidate": original, "preview": None, "diff": "candidate.diff", "delivery": "Disposable local example only",
+        "baseline_candidate": original, "preview": {"applicable": False, "reason": "Non-UI product fixture"}, "plan": {"complete": False}, "diff": "candidate.diff", "delivery": "Disposable local example only",
         "gates": [{"id": "labels", "phase": "cheap", "request": request,
                    "coverage": {"artifact": "coverage.json", "spec": "spec.json", "baseline": "baseline.json",
                                 "baseline_sha256": hashlib.sha256((evidence / "baseline.json").read_bytes()).hexdigest()}}],

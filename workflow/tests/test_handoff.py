@@ -47,6 +47,11 @@ class HandoffTests(unittest.TestCase):
             "delivery": "local only",
         }
         if getattr(self, "legacy_fixture", True):
+            self.task["workflow_version"] = "legacy-v1"
+        else:
+            self.task["plan"] = {"complete": True}
+            self.task["preview"] = {"applicable": False, "reason": "Non-UI evidence fixture"}
+        if getattr(self, "legacy_fixture", True):
             # A persisted pre-marker contract is the legacy compatibility input.
             # DefaultFlightTests exercises genuinely absent contracts instead.
             (self.evidence / "acceptance-contract.json").write_text(json.dumps({

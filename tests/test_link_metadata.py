@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-STAGES = ("Plan", "Implement", "Cheap Tests", "Interactive UI Approval", "Independent Code Review",
+STAGES = ("Plan", "Interactive UI Approval", "Implement", "Cheap Tests", "Independent Code Review",
           "Authoritative Gates", "Skeptical Evidence Review", "Final Verdict", "PR & Merge")
 
 

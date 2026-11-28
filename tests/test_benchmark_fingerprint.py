@@ -49,7 +49,9 @@ class BenchmarkFingerprintTests(unittest.TestCase):
             command = [sys.executable, "-c", "print('qualification pass')"]
             request = {"command": command, "scope": "qualification", "summary": None,
                        "fingerprint_command": probe, "artifacts": []}
-            task = {"candidate": "unchanged", "saved_candidate": "unchanged", "preview": None,
+            task = {"candidate": "unchanged", "saved_candidate": "unchanged",
+                    "plan": {"complete": True},
+                    "preview": {"applicable": False, "reason": "Non-UI native evidence reuse fixture"},
                     "gates": [{"id": "qualification", "request": request}], "diff": "candidate.diff",
                     "acceptance": [{"id": "behavior", "description": "Qualified external inputs",
                         "proofs": [{"kind": "check", "gate": "qualification", "assertion": "Native qualification assertions"}]}],

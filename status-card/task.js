@@ -61,7 +61,7 @@ function fill(id, rows, render) {
   byId(id).replaceChildren(...rows.map(render));
 }
 
-function stageRow([name, state], updatedAt) {
+function stageRow([name, state], updatedAt, displayName = name) {
   const marks = { completed: "✓", current: "→", skipped: "-", pending: "·" };
   const row = element("li", "");
   const mark = element("span", marks[state]);
@@ -69,7 +69,7 @@ function stageRow([name, state], updatedAt) {
   row.dataset.state = state;
   if (updatedAt) row.title = `Updated ${timeFormat.format(new Date(updatedAt))}`;
   if (state === "current") row.setAttribute("aria-current", "step");
-  const label = state === "current" ? `[ ${name} ]` : name;
+  const label = state === "current" ? `[ ${displayName} ]` : displayName;
   const status = element("span", ` (${state})`, state === "skipped" ? "" : "visually-hidden");
   const description = element("span", label);
   description.append(status);
@@ -168,7 +168,7 @@ function renderDetails(data) {
   renderWorkLinks(links, data.issue_stages ?? {});
   const fingerprint = JSON.stringify([candidate, stageEntries, data.stage_updated_at, checks, ci, history]);
   if (fingerprint !== lastDetails) {
-    fill("stages", stageEntries, (entry) => stageRow(entry, data.stage_updated_at?.[entry[0]]));
+    fill("stages", stageEntries, (entry) => stageRow(entry, data.stage_updated_at?.[entry[0]], data.stage_labels?.[entry[0]] ?? entry[0]));
     byId("evidence").hidden = !checks.length && !ci.length;
     fill("checks", checks, (check) => observationRow(check, candidate,
       Object.entries(check.counts).map(([label, count]) => `${count} ${label}`).join(" · ")));

@@ -18,8 +18,8 @@ Initialize the private details file before the first reply. Declare all nine sta
 ```json
 {
   "stages": {
-    "Plan": "current", "Implement": "pending", "Cheap Tests": "pending",
-    "Interactive UI Approval": "pending", "Independent Code Review": "pending",
+    "Plan": "current", "Interactive UI Approval": "pending",
+    "Implement": "pending", "Cheap Tests": "pending", "Independent Code Review": "pending",
     "Authoritative Gates": "pending", "Skeptical Evidence Review": "pending",
     "Final Verdict": "pending", "PR & Merge": "pending"
   },
@@ -71,11 +71,13 @@ Give each work link a short reference such as `#12`. Include the title, a brief 
 
 Publish the checkout's short display name as `worktree`. Keep the filesystem path in the private workflow record. Update the name if the task moves to another checkout.
 
-Publish a `stages` map using the fixed FlightCheck stage names and order from the README. Mark stages completed after their requirements are met, skipped when they do not apply, and current at the actual active stage. Stages after the current stage cannot remain completed. The publisher records state-change times in `stage_updated_at` while preserving the defined sequence. Supply original stage times in that map when available. On a repair return, update the map to show the current stage and reset later completions to pending. On a candidate change, provide the newly verified map alongside the candidate or leave stages unpublished until verified.
+Publish a `stages` map using the captured FlightCheck stage identifiers and order (fresh flights follow the README). Mark stages completed after their requirements are met, skipped when they do not apply, and current at the actual active stage. Stages after the current stage cannot remain completed. The publisher records state-change times in `stage_updated_at` while preserving the defined sequence. Supply original stage times in that map when available. On a repair return, update the map to show the current stage and reset later completions to pending. On a candidate change, provide the newly verified map alongside the candidate or leave stages unpublished until verified.
 
 For a linked issue with a recorded flight association, include that flight's task ID as `flight`. For other flights, publish candidate-bound stages in `tracked_flights` using the actual workflow records. Refresh those observations on stage or candidate changes. If the new candidate has no recorded stage, clear the previous stage for that flight.
 
 Append iteration events for actual repair returns, check reruns, and independent review outcomes. Reuse IDs from the underlying records so a resume or retry cannot duplicate history. Keep earlier events and record new attempts separately. The active workflow publishes updates from parallel checks through the same task snapshot. Keep raw evidence and secrets private. Treat all card content as informational.
+
+New cards capture `workflow_version: "ui-after-plan-v1"` and display Plan → UI Approval → Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review → Final Verdict → PR & Merge, using the existing two-column layout and symbols. Saved missing-version cards retain legacy order and labels. Stage IDs remain `Interactive UI Approval`, `Independent Code Review` and `Skeptical Evidence Review`; never rename saved keys or silently reorder a flight. Lightweight interactive prototyping/loading checks belong in Plan; obtain approval before full implementation. Non-UI routing is explicit Not applicable; reuse and scoped waiver remain separate decisions.
 
 ## Optional embedded-browser integration
 

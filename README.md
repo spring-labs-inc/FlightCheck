@@ -9,15 +9,14 @@
 
 
     01 PLAN
-      02 IMPLEMENT
-      03 CHEAP TESTS
-
-    04 INTERACTIVE UI APPROVAL
-      05 INDEPENDENT CODE REVIEW
-      06 AUTHORITATIVE GATES
-      07 SKEPTICAL EVIDENCE REVIEW
-      08 FINAL VERDICT
-      09 PR & MERGE
+    02 UI APPROVAL
+    03 IMPLEMENT
+    04 CHEAP TESTS
+    05 CODE REVIEW
+    06 AUTHORITATIVE GATES
+    07 EVIDENCE REVIEW
+    08 FINAL VERDICT
+    09 PR & MERGE
 ```
 
 # FlightCheck
@@ -27,7 +26,7 @@
 FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.
 
 - **See where the work stands.** A live status card shows the current stage, check results, verdict, and linked issues.
-- **Follow a consistent workflow.** Each flight moves through planning, implementation, cheap checks, and UI approval when needed, followed by broader testing and skeptical review.
+- **Follow a consistent workflow.** Each flight moves through planning with lightweight interactive prototyping, UI approval when needed, implementation and cheap checks, followed by broader testing and skeptical review.
 - **Make delivery decisions explicit.** The final verdict determines whether the change lands under the project’s delivery rules, returns for repair, or needs a user decision.
 - **Carry evidence into every review.** Fingerprinted check results and original output pass between stages, helping reviewers catch defects and identify stale or incomplete evidence before approving a change.
 
@@ -35,13 +34,13 @@ FlightCheck is a lightweight set of repository instructions that guides AI-assis
 
 ## The workflow
 
-- **01 PLAN:** select a bounded task, agree on acceptance criteria, and define reproducible checks in a dedicated checkout.
-- **02 IMPLEMENT:** make the scoped change.
-- **03 CHEAP TESTS:** run focused, inexpensive checks. Deterministic testing is always scripted and run by the agent, never delegated to the user.
-- **04 INTERACTIVE UI APPROVAL:** for UI changes, obtain user approval using interactive HTML before broader testing.
-- **05 INDEPENDENT CODE REVIEW:** run an early skeptical CODE review when the change’s risk or uncertainty warrants it, helping catch defects before broader testing.
+- **01 PLAN:** select a bounded task, agree on acceptance criteria, define reproducible checks, and make a lightweight interactive prototype with minimal loading/interaction checks for UI work.
+- **02 UI APPROVAL:** approve the intended UI before full implementation. Record explicit Not applicable for non-UI work; valid approval reuse and an explicit scoped owner waiver remain distinct. Seek approval only for affected material later UI departures.
+- **03 IMPLEMENT:** make the scoped change using the approved design.
+- **04 CHEAP TESTS:** run focused, inexpensive checks. Deterministic testing is always scripted and run by the agent, never delegated to the user.
+- **05 CODE REVIEW:** run an early skeptical CODE review when the change’s risk or uncertainty warrants it, helping catch defects before broader testing.
 - **06 AUTHORITATIVE GATES:** run the remaining required project checks, including applicable regression, integration, and visual checks.
-- **07 SKEPTICAL EVIDENCE REVIEW:** independently review the current change, acceptance criteria, and verified evidence. Every flight receives this final code and evidence review.
+- **07 EVIDENCE REVIEW:** independently review the current change, acceptance criteria, and verified evidence. Every flight receives this final code and evidence review.
 - **08 FINAL VERDICT:** use the review findings to determine whether the change is ready to land, needs repair, or requires a user decision.
 - **09 PR & MERGE:** create or update the pull request and merge under the project’s delivery rules after the required checks and approvals pass.
 

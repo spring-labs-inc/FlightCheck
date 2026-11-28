@@ -61,7 +61,9 @@ class SettingsCheckBoundaryTests(CheckoutCases, unittest.TestCase):
 
     def task(self, gates):
         return {'candidate': 'fixture-source', 'saved_candidate': 'fixture-source', 'scope': 'Synthetic configured-check boundary',
-                'delivery': 'Synthetic local only; no provider writes', 'preview': None, 'diff': 'candidate.diff',
+                'delivery': 'Synthetic local only; no provider writes',
+                'plan': {'complete': True},
+                'preview': {'applicable': False, 'reason': 'Non-UI common-configuration check fixture'}, 'diff': 'candidate.diff',
                 'checkout_binding': {'registry': str(self.registry.directory), 'flight': 'fixture'}, 'gates': copy.deepcopy(gates),
                 'acceptance': [{'id': 'named', 'kind': 'policy', 'description': 'Exact selected check identity and bounded handoff',
                                 'proofs': [{'kind': 'check', 'gate': gates[0]['id'], 'assertion': 'The selected native check is verified'}]}]}

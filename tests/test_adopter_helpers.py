@@ -229,6 +229,8 @@ class Cases(unittest.TestCase):
         self.assertEqual(initialized['review_protocol'],'incremental-v1')
         self.assertEqual(initialized['dependency_map'][0]['id'],'criterion-labels')
         self.assertEqual(json.loads(frozen)['review_protocol'],'incremental-v1')
+        task['plan']['complete'] = True  # The fixture has finished its non-UI Plan.
+        task_path.write_text(json.dumps(task))
         gate=task['gates'][0];q=gate['request']
         command=[sys.executable,'-B',str(SCRIPTS/'capture_check.py'),'--evidence-dir',str(evidence),'--candidate',task['candidate'],
                  '--gate',gate['id'],'--scope',q['scope'],'--owner','controller','--fingerprint-command',json.dumps(q['fingerprint_command']),
