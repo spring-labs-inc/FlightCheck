@@ -2,6 +2,8 @@
 
 Use an existing Python behavioral witness first. Expect to choose setup and delivery, run preflight, obtain an independent Plan challenge, run the native check, inspect its control/spec bindings, and obtain real review. The goal is to preserve an existing contract, not to manufacture a green review or solve a large feature at the same time.
 
+Fresh flights follow Plan → UI Approval → Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review → Final Verdict → PR & Merge. Make a lightweight interactive prototype and check its loading/interactions during Plan, then approve UI before full implementation. Non-UI work records explicit Not applicable; valid reuse and scoped owner waiver stay distinct. Keep historical flights on their captured order and renew approval only for affected material UI departures.
+
 ## Choose the environment
 
 Use the project's selected interpreter and dependency/lock files. The reference reporter is tested with Python 3.13 and pytest 9.2.0 and accepts pytest 9.2.x. Re-run its supplied tests when choosing another patch; qualify other versions before widening the adapter. The other shared helpers use Python's standard library on POSIX. Pin optional pytest with the supplied `requirements.dev.txt`; installing FlightCheck does not install dependencies or change global client settings.
@@ -24,6 +26,8 @@ python3 -B examples/existing-project/examples/first-flight/prepare.py \
 From an installed project, use `.flightcheck/examples/first-flight/prepare.py`. The command prepares a small Git project, runs the existing native `test_existing.py::test_normalization` witness and captures its actual passing baseline/control. It emits a private task with coverage, spec and phase artifacts, exact native identities and explicit runtime/input configuration. It never creates a reviewer response. The original product archive, Git identity and input manifest remain private with the evidence.
 
 Start a fresh session in the printed project. Select develop-change for its bounded scope and local-only delivery. Follow the shared status instructions to start its browser card. Use the printed interpreter and shared scripts path for every command. Preflight the printed private task, then obtain an actual independent scope-only proposal with `challenge-brief`. Use `challenge-review` for early grounding discussion; register the actual proposal using `challenges` and bind each grounded case to a witness that really asserts it. Add missing assertions and rerun original/current controls under the same updated test overlay when necessary.
+
+After completing Plan and its independent challenge, set the prepared non-UI task's `plan.complete` to `true`; its explicit Not applicable reason preserves all nine stages. For a UI flight, use the prototype/approval fields in the shared workflow before the implementation brief.
 
 Use the task's exact `request.command`, `fingerprint_command`, scope and artifact list with `capture_check.py`. The supplied `pytest_report.py` and `fingerprint.py` are the glue: no custom output parser is needed. Use `--refresh` for a witness that must occur after the actual Plan proposal. Then use `checks`, `next-action` and `review` to expose remaining work. A native pass cannot substitute for independent challenges, qualified controls or real review.
 

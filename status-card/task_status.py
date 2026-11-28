@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from task_details import STAGE_NAMES, normalize_details, task_id, update_details, timestamp, short_text
+from task_details import (STAGE_NAMES, CURRENT_WORKFLOW, STAGE_LABELS, normalize_details,
+                          task_id, update_details, timestamp, short_text)
 
 VERDICTS = ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS", "REVISE")
 
@@ -132,6 +133,7 @@ def normalize(data):
         "verdict_candidate": candidate if current else None,
         "verdict_evidence": data.get("verdict_evidence") if current else None,
         **details,
+        **({"stage_labels": STAGE_LABELS} if details.get("workflow_version") == CURRENT_WORKFLOW else {}),
         "link_details": {"ready": all(row.get("metadata", {}).get("ready", False) for row in details.get("links", [])),
                          "unavailable": sum(not row.get("metadata", {}).get("ready", False) for row in details.get("links", []))},
         **progress,

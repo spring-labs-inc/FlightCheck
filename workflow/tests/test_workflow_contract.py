@@ -65,7 +65,7 @@ class FlightFixture(unittest.TestCase):
                      "coverage": {"artifact": "coverage.json", "baseline": "baseline.json",
                                   "baseline_sha256": self.sha(self.evidence / "baseline.json")}}
         self.task = {"scope": "Preserve independently observable operation results",
-                     "candidate": "A", "saved_candidate": "A", "preview": None,
+                     "candidate": "A", "saved_candidate": "A", "preview": None, "workflow_version": "legacy-v1",
                      "gates": [self.gate], "diff": "candidate.diff", "delivery": "local fixture only",
                      "acceptance": [{"id": "operation", "kind": "policy",
                         "description": "The native evidence preserves both named results",

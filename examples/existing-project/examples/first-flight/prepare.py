@@ -64,7 +64,7 @@ case = {"id": "existing-label", "dimension": "Existing public behavior", "input"
         "expectation": {"kind": "compatibility", "reference": "Existing witness in the original product"},
         "gate": "project-tests", "tests": [identity]}
 task = {"scope": "Rehearse a real first flight preserving existing label behavior", "candidate": candidate,
-        "saved_candidate": candidate, "baseline_candidate": candidate, "preview": None, "diff": "candidate.diff", "delivery": "Local disposable trial; no provider writes",
+        "saved_candidate": candidate, "baseline_candidate": candidate, "preview": {"applicable": False, "reason": "Non-UI product fixture"}, "plan": {"complete": False}, "diff": "candidate.diff", "delivery": "Local disposable trial; no provider writes",
         "project_decisions": {"python": args.python, "default_branch": args.default_branch, "nit_tracker": args.nit_tracker},
         "gates": [{"id": "project-tests", "phase": "cheap", "owner": "controller", "request": request,
                    "coverage": {"artifact": "coverage.json", "spec": "spec.json", "baseline": "baseline.json",

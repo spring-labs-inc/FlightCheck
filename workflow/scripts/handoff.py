@@ -18,6 +18,12 @@ from behavior import challenge_brief, proposal_packet, record_plan, status as be
 from disposition import review_packet as disposition_packet
 from proof import (ledger, incremental_status, incremental_configuration, review_protocol,
                    declared_dependencies, INCREMENTAL_PROTOCOL)
+from proof import workflow_version, CURRENT_WORKFLOW
+
+LEGACY_STAGES = ("Plan", "Implement", "Cheap Tests", "Interactive UI Approval",
+                 "Independent Code Review", "Authoritative Gates", "Skeptical Evidence Review",
+                 "Final Verdict", "PR & Merge")
+CURRENT_STAGES = (LEGACY_STAGES[0], LEGACY_STAGES[3], *LEGACY_STAGES[1:3], *LEGACY_STAGES[4:])
 from handoff_schema import brief_fields, coverage as coverage_shape, schema
 
 COVERAGE_OUTCOMES = ("passed", "skipped", "expected_failures", "failed")
@@ -184,6 +190,20 @@ def gate_status(root, gate, candidate, final, checkout_context=None):
 def preview_status(preview):
     if preview is None:
         return {"status": "not-applicable"}
+    if preview.get("applicable") is False:
+        if not isinstance(preview.get("reason"), str) or not preview["reason"].strip():
+            raise ValueError("Not-applicable UI routing needs an explicit reason")
+        return {"status": "not-applicable", "reason": preview["reason"]}
+    if "components" in preview:
+        components = preview["components"]
+        if not isinstance(components, dict) or not components:
+            raise ValueError("UI components need explicit surface bindings")
+        states = {name: preview_status(value) for name, value in components.items()}
+        affected = [name for name, value in states.items()
+                    if value["status"] != "current" or not value.get("decision_reference")]
+        return {"status": "stale" if affected else "current", "components": states,
+                "affected_components": affected, "decision_reference": preview.get("decision_reference"),
+                "waiver": None}
     surface = preview["surface"]
     approved = preview.get("approved_surface")
     if not isinstance(surface, str) or not surface.strip():
@@ -191,6 +211,38 @@ def preview_status(preview):
     status = "current" if approved == surface else "stale" if approved else "missing"
     return {"status": status, "surface": surface, "approved_surface": approved,
             "waiver": preview.get("waiver"), "decision_reference": preview.get("decision_reference")}
+
+
+def implementation_route(task, root=None):
+    """Fresh captures approve the Plan prototype before handing off full work."""
+    version = workflow_version(task, root)
+    if version != CURRENT_WORKFLOW:
+        return {"workflow_version": version, "stages": list(LEGACY_STAGES),
+                "implementation_allowed": True, "action": "implement", "stage": "Implement"}
+    plan = task.get("plan", {})
+    result = {"workflow_version": version, "stages": list(CURRENT_STAGES),
+              "implementation_allowed": False, "stage": "Plan", "action": "plan"}
+    if plan.get("complete") is not True:
+        return dict(result, reason="Complete bounded Plan and its lightweight prototype first")
+    preview = task.get("preview")
+    if preview is None:
+        return dict(result, stage="Interactive UI Approval", action="ui_approval",
+                    reason="Record UI applicability explicitly; non-UI work needs a reason")
+    approval = preview_status(preview)
+    if approval["status"] == "not-applicable":
+        return dict(result, stage="Implement", action="implement", implementation_allowed=True,
+                    ui_approval=approval)
+    if plan.get("prototype_ready") is not True or plan.get("loading_checks_passed") is not True:
+        return dict(result, reason="Load the minimal interactive prototype and check its interactions during Plan")
+    approved = approval["status"] == "current" and approval.get("decision_reference")
+    waived = (isinstance(preview.get("waiver"), str) and preview["waiver"].strip()
+              and preview.get("waived_surface") == preview.get("surface") and preview.get("surface"))
+    if approved or waived:
+        outcome = "waived" if waived and not approved else "reused" if preview.get("approval_reused") else "approved"
+        return dict(result, stage="Implement", action="implement", implementation_allowed=True,
+                    ui_approval=dict(approval, outcome=outcome))
+    return dict(result, stage="Interactive UI Approval", action="ui_approval", ui_approval=approval,
+                reason="Await owner approval for the affected UI change before full implementation")
 
 
 def resume_route(task, packet):
@@ -235,6 +287,7 @@ def check_plan(task, root):
 
 def implementation_brief(task, root=None):
     brief = {"scope": task["scope"], "acceptance": task["acceptance"], "delivery": task["delivery"]}
+    brief.update(implementation_route(task, root))
     checks = []
     for gate in configured_gates(task["gates"]):
         owner = gate.get("owner", "controller")
@@ -445,8 +498,15 @@ def main():
         guard_phase = "review" if args.mode in ("review", "code-review", "verdict", "requests", "disposition-review") else "implementation"
         context = verify_checkout(Path.cwd(), task, phase=guard_phase)
         task["_checkout_context"] = context
+        route_root = args.evidence_dir.resolve() if args.evidence_dir else args.task.resolve().parent
+        if args.mode in ("brief", "checks", "code-review", "review", "resume", "next-action"):
+            route = implementation_route(task, route_root)
+            if not route["implementation_allowed"]:
+                print(json.dumps(dict(route, action="blocked", next_action=route["action"],
+                                      blockers=[route["reason"]], checkout_context=context), indent=2))
+                return 1
         if args.mode == "brief":
-            packet = implementation_brief(task, args.evidence_dir.resolve() if args.evidence_dir else None)
+            packet = implementation_brief(task, route_root)
         elif args.mode == "challenge-brief":
             packet = challenge_brief(task)
         else:

@@ -15,6 +15,11 @@ STAGE_NAMES = (
     "Independent Code Review", "Authoritative Gates", "Skeptical Evidence Review",
     "Final Verdict", "PR & Merge",
 )
+LEGACY_WORKFLOW = "legacy-v1"
+CURRENT_WORKFLOW = "ui-after-plan-v1"
+CURRENT_STAGE_NAMES = (STAGE_NAMES[0], STAGE_NAMES[3], *STAGE_NAMES[1:3], *STAGE_NAMES[4:])
+STAGE_LABELS = {"Interactive UI Approval": "UI Approval", "Independent Code Review": "Code Review",
+                "Skeptical Evidence Review": "Evidence Review"}
 STAGE_STATES = ("completed", "current", "skipped", "pending")
 
 
@@ -167,10 +172,16 @@ def rows(value, convert):
     return [convert(row) for row in value]
 
 
-def stages(value):
+def stage_order(version=LEGACY_WORKFLOW):
+    if version not in (LEGACY_WORKFLOW, CURRENT_WORKFLOW):
+        raise ValueError("Unknown captured workflow_version")
+    return CURRENT_STAGE_NAMES if version == CURRENT_WORKFLOW else STAGE_NAMES
+
+
+def stages(value, version=LEGACY_WORKFLOW):
     if not isinstance(value, dict) or value.keys() - set(STAGE_NAMES):
         raise ValueError("Expected FlightCheck workflow stage names")
-    result = {name: choice(value.get(name, "pending"), STAGE_STATES) for name in STAGE_NAMES}
+    result = {name: choice(value.get(name, "pending"), STAGE_STATES) for name in stage_order(version)}
     if sum(state == "current" for state in result.values()) > 1:
         raise ValueError("Only one workflow stage can be current")
     active = False
@@ -191,6 +202,9 @@ def newest_first(items):
 
 def normalize_details(data):
     result = {}
+    if "workflow_version" in data:
+        stage_order(data["workflow_version"])
+        result["workflow_version"] = data["workflow_version"]
     if "check_plan" in data:
         plan = data["check_plan"]
         if not isinstance(plan, list) or any(not isinstance(name, str) for name in plan):
@@ -209,7 +223,7 @@ def normalize_details(data):
         if data.get(key) is not None:
             result[key] = short_text(data[key])
     if "stages" in data:
-        result["stages"] = stages(data["stages"])
+        result["stages"] = stages(data["stages"], data.get("workflow_version", LEGACY_WORKFLOW))
         declared = data.get("stages_declared", list(data["stages"]))
         if not isinstance(declared, list) or any(name not in STAGE_NAMES for name in declared):
             raise ValueError("Expected declared FlightCheck stages")
@@ -238,9 +252,17 @@ def update_details(previous, details, candidate):
     if not isinstance(details, dict) or details.keys() - {
         "branch", "worktree", "links", "checks", "ci", "events", "stages", "stage_updated_at", "tracked_flights",
         "check_plan", "checks_unavailable", "links_unavailable",
+        "workflow_version",
     }:
         raise ValueError("Expected a details object with supported task status fields")
-    update = normalize_details(details)
+    version = previous.get("workflow_version", LEGACY_WORKFLOW) if previous else details.get("workflow_version", CURRENT_WORKFLOW)
+    if previous and details.get("workflow_version", version) != version:
+        raise ValueError("Captured workflow order cannot change during a flight")
+    # Missing-version saved snapshots retain their exact legacy representation.
+    selected = dict(details)
+    if not previous or "workflow_version" in previous:
+        selected["workflow_version"] = version
+    update = normalize_details(selected)
     result = normalize_details(previous)
     if "branch" in details or "worktree" in details:
         result.pop("branch", None)

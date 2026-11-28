@@ -10,6 +10,8 @@ Collaborator access is a repository permission, not a transfer of copyright or a
 
 For licensing questions and commercial inquiries, contact [jeff@springfinance.io](mailto:jeff@springfinance.io). See the [licensing and adoption guide](docs/licensing.md). Subscriptions remain deferred.
 
+Fresh flights follow Plan → UI Approval → Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review → Final Verdict → PR & Merge. Make a lightweight interactive prototype and check its loading/interactions during Plan, then approve UI before full implementation. Non-UI work records explicit Not applicable; valid reuse and scoped owner waiver stay distinct. Keep historical flights on their captured order and renew approval only for affected material UI departures.
+
 ## Run the FlightCheck tests
 
 For work on FlightCheck itself, follow the repository's [development instructions](AGENTS.md). These checks verify FlightCheck; adopting projects use their own test commands.
