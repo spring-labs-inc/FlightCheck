@@ -250,6 +250,8 @@ def resume_route(task, packet):
     preview = packet["preview"]
     preview_current = (preview["status"] == "not-applicable" or
                        (preview["status"] == "current" and preview["decision_reference"]))
+    if "workflow_prerequisite" in packet:
+        preview_current = packet["workflow_prerequisite"]["implementation_allowed"]
     if (isinstance(state, dict) and state.get("phase") == "awaiting_final_review"
             and all(state.get(key) is False for key in ("pending_work", "pending_decisions", "active_processes"))
             and not packet["candidate_changed"] and not packet["blockers"] and preview_current):
@@ -390,7 +392,11 @@ def build_packet(task, root, final):
     checks = [gate_status(root, gate, candidate, final, checkout_context=task.get("_checkout_context")) for gate in gates]
     accepted = {"passed", "reused"} if final else {"reusable"}
     blockers = [check["id"] for check in checks if check["status"] not in accepted]
-    if preview["status"] in ("stale", "missing") and not preview["waiver"]:
+    prerequisite = implementation_route(task, root)
+    if prerequisite["workflow_version"] == CURRENT_WORKFLOW:
+        if not prerequisite["implementation_allowed"]:
+            blockers.append("workflow prerequisite")
+    elif preview["status"] in ("stale", "missing") and not preview["waiver"]:
         blockers.append("preview approval")
     packet = {
         "candidate": candidate, "saved_candidate": saved, "candidate_changed": saved != candidate,
@@ -398,6 +404,8 @@ def build_packet(task, root, final):
         "review_protocol": review_protocol(root),
         "checkout_context": task["_checkout_context"],
     }
+    if prerequisite["workflow_version"] == CURRENT_WORKFLOW:
+        packet["workflow_prerequisite"] = prerequisite
     acceptance = acceptance_status(task, root, checks)
     obligations = obligations_status(task, root, checks)
     blockers.extend(acceptance["blockers"] + obligations["blockers"])

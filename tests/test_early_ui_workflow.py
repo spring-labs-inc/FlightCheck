@@ -27,7 +27,7 @@ class EarlyUIWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.area = tempfile.TemporaryDirectory(prefix='early-ui-')
         self.addCleanup(self.area.cleanup)
-        self.root = Path(self.area.name)
+        self.root = Path(self.area.name).resolve()
         self.project = self.root / 'project'; self.project.mkdir()
         self.evidence = self.root / 'evidence'; self.evidence.mkdir(mode=0o700)
         self.taskfile = self.root / 'task.json'
@@ -41,19 +41,62 @@ class EarlyUIWorkflowTests(unittest.TestCase):
         code = 'import sys,json;sys.path.insert(0,sys.argv[1]);import ' + name
         return code
 
-    def cli(self, task, mode='brief', expected=0):
+    def cli(self, task, mode='brief', expected=0, extra=()):
         self.taskfile.write_text(json.dumps(task))
         result = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'handoff.py'), mode,
-                                 '--task', str(self.taskfile), '--evidence-dir', str(self.evidence)],
+                                 '--task', str(self.taskfile), '--evidence-dir', str(self.evidence), *extra],
                                 cwd=self.project, env=self.env, capture_output=True, text=True, timeout=25)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
     def task(self):
         return {'scope': 'Synthetic bounded UI flight', 'acceptance': [{'id': 'fixture', 'kind': 'policy', 'description': 'Synthetic routing fixture', 'proofs': [{'kind': 'check', 'gate': 'fixture', 'assertion': 'Synthetic brief configuration'}]}], 'delivery': 'No provider writes',
-                'candidate': 'A', 'saved_candidate': 'A', 'gates': [{'id': 'fixture', 'request': {'scope': 'Synthetic configuration', 'command': ['python3', '-c', 'pass'], 'fingerprint_command': ['python3', '-c', "print('fixture')"], 'artifacts': []}}], 'workflow_version': NEW,
+                'candidate': 'A', 'saved_candidate': 'A', 'gates': [{'id': 'fixture', 'request': {'scope': 'Synthetic configuration', 'command': ['python3', '-c', 'pass'], 'fingerprint_command': ['python3', '-c', "print('fixture')"], 'artifacts': [], 'summary': None}}], 'workflow_version': NEW,
                 'plan': {'complete': True, 'prototype_ready': True, 'loading_checks_passed': True},
                 'preview': {'surface': 'prototype-v1'}}
+
+    def packet(self, task, final=True):
+        self.taskfile.write_text(json.dumps(task))
+        code = "import sys,json;from pathlib import Path;sys.path.insert(0,sys.argv[1]);import handoff;print(json.dumps(handoff.build_packet(json.loads(Path(sys.argv[3]).read_text()),Path(sys.argv[2]),final=sys.argv[4]=='true')))"
+        r = subprocess.run([sys.executable, '-B', '-c', code, str(SCRIPTS), str(self.evidence), str(self.taskfile), 'true' if final else 'false'], cwd=self.project, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
+        return json.loads(r.stdout)
+
+    def fixture_access(self, packet):
+        # Synthetic adapter data inside this isolated product test, never the flight's real access report.
+        inc = packet['incremental_evidence']
+        report = {'manifest_sha256': inc['access_manifest_sha256'], 'session': 'synthetic-routing-fixture',
+                  'boundary': {'read_only': True, 'write_rejected': True},
+                  'files': [{**row, 'readable': True} for row in inc['access_manifest']['files']]}
+        (self.evidence/'reviewer-access.json').write_text(json.dumps(report))
+
+    def decision_fixture(self, version=NEW):
+        task = self.task()
+        task.update(workflow_version=version, diff='candidate.diff',
+                    resume_state={'phase':'awaiting_final_review','pending_work':False,'pending_decisions':False,'active_processes':False})
+        task['preview'] = {'surface':'current-ui','waiver':'synthetic scoped owner waiver','waived_surface':'current-ui'}
+        (self.evidence/'candidate.diff').write_text('Synthetic routing fixture diff')
+        self.cli(task, 'preflight')
+        request = task['gates'][0]['request']
+        result = subprocess.run([sys.executable,'-B',str(SCRIPTS/'capture_check.py'),'--evidence-dir',str(self.evidence),'--candidate',task['candidate'],'--gate','fixture','--scope',request['scope'],'--owner','controller','--fingerprint-command',json.dumps(request['fingerprint_command']),'--',*request['command']],cwd=self.project,env=self.env,capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.fixture_access(self.packet(task, final=False))
+        return task
+
+    def assert_verdict_blocks_unresolved_ui(self, task):
+        packet = self.packet(task)
+        self.fixture_access(packet)
+        packet = self.packet(task)
+        # Exercise the actual verdict consumer with explicitly synthetic review data.
+        review = {'candidate':task['candidate'],'role':'EVIDENCE','phase':'final','verdict':'APPROVE',
+                  'decision_basis_sha256':packet['incremental_evidence']['decision_basis_sha256'],
+                  'coverage':'Synthetic product-test input','challenge':'Synthetic positive assessments cannot bypass unresolved UI authority',
+                  'criteria':[{'id':'fixture','sufficient':True,'reason':'Synthetic policy fixture'}],
+                  'case_assessments':[],'findings':[],'test_requests':[],'withdrawals':[]}
+        path=self.evidence/'synthetic-review.json';path.write_text(json.dumps(review))
+        result=self.cli(task,'verdict',expected=1,extra=['--review',str(path)])
+        self.assertFalse(result['ready_for_approval'])
+        self.assertIn('workflow prerequisite',self.packet(task)['blockers'])
 
     def test_plan_routes_before_implementation(self):
         task = self.task()
@@ -80,6 +123,10 @@ class EarlyUIWorkflowTests(unittest.TestCase):
         self.assertFalse(self.cli(task, expected=1)['implementation_allowed'])
         task['preview'] = {'applicable': False, 'reason': 'No UI change'}
         self.assertEqual(self.cli(task)['ui_approval']['status'], 'not-applicable')
+        fresh = self.decision_fixture()
+        resumed = self.cli(fresh, 'resume')
+        self.assertEqual(resumed['blockers'], [])
+        self.assertEqual(resumed['route'], 'final_review')
 
     def test_material_change_preserves_unaffected_approval(self):
         task = self.task()
@@ -92,6 +139,15 @@ class EarlyUIWorkflowTests(unittest.TestCase):
         task['preview']['components']['affected'].update(approved_surface='new', decision_reference='affected-owner')
         self.assertTrue(self.cli(task)['implementation_allowed'])
         self.assertEqual(task['preview']['components']['unchanged'], approved)
+        fresh=self.decision_fixture()
+        fresh['preview']['waived_surface']='different-ui'
+        self.assertFalse(self.cli(fresh,'review',expected=1)['implementation_allowed'])
+        self.assert_verdict_blocks_unresolved_ui(fresh)
+        fresh['preview']=None
+        self.assert_verdict_blocks_unresolved_ui(fresh)
+        fresh['preview']={'decision_reference':'composite-owner','components':{'unchanged':approved,'affected':{'surface':'changed','approved_surface':'old'}}}
+        self.assert_verdict_blocks_unresolved_ui(fresh)
+        self.assertEqual(fresh['preview']['components']['unchanged'],approved)
 
     def test_new_snapshot_transitions_and_rendering(self):
         script = '''import sys,json
@@ -149,6 +205,13 @@ after=task_status.read_task(p);print(json.dumps({'order':list(after['stages']),'
         identity={'candidate':'saved-A','check_plan':[],'checks_unavailable':'No native checks','checks':None,'ci':None};saved['verdict_evidence']=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
         r=subprocess.run([sys.executable,'-B','-c',code,str(CARD),str(self.evidence/'saved-status.json'),json.dumps(saved)],env=self.env,capture_output=True,text=True,timeout=10);self.assertEqual(r.returncode,0,r.stderr);v=json.loads(r.stdout)
         self.assertEqual(tuple(v['order']),OLD);self.assertEqual(v['after']['verdict_evidence'],v['before']['verdict_evidence']);self.assertEqual(v['after']['verdict'],'APPROVE');self.assertNotIn('workflow_version',v['after'])
+        # The same waiver retains its original captured behavior on a legacy flight.
+        legacy_root=self.evidence/'legacy';legacy_root.mkdir(mode=0o700)
+        original=self.evidence;self.evidence=legacy_root
+        try:
+            legacy=self.decision_fixture('legacy-v1')
+            self.assertEqual(self.cli(legacy,'resume')['route'],'resume_work')
+        finally:self.evidence=original
 
     def test_new_capture_is_immutable(self):
         task={'scope':'Synthetic capture fixture','delivery':'Local only','candidate':'A','acceptance':[{'id':'policy','kind':'policy','description':'Fixture','proofs':[{'kind':'check','gate':'p','assertion':'Fixture gate'}]}],
@@ -191,3 +254,24 @@ except ValueError:print('IMMUTABLE')
         self.assertIn('explicit non-UI Not applicable',guidance)
         agent=setup['instruction_block']('codex',config).decode()
         self.assertIn('.flightcheck/docs/development-workflow.md',agent)
+        example=PRODUCT/'examples/existing-project/examples/evidence-bootstrap'
+        project=self.root/'bootstrap-project';evidence=self.root/'bootstrap-evidence'
+        prepared=subprocess.run([sys.executable,'-B',str(example/'prepare.py'),'--project',str(project),'--evidence',str(evidence)],env=self.env,capture_output=True,text=True,timeout=15)
+        self.assertEqual(prepared.returncode,0,prepared.stdout+prepared.stderr)
+        taskfile=evidence/'task.json';prepared_task=json.loads(taskfile.read_text())
+        base=[sys.executable,'-B',str(SCRIPTS/'handoff.py')]
+        preflight=subprocess.run(base+['preflight','--task',str(taskfile),'--evidence-dir',str(evidence)],cwd=project,env=self.env,capture_output=True,text=True,timeout=15)
+        self.assertEqual(preflight.returncode,0,preflight.stdout+preflight.stderr)
+        before=subprocess.run(base+['brief','--task',str(taskfile),'--evidence-dir',str(evidence)],cwd=project,env=self.env,capture_output=True,text=True,timeout=15)
+        self.assertEqual(before.returncode,1,before.stdout+before.stderr)
+        self.assertEqual(json.loads(before.stdout)['stage'],'Plan')
+        recipe=(example/'README.md').read_text().split('```python\n',1)[1].split('\n```',1)[0]
+        transition="task['plan']['complete'] = True\ntask_file.write_text(json.dumps(task, indent=2))"
+        self.assertIn(transition,recipe)
+        self.assertLess(recipe.index(transition),recipe.index("before = record("))
+        # Run the exact documented private-state transition, before any implementation copy.
+        exec(compile(transition,'documented-plan-transition','exec'),{'task':prepared_task,'task_file':taskfile,'json':json})
+        after=subprocess.run(base+['brief','--task',str(taskfile),'--evidence-dir',str(evidence)],cwd=project,env=self.env,capture_output=True,text=True,timeout=15)
+        self.assertEqual(after.returncode,0,after.stdout+after.stderr)
+        self.assertTrue(json.loads(after.stdout)['implementation_allowed'])
+        self.assertEqual(json.loads(after.stdout)['ui_approval']['status'],'not-applicable')
