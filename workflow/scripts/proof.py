@@ -147,7 +147,8 @@ def incremental_configuration(task, root):
     result = {"access_report": "reviewer-access.json", **configured}
     if (protocol == INCREMENTAL_PROTOCOL and root is not None
             and (root / "acceptance-contract.json").exists()
-            and "accepted_validation" not in configured and "review_validation" in task):
+            and "accepted_validation" not in configured and "review_validation" in task
+            and "review_superseded" not in task):
         result["accepted_validation"] = {"record": task["review_validation"]}
     return result
 
@@ -603,8 +604,12 @@ def nonempty_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def claim_checkpoint(task, root, packet, review, native_review_sha256):
-    """Record sufficient claims from a properly bound final REVISE; never an approval."""
+def claim_checkpoint(task, root, packet, review, native_review_sha256, obligations=None):
+    """Record sufficient claims from a properly bound final REVISE; never an approval.
+
+    ``packet`` is the one the review was bound to; ``obligations`` are the
+    unresolved ledger obligations after this review's own items were recorded.
+    """
     evidence = packet.get("incremental_evidence") or {}
     if (review.get("role") != "EVIDENCE" or review.get("verdict") != "REVISE"
             or review.get("candidate") != task["candidate"] or review.get("phase") in ("code", "disposition")):
@@ -624,7 +629,8 @@ def claim_checkpoint(task, root, packet, review, native_review_sha256):
         retained.write_bytes(raw)
     return {"kind": "claim-checkpoint", "candidate": task["candidate"], "verdict": "REVISE",
             "ready_for_approval": False, **selected,
-            "unresolved_obligations": sorted(row["kind"] + ":" + row["id"] for row in evidence["unresolved_obligations"]),
+            "unresolved_obligations": sorted(row["kind"] + ":" + row["id"] for row in
+                                             (evidence["unresolved_obligations"] if obligations is None else obligations)),
             "access": {"reference": "reviews/access-" + access_sha + ".json", "sha256": access_sha,
                        "session": json.loads(raw)["session"]},
             "incremental_context": {"decision_basis": evidence["decision_basis"],
@@ -702,8 +708,13 @@ def incremental_status(task, root, packet, target="final"):
 
     prior = None
     checkpoint = task.get("review_checkpoint")
+    superseded = task.get("review_superseded")
     try:
-        if contract_status(task, root)[1] is None:
+        if superseded is not None:
+            # The newest recorded final judgment neither approved nor left a
+            # checkpoint; no older acceptance may be reused against it.
+            checkpoint = None
+        elif contract_status(task, root)[1] is None:
             if checkpoint is not None:
                 # The newest independent final judgment is a REVISE checkpoint.
                 prior = checkpoint_context(root, checkpoint)
@@ -713,9 +724,9 @@ def incremental_status(task, root, packet, target="final"):
         prior = None
         blockers.append(("incremental claim checkpoint:" if checkpoint is not None
                          else "incremental accepted validation:") + str(error))
-    damaged_checkpoint = checkpoint is not None and prior is None
+    damaged_checkpoint = (checkpoint is not None and prior is None) or superseded is not None
     accepted = configuration.get("accepted_validation")
-    if accepted and checkpoint is None:
+    if accepted and checkpoint is None and superseded is None:
         if "reference" in accepted:
             require(accepted["reference"])
         if prior:
@@ -900,4 +911,5 @@ def incremental_status(task, root, packet, target="final"):
             "decision_basis_sha256": content_hash(basis), "access_manifest": manifest,
             "access_manifest_sha256": manifest_sha, "access_status": access_status,
             "access_delta": access_delta if access_status == "pending" else [],
-            "blockers": sorted(set(blockers)), "navigation": configuration.get("navigation", [])}
+            "blockers": sorted(set(blockers)), "navigation": configuration.get("navigation", []),
+            "review_superseded": superseded}

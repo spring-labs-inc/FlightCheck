@@ -102,7 +102,7 @@ def verified_coverage(root, run, receipt, request, contract):
     }
 
 
-_GATE_STATUS = {}
+_GATE_STATUS = None  # Enabled only for the duration of one command-line invocation.
 
 
 def gate_status(root, gate, candidate, final, checkout_context=None):
@@ -110,8 +110,11 @@ def gate_status(root, gate, candidate, final, checkout_context=None):
 
     Receipt, fingerprint and checkout verification are unchanged; only repeated
     identical evaluation inside one command (packet, obligations, incremental
-    access, recorded review) reuses the first observation.
+    access, recorded review) reuses the first observation. In-process library
+    callers outside main() always get a fresh observation.
     """
+    if _GATE_STATUS is None:
+        return _gate_status(root, gate, candidate, final, checkout_context)
     key = json.dumps([str(root), gate, candidate, final, checkout_identity(checkout_context)],
                      sort_keys=True, default=str)
     if key not in _GATE_STATUS:
@@ -514,7 +517,30 @@ def preflight(task, root, amendment=None):
     return result
 
 
+def supersede_acceptance(task_path, task, root, review_path, context, guard_phase, reason):
+    """A recorded or attempted final EVIDENCE judgment that neither approves nor
+    leaves a checkpoint is the newest final decision: retire older reuse."""
+    try:
+        review = json.loads(review_path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    if (not isinstance(review, dict) or review.get("role") != "EVIDENCE" or review.get("candidate") != task["candidate"]
+            or review.get("phase") in ("code", "disposition")):
+        return False
+    verify_checkout(Path.cwd(), task, context, guard_phase)
+    saved_task = read_json(task_path)
+    previous = saved_task.pop("review_checkpoint", None)
+    saved_task["review_superseded"] = {
+        "review_sha256": digest(review_path), "verdict": review.get("verdict"), "reason": reason,
+        "checkpoint_native_review": (previous or {}).get("incremental_context", {}).get("native_review"),
+        "validation_native_review": (saved_task.get("review_validation") or {}).get("incremental_context", {}).get("native_review")}
+    write_json(task_path, saved_task)
+    return True
+
+
 def main():
+    global _GATE_STATUS
+    _GATE_STATUS = {}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("preflight", "resume", "review", "code-review", "checks", "brief", "requests", "verdict", "next-action", "challenge-brief", "challenges", "challenge-review", "disposition-review", "schema", "refresh"))
     parser.add_argument("--task", type=Path)
@@ -595,7 +621,14 @@ def main():
                 # obligations are appended; a claim checkpoint uses exactly it.
                 reviewed_packet = (build_packet(task, root, final=True)
                                    if args.mode == "verdict" and review_protocol(root) == INCREMENTAL_PROTOCOL else None)
-                review = record_review(task, root, args.review)
+                try:
+                    review = record_review(task, root, args.review)
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    if (reviewed_packet is not None and supersede_acceptance(
+                            args.task, task, root, args.review, context, guard_phase,
+                            "Final review was not recorded: " + str(error))):
+                        raise ValueError(str(error) + "; claim checkpoint not recorded and prior reuse superseded") from error
+                    raise
                 final_packet = build_packet(task, root, final=True)
                 packet = (verdict_status(task, root, final_packet, review, digest(args.review)) if args.mode == "verdict"
                           else {"candidate": task["candidate"], **final_packet["review_obligations"]})
@@ -608,7 +641,9 @@ def main():
                 if args.mode == "verdict" and review_protocol(root) == INCREMENTAL_PROTOCOL:
                     checkpoint = None
                     if not packet["ready_for_approval"]:
-                        checkpoint, reason = claim_checkpoint(task, root, reviewed_packet, review, digest(args.review))
+                        checkpoint, reason = claim_checkpoint(
+                            task, root, reviewed_packet, review, digest(args.review),
+                            obligations=final_packet["incremental_evidence"]["unresolved_obligations"])
                         packet["claim_checkpoint"] = ({"status": "recorded", "claims": checkpoint["claims"],
                                                        "cases": checkpoint["cases"]} if checkpoint
                                                       else {"status": "not-recorded", "reason": reason})
@@ -623,7 +658,11 @@ def main():
                             # Never APPROVE: retains only independently sufficient,
                             # finding-unlinked claims for dependency-aware reuse.
                             saved_task["review_checkpoint"] = checkpoint
+                        saved_task.pop("review_superseded", None)
                         write_json(args.task, saved_task)
+                    elif supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
+                                              packet["claim_checkpoint"]["reason"]):
+                        packet["review_superseded"] = read_json(args.task)["review_superseded"]
             elif args.mode == "checks":
                 packet = check_plan(task, root)
             elif args.mode == "next-action":
