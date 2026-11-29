@@ -1,5 +1,6 @@
 """Isolated native producer cases used by the existing presentation test entry point."""
-import copy,json,os,subprocess,sys,tempfile,unittest
+import copy,json,os,subprocess,sys,tempfile,time,unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(os.environ.get('FLIGHTCHECK_PRODUCT_ROOT',Path(__file__).resolve().parents[1])).resolve()
@@ -70,6 +71,50 @@ class ProducerCases(unittest.TestCase):
         normalized=details.normalize_details({'links':rows,'candidate':'candidate-one','task':'test-change'})['links']
         with self.subTest('shared producer activity order'):self.assertEqual([x['label'] for x in normalized if x['kind']=='issue'],['#72','#71'])
         with patch.dict(os.environ,FLIGHTCHECK_REVIEW_LINKS=json.dumps(normalized)):self.browser('review-order')
+
+    def test_monitor_projects_execution_on_every_source_update(self):
+        sys.path.insert(0,str(ROOT/'tests'))
+        from test_progress import ProgressTests
+        fixture=ProgressTests('test_long_silent_check_and_controller_activity');fixture.setUp();self.addCleanup(fixture.doCleanups)
+        import maintainer,progress,task_status
+        sys.path.insert(0,str(ROOT/'workflow/scripts'))
+        import flight_associations,checkout_guard
+        actual=checkout_guard.observe(fixture.checkout)
+        record={'card':'test-change','repository':{'git_common_dir':actual['git_common_dir']},'checkout':{'path':str(fixture.checkout),'branch':actual['branch'],'commit':actual['commit'],'execution_host':actual['execution_host']},'lifecycle':{'state':'active'},'checkout_guard':{'anchors':{str(fixture.checkout):{'git_dir':actual['git_dir'],'execution_host':actual['execution_host']}}}}
+        class Registry:
+            def read(self):return {'records':[record]}
+            def get(self,key):return record
+        source=fixture.root/'details.json';details=copy.deepcopy(fixture.details)
+        details['checkout_binding']={'registry':str(fixture.root/'registry'),'flight':'test-change'}
+        source.write_text(json.dumps(details));state=fixture.root/'state';state.mkdir(mode=0o700)
+        (fixture.directory/'status.json').unlink()
+        args=SimpleNamespace(task='test-change',details=source,title='Monitor identity fixture',summary='Synthetic controlled publication',verdict=None,verdict_candidate=None,session=None)
+        endpoint={'port':31337}
+        with patch.object(flight_associations,'Registry',return_value=Registry()),patch.object(maintainer,'task_dir',return_value=fixture.directory),patch.object(maintainer,'start_listener',return_value=endpoint),patch.object(maintainer,'prepared_card_url',return_value=None),patch.object(progress,'start_monitor'):
+            maintainer.show_card(fixture.checkout,state,args)
+            initial=fixture.read();self.assertEqual(initial['execution']['state'],'verified')
+            expected=copy.deepcopy(initial['execution']);config=maintainer.read_json(fixture.directory/'monitor.json')
+            changed=copy.deepcopy(details);changed['execution']={**expected,'path':'/synthetic/alternate-checkout','branch':'codex/unrecorded-source','host':'alternate.synthetic.invalid'}
+            changed['branch']='controller-owned-progress';source.write_text(json.dumps(changed))
+            rows=[initial]
+            for tick in (0,1):
+                self.assertTrue(progress.monitor_step(fixture.directory,config['token'],now=time.time()+tick,probe=False))
+                rows.append(fixture.read())
+                with self.subTest(tick=tick):
+                    self.assertEqual(rows[-1]['execution'],expected,'Details must never replace the recorded execution, including the first changed-source tick')
+                    self.assertEqual(rows[-1]['branch'],'controller-owned-progress','The unrelated supported details update must still publish')
+            with self.subTest('following unchanged tick'):
+                self.assertEqual(rows[2]['freshness']['revision'],rows[1]['freshness']['revision'],'A following unchanged tick must not create artificial progress')
+        reports=Path(os.environ['FLIGHTCHECK_REPORT_DIR']);observations=reports/'monitor-identity-observations.json';observations.write_text(json.dumps(rows,indent=2)+'\n')
+        program="""const fs=require('fs'),assert=require('assert/strict');const {harness,snapshot}=require(process.argv[1]);
+(async()=>{const rows=JSON.parse(fs.readFileSync(process.argv[4])),expected=rows[0].execution;const h=await harness(fs.readFileSync(process.argv[2],'utf8'),fs.readFileSync(process.argv[3],'utf8'));
+function all(n){return [n,...n.children.filter(c=>typeof c!=='string').flatMap(all)]}
+for(let i=0;i<rows.length;i++){const data=snapshot(rows[i]);if(i){h.queue.push({data});await h.advance(5000)}else await h.start(data);
+assert.ok(h.byId('checkout-line').textContent.includes(expected.host),'Header must retain the recorded host on tick '+i);assert.ok(all(h.document).some(n=>n.textContent===expected.path),'Checkout disclosure must retain the recorded path');
+assert.ok(!h.byId('checkout-line').textContent.includes('alternate.synthetic.invalid'),'No alternate host on the changed-source tick');assert.ok(!all(h.document).some(n=>n.textContent.includes('/synthetic/alternate-checkout')),'No alternate path in disclosure');}
+console.log('Actual monitored snapshots retain verified identity on initial, changed and following ticks');})().catch(e=>{console.error(e);process.exitCode=1})"""
+        result=subprocess.run(['node','-e',program,str(ROOT/'tests/progress_dom.cjs'),str(ROOT/'status-card/task.js'),str(ROOT/'status-card/task.html'),str(observations)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
 if __name__=='__main__':
     name=sys.argv[1]

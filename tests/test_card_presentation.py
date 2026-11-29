@@ -30,3 +30,4 @@ class CardPresentationTests(unittest.TestCase):
     def test_stale_identity_verdict_and_recovery(self):self.exercise('review-stale')
     def test_ci_selection_clears_previous_destination(self):self.exercise('review-ci')
     def test_heartbeat_and_unavailable_selection_lifecycle(self):self.exercise('review-heartbeat')
+    def test_monitored_details_cannot_replace_recorded_identity(self):self.producer('test_monitor_projects_execution_on_every_source_update')

@@ -509,6 +509,9 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 before = config.get("source_value", {})
                 details = {key: item for key, item in value.items() if before.get(key) != item}
                 details.pop("checkout_binding", None)
+                # Execution belongs to the recorded flight projection, even when
+                # that projection has not changed since the previous source tick.
+                details.pop("execution", None)
                 identity = maintainer.checkout_details(Path(config["checkout"]), config["task"], value.get("checkout_binding"), current_candidate)
                 execution = normalize_details({"execution": identity["execution"]})["execution"]
                 if execution != data.get("execution"):
