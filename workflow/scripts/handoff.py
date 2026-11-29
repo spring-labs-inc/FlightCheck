@@ -17,7 +17,7 @@ from recovery import plan as recovery_plan
 from behavior import challenge_brief, proposal_packet, record_plan, status as behavior_status
 from disposition import review_packet as disposition_packet
 from proof import (ledger, incremental_status, incremental_configuration, review_protocol,
-                   declared_dependencies, INCREMENTAL_PROTOCOL)
+                   declared_dependencies, claim_checkpoint, INCREMENTAL_PROTOCOL)
 from proof import workflow_version, CURRENT_WORKFLOW
 
 LEGACY_STAGES = ("Plan", "Implement", "Cheap Tests", "Interactive UI Approval",
@@ -102,7 +102,27 @@ def verified_coverage(root, run, receipt, request, contract):
     }
 
 
+_GATE_STATUS = None  # Enabled only for the duration of one command-line invocation.
+
+
 def gate_status(root, gate, candidate, final, checkout_context=None):
+    """Verify each gate once per invocation; callers share the point-in-time result.
+
+    Receipt, fingerprint and checkout verification are unchanged; only repeated
+    identical evaluation inside one command (packet, obligations, incremental
+    access, recorded review) reuses the first observation. In-process library
+    callers outside main() always get a fresh observation.
+    """
+    if _GATE_STATUS is None:
+        return _gate_status(root, gate, candidate, final, checkout_context)
+    key = json.dumps([str(root), gate, candidate, final, checkout_identity(checkout_context)],
+                     sort_keys=True, default=str)
+    if key not in _GATE_STATUS:
+        _GATE_STATUS[key] = _gate_status(root, gate, candidate, final, checkout_context)
+    return copy.deepcopy(_GATE_STATUS[key])
+
+
+def _gate_status(root, gate, candidate, final, checkout_context=None):
     context_task = ({"checkout_binding": checkout_context["checkout_binding"]}
                     if checkout_identity(checkout_context) is not None else None)
     checkout_context = verify_checkout(Path.cwd(), context_task, checkout_context)
@@ -245,13 +265,36 @@ def implementation_route(task, root=None):
                 reason="Await owner approval for the affected UI change before full implementation")
 
 
+def workflow_prerequisite(task, root=None):
+    """The one Plan/UI prerequisite decision consumed by every public route.
+
+    Fresh captures use the nine-stage implementation route. Captured legacy
+    flights keep their prior preview semantics: implementation is not gated,
+    a stale/missing unwaived preview blocks review, and clean resume requires a
+    current referenced approval or explicit inapplicability.
+    """
+    decision = implementation_route(task, root)
+    if decision["workflow_version"] == CURRENT_WORKFLOW:
+        allowed = decision["implementation_allowed"]
+        decision.update(review_blockers=[] if allowed else ["workflow prerequisite"], resume_allowed=allowed)
+    else:
+        try:
+            preview = preview_status(task.get("preview"))
+        except (KeyError, TypeError, ValueError) as error:
+            # Legacy routes never validated previews before review; the review
+            # packet itself still rejects the malformed record as before.
+            return dict(decision, review_blockers=["preview approval"], resume_allowed=False,
+                        preview_error=str(error))
+        decision.update(review_blockers=(["preview approval"] if preview["status"] in ("stale", "missing")
+                                         and not preview["waiver"] else []),
+                        resume_allowed=bool(preview["status"] == "not-applicable" or
+                                            (preview["status"] == "current" and preview["decision_reference"])))
+    return decision
+
+
 def resume_route(task, packet):
     state = task.get("resume_state")
-    preview = packet["preview"]
-    preview_current = (preview["status"] == "not-applicable" or
-                       (preview["status"] == "current" and preview["decision_reference"]))
-    if "workflow_prerequisite" in packet:
-        preview_current = packet["workflow_prerequisite"]["implementation_allowed"]
+    preview_current = packet["workflow_prerequisite"]["resume_allowed"]
     if (isinstance(state, dict) and state.get("phase") == "awaiting_final_review"
             and all(state.get(key) is False for key in ("pending_work", "pending_decisions", "active_processes"))
             and not packet["candidate_changed"] and not packet["blockers"] and preview_current):
@@ -281,10 +324,12 @@ def check_plan(task, root):
         action = {"passed": "carry", "reused": "carry", "reusable": "reuse"}.get(check["status"], "run")
         if check.get("current_failure"):
             action = "repair"
-        elif check["status"] == "pending" and check["reason"] not in ("interrupted", "unavailable"):
+        elif check["status"] == "pending" and check["reason"] == "unavailable":
+            action = "restore_environment"
+        elif check["status"] == "pending" and check["reason"] != "interrupted":
             action = "wait"
         checks.append(dict(check, action=action, assigned_owner=gate.get("owner", "controller")))
-    return {"candidate": candidate, "checks": checks}
+    return {"candidate": candidate, "checks": checks, "workflow_prerequisite": workflow_prerequisite(task, root)}
 
 
 def implementation_brief(task, root=None):
@@ -293,7 +338,9 @@ def implementation_brief(task, root=None):
         return {"action": "blocked", "next_action": "resolve_evidence", "implementation_allowed": False,
                 "reason": reason, "blockers": [reason]}
     brief = {"scope": task["scope"], "acceptance": task["acceptance"], "delivery": task["delivery"]}
-    brief.update(implementation_route(task, root))
+    decision = workflow_prerequisite(task, root)
+    brief.update({key: value for key, value in decision.items() if key not in ("review_blockers", "resume_allowed")})
+    brief["workflow_prerequisite"] = decision
     checks = []
     for gate in configured_gates(task["gates"]):
         owner = gate.get("owner", "controller")
@@ -372,6 +419,7 @@ def code_review_packet(task, root):
     packet = _code_review_packet(task, root)
     packet["checkout_context"] = task["_checkout_context"]
     packet["review_protocol"] = review_protocol(root)
+    packet["workflow_prerequisite"] = workflow_prerequisite(task, root)
     if incremental_configuration(task, root) is not None:
         checks = [gate_status(root, gate, task["candidate"], final=True, checkout_context=task.get("_checkout_context"))
                   for gate in configured_gates(task["gates"])]
@@ -396,20 +444,14 @@ def build_packet(task, root, final):
     checks = [gate_status(root, gate, candidate, final, checkout_context=task.get("_checkout_context")) for gate in gates]
     accepted = {"passed", "reused"} if final else {"reusable"}
     blockers = [check["id"] for check in checks if check["status"] not in accepted]
-    prerequisite = implementation_route(task, root)
-    if prerequisite["workflow_version"] == CURRENT_WORKFLOW:
-        if not prerequisite["implementation_allowed"]:
-            blockers.append("workflow prerequisite")
-    elif preview["status"] in ("stale", "missing") and not preview["waiver"]:
-        blockers.append("preview approval")
+    prerequisite = workflow_prerequisite(task, root)
+    blockers.extend(prerequisite["review_blockers"])
     packet = {
         "candidate": candidate, "saved_candidate": saved, "candidate_changed": saved != candidate,
         "preview": preview, "checks": checks, "blockers": blockers,
         "review_protocol": review_protocol(root),
-        "checkout_context": task["_checkout_context"],
+        "checkout_context": task["_checkout_context"], "workflow_prerequisite": prerequisite,
     }
-    if prerequisite["workflow_version"] == CURRENT_WORKFLOW:
-        packet["workflow_prerequisite"] = prerequisite
     acceptance = acceptance_status(task, root, checks)
     obligations = obligations_status(task, root, checks)
     blockers.extend(acceptance["blockers"] + obligations["blockers"])
@@ -475,7 +517,30 @@ def preflight(task, root, amendment=None):
     return result
 
 
+def supersede_acceptance(task_path, task, root, review_path, context, guard_phase, reason):
+    """A recorded or attempted final EVIDENCE judgment that neither approves nor
+    leaves a checkpoint is the newest final decision: retire older reuse."""
+    try:
+        review = json.loads(review_path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    if (not isinstance(review, dict) or review.get("role") != "EVIDENCE" or review.get("candidate") != task["candidate"]
+            or review.get("phase") in ("code", "disposition")):
+        return False
+    verify_checkout(Path.cwd(), task, context, guard_phase)
+    saved_task = read_json(task_path)
+    previous = saved_task.pop("review_checkpoint", None)
+    saved_task["review_superseded"] = {
+        "review_sha256": digest(review_path), "verdict": review.get("verdict"), "reason": reason,
+        "checkpoint_native_review": (previous or {}).get("incremental_context", {}).get("native_review"),
+        "validation_native_review": (saved_task.get("review_validation") or {}).get("incremental_context", {}).get("native_review")}
+    write_json(task_path, saved_task)
+    return True
+
+
 def main():
+    global _GATE_STATUS
+    _GATE_STATUS = {}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("preflight", "resume", "review", "code-review", "checks", "brief", "requests", "verdict", "next-action", "challenge-brief", "challenges", "challenge-review", "disposition-review", "schema", "refresh"))
     parser.add_argument("--task", type=Path)
@@ -512,10 +577,11 @@ def main():
         task["_checkout_context"] = context
         route_root = args.evidence_dir.resolve() if args.evidence_dir else args.task.resolve().parent
         if args.mode in ("brief", "checks", "code-review", "review", "resume", "next-action"):
-            route = implementation_route(task, route_root)
+            route = workflow_prerequisite(task, route_root)
             if not route["implementation_allowed"]:
                 print(json.dumps(dict(route, action="blocked", next_action=route["action"],
-                                      blockers=[route["reason"]], checkout_context=context), indent=2))
+                                      blockers=[route["reason"]], workflow_prerequisite=route,
+                                      checkout_context=context), indent=2))
                 return 1
         if args.mode == "brief":
             packet = implementation_brief(task, route_root)
@@ -551,24 +617,59 @@ def main():
             elif args.mode == "challenge-review":
                 packet = proposal_packet(task, root, args.review)
             elif args.mode in ("requests", "verdict"):
-                review = record_review(task, root, args.review)
+                # The packet this native review is bound to, before its own
+                # obligations are appended; a claim checkpoint uses exactly it.
+                reviewed_packet = (build_packet(task, root, final=True)
+                                   if args.mode == "verdict" and review_protocol(root) == INCREMENTAL_PROTOCOL else None)
+                try:
+                    review = record_review(task, root, args.review)
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    if (reviewed_packet is not None and supersede_acceptance(
+                            args.task, task, root, args.review, context, guard_phase,
+                            "Final review was not recorded: " + str(error))):
+                        raise ValueError(str(error) + "; claim checkpoint not recorded and prior reuse superseded") from error
+                    raise
                 final_packet = build_packet(task, root, final=True)
                 packet = (verdict_status(task, root, final_packet, review, digest(args.review)) if args.mode == "verdict"
                           else {"candidate": task["candidate"], **final_packet["review_obligations"]})
                 packet["checkout_context"] = context
-                if (args.mode == "verdict" and packet["ready_for_approval"]
-                        and review_protocol(root) == INCREMENTAL_PROTOCOL):
-                    verify_checkout(Path.cwd(), task, context, guard_phase)
-                    task["review_validation"] = packet
-                    saved_task = read_json(args.task)
-                    saved_task["review_validation"] = packet
-                    write_json(args.task, saved_task)
+                if args.mode == "verdict":
+                    packet["workflow_prerequisite"] = final_packet["workflow_prerequisite"]
+                    if review_protocol(root) != INCREMENTAL_PROTOCOL and not packet["ready_for_approval"]:
+                        packet["claim_checkpoint"] = {"status": "not-recorded",
+                            "reason": "Legacy review protocol records lack the bindings for claim checkpoints"}
+                if args.mode == "verdict" and review_protocol(root) == INCREMENTAL_PROTOCOL:
+                    checkpoint = None
+                    if not packet["ready_for_approval"]:
+                        checkpoint, reason = claim_checkpoint(
+                            task, root, reviewed_packet, review, digest(args.review),
+                            obligations=final_packet["incremental_evidence"]["unresolved_obligations"])
+                        packet["claim_checkpoint"] = ({"status": "recorded", "claims": checkpoint["claims"],
+                                                       "cases": checkpoint["cases"]} if checkpoint
+                                                      else {"status": "not-recorded", "reason": reason})
+                    if packet["ready_for_approval"] or checkpoint:
+                        verify_checkout(Path.cwd(), task, context, guard_phase)
+                        saved_task = read_json(args.task)
+                        if packet["ready_for_approval"]:
+                            # A later complete approval supersedes any REVISE checkpoint.
+                            task["review_validation"] = saved_task["review_validation"] = packet
+                            saved_task.pop("review_checkpoint", None)
+                        else:
+                            # Never APPROVE: retains only independently sufficient,
+                            # finding-unlinked claims for dependency-aware reuse.
+                            saved_task["review_checkpoint"] = checkpoint
+                        saved_task.pop("review_superseded", None)
+                        write_json(args.task, saved_task)
+                    elif supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
+                                              packet["claim_checkpoint"]["reason"]):
+                        packet["review_superseded"] = read_json(args.task)["review_superseded"]
             elif args.mode == "checks":
                 packet = check_plan(task, root)
             elif args.mode == "next-action":
                 checks = [gate_status(root, gate, task["candidate"], final=True, checkout_context=task.get("_checkout_context"))
                           for gate in configured_gates(task["gates"])]
                 packet = recovery_plan(task, root, checks, args.target)
+                packet["workflow_prerequisite"] = workflow_prerequisite(task, root)
             elif args.mode == "disposition-review":
                 _, error = contract_status(task, root)
                 if error:
@@ -591,4 +692,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # proof.py imports packet builders from "handoff"; share this module so a
+    # single invocation keeps one gate-status observation.
+    sys.modules.setdefault("handoff", sys.modules[__name__])
     raise SystemExit(main())

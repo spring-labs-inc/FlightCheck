@@ -424,6 +424,30 @@ def capture(args, command, worktree, parent, latest, request, before, checkout_c
         environment = dict(os.environ, FLIGHTCHECK_REPORT_DIR=str(reports))
         packet["report_directory"] = str(reports)
 
+    if args.readiness_command:
+        # Declared runtime/sandbox readiness runs first, under the same
+        # environment. A failed probe never starts the native command and is
+        # an unavailable environment, distinct from a product failure or pass.
+        probe = run / "readiness.log"
+        with probe.open("xb") as stream:
+            try:
+                ready = subprocess.run(args.readiness_command, stdin=subprocess.DEVNULL, stdout=stream,
+                                       stderr=subprocess.STDOUT, cwd=worktree, env=environment).returncode
+            except OSError as error:
+                stream.write(f"Could not start readiness probe: {error}\n".encode())
+                ready = 127
+        packet["readiness"] = {"exit_code": ready, "output": probe.name, "sha256": digest(probe)}
+        if ready != 0:
+            packet.update(status="unavailable", finished_at=time.time(),
+                          error="Declared readiness probe failed; native command not started")
+            packet["output"]["status"] = "unavailable"
+            packet["warnings"]["status"] = "unavailable"
+            write_json(run / "run.json", packet)
+            project_activity(activity, "end", "unavailable")
+            replay(probe)
+            print("Environment unavailable: declared readiness probe failed; native command not started", file=sys.stderr)
+            return 127
+
     with log.open("xb") as output:
         try:
             code = run_command(command, output, environment, activity, lease)
@@ -501,6 +525,8 @@ def main():
     parser.add_argument("--configuration-check", help="Exact common-model check name after trusted command/classification reconciliation")
     parser.add_argument("--configuration-dependencies", type=json.loads, help="Frozen known configuration dependencies for settings-only pass reuse; absent is conservative")
     parser.add_argument("--fingerprint-command", type=fingerprint_argv, help="JSON argv for the gate input probe")
+    parser.add_argument("--readiness-command", type=fingerprint_argv,
+                        help="JSON argv checking required runtime/capabilities before the native command")
     parser.add_argument("--artifact", action="append", default=[], help="Report file to retain, repeatable")
     parser.add_argument("--isolated-reports", action="store_true",
                         help="Set FLIGHTCHECK_REPORT_DIR to a fresh run directory; artifacts are relative to it")
@@ -556,6 +582,10 @@ def selected_capture(args, command, worktree, checkout_task, lease, parser):
     }
     if args.configuration_dependencies is not None:
         request["configuration_dependencies"] = args.configuration_dependencies
+    if args.readiness_command:
+        if not args.gate:
+            parser.error("--readiness-command requires --gate")
+        request["readiness_command"] = args.readiness_command
     if args.isolated_reports:
         request["isolated_reports"] = True
     try:
