@@ -2,7 +2,7 @@
 
 Every implementation task in this Git checkout automatically selects FlightCheck. This includes code, docs, tests, configuration, and edits to the adoption examples. Start or resume a flight before editing. Read-only questions and reviews use their normal entry points. This file governs development of FlightCheck itself. Adopters use the opt-in instructions under `examples/existing-project/`.
 
-Follow the [development workflow](workflow/docs/development-workflow.md) and [shared skill](workflow/skills/develop-change/SKILL.md). Use these repository settings for the selected workflow.
+Follow the [development workflow](workflow/docs/development-workflow.md) and [shared skill](workflow/skills/flightcheck/SKILL.md). Use these repository settings for the selected workflow.
 
 - Record the task scope, acceptance criteria, and authorized delivery before editing. Use `git diff --check` and focused checks first. Run `python3 -B -m unittest discover -s tests` with pytest and loopback permission for the full contributor suite. Record evidence with the shared recorder and handoff when preparing the review packet.
 - Use the [CODE](workflow/reviewers/workflow-code-reviewer.toml) and [EVIDENCE](workflow/reviewers/workflow-evidence-reviewer.toml) roles in separate read-only sessions when the workflow calls for them. Record only verdicts received for the current candidate.

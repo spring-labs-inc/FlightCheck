@@ -166,7 +166,7 @@ class TerminalInstallerTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((self.project / name).stat().st_mode), self.before[name][1])
         for name in set(self.before) - {"AGENTS.md", "CLAUDE.md"}:
             self.assertEqual(self.files()[name], self.before[name], name)
-        for path in (".agents/skills/develop-change/SKILL.md", ".claude/skills/develop-change/SKILL.md",
+        for path in (".agents/skills/flightcheck/SKILL.md", ".claude/skills/flightcheck/SKILL.md",
                      ".claude/agents/workflow-code-reviewer.md", ".claude/agents/workflow-evidence-reviewer.md",
                      ".flightcheck/status-card/reply.py", ".flightcheck/scripts/capture_check.py", ".flightcheck/LICENSE"):
             self.assertTrue((self.project / path).is_file(), path)

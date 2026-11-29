@@ -10,7 +10,7 @@ Use the project's selected interpreter and dependency/lock files. The reference 
 
 Decide the actual default branch, nit tracker, evidence location and delivery permission. Commands below use POSIX `sh` syntax, quoted paths and argument arrays; they are not PowerShell examples. Keep evidence, reports and disposable environments outside the checkout.
 
-For a real adopter, use the [complete setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) first. The disposable helper flight below can also run from source in a fresh controller session explicitly pointed at the shared develop-change skill and read-only reviewer roles. It does not qualify native Claude/Codex client behavior by itself. Installed projects have this guide and example under `.flightcheck/`.
+For a real adopter, use the [complete setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) first. The disposable helper flight below can also run from source in a fresh controller session explicitly pointed at the shared flightcheck skill and read-only reviewer roles. It does not qualify native Claude/Codex client behavior by itself. Installed projects have this guide and example under `.flightcheck/`.
 
 ## Prepare one existing witness
 
@@ -25,7 +25,7 @@ python3 -B examples/existing-project/examples/first-flight/prepare.py \
 
 From an installed project, use `.flightcheck/examples/first-flight/prepare.py`. The command prepares a small Git project, runs the existing native `test_existing.py::test_normalization` witness and captures its actual passing baseline/control. It emits a private task with coverage, spec and phase artifacts, exact native identities and explicit runtime/input configuration. It never creates a reviewer response. The original product archive, Git identity and input manifest remain private with the evidence.
 
-Start a fresh session in the printed project. Select develop-change for its bounded scope and local-only delivery. Follow the shared status instructions to start its browser card. Use the printed interpreter and shared scripts path for every command. Preflight the printed private task, then obtain an actual independent scope-only proposal with `challenge-brief`. Use `challenge-review` for early grounding discussion; register the actual proposal using `challenges` and bind each grounded case to a witness that really asserts it. Add missing assertions and rerun original/current controls under the same updated test overlay when necessary.
+Start a fresh session in the printed project. Select flightcheck for its bounded scope and local-only delivery. Follow the shared status instructions to start its browser card. Use the printed interpreter and shared scripts path for every command. Preflight the printed private task, then obtain an actual independent scope-only proposal with `challenge-brief`. Use `challenge-review` for early grounding discussion; register the actual proposal using `challenges` and bind each grounded case to a witness that really asserts it. Add missing assertions and rerun original/current controls under the same updated test overlay when necessary.
 
 After completing Plan and its independent challenge, set the prepared non-UI task's `plan.complete` to `true`; its explicit Not applicable reason preserves all nine stages. For a UI flight, use the prototype/approval fields in the shared workflow before the implementation brief.
 

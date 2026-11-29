@@ -175,30 +175,89 @@ Use the same installation and configuration flow for all four surfaces. Select t
 
 | Surface | Adapter | Start or resume a flight | Setup checks |
 | --- | --- | --- | --- |
-| [Codex CLI](#codex-cli) | `codex` | `$develop-change` | Project instructions, skill discovery, reviewer boundaries, and browser route. |
-| [Codex Desktop](#codex-desktop) | `codex` | Select `develop-change` or use `$develop-change` | Selected checkout and execution host, skill discovery, reviewer boundaries, and browser route. |
-| [Claude Desktop](#claude-desktop) | `claude` | `/develop-change` in the Code tab | Project folder, desktop runtime version, skill discovery, reviewer boundaries, and browser route. |
-| [Claude Code](#claude-code) | `claude` | `/develop-change` | Project instructions, skill discovery, reviewer boundaries, and browser route. |
+| [Codex CLI](#codex-cli) | `codex` | `$flightcheck` | Project instructions, skill discovery, reviewer boundaries, and browser route. |
+| [Codex Desktop](#codex-desktop) | `codex` | Select `flightcheck` or use `$flightcheck` | Selected checkout and execution host, skill discovery, reviewer boundaries, and browser route. |
+| [Claude Desktop](#claude-desktop) | `claude` | `/flightcheck` in the Code tab | Project folder, desktop runtime version, skill discovery, reviewer boundaries, and browser route. |
+| [Claude Code](#claude-code) | `claude` | `/flightcheck` | Project instructions, skill discovery, reviewer boundaries, and browser route. |
 
 Run installation from a normal terminal with access to the target checkout. Then start a fresh session in the chosen surface and complete [client verification](#6-verify-the-client-in-a-fresh-session). Record the exact client version, execution host, and observed results for each surface tested. An adapter installed for one family does not establish qualification of every surface in that family.
 
 ### Codex CLI
 
-After installation, open the configured repository in your terminal and run `codex`. Select `$develop-change` for a small task. Confirm that the repository's instructions, skill, and both reviewer definitions are discovered. Open the printed status-card link in your browser and complete the common verification steps. [Official CLI setup](https://learn.chatgpt.com/docs/cli)
+After installation, open the configured repository in your terminal and run `codex`. Select `$flightcheck` for a small task. Confirm that the repository's instructions, skill, and both reviewer definitions are discovered. Open the printed status-card link in your browser and complete the common verification steps. [Official CLI setup](https://learn.chatgpt.com/docs/cli)
 
 ### Codex Desktop
 
-Open the configured repository in Codex Desktop and start a fresh chat in the intended checkout. Select the `develop-change` skill. When using a worktree or remote host, verify that instructions and checks use that checkout and that the browser can reach the published card. Verify effective reviewer access in that desktop session. [Official skill discovery](https://learn.chatgpt.com/docs/build-skills)
+Open the configured repository in Codex Desktop and start a fresh chat in the intended checkout. Select the `flightcheck` skill. When using a worktree or remote host, verify that instructions and checks use that checkout and that the browser can reach the published card. Verify effective reviewer access in that desktop session. [Official skill discovery](https://learn.chatgpt.com/docs/build-skills)
 
 ### Claude Desktop
 
-Open the configured project in a local session in Claude Desktop's Code tab and select `/develop-change`. Verify project instructions, skill discovery, and the effective tools and evidence access of both reviewer roles. Record the desktop app's version and its Code runtime version; the bundled runtime can differ from the terminal's `claude` command. Complete browser and repair/resume checks in this surface. [Official desktop setup](https://code.claude.com/docs/en/desktop)
+Open the configured project in a local session in Claude Desktop's Code tab and select `/flightcheck`. Verify project instructions, skill discovery, and the effective tools and evidence access of both reviewer roles. Record the desktop app's version and its Code runtime version; the bundled runtime can differ from the terminal's `claude` command. Complete browser and repair/resume checks in this surface. [Official desktop setup](https://code.claude.com/docs/en/desktop)
 
 ### Claude Code
 
-After installation, run `claude` from the configured repository and select `/develop-change`. Inspect the loaded instructions, available skill, reviewer definitions, and effective permission/hook state. Complete the common verification steps and use the [qualification procedure](#claude-code-qualification-procedure) for the retained native trial. [Official CLI setup](https://code.claude.com/docs/en/quickstart)
+After installation, run `claude` from the configured repository and select `/flightcheck`. Inspect the loaded instructions, available skill, reviewer definitions, and effective permission/hook state. Complete the common verification steps and use the [qualification procedure](#claude-code-qualification-procedure) for the retained native trial. [Official CLI setup](https://code.claude.com/docs/en/quickstart)
 
 The [qualification record](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/claude-trial-status.json) and [report](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/claude-trial-report.md) retain the bounded Codex Desktop/TUI and Claude Desktop/Code observations, their tested versions, and the accepted manual-guard limitation. Keep new client/runtime or distribution combinations pending until their required observations are recorded; an adapter or HTTP pass alone does not establish native discovery, reviewer enforcement or browser rendering.
+
+## Branded skills, discovery and upgrades
+
+Installation adds three project skills per selected client: `.agents/skills/<name>/` for Codex and `.claude/skills/<name>/` for Claude.
+
+| Skill | Codex | Claude | Purpose |
+| --- | --- | --- | --- |
+| `flightcheck-init` | `$flightcheck-init` | `/flightcheck-init` | Setup through the existing initializer. |
+| `flightcheck` | `$flightcheck` | `/flightcheck` | Start or resume a flight. |
+| `flightcheck-audit` | `$flightcheck-audit` | `/flightcheck-audit` | Read-only repository audit summary. |
+
+Start a fresh session after installation. Type `$` (Codex) or `/` (Claude) and confirm that all three appear, or invoke one by name. `flightcheck` keeps the configured activation. Init and audit are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
+
+The terminal commands remain the alternatives: `flightcheck init`, `flightcheck doctor`, `flightcheck recover`, `flightcheck audit`, and the Settings audit action. `flightcheck init` is a terminal command, not an automatically registered slash command.
+
+### Before a project is configured
+
+A project adapter only exists after setup. To use `flightcheck-init` before then, install only that skill at user scope with your client's native skill mechanism, from a reviewed FlightCheck revision. Nothing is installed globally by `pip`, Homebrew or project setup.
+
+- **GitHub CLI:** install the exact canonical path from a clean, reviewed local FlightCheck checkout:
+
+  ```sh
+  gh skill install /path/to/FlightCheck workflow/skills/flightcheck-init --from-local --agent codex --scope user
+  gh skill install /path/to/FlightCheck workflow/skills/flightcheck-init --from-local --agent claude-code --scope user
+  ```
+
+  Check out the reviewed revision first and confirm the options with `gh skill install --help` for your version. Do not pass `--force`. If a skill already exists at the destination, answer the conflict prompt by keeping it and reconcile manually.
+- **Manual copy:** copy that folder to `~/.agents/skills/flightcheck-init` (Codex) or `~/.claude/skills/flightcheck-init` (Claude) only if the destination does not exist.
+- **Codex:** the built-in `$skill-installer` can install the same path.
+
+The skill is self-contained and runs the terminal initializer. The published `0.1.0` package still installs the earlier pre-branding entry point, `develop-change`. The branded skills need a FlightCheck CLI or pinned source checkout whose reviewed revision contains `workflow/skills/flightcheck/`. Confirm `flightcheck --version` and the source identity before setup. When only an older tool is available, use the reviewed source channel below. An older initializer does not install these skills, and nothing upgrades a tool silently.
+
+### Renaming develop-change to flightcheck (no alias)
+
+`develop-change` was renamed to `flightcheck`. No alias, redirect or alternate command named `develop-change` is shipped. New installations expose only the branded names.
+
+An existing project changes only through an explicit, separately authorized update. Run the reviewed source `plan` and then `apply` with the project's saved choices. The packaged `flightcheck init` still refuses to change an existing installation. The update behaves as follows:
+
+- It removes old `develop-change` adapters only when their bytes match the recorded installation.
+- It prunes only the emptied former skill folders.
+- A modified former adapter is a conflict: nothing is written.
+- An unrecorded skill with the former name is reported and left alone, as are unrelated files.
+- Interruption is recoverable with the existing rollback/recovery.
+
+Source `apply` saves its recovery journal before writing and verifies within the
+same transaction. A verification failure restores the original project where
+safe; a process crash leaves a pending journal and blocks another apply. Use the
+same interpreter and `FLIGHTCHECK_INSTALLER_STATE_DIR` as the interrupted apply:
+
+```sh
+python3 -B /path/to/reviewed/FlightCheck/setup/install.py config recover /path/to/project --json
+```
+
+This existing source recovery route also works when the project's partially
+updated CLI cannot run. It checks affected files before restoring them and keeps
+backups if owner changes require reconciliation. Keep the private installer state
+until recovery is complete.
+
+Untouched pinned installations keep their former entry point until updated; that is old pinned behavior, not an alias shipped by this version. Historical reports and benchmark pins keep the former name deliberately.
 
 ## Source-channel reference
 
@@ -326,7 +385,7 @@ Use the surface-specific setup above and retain a separate qualification record 
 
 Installation and HTTP tests do not prove that a client loaded its instructions, restricted reviewer tools or rendered the card. Start a fresh Claude/Codex session in the target checkout, especially after creating the first agent definitions. Use the installed client's discovery tools to inspect effective instructions, skill and role availability.
 
-1. Ask an ordinary question; it must stay outside a flight. Select a small task through `$develop-change` (Codex) or `/develop-change` (Claude), or verify the explicitly approved default-for-coding route.
+1. Ask an ordinary question; it must stay outside a flight. Select a small task through `$flightcheck` (Codex) or `/flightcheck` (Claude), or verify the explicitly approved default-for-coding route.
 2. Probe each reviewer with synthetic canaries: required packet/evidence reads must work and writes, secrets, native check execution and provider tools must be unavailable. Inspect active hook sources too. Preserve existing settings; request only the narrow missing evidence access the project requires. Keep review pending if the boundary cannot be enforced.
 3. Follow `.flightcheck/docs/status.md` to prepare a real task card before each controller reply and check the exact draft with `.flightcheck/status-card/reply.py check --task TASK_ID --phase update --reply-file /private/reply.txt`. Test all phases, including approval pauses, blockers and repair/resume. Ordinary chat and raw reviewer JSON must remain unchanged. Do not claim a Stop hook intercepts intermediate or interrupted replies without an observed native capability test. A TUI can keep using the terminal while the user opens the printed card URL in a browser. For SSH/remote checkouts, use approved localhost forwarding; do not expose the listener to the network.
 4. Record host HTTP publication and browser reachability/rendering separately. Keep one task URL on resume. Test a stopped listener and a changed candidate; an old verdict must become Pending.
@@ -381,11 +440,11 @@ Use your own permitted account; record the authentication method without credent
 
 ### Instruction and reviewer discovery
 
-Start `claude` in FlightCheck's root. Inspect `/memory` and `/context` (or the installed version's equivalent) for `CLAUDE.md` importing `AGENTS.md`. Every implementation in this repository selects FlightCheck automatically, before and after skill discovery. Ordinary questions and read-only reviews retain their normal entry points. `/develop-change` enters the same shared procedure. Its `disable-model-invocation: true` flag controls command invocation, not the root maintainer rule.
+Start `claude` in FlightCheck's root. Inspect `/memory` and `/context` (or the installed version's equivalent) for `CLAUDE.md` importing `AGENTS.md`. Every implementation in this repository selects FlightCheck automatically, before and after skill discovery. Ordinary questions and read-only reviews retain their normal entry points. `/flightcheck` enters the same shared procedure. Its `disable-model-invocation: true` flag controls command invocation, not the root maintainer rule.
 
-The root `.claude/skills/develop-change/SKILL.md` references the shared skill. The two `.claude/agents/workflow-*-reviewer.md` adapters retain the canonical reviewer criteria with `Read, Grep, Glob`. When canonical TOML roles change, update the Markdown adapters in the same change; `test_claude_support.py` checks parity. The example's wrapper uses source-layout paths. The installer generates destination-specific client files instead of copying that wrapper alone.
+The root `.claude/skills/flightcheck/SKILL.md` references the shared skill. The two `.claude/agents/workflow-*-reviewer.md` adapters retain the canonical reviewer criteria with `Read, Grep, Glob`. When canonical TOML roles change, update the Markdown adapters in the same change; `test_claude_support.py` checks parity. The example's wrapper uses source-layout paths. The installer generates destination-specific client files instead of copying that wrapper alone.
 
-In a fresh session type `/` and verify `/develop-change` and both reviewer definitions. The `/agents` interface varies by version; inspect the effective definitions/tool inventories rather than assuming a particular wizard. Check parent/user/managed instructions and duplicate names for overrides. Restart after creating the first agent directory. Preserve existing policy when resolving conflicts. See [imports](https://code.claude.com/docs/en/memory#share-one-file-with-other-coding-tools), [skills](https://code.claude.com/docs/en/skills), and [subagents](https://code.claude.com/docs/en/sub-agents). Discovery remains an observation to record, not a guarantee from file placement.
+In a fresh session type `/` and verify `/flightcheck` and both reviewer definitions. The `/agents` interface varies by version; inspect the effective definitions/tool inventories rather than assuming a particular wizard. Check parent/user/managed instructions and duplicate names for overrides. Restart after creating the first agent directory. Preserve existing policy when resolving conflicts. See [imports](https://code.claude.com/docs/en/memory#share-one-file-with-other-coding-tools), [skills](https://code.claude.com/docs/en/skills), and [subagents](https://code.claude.com/docs/en/sub-agents). Discovery remains an observation to record, not a guarantee from file placement.
 
 Run affected checks first, then the full suite with loopback permission:
 
@@ -439,7 +498,7 @@ Save the resolved project choices in `$trial_area/choices.json`, replacing these
 claude
 ```
 
-Expect `ready_for_client_probe`. Verify the complete `.flightcheck/`, `.claude/skills/` and `.claude/agents/` inventory without a second discovery task. Existing instruction text, settings and permissions must survive. Follow the [complete setup guide](#1-obtain-and-pin-the-source) for conflicts/source cleanliness failures. In this fresh adopter session ask an ordinary question first, then explicitly use `/develop-change` for the bounded task. Verify opt-in routing and both reviewer definitions; do not import the contributor checkout's automatic activation into the adopter.
+Expect `ready_for_client_probe`. Verify the complete `.flightcheck/`, `.claude/skills/` and `.claude/agents/` inventory without a second discovery task. Existing instruction text, settings and permissions must survive. Follow the [complete setup guide](#1-obtain-and-pin-the-source) for conflicts/source cleanliness failures. In this fresh adopter session ask an ordinary question first, then explicitly use `/flightcheck` for the bounded task. Verify opt-in routing and both reviewer definitions; do not import the contributor checkout's automatic activation into the adopter.
 
 ### Effective review boundary
 

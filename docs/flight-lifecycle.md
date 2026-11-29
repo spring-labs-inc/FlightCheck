@@ -161,6 +161,24 @@ The packaged entry point is `flightcheck audit`; the copied helper is
 report outside the audited repository when desired. No selected flight, Registry
 creation or project installation is required merely to inspect a repository.
 
+`--registry` and `--repository` are optional. An explicit `--registry` overrides
+all automatic Registry selection, including an environment binding; an explicit
+`--repository` overrides automatic repository identity. Without `--registry`,
+consult the confirmed `FLIGHTCHECK_REGISTRY` / `FLIGHTCHECK_FLIGHT` pair first.
+Both values must be present and name an existing flight record for this clone.
+If neither is set, read the clone's existing default private Registry, but never
+create it. Take repository identity from that clone's recorded associations, or
+from the `origin` GitHub remote. The report's `context` records each source.
+
+A partial binding, missing bound record or binding for another clone returns
+`status: unavailable` without falling back to the default Registry or `origin`.
+Relay its actionable limitation: clarify or reconcile the existing Registry/flight
+binding, or use a user-supplied explicit `--registry`; an identity-only problem may
+need `--repository`. Supplying only `--repository` cannot repair an invalid
+Registry binding. Do not search other private locations or create context. The
+explicit-only `$flightcheck-audit` / `/flightcheck-audit` skill runs this same
+offline audit and summarizes it without starting a flight.
+
 The inventory covers discoverable worktrees, local branches, actual advertised
 remote branches, cached remote-tracking refs and recorded missing paths, including
 manual/non-FlightCheck artifacts. Each row identifies its ref/OID or path, known

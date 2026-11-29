@@ -444,3 +444,58 @@ class BrowserSettingsPolicyTests(Fixture, unittest.TestCase):
         # Exercise production event handlers with deferred transport replies:
         # an old not_applied response must never release a newer unknown Save.
         self.ui("concurrent-save-results")
+
+    def test_source_upgrade_preserves_policy_generation(self):
+        # The #135 supported source-upgrade path and #136 browser policy share
+        # one monotonic generation, even for choices without trusted metadata.
+        import copy, subprocess, sys
+        with self.config_fixture() as (area,root,engine,installed,cli,supplied):
+            service=self.service(engine,root);origin="http://127.0.0.1:49100"
+            owner,editor=self.editor(service,origin)
+            unused,_=service.authority.mint("trusted-connection-136",origin)
+            for enabled in (False,True):
+                self.file_save(engine,root,cli,{"browser_settings_enabled":enabled})
+            model=cli.configuration_model(engine,root)
+            before=model.snapshot(root)["values"]
+            generation=before["_flightcheck"]["browser_settings_generation"]
+            self.assertEqual(generation,2)
+            source=installed.__file__
+            from pathlib import Path
+            source=Path(source).resolve().parent.parent
+            def source_apply(values,label):
+                choices=area/(label+"-choices.json");choices.write_text(json.dumps(values))
+                result=subprocess.run([sys.executable,"-B",str(source/"setup/install.py"),"apply","--target",str(root),"--agent","codex","--config",str(choices)],env=self.config_env,capture_output=True,text=True,timeout=90)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"],"ready_for_client_probe")
+                cli.configuration_integrity(engine,root)
+                return model.snapshot(root)["values"]
+            choices=copy.deepcopy(before);choices.pop("_flightcheck")
+            choices["review_client"]="Reviewed ordinary source-upgrade edit"
+            after=source_apply(choices,"ordinary")
+            self.assertEqual(after["_flightcheck"]["browser_settings_generation"],generation,
+                             "Source upgrade must not reset browser Settings invalidation generation")
+            self.assertEqual(after["review_client"],"Reviewed ordinary source-upgrade edit")
+            self.assertEqual(after["activation"],before["activation"])
+            for skill in ("flightcheck","flightcheck-init","flightcheck-audit"):
+                self.assertTrue((root/".agents/skills"/skill/"SKILL.md").is_file())
+            self.assertIn("$flightcheck",(root/"AGENTS.md").read_text())
+            for token,context,kind in ((owner["owner_capability"],owner["context"],"owner"),(editor["capability"],editor["context"],"editor")):
+                with self.assertRaises(ValueError):service.authority.validate(token,origin,context,kind)
+            with self.assertRaises(ValueError):service.authority.exchange(unused,origin)
+            fresh,_=service.authority.mint("trusted-connection-136",origin)
+            current=service.authority.exchange(fresh,origin)
+            service.authority.enable(current["owner_capability"],origin,current["context"],True)
+            # A source-admin transition advances only the verified previous
+            # generation; caller metadata can neither rewind nor jump it.
+            for enabled,forged in ((False,0),(True,999999)):
+                choices=copy.deepcopy(after);choices["browser_settings_enabled"]=enabled
+                choices["_flightcheck"]["browser_settings_generation"]=forged
+                after=source_apply(choices,"transition-"+str(enabled))
+                generation+=1
+                self.assertEqual(after["_flightcheck"]["browser_settings_generation"],generation)
+                self.assertIs(after["browser_settings_enabled"],enabled)
+            with self.assertRaises(ValueError):service.authority.validate(current["owner_capability"],origin,current["context"],"owner")
+            invalid=copy.deepcopy(after);invalid["browser_settings_enabled"]="false"
+            with self.assertRaises(ValueError):engine.configuration(root,invalid)
+            config=root/engine.CONFIG;config.write_bytes(config.read_bytes()+b" ")
+            with self.assertRaises(ValueError):engine.configuration(root,after)

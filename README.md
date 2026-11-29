@@ -91,11 +91,11 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Available skills**
 
-```text
-Claude: /develop-change
-Codex:  $develop-change
-```
-
+| Skill | Use | Codex | Claude |
+| --- | --- | --- | --- |
+| `flightcheck-init` | Set up FlightCheck in a repository through the reviewed terminal initializer. Setup only; it never starts a flight. | `$flightcheck-init` | `/flightcheck-init` |
+| `flightcheck` | Start or resume a bounded development flight through checks, reviews and authorized delivery. | `$flightcheck` | `/flightcheck` |
+| `flightcheck-audit` | Report branches, worktrees, cleanup candidates and coverage limits. Read-only; it starts no flight and cleans nothing up. | `$flightcheck-audit` | `/flightcheck-audit` |
 The [Setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) covers installation prerequisites, additional options, and configuration limits.
 
 ## Guides

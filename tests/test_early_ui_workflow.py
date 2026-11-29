@@ -277,7 +277,7 @@ except ValueError:print('IMMUTABLE')
         instructions=(PRODUCT/'workflow/docs/development-workflow.md').read_text()
         self.assertIn('Plan → UI Approval → Implement → Cheap Tests',instructions)
         self.assertIn('loading_checks_passed',instructions)
-        status=(PRODUCT/'workflow/skills/develop-change/references/task-status.md').read_text()
+        status=(PRODUCT/'workflow/skills/flightcheck/references/task-status.md').read_text()
         self.assertLess(status.index('"Interactive UI Approval": "pending"'),status.index('"Implement": "pending"'))
         setup=runpy.run_path(str(PRODUCT/'setup/install.py'))
         config={'activation':'opt-in','python':sys.executable,'evidence_dir':str(self.evidence),'default_branch':'main','nit_tracker':None,'resources':{}}
