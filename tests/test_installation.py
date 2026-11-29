@@ -108,7 +108,7 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual((self.target / (".flightcheck/status-card/" + name)).read_bytes(),
                              (self.source / ("status-card/" + name)).read_bytes())
         for client in (".agents", ".claude"):
-            skill = (self.target / client / "skills/develop-change/SKILL.md").read_text()
+            skill = (self.target / client / "skills/flightcheck/SKILL.md").read_text()
             self.assertIn("../../../.flightcheck/docs/development-workflow.md", skill)
         for role in ("code", "evidence"):
             native = (self.target / (".claude/agents/workflow-" + role + "-reviewer.md")).read_text()
@@ -191,7 +191,7 @@ class InstallationTests(unittest.TestCase):
         self.cli("apply", agent="claude")
         self.assertIn("Use FlightCheck for coding tasks", (self.target / "CLAUDE.md").read_text())
         self.assertIn("Ordinary questions", (self.target / "CLAUDE.md").read_text())
-        self.assertNotIn("disable-model-invocation: true", (self.target / ".claude/skills/develop-change/SKILL.md").read_text())
+        self.assertNotIn("disable-model-invocation: true", (self.target / ".claude/skills/flightcheck/SKILL.md").read_text())
         self.assertEqual((self.target / "AGENTS.md").read_bytes(), self.owner_agents)
 
     def test_source_identity_and_paths_are_guarded(self):
@@ -214,7 +214,7 @@ class InstallationTests(unittest.TestCase):
     def test_selected_clients_and_codex_opt_in(self):
         self.cli("apply", agent="codex")
         self.assertIn("explicitly selects", (self.target / "AGENTS.md").read_text())
-        self.assertIn("$develop-change", (self.target / "AGENTS.md").read_text())
+        self.assertIn("$flightcheck", (self.target / "AGENTS.md").read_text())
         self.assertEqual((self.target / "CLAUDE.md").read_bytes(), self.owner_claude)
         self.assertFalse((self.target / ".claude/agents").exists())
         self.assertIn("Agent selection changed", self.cli("apply", expected=1, agent="both")["error"])
@@ -273,7 +273,7 @@ class InstallationTests(unittest.TestCase):
             self.assertIn("TUI users", text)
             self.assertIn("raw reviewer JSON", text)
         for client in (".agents", ".claude"):
-            folder = self.target / client / "skills/develop-change"
+            folder = self.target / client / "skills/flightcheck"
             self.assertIn("every user-facing controller reply", (folder / "SKILL.md").read_text())
             reference = (folder / "references/task-status.md").read_text()
             self.assertIn(".flightcheck/status-card/reply.py prepare", reference)

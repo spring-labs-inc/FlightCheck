@@ -161,6 +161,15 @@ The packaged entry point is `flightcheck audit`; the copied helper is
 report outside the audited repository when desired. No selected flight, Registry
 creation or project installation is required merely to inspect a repository.
 
+`--registry` and `--repository` are optional. Explicit values win. Otherwise the
+clone's existing default private Registry is read, but never created. The
+repository is taken from that clone's recorded associations, or from the
+`origin` GitHub remote. The report's `context` records each source. Missing,
+conflicting or ambiguous identity returns `status: unavailable` with a concise
+request for `--repository`. The explicit-only `$flightcheck-audit` /
+`/flightcheck-audit` skill runs this same offline audit and summarizes it
+without starting a flight.
+
 The inventory covers discoverable worktrees, local branches, actual advertised
 remote branches, cached remote-tracking refs and recorded missing paths, including
 manual/non-FlightCheck artifacts. Each row identifies its ref/OID or path, known

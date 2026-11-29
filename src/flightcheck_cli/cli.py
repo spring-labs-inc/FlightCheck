@@ -90,6 +90,9 @@ def make_plan(module, source, manifest, bundle_id, root, agent, supplied):
                 "bundle": bundle_id, "distribution": pin, "source": result["source"], "configuration": config,
                 "configuration_input": configuration_input,
                 "operations": tx.operation_state(module, root, operations)}
+    if result.get("legacy_unmanaged"):
+        # Unrecorded files under former skill names are reported, never planned.
+        document["legacy_unmanaged"] = result["legacy_unmanaged"]
     return document, operations
 
 
@@ -152,9 +155,11 @@ def preview(document, operations, json_output):
         return
     print("Plan: " + document["target"] + " (" + document["agent"] + ")")
     for op, row in zip(operations, document["operations"]):
-        print("  " + op["action"] + " " + op["path"] + "  " + row["after"][:12])
+        print("  " + op["action"] + " " + op["path"] + "  " + (row["after"] or row["before"])[:12])
         if op["action"] == "update" and op["path"] in ("AGENTS.md", "CLAUDE.md"):
             print("".join(difflib.unified_diff(op["before"].decode().splitlines(True), op["after"].decode().splitlines(True), fromfile=op["path"], tofile=op["path"])), end="")
+    for name in document.get("legacy_unmanaged", ()):
+        print("  preserved unmanaged legacy skill file " + name)
     print("Plan SHA-256: " + sha(encoded(document)))
 
 
@@ -201,7 +206,8 @@ def execute(root, plan_path, json_output):
             # Keep the same cooperating lock from plan comparison through verify.
             result = tx.apply(module, root, operations, lambda: doctor_during_apply(module, root), state=state)
     result["project"] = str(root)
-    result["next"] = "Start a fresh " + reviewed["agent"] + " session in the project, verify discovery and select develop-change. Native client/reviewer/browser qualification remains pending."
+    result["next"] = ("Start a fresh " + reviewed["agent"] + " session in the project, verify discovery of flightcheck, flightcheck-init and flightcheck-audit, and select flightcheck for a flight."
+                      " Use flightcheck-init for setup, repair or recovery and flightcheck-audit for a read-only audit; neither starts a flight. Native client/reviewer/browser qualification remains pending.")
     output(result, json_output)
     return 0
 

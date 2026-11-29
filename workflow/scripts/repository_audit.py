@@ -810,15 +810,58 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
             "recommendations": [{"artifact_id": row["id"], **row["recommendation"]} for row in artifacts]}
 
 
+def resolve_context(checkout, registry=None, repository_id=None):
+    """Explicit values win; otherwise reuse the clone's default Registry and origin.
+
+    Reads only: an absent default Registry stays absent, and no other private
+    location is searched. Missing or conflicting identity is a limitation.
+    """
+    root = Path(checkout).resolve(strict=True)
+    if registry is not None:
+        registry_source = "explicit"
+    else:
+        from checkout_guard import default_registry
+        registry, registry_source = default_registry(root).directory, "default"
+    reader = Registry(Path(registry))
+    context = {"registry": {"source": registry_source, "exists": reader.path.exists()}}
+    if repository_id is not None:
+        context["repository"] = {"source": "explicit"}
+        return Path(registry), repository_id, context
+    common = str(Path(_Reader().text(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve())
+    try:
+        recorded = sorted({row["repository"]["id"] for row in reader.read()["records"]
+                           if row["repository"]["git_common_dir"] == common})
+    except (OSError, ValueError):
+        recorded = []
+        context["registry"]["readable"] = False
+    origin = _Reader().git(root, "config", "--get-all", "remote.origin.url", allow_failure=True)
+    origins = os.fsdecode(origin.stdout).split()
+    observed = _github_repository(origins[0]) if len(origins) == 1 else None
+    hint = "; pass --repository owner/repo"
+    if len(recorded) > 1:
+        raise AuditUnavailable("Registry records several repositories for this clone (" + ", ".join(recorded) + ")" + hint)
+    if recorded and observed and recorded[0] != observed:
+        raise AuditUnavailable("Registry repository " + recorded[0] + " conflicts with origin " + observed + hint)
+    if recorded:
+        context["repository"] = {"source": "registry"}
+        return Path(registry), recorded[0], context
+    if observed:
+        context["repository"] = {"source": "origin"}
+        return Path(registry), observed, context
+    raise AuditUnavailable("No confirmed repository identity: no Registry association for this clone and no GitHub origin" + hint)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
-    parser.add_argument("--registry", type=Path, required=True)
-    parser.add_argument("--repository", required=True)
+    parser.add_argument("--registry", type=Path, help="Private Registry; default: this clone's existing FlightCheck Registry")
+    parser.add_argument("--repository", help="owner/repo; default: this clone's recorded association, else origin")
     parser.add_argument("--offline", action="store_true", help="Report cached remote limits without network queries")
     args = parser.parse_args(argv)
     try:
-        result = audit(args.checkout, args.registry, args.repository, remote=not args.offline)
+        registry, repository, context = resolve_context(args.checkout, args.registry, args.repository)
+        result = audit(args.checkout, registry, repository, remote=not args.offline)
+        result["context"] = context
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(json.dumps({"schema": 1, "status": "unavailable", "read_only": True,
                           "cleanup_authorized": False, "reason": str(error)}))

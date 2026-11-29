@@ -41,8 +41,9 @@ class ConfigurationCases:
             for name in {r[0] for r in manifest["files"]}:
                 dest = source / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                if legacy and name == "setup/install.py":
-                    dest.write_bytes(subprocess.check_output(["git", "show", BASELINE + ":setup/install.py"], cwd=PRODUCT))
+                if legacy and (name == "setup/install.py" or not (PRODUCT / name).exists()):
+                    # Renamed legacy sources come from the pinned baseline objects.
+                    dest.write_bytes(subprocess.check_output(["git", "show", BASELINE + ":" + name], cwd=PRODUCT))
                 elif name == "setup/manifest.json":
                     dest.write_text(json.dumps(manifest))
                 else:

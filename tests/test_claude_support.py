@@ -19,13 +19,51 @@ def reviewer_pointer(wrapper, source):
             'Review read-only; never execute controller commands.')
 
 
+EXPLICIT_SKILLS = ('flightcheck-init', 'flightcheck-audit')
+
+
+def thin_skill_pointer(name, link):
+    return ('Read and follow the [shared ' + name + ' procedure](' + link + '). '
+            'It is explicit-only and starts no flight or task card. '
+            'This adapter adds no permissions, hooks, delivery grant or separate policy.')
+
+
+def explicit_skill_errors(root):
+    """Init/audit source wrappers delegate to their canonical skill and stay explicit-only."""
+    errors = []
+    wrappers = [(root/'.claude/skills', True), (root/'examples/existing-project/.claude/skills', True),
+                (root/'examples/existing-project/.agents/skills', False)]
+    for base, claude in wrappers:
+        for name in EXPLICIT_SKILLS:
+            file = base/name/'SKILL.md'
+            label = str(file.relative_to(root))
+            if not file.is_file():
+                errors.append('Missing explicit skill wrapper: ' + label); continue
+            text = file.read_text()
+            head, body = text.split('---\n', 2)[1:]
+            expected = root/'workflow/skills'/name/'SKILL.md'
+            if body.strip() != thin_skill_pointer(name, os.path.relpath(expected, file.parent)) or not expected.is_file():
+                errors.append('Competing policy or wrong target in skill adapter: ' + label)
+            if 'name: ' + name + '\n' not in head:
+                errors.append('Wrong skill name: ' + label)
+            if claude and 'disable-model-invocation: true\n' not in head:
+                errors.append('Claude wrapper must be explicit-only: ' + label)
+            policy = base/name/'agents/openai.yaml'
+            if not claude and (not policy.is_file() or policy.read_text() != 'policy:\n  allow_implicit_invocation: false\n'):
+                errors.append('Codex wrapper must be explicit-only: ' + label)
+    return errors
+
+
 def source_layout_errors(root):
     """Bound source examples and adapters without copying production policy."""
     allowed_examples = {
-        'existing-project/.agents/skills/develop-change/SKILL.md',
+        'existing-project/.agents/skills/flightcheck/SKILL.md',
         'existing-project/.claude/agents/workflow-code-reviewer.md',
         'existing-project/.claude/agents/workflow-evidence-reviewer.md',
-        'existing-project/.claude/skills/develop-change/SKILL.md',
+        'existing-project/.claude/skills/flightcheck/SKILL.md',
+        *('existing-project/' + client + '/skills/' + name + '/SKILL.md'
+          for client in ('.agents', '.claude') for name in EXPLICIT_SKILLS),
+        *('existing-project/.agents/skills/' + name + '/agents/openai.yaml' for name in EXPLICIT_SKILLS),
         'existing-project/.codex/agents/workflow-code-reviewer.toml',
         'existing-project/.codex/agents/workflow-evidence-reviewer.toml',
         'existing-project/.codex/hooks.json',
@@ -65,7 +103,7 @@ def source_layout_errors(root):
     def normalized(text):
         return ' '.join(text.replace('examples/existing-project/docs/', 'docs/').replace('workflow/docs/', 'docs/').split())
     policies = [(str(file.relative_to(root)), normalized(file.read_text())) for file in (root/'workflow/docs').glob('*.md')]
-    skill = root/'workflow/skills/develop-change/SKILL.md'
+    skill = root/'workflow/skills/flightcheck/SKILL.md'
     policies.append((str(skill.relative_to(root)), normalized(skill.read_text().split('---\n', 2)[-1])))
     for file in (root/'workflow/reviewers').glob('*.toml'):
         body = ast.literal_eval(re.search(r'developer_instructions = (""".*""")\s*$', file.read_text(), re.S).group(1))
@@ -95,18 +133,18 @@ def source_layout_errors(root):
                 target(file, match.group(1), expected)
             if body != reviewer_pointer(file, expected):
                 errors.append('Competing policy in discovery wrapper: ' + str(file.relative_to(root)))
-        file = base/'.claude/skills/develop-change/SKILL.md'
+        file = base/'.claude/skills/flightcheck/SKILL.md'
         body = file.read_text().split('---\n', 2)[-1].strip()
-        expected = root/'workflow/skills/develop-change/SKILL.md'
+        expected = root/'workflow/skills/flightcheck/SKILL.md'
         path = os.path.relpath(expected, file.parent)
         preface = ('Root AGENTS.md automatically selects the workflow for implementation; ordinary questions and reviews use their normal entry points.'
                    if base == root else 'Select or resume a bounded flight explicitly; ordinary questions and reviews use their normal entry points.')
-        pointer = (preface + '\n\nRead and follow the [shared develop-change procedure](' + path + '). '
+        pointer = (preface + '\n\nRead and follow the [shared flightcheck procedure](' + path + '). '
                    'Its linked workflow and status instructions are authoritative. This adapter adds no permissions, hooks, delivery grant or separate policy. '
                    'Use the complete installer in `setup/README.md` for another repository; this source wrapper alone is not an installation.')
         if body != pointer:
             errors.append('Competing policy in skill adapter: ' + str(file.relative_to(root)))
-        match = re.search(r'\[shared develop-change procedure\]\(([^)]+)\)', body)
+        match = re.search(r'\[shared flightcheck procedure\]\(([^)]+)\)', body)
         if not match:
             errors.append('Missing canonical skill target: ' + str(file.relative_to(root)))
         else:
@@ -129,20 +167,20 @@ def source_layout_errors(root):
             errors.append('Missing canonical reviewer target: ' + str(file.relative_to(root)))
         else:
             target(file, actual.group(1), expected)
-    file = base/'.agents/skills/develop-change/SKILL.md'
-    expected = root/'workflow/skills/develop-change/SKILL.md'
+    file = base/'.agents/skills/flightcheck/SKILL.md'
+    expected = root/'workflow/skills/flightcheck/SKILL.md'
     path = os.path.relpath(expected, file.parent)
     body = file.read_text().split('---\n', 2)[-1].strip()
-    pointer = ('Read the [shared develop-change procedure](' + path + '). This source-layout example delegates all policy to the canonical workflow. '
+    pointer = ('Read the [shared flightcheck procedure](' + path + '). This source-layout example delegates all policy to the canonical workflow. '
                'Install the complete adapter into another repository using `setup/README.md`; preserve its existing policy.')
     if body != pointer:
         errors.append('Competing policy or wrong target in adapter: ' + str(file.relative_to(root)))
-    actual = re.search(r'\[shared develop-change procedure\]\(([^)]+)\)', body)
+    actual = re.search(r'\[shared flightcheck procedure\]\(([^)]+)\)', body)
     if not actual:
         errors.append('Missing canonical skill target: ' + str(file.relative_to(root)))
     else:
         target(file, actual.group(1), expected)
-    return errors
+    return errors + explicit_skill_errors(root)
 
 
 class ClaudeSupportTests(unittest.TestCase):
@@ -163,26 +201,26 @@ class ClaudeSupportTests(unittest.TestCase):
         self.assertNotIn('separate read-only Codex session', workflow)
         self.assertIn('separate read-only session in the selected client', workflow)
         for base in (ROOT, ROOT/'examples/existing-project'):
-            wrapper=base/'.claude/skills/develop-change/SKILL.md'
+            wrapper=base/'.claude/skills/flightcheck/SKILL.md'
             text=wrapper.read_text()
             self.assertIn('disable-model-invocation: true', text)
-            target=re.search(r'\[shared develop-change procedure\]\(([^)]+)\)', text).group(1)
-            self.assertEqual((wrapper.parent/target).resolve(), (ROOT/'workflow/skills/develop-change/SKILL.md').resolve())
+            target=re.search(r'\[shared flightcheck procedure\]\(([^)]+)\)', text).group(1)
+            self.assertEqual((wrapper.parent/target).resolve(), (ROOT/'workflow/skills/flightcheck/SKILL.md').resolve())
             self.assertNotIn('allowed-tools:', text)
             self.assertNotIn('hooks:', text)
-        self.assertIn('automatically selects', (ROOT/'.claude/skills/develop-change/SKILL.md').read_text())
-        self.assertIn('explicitly', (ROOT/'examples/existing-project/.claude/skills/develop-change/SKILL.md').read_text())
+        self.assertIn('automatically selects', (ROOT/'.claude/skills/flightcheck/SKILL.md').read_text())
+        self.assertIn('explicitly', (ROOT/'examples/existing-project/.claude/skills/flightcheck/SKILL.md').read_text())
         self.assertEqual((ROOT/'examples/existing-project/CLAUDE.md').read_text(), '@AGENTS.md\n')
         # The installed adapter must resolve inside an adopter, after the source
         # wrapper's directory layout has gone away.
         spec=importlib.util.spec_from_file_location('claude_install',ROOT/'setup/install.py')
         installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
-        shared=ROOT/'workflow/skills/develop-change/SKILL.md'
-        installed=installer.render(shared.read_bytes(),str(shared),'.claude/skills/develop-change/SKILL.md',{'activation':'opt-in'}).decode()
+        shared=ROOT/'workflow/skills/flightcheck/SKILL.md'
+        installed=installer.render(shared.read_bytes(),str(shared),'.claude/skills/flightcheck/SKILL.md',{'activation':'opt-in'}).decode()
         self.assertIn('disable-model-invocation: true',installed)
         target=re.search(r'\[project workflow\]\(([^)]+)\)',installed).group(1)
         with tempfile.TemporaryDirectory() as temporary:
-            project=Path(temporary);wrapper=project/'.claude/skills/develop-change/SKILL.md';wrapper.parent.mkdir(parents=True)
+            project=Path(temporary);wrapper=project/'.claude/skills/flightcheck/SKILL.md';wrapper.parent.mkdir(parents=True)
             guide=project/'.flightcheck/docs/development-workflow.md';guide.parent.mkdir(parents=True);guide.write_text('Adopter workflow\n')
             self.assertEqual((wrapper.parent/target).resolve(),guide.resolve())
             self.assertTrue((wrapper.parent/target).is_file())

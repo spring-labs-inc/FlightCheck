@@ -1,5 +1,5 @@
 ---
-name: develop-change
+name: flightcheck
 description: Run the repository's staged development workflow when the owner explicitly selects it for a bounded task or resumes that work.
 ---
 

@@ -165,7 +165,7 @@ class RouteDiscoveryTests(unittest.TestCase):
         self.assertEqual(failed["browser_rendering"], "unobserved")
 
     def test_desktop_action_contract_witness(self):
-        instructions = (PRODUCT / "workflow/skills/develop-change/references/task-status.md").read_text()
+        instructions = (PRODUCT / "workflow/skills/flightcheck/references/task-status.md").read_text()
         self.assertIn("selected-flight activation MUST use the exact current candidate", instructions)
         self.assertIn("MUST NOT override selected-flight discovery", instructions)
         helper = load("task_tab")

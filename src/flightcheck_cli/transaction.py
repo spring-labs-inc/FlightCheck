@@ -101,27 +101,52 @@ def file_state(module, root, name):
     return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
+def planned_after(op, mode):
+    """Published identity and mode; a removal publishes an absent file (None, None)."""
+    if (op["action"] == "remove") != (op["after"] is None) or (op["action"] == "remove" and op["before"] is None):
+        raise ValueError("Invalid removal operation: " + op["path"])
+    if op["after"] is None:
+        return None, None
+    return sha(op["after"]), op.get("after_mode", mode if mode is not None else 0o644)
+
+
+def removed_directories(module, root, op):
+    """Existing directories a removal may prune, bounded to the file's own ancestors."""
+    rows = []
+    ancestors = {str(parent) for parent in Path(op["path"]).parents if str(parent) != "."}
+    for name in op.get("prune", ()) if op["action"] == "remove" else ():
+        if name not in ancestors:
+            raise ValueError("Directory pruning outside the removed file's ancestors: " + name)
+        path = module.safe_path(root, name + "/.recovery-path-check").parent
+        if path.is_dir():
+            rows.append({"path": name, "mode": stat.S_IMODE(path.stat().st_mode)})
+    return rows
+
+
 def operation_state(module, root, operations):
     rows = []
     for op in operations:
         before, mode = file_state(module, root, op["path"])
         if before != op["before"]:
             raise ValueError("Project changed during planning: " + op["path"])
+        after, after_mode = planned_after(op, mode)
         rows.append({"path": op["path"], "action": op["action"], "before": sha(before) if before is not None else None,
-                     "after": sha(op["after"]), "mode": mode,
-                     "after_mode": op.get("after_mode", mode if mode is not None else 0o644)})
+                     "after": after, "mode": mode, "after_mode": after_mode})
     return rows
 
 
 def snapshot(module, root, state, operations):
     folder = private_dir(state / ("backup-" + uuid.uuid4().hex))
-    records, dirs = [], set()
+    records, dirs, removed = [], set(), {}
     for op in operations:
         if op["action"] == "unchanged":
             continue
         before, mode = file_state(module, root, op["path"])
         if before != op["before"]:
             raise ValueError("Project changed before backup: " + op["path"])
+        after, after_mode = planned_after(op, mode)
+        for row in removed_directories(module, root, op):
+            removed[row["path"]] = row
         path = module.safe_path(root, op["path"])
         for parent in path.parents:
             if parent == root:
@@ -136,12 +161,14 @@ def snapshot(module, root, state, operations):
         if module.safe_path(root, temporary).exists():
             raise ValueError("Temporary write path already exists")
         records.append({"path": op["path"], "temporary": temporary, "before": sha(before) if before is not None else None,
-                        "before_mode": mode, "after": sha(op["after"]),
-                        "after_mode": op.get("after_mode", mode if mode is not None else 0o644),
-                        "mode_transition": "after_mode" in op and op["after_mode"] != (mode if mode is not None else 0o644),
+                        "before_mode": mode, "after": after, "after_mode": after_mode,
+                        "mode_transition": after is not None and "after_mode" in op and op["after_mode"] != (mode if mode is not None else 0o644),
                         "backup": backup})
     value = {"schema": 1, "target": str(root), "status": "prepared", "files": records,
              "created_directories": sorted(dirs, key=lambda n: len(Path(n).parts), reverse=True)}
+    if removed:
+        # Recreated shallowest first with their original modes on rollback.
+        value["removed_directories"] = sorted(removed.values(), key=lambda row: len(Path(row["path"]).parts))
     atomic(state / "transaction.json", encoded(value))
     return value
 
@@ -181,8 +208,22 @@ def restore(module, root, state, value):
             if sha(backup) != row["before"]:
                 raise ValueError("Recovery backup hash mismatch: " + row["path"])
             originals[row["path"]] = backup
+    # Journals written before removals were supported have no such entry.
+    directories = []
+    ancestors = {str(parent) for row in value["files"] for parent in Path(row["path"]).parents if str(parent) != "."}
+    for row in value.get("removed_directories", []):
+        if (row.get("path") not in ancestors or type(row.get("mode")) is not int or row["mode"] < 0 or row["mode"] & ~0o777):
+            raise ValueError("Unsafe journaled directory: " + str(row.get("path")))
+        path = module.safe_path(root, row["path"] + "/.recovery-path-check").parent
+        if path.exists() and not path.is_dir():
+            raise ValueError("Recovery conflict; preserve owner changes at " + row["path"] + ". Original backup retained in " + str(state))
+        directories.append((path, row["mode"]))
     for path in temporaries:
         path.unlink()
+    for path, mode in sorted(directories, key=lambda item: len(item[0].parts)):
+        if not path.exists():
+            path.mkdir(mode=mode)
+            path.chmod(mode)
     for row in reversed(value["files"]):
         current, mode = file_state(module, root, row["path"])
         if (sha(current) if current is not None else None, mode) == (row["before"], row["before_mode"]):
@@ -215,6 +256,8 @@ def apply(module, root, operations, verify, state=None):
         existing = journal(state)
         if existing and existing["status"] in ("prepared", "rollback_required"):
             raise ValueError("Interrupted installation; run flightcheck recover first. Journal: " + str(state / "transaction.json"))
+        if any(op["action"] == "remove" for op in operations) and not getattr(module, "SUPPORTS_REMOVAL", False):
+            raise ValueError("The selected installer cannot apply removals; nothing was changed")
         record = snapshot(module, root, state, operations)
         try:
             # The durable transaction owns rollback. The source CLI retains its

@@ -28,6 +28,12 @@ END = "<!-- FlightCheck:end -->"
 STATE = ".flightcheck/installation.json"
 CONFIG = ".flightcheck/project.json"
 SCRIPTS = ("capture_check", "handoff", "proof", "recovery", "behavior", "disposition", "checkout_guard", "flight_lifecycle", "repository_audit")
+FLIGHT_SKILL = "flightcheck"
+EXPLICIT_SKILLS = ("flightcheck-init", "flightcheck-audit")
+# Former skill adapter directories retired by a supported source update. Only
+# files recorded with matching hashes in installation.json are ever removed.
+LEGACY_SKILL_DIRS = {"codex": ".agents/skills/develop-change", "claude": ".claude/skills/develop-change"}
+SUPPORTS_REMOVAL = True
 
 
 class SetupError(ValueError):
@@ -162,6 +168,23 @@ def configuration(root, supplied):
         raise SetupError(str(error)) from error
 
 
+def skill_name(destination):
+    parts = PurePosixPath(destination).parts
+    return parts[-2] if len(parts) >= 3 and parts[-3] == "skills" and parts[-1] == "SKILL.md" else None
+
+
+def explicit_only(text):
+    """Add Claude's explicit-only frontmatter flag once, before the description."""
+    if not text.startswith("---\n") or "\n---" not in text[3:]:
+        raise SetupError("Canonical skill lacks frontmatter")
+    end = text.index("\n---", 3)
+    if re.search(r"(?m)^disable-model-invocation:", text[:end]):
+        return text
+    description = re.search(r"(?m)^description:", text[:end])
+    at = description.start() if description else 4
+    return text[:at] + "disable-model-invocation: true\n" + text[at:]
+
+
 def render(data, source_name, destination, config):
     if not destination.endswith((".md", ".toml")):
         return data
@@ -188,9 +211,16 @@ def render(data, source_name, destination, config):
         text = text.replace("](../../../docs/checkout-verification.md)", "](../../../.flightcheck/docs/checkout-verification.md)")
         text = text.replace("](../../../docs/flight-lifecycle.md)", "](../../../.flightcheck/docs/flight-lifecycle.md)")
         text = text.replace("](../../../docs/status-synchronization.md)", "](../../../.flightcheck/docs/status-synchronization.md)")
-        if "/.claude/" in "/" + destination and config["activation"] == "opt-in":
-            text = text.replace("description: Run", "disable-model-invocation: true\ndescription: Run", 1)
-        text += "\n## Installed status card\n\nThe standard card is installed. Read `.flightcheck/docs/status.md`; start or restore it for each selected flight. A terminal session can use the live browser card through its task URL. Record unavailable capabilities instead of silently omitting the card.\n"
+        claude = "/.claude/" in "/" + destination
+        if skill_name(destination) == FLIGHT_SKILL:
+            # Only the development-flight skill follows the configured activation
+            # and carries the status-card material.
+            if claude and config["activation"] == "opt-in":
+                text = explicit_only(text)
+            text += "\n## Installed status card\n\nThe standard card is installed. Read `.flightcheck/docs/status.md`; start or restore it for each selected flight. A terminal session can use the live browser card through its task URL. Record unavailable capabilities instead of silently omitting the card.\n"
+        elif skill_name(destination) in EXPLICIT_SKILLS and claude:
+            # Setup and audit never start a flight; always explicit-only.
+            text = explicit_only(text)
     if destination.startswith(".claude/agents/"):
         name = re.search(r'^name = (".*")$', text, re.M)
         description = re.search(r'^description = (".*")$', text, re.M)
@@ -210,10 +240,11 @@ def instruction_block(agent, config):
     activation = ("Use FlightCheck for coding tasks unless the owner explicitly opts out."
                   if config["activation"] == "default-for-coding" else
                   "Use FlightCheck when the owner explicitly selects or resumes a bounded flight.")
-    entry = "$develop-change" if agent == "codex" else "/develop-change"
+    prefix = "$" if agent == "codex" else "/"
     return (BEGIN + "\n## FlightCheck\n\n" + activation
             + " Ordinary questions and reviews use their normal entry points.\n"
-            + "Start with `.flightcheck/project.json` and `.flightcheck/docs/development-workflow.md`; the entry point is `" + entry + "`.\n"
+            + "Start with `.flightcheck/project.json` and `.flightcheck/docs/development-workflow.md`; the entry point is `" + prefix + FLIGHT_SKILL + "`.\n"
+            + "Setup, repair and recovery use `" + prefix + "flightcheck-init`; the read-only repository audit uses `" + prefix + "flightcheck-audit`. Neither starts a flight and both run only when explicitly invoked.\n"
             + "Preserve this project's existing policy and execution boundaries. Never infer provider-write authority from a passing verdict.\n"
             + "The standard status card is installed: follow `.flightcheck/docs/status.md` before every controller reply. Put its exact task link last, with any actual verdict above it. Proactively tell TUI users to open it in their regular browser. Ordinary chat and raw reviewer JSON are excluded. Keep private evidence outside the checkout.\n"
             + "FlightCheck-derived material is covered by `.flightcheck/LICENSE`; its pinned source and file hashes are recorded in `.flightcheck/installation.json`.\n"
@@ -298,6 +329,84 @@ def prepare(root, desired, previous):
     return operations
 
 
+def legacy_unrecorded(root, folder, owned):
+    """List files in a former skill directory that FlightCheck never recorded."""
+    current = root
+    for part in PurePosixPath(folder).parts:
+        current /= part
+        if current.is_symlink():
+            return [current.relative_to(root).as_posix()]
+    if not current.exists():
+        return []
+    if not current.is_dir():
+        return [folder]
+    found = []
+    for directory, dirs, files in os.walk(current):
+        relative = Path(directory).relative_to(root)
+        for name in list(dirs):
+            if (Path(directory) / name).is_symlink():
+                found.append((relative / name).as_posix())
+                dirs.remove(name)
+        found += [(relative / name).as_posix() for name in files if (relative / name).as_posix() not in owned]
+    return sorted(found)
+
+
+def legacy_retirement(root, agent, desired, previous):
+    """Plan removal of only verified, recorded former skill adapters.
+
+    Modified recorded files are conflicts; unrecorded files are reported and
+    preserved. Already-absent recorded files stay absent. Never by name alone.
+    """
+    recorded = (previous or {}).get("files", {})
+    operations, conflicts, unmanaged = [], [], []
+    for client, folder in sorted(LEGACY_SKILL_DIRS.items()):
+        if agent not in (client, "both"):
+            continue
+        owned = {name for name in recorded if name.startswith(folder + "/") and name not in desired}
+        for name in sorted(owned):
+            path = safe_path(root, name)
+            if not path.exists():
+                continue
+            data = path.read_bytes()
+            if recorded[name].get("kind") != "file" or sha(data) != recorded[name].get("sha256"):
+                conflicts.append(name)
+                continue
+            # Directories that may be pruned once empty, deepest first, bounded
+            # to the former skill directory itself.
+            prune = [str(parent) for parent in PurePosixPath(name).parents
+                     if parent == PurePosixPath(folder) or PurePosixPath(folder) in parent.parents]
+            operations.append({"path": name, "before": data, "after": None, "action": "remove", "prune": prune})
+        unmanaged += legacy_unrecorded(root, folder, owned)
+    if conflicts:
+        raise SetupError("Preserve and reconcile modified/unmanaged files before applying: " + ", ".join(conflicts))
+    return operations, unmanaged
+
+
+def remove_file(root, name, before):
+    path = safe_path(root, name)
+    actual = path.read_bytes() if path.exists() else None
+    if actual != before:
+        raise SetupError("Concurrent edit detected; preserved file: " + name)
+    path.unlink()
+
+
+def prune_dirs(root, operations):
+    """Remove emptied former skill directories; any remaining file keeps its directory."""
+    names = {name for op in operations if op["action"] == "remove" for name in op.get("prune", ())}
+    for name in sorted(names, key=lambda n: len(PurePosixPath(n).parts), reverse=True):
+        if not any(name == folder or name.startswith(folder + "/") for folder in LEGACY_SKILL_DIRS.values()):
+            raise SetupError("Unsafe directory pruning request: " + name)
+        # Reuse file-safe validation on a nonexistent child before rmdir.
+        path = safe_path(root, name + "/.prune-path-check").parent
+        try:
+            path.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            if not path.is_dir() or not any(path.iterdir()):
+                raise
+
+
 def write_file(root, name, before, after, temporary=None, mode=None):
     path = safe_path(root, name)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -335,21 +444,30 @@ def write_file(root, name, before, after, temporary=None, mode=None):
 
 
 def apply_plan(root, operations, rollback_on_error=True, temporary_paths=None):
-    written = []
+    written, removed_modes = [], {}
     try:
         for op in operations:
-            if op["action"] != "unchanged":
+            if op["action"] == "remove":
+                path = safe_path(root, op["path"])
+                removed_modes[op["path"]] = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
+                remove_file(root, op["path"], op["before"])
+                written.append(op)
+            elif op["action"] != "unchanged":
                 if temporary_paths is None:
                     write_file(root, op["path"], op["before"], op["after"])
                 else:
                     write_file(root, op["path"], op["before"], op["after"], temporary=temporary_paths[op["path"]])
                 written.append(op)
+        prune_dirs(root, operations)
     except BaseException:
         if not rollback_on_error:
             raise
         for op in reversed(written):
             path = safe_path(root, op["path"])
-            if path.read_bytes() == op["after"]:
+            if op["action"] == "remove":
+                if not path.exists():
+                    write_file(root, op["path"], None, op["before"], mode=removed_modes[op["path"]])
+            elif path.read_bytes() == op["after"]:
                 if op["before"] is None:
                     path.unlink()
                 else:
@@ -368,12 +486,16 @@ def plan_installation(source, root, manifest, agent, supplied):
     previous = read_state(root)
     if previous and previous["agent"] != agent:
         raise SetupError("Agent selection changed; reconcile the prior installation explicitly")
-    operations = prepare(root, desired, previous)
+    retired, unmanaged = legacy_retirement(root, agent, desired, previous)
+    operations = prepare(root, desired, previous) + retired
     old_state = safe_path(root, STATE).read_bytes() if previous else None
     operations.append({"path": STATE, "before": old_state, "after": encoded(state),
                        "action": "unchanged" if old_state == encoded(state) else "create" if old_state is None else "update"})
     result = {"status": "planned", "source": identity, "agent": agent,
               "operations": [{k: op[k] for k in ("path", "action")} for op in operations]}
+    if unmanaged:
+        # Reported, never planned: unrecorded files under former skill names.
+        result["legacy_unmanaged"] = unmanaged
     return result, config, operations
 
 
@@ -617,7 +739,7 @@ def main():
                     source, root, manifest, args.agent, json.loads(args.config.read_text()))
                 if args.command == "apply":
                     apply_plan(root, operations)
-                    result = verify(root, manifest)
+                    result = {**verify(root, manifest), **{k: result[k] for k in ("legacy_unmanaged",) if k in result}}
         print(json.dumps(result, indent=2))
         return 0
     except (SetupError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
