@@ -64,6 +64,35 @@ def timestamp(value):
         raise ValueError("Invalid status observation time") from error
 
 
+def work_status(value):
+    """A curated work observation, independent of tracker OPEN/CLOSED metadata."""
+    if not isinstance(value, dict):
+        raise ValueError("Expected a recorded Work Link status")
+    state = choice(value.get("state"), ("active", "completed", "pending", "unknown"))
+    basis = choice(value.get("basis"), ("started", "accepted", "merged", "not_started", "unknown"))
+    return {"state": state, "basis": basis, "candidate": short_text(value.get("candidate")),
+            "observed_at": timestamp(value.get("observed_at")), "stale": bool(value.get("stale", False))}
+
+
+def execution_identity(value):
+    if not isinstance(value, dict):
+        raise ValueError("Expected recorded execution identity")
+    result = {"state": choice(value.get("state"), ("verified", "unverified", "unknown", "mismatch", "stale")),
+              "candidate": short_text(value.get("candidate"))}
+    for key in ("path", "branch", "commit", "host", "reason"):
+        if value.get(key) is not None:
+            text = value[key]
+            if not isinstance(text, str) or not text or len(text) > (4096 if key == "path" else 500) or any(ord(c) < 32 for c in text):
+                raise ValueError("Invalid execution identity field")
+            result[key] = text
+    if "path" in result and not result["path"].startswith("/"):
+        raise ValueError("Execution identity needs its authorized absolute path")
+    if "kind" in value:
+        result["kind"] = choice(value["kind"], ("worktree", "checkout"))
+    result["historical"] = value.get("historical") is True
+    return result
+
+
 def link(row, task=None, candidate=None):
     result = {
         "kind": choice(row.get("kind"), LINK_KINDS),
@@ -78,6 +107,8 @@ def link(row, task=None, candidate=None):
             result[field] = short_text(row[field])
     if result["kind"] == "issue" and row.get("flight") is not None:
         result["flight"] = task_id(row["flight"])
+    if "work_status" in row:
+        result["work_status"] = work_status(row["work_status"])
     if 'metadata' in row:
         from link_metadata import normalize
         result['metadata'] = row['metadata']
@@ -193,7 +224,9 @@ def stages(value, version=LEGACY_WORKFLOW):
 
 
 def latest_activity(row):
-    return max(row.get(field, "") for field in ("observed_at", "updated_at", "created_at"))
+    clocks = [row.get(field, "") for field in ("observed_at", "updated_at", "created_at")]
+    clocks.append((row.get("work_status") or {}).get("observed_at") or "")
+    return max(clocks)
 
 
 def newest_first(items):
@@ -219,6 +252,8 @@ def normalize_details(data):
         if not isinstance(missing, dict) or missing.keys() - {"issue", "pr"}:
             raise ValueError("links_unavailable must explain missing issue/PR links")
         result["links_unavailable"] = {kind: short_text(reason) for kind, reason in missing.items()}
+    if "execution" in data:
+        result["execution"] = execution_identity(data["execution"])
     for key in ("branch", "worktree"):
         if data.get(key) is not None:
             result[key] = short_text(data[key])
@@ -250,7 +285,7 @@ def normalize_details(data):
 def update_details(previous, details, candidate):
     """Apply explicit section updates and append only new, recorded events."""
     if not isinstance(details, dict) or details.keys() - {
-        "branch", "worktree", "links", "checks", "ci", "events", "stages", "stage_updated_at", "tracked_flights",
+        "branch", "worktree", "execution", "links", "checks", "ci", "events", "stages", "stage_updated_at", "tracked_flights",
         "check_plan", "checks_unavailable", "links_unavailable",
         "workflow_version",
     }:

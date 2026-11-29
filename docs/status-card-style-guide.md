@@ -1,0 +1,135 @@
+# Status card presentation
+
+The task card is the canonical reference. It uses the existing CSS variables in
+`card.css`, with semantic aliases and shared component rules in `shared.css`.
+Other palettes can map these roles without changing state meanings or adding a
+second configuration system.
+
+| Role / token | Default appearance | Use |
+| --- | --- | --- |
+| `--heading` → `--cyan` | Cyan | Branding and section headings |
+| `--primary` → `--ink` | White | Task title, check names and primary content outside Work Links |
+| `--support` → `--muted` | Muted grey | Metadata, counts and explanatory text |
+| `--active` → `--warn` | Orange | Active Work Links, current stages and running indicators |
+| `--success` → `--good` | Green | Completed Work Links and passed/completed indicators |
+| `--attention` → `--warn` | Orange | Freshness/availability warnings, independently of running work |
+| `--danger` → `--failed` | Red | Failed results |
+| `--selection` → `--ink` | Contrasting foreground | Selected item border |
+| `--focus` → `--cyan` | Cyan | Keyboard focus outline |
+
+Active, running and current item labels and status indicators use **700** weight.
+Every other displayed item state uses **400**, including completed, failed,
+unavailable, interrupted, stale, cancelled, skipped and pending. Headings and
+Settings editing controls retain their existing typography.
+
+Work Links use orange `→ [ item ]` for active work and green `✓ item` for accepted
+completion. The number/name shares its indicator's color, including completed
+Epics and PRs. Selection adds only a contrasting border; moving focus changes
+only the focus outline. It never changes an item's status color or weight.
+
+The existing light-appearance media query supplies readable equivalents. Palette
+consumers, including Omarchy, can override semantic roles with suitable accessible
+colors rather than pinning status meanings to default hex values. Symbols,
+recorded status text and accessible names carry the same meaning without color.
+
+## Work qualification and grouping
+
+Only qualifying active/completed references appear. An explicit `work_status`
+observation records `state`, `basis`, `candidate`, `observed_at`, and optional
+`stale`. `started` establishes active work; `accepted` establishes accepted issue
+or Epic completion; `merged` establishes confirmed PR completion. Pending,
+unknown, stale or wrong-candidate observations do not qualify. Tracker OPEN or
+CLOSED alone does not establish work underway or accepted completion. A current
+issue explicitly associated with the displayed active flight can use that flight's
+current stage. A current prepared PR observation can establish confirmed merge.
+Parent Epics remain active until their required work has accepted completion;
+controllers publish the agreed Epic classification and actual parent observation.
+
+Visible Epics lead with their number and concise title. Issues and PRs share the
+next row, with one label per nonempty kind, comma-separated references, and a
+separator between groups. Existing activity ordering remains within each kind.
+Counts describe visible qualifying references. A newly hidden/removed item loses
+selection, details and its actionable destination; an outage retains last-known
+qualifying data with a warning. An old activity timestamp alone is not invalidity.
+
+## Checks, stages and destinations
+
+Pending Local Checks are suppressed without changing their gate requirements.
+When no check qualifies, the whole Local Checks section is hidden. Running,
+finished and exceptional results remain visible. CI keeps its existing pending visibility and provenance.
+
+All nine Workflow Stages remain visible, including grey pending placeholders.
+Each saved flight keeps its captured order. Fresh flights use Plan → UI Approval
+→ Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review
+→ Final Verdict → PR & Merge. The existing two-column layout, legacy identifiers,
+symbols and state semantics are unchanged. Display labels are short, single-line
+and clipped with ellipsis; the skipped suffix remains accessible but is not visible.
+
+Work Link and CI labels select useful recorded details inside the card. A separate
+`>` anchor opens the validated destination in a new tab with `noopener noreferrer`.
+CI details retain status, commit, candidate, observation time and attempt when
+known. Selection performs no provider refresh and does not verify evidence.
+Settings read-only resource and audit destinations use the same disclosure plus
+separate arrow pattern. Editable Tracker arrows, resource Browse controls, direct
+Save/Cancel return to Status, bottom-right navigation, and the existing single
+configuration/permission model retain their accepted purposes.
+
+## Execution identity and freshness
+
+The header displays the main flight checkout, branch or detached commit, and
+execution host. A distinct path suffix disambiguates repeated repository basenames;
+Checkout details exposes the authorized full local path. Private paths stay on the
+local/private card. The publisher consumes the existing checkout association and
+actual Git observation; it does not select, adopt or recover a checkout. Missing,
+mismatched and unbound identity is explicit, without a primary-checkout fallback.
+A retained closed snapshot records historical execution rather than current
+worktree existence. Browser localhost/forwarding ports are not execution hosts.
+
+One expandable bottom Details surface carries the concise attention warning in
+its collapsed summary and exactly two expanded operational lines. It consumes the existing progress/publication/connection observations.
+Healthy polling or a heartbeat never renews meaningful progress, checks or verdicts.
+Long-running work remains distinct from stale producer state; reconnect/resume
+reports gaps and retains only still-qualifying selection. No refresh loop or
+transport is added by this presentation layer.
+
+## Canonical image and distribution
+
+`docs/status-card-preview.png` uses synthetic task, checkout, host and branch data.
+It depicts the shipped task card rather than a second visual implementation.
+README wordart retains its accepted design. GitHub and first-party Homebrew
+README links lead to the canonical repository documentation.
+
+Published PyPI 0.1.0 metadata pins the earlier image at immutable commit
+`08e7e15fca019ff6d00307fbaf31ebefebccc86b`. A repository image change cannot update
+that published reference. Its affected rendering and a separately authorized
+publication remain an explicit delivery obligation; source work alone does not
+satisfy that public-image acceptance. This change authorizes no release or install.
+
+View the shipped synthetic task with the existing loopback server:
+
+```sh
+python3 -B status-card/serve.py --port 0 --task-status status-card/example-task.json
+```
+
+Use the automatically printed route. Its static observations do not claim live
+producer freshness or real tracker work. The example has no Settings capability
+or provider-write grant.
+
+In an installed reviewed runtime, use `.flightcheck/status-card/serve.py` and
+`.flightcheck/status-card/example-task.json` instead of the source checkout paths.
+
+### External destination inventory
+
+| Surface | Interaction | Validation / boundary |
+| --- | --- | --- |
+| Epic, Issue and PR references | Select recorded details, then separate `>` | Existing credential-free HTTPS/query restrictions; protected new tab |
+| CI observations | Select status/commit/candidate/time/attempt, then `>` | Same task-card URL validation; current/stale attribution is preserved |
+| Settings read-only audit destinations | Native disclosure containing recorded destination and `>` | Existing Settings HTTP/HTTPS validation; no audit/cleanup permission added |
+| Editable Tracker, Board and other URL fields | Existing adjacent direct arrow | Accepted Settings editing controls and validation, not a display-only item |
+| Style guide, Documentation, Runbooks and Logs fields | Existing Browse control | Internal project picker; not an external webpage action |
+| Bottom-right Settings / Status | Existing same-tab internal navigation | Existing project capability and safe Save/Cancel boundaries |
+
+Current Settings resource fields are editing controls. No separate read-only
+resource page is invented; the existing displayed-destination helper covers audit
+reports and any recorded resource destination it renders. Branding, stylesheets,
+picker breadcrumbs and history rows add no external webpage destinations.

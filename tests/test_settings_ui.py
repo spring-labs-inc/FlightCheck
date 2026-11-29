@@ -50,6 +50,14 @@ const fs = require("fs"), vm = require("vm"), readline = require("readline"), as
   for(const name of ["preview","review","effects","reference","cancel"]) assert.equal(doc.getElementById(name),null);
   assert.equal(doc.getElementById("recovery").hidden,true);
   const descendants=value=>[value,...value.children.flatMap(descendants)];
+  const actualFetch=sandbox.fetch;
+  sandbox.fetch=(target,options)=>target==="api/audit"?Promise.resolve({ok:true,json:async()=>({valid:"https://example.invalid/audit/report",rejected:"javascript:alert(1)",credentials:"https://user:secret@example.invalid/audit"})}):actualFetch(target,options);
+  await doc.getElementById("audit").emit("click");
+  const audit=doc.getElementById("audit-destinations");assert.equal(audit.children.length,1,"Rejected audit destinations have no actionable arrow");
+  const disclosure=audit.children[0];assert.equal(disclosure.tagName,"DETAILS");assert.equal(disclosure.children[0].tagName,"SUMMARY");
+  const auditArrow=disclosure.children.find(x=>x.tagName==="A");assert.equal(auditArrow.href,"https://example.invalid/audit/report");assert.equal(auditArrow.target,"_blank");assert.equal(auditArrow.rel,"noopener noreferrer");
+  assert.match(doc.getElementById("audit-report").textContent,/javascript/);sandbox.fetch=actualFetch;
+
   const item=path=>descendants(doc.getElementById("browse-list")).find(e=>e.dataset.path===path);
   async function browse(key){await doc.getElementById("browse-resource-"+key).emit("click");assert.equal(doc.getElementById("resource-browser").open,true);}
   assert.equal(doc.getElementById("field-resource-style_guide").value,"docs/style.md");

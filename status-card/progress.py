@@ -405,7 +405,12 @@ def pending_links(rows, data, now):
     for row in rows:
         old = prior.get(link_key(row))
         if old is not None:
-            result.append(old)
+            item = dict(old)
+            if "work_status" in row:
+                item["work_status"] = row["work_status"]
+            else:
+                item.pop("work_status", None)
+            result.append(item)
         else:
             item = bind(row, data["task"], data["candidate"])
             if item["metadata"].get("identity"):
@@ -436,6 +441,12 @@ def completed_links(rows, data, started_at=None):
             item = dict(old)
             item["metadata"] = dict(old_meta, state="stale", ready=False,
                                     reason=meta.get("reason", "Last known details."), source="cache")
+        if old is not None:
+            item = dict(item)
+            if "work_status" in old:
+                item["work_status"] = old["work_status"]
+            else:
+                item.pop("work_status", None)
         result.append(item)
     return result
 
@@ -497,14 +508,28 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 value = json.loads(Path(source).read_text(encoding="utf-8"))
                 before = config.get("source_value", {})
                 details = {key: item for key, item in value.items() if before.get(key) != item}
+                details.pop("checkout_binding", None)
+                # Execution belongs to the recorded flight projection, even when
+                # that projection has not changed since the previous source tick.
+                details.pop("execution", None)
+                identity = maintainer.checkout_details(Path(config["checkout"]), config["task"], value.get("checkout_binding"), current_candidate)
+                execution = normalize_details({"execution": identity["execution"]})["execution"]
+                if execution != data.get("execution"):
+                    # Refresh selected-flight identity without replacing source-owned
+                    # legacy branch/worktree metadata during provider work.
+                    details["execution"] = execution
                 if "links" in details:
                     details["links"] = pending_links(details["links"], data, now)
                 if (prepared is not None and current_candidate == prepared_candidate
                         and value.get("links") == (source_value or {}).get("links")):
-                    normalized_links = normalize_details({"links": completed_links(prepared, data, metadata.started_at), "task": data["task"],
+                    # Same-tick source qualification wins over completed metadata
+                    # prepared from a formerly eligible row with the same URL.
+                    latest = {**data, "links": details.get("links", data.get("links", []))}
+                    completed = completed_links(prepared, latest, metadata.started_at)
+                    normalized_links = normalize_details({"links": completed, "task": data["task"],
                                                            "candidate": current_candidate})["links"]
                     if normalized_links != data.get("links"):
-                        details["links"] = completed_links(prepared, data, metadata.started_at)
+                        details["links"] = completed
                 # Individual native results survive an unrelated source update.
                 if "checks" in details:
                     old = {(row["name"], row["candidate"]): row for row in before.get("checks", [])}

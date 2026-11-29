@@ -35,9 +35,14 @@ async function api(action, body) {
 }
 function destination(parent, label, value) {
   const url = validDestination(value); if (!url) return;
-  const row = node("p", label + " "), arrow = node("a", "↗"); arrow.href = url;
-  arrow.target = "_blank"; arrow.rel = "noopener noreferrer"; arrow.setAttribute("aria-label", "Open " + label); row.append(arrow); parent.append(row);
+  const row = node("details"); row.className = "readonly-destination";
+  const summary = node("summary", label); row.append(summary);
+  row.append(node("p", "Recorded destination: " + value));
+  const arrow = node("a", ">"); arrow.href = url;
+  arrow.target = "_blank"; arrow.rel = "noopener noreferrer";
+  arrow.setAttribute("aria-label", "Open " + label + " in a new tab"); row.append(arrow); parent.append(row);
 }
+
 function section(title) {const value = node("section"); value.className = "panel settings-section"; value.append(node("h2", title)); byId("groups").append(value); return value;}
 function select(control, choices, selected) {
   control.replaceChildren();

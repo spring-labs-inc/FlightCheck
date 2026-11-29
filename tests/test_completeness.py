@@ -283,7 +283,7 @@ class CompletenessTests(unittest.TestCase):
         variants = [{"ok": True, "data": accepted}, {"ok": False, "data": json.loads(body)},
                     {"ok": True, "data": minimal}, {"ok": True, "data": {**accepted, "task": "wrong"}},
                     {"disconnect": True}, {"ok": True, "data": {**accepted, "candidate": "other",
-                     "checks": [{**accepted["checks"][0], "stale": True}], "verdict": "APPROVE",
+                     "checks": [{**accepted["checks"][0], "state": "passed", "counts": {"passed": 1}, "stale": True}], "verdict": "APPROVE",
                      "verdict_candidate": accepted["candidate"]}}]
         fixture = self.root / "browser-input.json"
         fixture.write_text(json.dumps(variants))

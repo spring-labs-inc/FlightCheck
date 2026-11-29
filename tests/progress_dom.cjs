@@ -43,13 +43,13 @@ function snapshot(overrides = {}) {
     freshness:{activity_at:timestamp,published_at:timestamp,publisher_heartbeat_at:timestamp,owner_expires_at:'2026-01-01T00:02:00Z',revision:1,state:'active',
       activity_age_seconds:120,publication_age_seconds:0,heartbeat_age_seconds:0,owner_remaining_seconds:120},...overrides};
 }
-async function harness(script, html) {
+async function harness(script, html, {task = "test-change"} = {}) {
   const document = fixture(html), window = new Node('window');
   let now = 0, timerId = 0, requests = 0, aborted = 0, revision = 0;
   const timers = new Map(), queue = [];
   function setTimeout(fn, delay) { const id = ++timerId; timers.set(id,{at:now+delay,fn}); return id; }
   async function drain() { for (let i = 0; i < 16; i++) await Promise.resolve(); }
-  const context = vm.createContext({document,window,location:{pathname:'/task/test-change/',port:'31337'},URL,Intl,AbortController,
+  const context = vm.createContext({document,window,location:{pathname:`/task/${encodeURIComponent(task)}/`,port:'31337'},URL,Intl,AbortController,
     performance:{now:() => now},setTimeout,clearTimeout:id=>timers.delete(id),
     fetch:async (url, options) => {
       requests++; assert.equal(url,'status.json'); assert.equal(options.cache,'no-store');
@@ -69,6 +69,9 @@ async function harness(script, html) {
     async event(name,visibility){if(visibility)document.visibilityState=visibility;(name==='visibilitychange'?document:window).dispatch(name);await drain()}};
   return api;
 }
+function warning(h) {
+  return h.byId('status-diagnostics').dataset.attention === 'true' ? h.byId('progress-summary').textContent.split(' · Last progress')[0] : '';
+}
 async function run(script,html,css) {
   const h=await harness(script,html);
   await h.start(snapshot());
@@ -87,7 +90,7 @@ async function run(script,html,css) {
   }
   const stageNodes=h.byId('stages').children;
   stages.forEach((name, index) => {
-    assert.ok(stageNodes[index].textContent.includes(name), `Workflow stage ${name} keeps its order and label`);
+    assert.ok(stageNodes[index].textContent.includes(({"Interactive UI Approval":"UI Approval","Independent Code Review":"Code Review","Skeptical Evidence Review":"Evidence Review"})[name]||name), `Workflow stage ${name} keeps its order and label`);
     assert.equal(stageNodes[index].dataset.state, name === 'Implement' ? 'current' : 'pending');
   });
   const issue=h.byId('links').children[0];
@@ -95,8 +98,8 @@ async function run(script,html,css) {
   assert.equal(h.byId('task-details').hidden,false,'Disconnect must preserve last-known workflow stages/work links');
   assert.equal(h.byId('links').children[0],issue);
   assert.equal(h.byId('stages').children,stageNodes);
-  assert.equal(h.byId('notice').textContent,'Updates paused · Showing last known status');
-  assert.equal(h.byId('notice').hidden,false);
+  assert.equal(warning(h),'Updates paused · Showing last known status');
+  assert.equal((warning(h)===''),false);
   assert.equal(h.byId('verdict').textContent,'Pending');
   // Preserve the original outage regression as the first baseline discriminator.
   const footer = findTag(h.document, 'footer');
@@ -122,21 +125,20 @@ async function run(script,html,css) {
   assert.match(css,/\.route-diagnostics p\s*\{[^}]*white-space:\s*normal/);
   const warningRules=[...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([,selector])=>/notice|route-diagnostics/.test(selector));
   for (const [,selector,rules] of warningRules) assert.doesNotMatch(rules,/text-overflow:\s*ellipsis|line-clamp|overflow:\s*hidden/,`${selector}: essential warnings remain complete`);
-  assert.equal(contains(footer, h.byId('notice')), false, 'Concise current-status warning stays above the workflow');
-  assert.ok(main.children.indexOf(h.byId('notice')) < main.children.indexOf(h.byId('task-details')));
+  assert.equal(h.byId('notice'),null,'One bottom Details surface carries attention; no duplicate banner');
   assert.ok(main.children.indexOf(footer) > main.children.indexOf(h.byId('task-details')));
   // Repeated unchanged activity is healthy while the producer heartbeat is live.
   h.queue.push({data:snapshot({freshness:{...snapshot().freshness,activity_age_seconds:600,revision:2}})});await h.advance(5000);
   assert.equal(h.byId('connection-status').textContent,'Connection: Connected · Updates: Live');
   assert.equal(h.byId('receipt-status').textContent,'Last received: just now · Reconnected after gap');
   assert.equal(h.byId('verdict').textContent,'APPROVE');
-  assert.equal(h.byId('notice').hidden,true);
-  assert.equal(h.byId('notice').textContent,'');
+  assert.equal((warning(h)===''),true);
+  assert.equal(warning(h),'');
   assert.equal(h.byId('progress-summary').textContent,'Last progress 10m ago · Details');
   
   h.queue.push({data:snapshot({freshness:{...snapshot().freshness,activity_age_seconds:605}})});await h.advance(5000);
   assert.equal(h.byId('progress-summary').textContent,'Last progress 10m ago · Details','Healthy polling must not reset meaningful progress age');
-  assert.equal(h.byId('notice').hidden,true,'Old progress with a live heartbeat stays healthy');
+  assert.equal((warning(h)===''),true,'Old progress with a live heartbeat stays healthy');
   assert.equal(h.byId('receipt-status').textContent,'Last received: just now','Ordinary polling omits a gap phrase');
   assert.equal(h.byId('stages').children,stageNodes,'Heartbeat must not rebuild unchanged stages');
   for (const [update,label] of [[{heartbeat_age_seconds:31},'Paused'],[{owner_remaining_seconds:0},'Paused'],
@@ -144,13 +146,13 @@ async function run(script,html,css) {
     [{published_at:undefined},'Unknown'],[{owner_expires_at:'invalid'},'Unknown']]) {
     h.queue.push({data:snapshot({freshness:{...snapshot().freshness,...update}})});await h.advance(5000);
     assert.equal(h.byId('connection-status').textContent,`Connection: Connected · Updates: ${label}`);assert.equal(h.byId('verdict').textContent,'Pending');
-    assert.equal(h.byId('notice').textContent,label==='Unknown' ? 'Update freshness unknown' : 'Updates paused · Showing last known status');
-    assert.equal(h.byId('notice').hidden,false);
+    assert.equal(warning(h),label==='Unknown' ? 'Update freshness unknown' : 'Updates paused · Showing last known status');
+    assert.equal((warning(h)===''),false);
   }
   h.queue.push({data:snapshot({freshness:undefined})});await h.advance(5000);
   assert.equal(h.byId('connection-status').textContent,'Connection: Connected · Updates: Unknown');assert.equal(h.byId('verdict').textContent,'Pending');
-  assert.equal(h.byId('progress-summary').textContent,'Last progress unknown · Details');
-  assert.equal(h.byId('notice').textContent,'Update freshness unknown');
+  assert.equal(h.byId('progress-summary').textContent,'Update freshness unknown · Last progress unknown · Details');
+  assert.equal(warning(h),'Update freshness unknown');
   // A different task is rejected; a new candidate on the same task is accepted without old verdict.
   h.queue.push({data:snapshot({task:'wrong-task',candidate:'wrong-candidate'})});await h.advance(5000);
   assert.equal(h.byId('candidate').textContent,'candidate-on');
@@ -167,7 +169,7 @@ async function run(script,html,css) {
   delayedBody.releaseBody(snapshot({summary:'Late obsolete response'}));await h.flush();
   assert.equal(h.byId('summary').textContent,'Changed candidate','Late timed-out body must not replace current snapshot');
   assert.equal(h.byId('receipt-status').textContent,'Last received: just now · Resumed after gap');
-  assert.equal(h.byId('notice').hidden,true);
+  assert.equal((warning(h)===''),true);
   // Header hang shares the same complete-request deadline.
   h.queue.push({hang:true});await h.advance(5000);const hanging=h.requests;
   await h.advance(4500);assert.equal(h.requests,hanging);assert.equal(h.aborted,2);assert.equal(h.byId('verdict').textContent,'Pending');
@@ -179,14 +181,14 @@ async function run(script,html,css) {
   h.queue.push({data:resumed});await h.event('visibilitychange','visible');
   assert.equal(h.byId('candidate').textContent,'candidate-ne');assert.equal(h.byId('summary').textContent,'Latest after observation gap');
   assert.equal(h.byId('receipt-status').textContent,'Last received: just now · Reconnected after gap');
-  assert.equal(h.byId('notice').hidden,true);assert.equal(h.byId('verdict').textContent,'APPROVE');
+  assert.equal((warning(h)===''),true);assert.equal(h.byId('verdict').textContent,'APPROVE');
   // Reconnection cannot roll back the route's persisted snapshot revision.
   h.queue.push({data:snapshot({candidate:'rollback',freshness:{...snapshot().freshness,revision:1}}),fixedRevision:true});await h.advance(5000);
   assert.equal(h.byId('candidate').textContent,'candidate-ne');assert.equal(h.byId('verdict').textContent,'Pending');
   // A suspended timer without visibility notification also exposes an observation gap.
   h.queue.push({data:resumed});await h.sleep(60000);
   assert.equal(h.byId('receipt-status').textContent,'Last received: just now · Resumed after gap');
-  assert.equal(h.byId('notice').hidden,true);assert.equal(h.byId('verdict').textContent,'APPROVE');
+  assert.equal((warning(h)===''),true);assert.equal(h.byId('verdict').textContent,'APPROVE');
   // Wrong HTTP and malformed snapshots do not erase valid references.
   for(const row of [{ok:false},{data:{snapshot:'minimal'}},{data:snapshot({publicationPort:0})}]){
     h.queue.push(row);await h.advance(5000);assert.equal(h.byId('task-details').hidden,false);assert.equal(h.byId('verdict').textContent,'Pending');
@@ -197,8 +199,8 @@ async function run(script,html,css) {
   assert.equal(h.byId('connection-status').textContent,'Connection: Connected · Updates: Closed');const closedRequests=h.requests;
   await h.advance(60000);assert.equal(h.requests,closedRequests,'Closed card must stop active polling');
   const empty=await harness(script,html);await empty.start(undefined);
-  assert.equal(empty.byId('notice').textContent,'Update freshness unknown','First failure cannot claim a last-known status');
-  assert.equal(empty.byId('notice').hidden,false);
+  assert.equal(warning(empty),'Update freshness unknown','First failure cannot claim a last-known status');
+  assert.equal((warning(empty)===''),false);
   assert.equal(empty.byId('task-details').hidden,true);
   empty.queue.push({data:snapshot()});await empty.event('pageshow');
   assert.equal(empty.byId('receipt-status').textContent,'Last received: just now','Initial pageshow without a prior receipt is not a reconnection gap');
@@ -206,14 +208,14 @@ async function run(script,html,css) {
 }
 async function runMetadata(script, html) {
   const css=fs.readFileSync(process.argv[3].replace(/task\.html$/,'card.css'),'utf8');
-  const epic={kind:'epic',label:'#110',url:'https://github.com/example/project/issues/110',
+  const epic={work_status:{state:'active',basis:'started',candidate:'candidate-one',observed_at:'2026-01-01T00:00:00Z'},kind:'epic',label:'#110',url:'https://github.com/example/project/issues/110',
     title:'[Epic] Sequence 3 roadmap: evidence efficiency, reliability, checkout lifecycle, and remaining enhancements',
     description:'Full source summary for the expanded Epic.',metadata:{state:'ready'}};
-  const issue={kind:'issue',label:'#118',url:'https://github.com/example/project/issues/118',title:'Issue title',metadata:{state:'empty'}};
-  const pr={kind:'pr',label:'#119',url:'https://github.com/example/project/pull/119',title:'PR title',metadata:{state:'empty'}};
+  const issue={work_status:{state:'active',basis:'started',candidate:'candidate-one',observed_at:'2026-01-01T00:00:00Z'},kind:'issue',label:'#118',url:'https://github.com/example/project/issues/118',title:'Issue title',metadata:{state:'empty'}};
+  const pr={work_status:{state:'completed',basis:'merged',candidate:'candidate-one',observed_at:'2026-01-01T00:00:00Z'},kind:'pr',label:'#119',url:'https://github.com/example/project/pull/119',title:'PR title',metadata:{state:'empty'}};
   // Source activity order cannot put an issue or PR above the Epic.
   const e=await harness(script,html);await e.start(snapshot({links:[issue,pr,epic]}));
-  assert.deepEqual(e.byId('links').children.map(row=>row.textContent.split(' ')[0]),['Epic','Issue','PR']);
+  assert.equal(e.byId('links').children.length,2);assert.match(e.byId('links').children[0].textContent,/^Epic/);assert.match(e.byId('links').children[1].textContent,/Issue.*PR/);
   assert.match(css,/\.work-links li\.work-link-epic\s*\{[^}]*display:\s*block/,'Epic owns the first line; issues and PRs follow below');
   function firstButton(node) { return node.tagName==='button' ? node : node.children.filter(c=>typeof c!=='string').map(firstButton).find(Boolean); }
   let epicButton=firstButton(e.byId('links'));
@@ -261,7 +263,7 @@ async function runMetadata(script, html) {
   }
   h.queue.push({disconnect:true});await h.advance(5000);
   assert.equal(h.byId('work-link-detail').hidden,false,'Transport outage preserves selected safe details');
-  assert.equal(h.byId('notice').textContent,'Updates paused · Showing last known status');
+  assert.equal(warning(h),'Updates paused · Showing last known status');
   process.stdout.write(JSON.stringify({contract:'metadata-availability-selection-safety',requests:h.requests}));
 }
 if(require.main===module) {
