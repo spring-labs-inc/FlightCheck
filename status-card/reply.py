@@ -322,6 +322,20 @@ def prepare(checkout, state, args):
             result = observation(record, current, live, live["verdict"] if live else "Pending",
                                  configured_route(record, context, checkout, directory))
             result["context"] = context
+            try:
+                import sys
+                from pathlib import Path as _Path
+                source = _Path(__file__).resolve().parent.parent
+                package = source / "src" if (source / "src/flightcheck_cli/settings.py").is_file() else source / "cli"
+                if (package / "flightcheck_cli/settings.py").is_file():
+                    sys.path.insert(0, str(package))
+                    from flightcheck_cli.settings import prepare_card_settings
+                    settings = prepare_card_settings(checkout, directory, mode, result.get("user_url"))
+                    if settings is not None:
+                        result["settings"] = settings
+            except (OSError, ValueError, KeyError, TypeError):
+                # Optional Settings readiness cannot suppress the read-only card.
+                result["settings"] = {"status": "unavailable"}
             if native:
                 result["browser_action"] = native["action"]
                 result["route_attempts"] = native.get("route_attempts", ["native"])

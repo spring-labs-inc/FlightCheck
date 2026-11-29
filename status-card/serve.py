@@ -61,6 +61,8 @@ class StatusHandler(BaseHTTPRequestHandler):
             if adapter is not None:
                 adapter.do_GET()
                 return
+            self.settings_unavailable()
+            return
         if self.server.task_route:
             route = self.server.task_route
             if path == f"{route}status.json":
@@ -103,6 +105,16 @@ class StatusHandler(BaseHTTPRequestHandler):
         if freshness is not None:
             snapshot["freshness"] = freshness
         snapshot.pop("tracked_flights", None)
+        try:
+            route_info = json.loads((self.server.task_file.parent / "reply-route.json").read_bytes())
+            import sys
+            source = ROOT.parent / "src"
+            if not (source / "flightcheck_cli/settings.py").exists(): source = ROOT.parent / "cli"
+            sys.path.insert(0, str(source))
+            from flightcheck_cli.settings import policy_projection
+            snapshot.update(policy_projection(Path(route_info["checkout"]), "http://" + self.headers["Host"]))
+        except (OSError, ValueError, KeyError, TypeError, ImportError):
+            snapshot["browser_settings_enabled"] = False
         status = 503 if snapshot["mode"] == "flight" and not snapshot["completeness"]["ready"] else 200
         self.json_status(snapshot, status)
 
@@ -118,9 +130,20 @@ class StatusHandler(BaseHTTPRequestHandler):
             if adapter is not None:
                 adapter.do_POST()
                 return
+            self.settings_unavailable()
+            return
         self.reply(405, b"Read-only endpoint.\n", "text/plain; charset=utf-8")
 
+    def settings_unavailable(self):
+        self.reply(403, b'{"status":"context_unavailable","error":"Project Settings is unavailable"}', "application/json; charset=utf-8")
+
     def read_only(self):
+        if not self.allowed_request(): return
+        if self.server.task_route and urlsplit(self.path).path.startswith(self.server.task_route + "settings/"):
+            adapter = self.settings_request()
+            if adapter is not None: adapter.denied_method()
+            else: self.settings_unavailable()
+            return
         self.reply(405, b"Read-only endpoint.\n", "text/plain; charset=utf-8")
 
     do_PUT = read_only

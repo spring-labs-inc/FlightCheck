@@ -1,19 +1,25 @@
 "use strict";
 const fragment = new URLSearchParams(location.hash.slice(1));
+let bootstrap = fragment.get("bootstrap");
 const navigationKey = "flightcheck-settings:" + location.pathname;
 const taskFromPath = decodeURIComponent(location.pathname.split("/").filter(Boolean).at(-2) || "");
 let retained;
 try {retained = JSON.parse(sessionStorage.getItem(navigationKey));} catch (_) {}
-if (retained?.expires < Date.now() || retained?.context?.task !== taskFromPath) {retained = undefined; try {sessionStorage.removeItem(navigationKey);} catch (_) {}}
-const navigationExpires = fragment.get("cap") ? Date.now() + 30 * 60 * 1000 : retained?.expires;
+if (retained?.expires <= Date.now() || retained?.mode !== "browser" && retained?.context?.task !== taskFromPath) {retained = undefined; try {sessionStorage.removeItem(navigationKey);} catch (_) {}}
+let navigationExpires = fragment.get("cap") ? Date.now() + 30 * 60 * 1000 : retained?.expires;
 let capability = fragment.get("cap") || retained?.capability;
-const context = fragment.get("cap") ? {project: fragment.get("project"), task: fragment.get("task"), session: fragment.get("session")} : retained?.context || {};
+let context = fragment.get("cap") ? {project: fragment.get("project"), task: fragment.get("task"), session: fragment.get("session")} : retained?.context || {};
+let browserEditor = retained?.mode === "browser" && !fragment.get("cap");
+let expirationTimer;
 history.replaceState(null, "", location.pathname);
 function forgetContext() {try {sessionStorage.removeItem(navigationKey);} catch (_) {}}
 function rememberContext() {
-  // Same-origin, exact-task, current-tab navigation only. Never a public link,
-  // cookie or persistent localStorage grant. The server revalidates every use.
-  try {sessionStorage.setItem(navigationKey, JSON.stringify({capability, context, expires: navigationExpires}));} catch (_) {}
+  try {sessionStorage.setItem(navigationKey, JSON.stringify({capability, context, expires: navigationExpires, mode: browserEditor ? "browser" : "legacy"}));} catch (_) {}
+  if (typeof setTimeout === "function" && typeof clearTimeout === "function") {
+    clearTimeout(expirationTimer);
+    const token = capability, delay = navigationExpires - Date.now();
+    if (token && delay > 0) expirationTimer = setTimeout(() => {if (capability !== token) return; capability = undefined; forgetContext(); showAccess("editing_expired"); initializeAccess();}, Math.min(delay, 2147483647));
+  }
 }
 const byId = id => document.getElementById(id);
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -21,18 +27,164 @@ const canonical = value => Array.isArray(value) ? value.map(canonical) : value &
 const equal = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 let friendlyStatuses = {};
 let current, readers = [], labels = {};
+let metadata, owner, authLocked = !capability, accessMode = "locked", confirmation, authBusy = false, disableUpdate, pendingApply;
+let saving = false;
 const states = {todo: "To do", ready: "Ready", in_progress: "In progress", review: "In review", done: "Done"};
 function node(tag, text) {const value = document.createElement(tag); if (text !== undefined) value.textContent = text; return value;}
 function message(text, error = false) {const value = byId("message"); value.textContent = text; value.className = error ? "settings-message problem" : "settings-message"; value.setAttribute("role", error ? "alert" : "status");}
-async function api(action, body) {
-  const headers = {Authorization: "Bearer " + capability};
-  for (const [key, value] of Object.entries(context)) headers["X-FlightCheck-" + key[0].toUpperCase() + key.slice(1)] = value;
+class SettingsError extends Error {
+  constructor(text, status, state) {super(text); this.status = status; this.state = state; this.uncertain = !status || status >= 500;}
+}
+function requestHeaders(token, requestContext) {
+  const headers = {};
+  if (token) headers.Authorization = "Bearer " + token;
+  for (const [key, value] of Object.entries(requestContext || {})) headers["X-FlightCheck-" + key[0].toUpperCase() + key.slice(1)] = value;
+  return headers;
+}
+async function request(action, body, token, requestContext) {
+  const headers = requestHeaders(token, requestContext);
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch("api/" + action, {method: body === undefined ? "GET" : "POST", headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: "omit", cache: "no-store"});
-  const data = await response.json();
-  if (!response.ok) {if (response.status === 403) forgetContext(); throw new Error(data.error || data.reason || "Settings request failed; reload current values and try again");}
+  let response, data;
+  try {response = await fetch("api/" + action, {method: body === undefined ? "GET" : "POST", headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: "omit", cache: "no-store"}); data = await response.json();}
+  catch (_) {throw new SettingsError("The Settings connection was interrupted. Your draft is kept.");}
+  if (!response.ok) throw new SettingsError(data.error || data.reason || "Settings request failed. Your draft is kept.", response.status, data.status);
   return data;
 }
+async function api(action, body) {
+  try {return await request(action, body, capability, context);}
+  catch (error) {if (error.status === 403) accessFailure(error); else if (!error.status && metadata) showAccess("transport_interrupted"); throw error;}
+}
+function hasDraft() {return current?.status === "configuration" && readers.length > 0;}
+function ownerKey() {return metadata?.project ? "flightcheck-settings-owner:" + metadata.project : null;}
+function expiry(value) {return typeof value === "number" && Number.isFinite(value) ? value * 1000 : 0;}
+function validContext(value) {return value && [value.project, value.task, value.session].every(item => typeof item === "string" && item);}
+function usableOwner(value) {
+  return Boolean(value && metadata?.project && value.project === metadata.project && value.context?.project === metadata.project && validContext(value.context) && typeof value.capability === "string" && value.capability && value.expires > Date.now() && (metadata.generation === undefined || value.generation === metadata.generation));
+}
+function readOwner() {
+  try {const value = JSON.parse(localStorage.getItem(ownerKey())); return usableOwner(value) ? value : undefined;} catch (_) {return undefined;}
+}
+function forgetOwner() {try {if (ownerKey()) localStorage.removeItem(ownerKey());} catch (_) {} owner = undefined;}
+function browserStorageAvailable() {
+  const key = ownerKey() + ":probe";
+  try {localStorage.setItem(key, "1"); const available = localStorage.getItem(key) === "1"; localStorage.removeItem(key); return available;} catch (_) {return false;}
+}
+function saveOwner(data) {
+  const value = {capability: data.owner_capability, context: data.context, project: data.project, generation: data.generation, expires: Math.min(expiry(data.expires_at), Date.now() + 8 * 60 * 60 * 1000)};
+  if (!usableOwner(value)) throw new SettingsError("The trusted browser context does not match this project.", 403, "wrong_context");
+  owner = value; try {localStorage.setItem(ownerKey(), JSON.stringify(value));} catch (_) {}
+}
+function formState() {
+  const blocked = authLocked || saving || Boolean(pendingApply);
+  byId("save").disabled = blocked || Boolean(disableUpdate); byId("settings").inert = blocked;
+  byId("groups").inert = Boolean(disableUpdate); byId("advanced").inert = Boolean(disableUpdate);
+  byId("save-reconciliation").hidden = !pendingApply;
+  for (const id of ["enable-editing", "reconnect-editing", "check-connection", "confirm-editing"]) byId(id).disabled = authBusy;
+  byId("check-save-result").disabled = saving || authLocked;
+}
+function projectLabel() {return metadata?.project_name ? metadata.project_name + (metadata.host ? " on " + metadata.host : "") : "this project";}
+function recoveryURL() {
+  const value = metadata?.recovery?.url;
+  if (!value) return null;
+  try {
+    const base = location.href || (location.origin || "http://127.0.0.1") + location.pathname;
+    const url = new URL(value, base);
+    const local = new URL("api/reconnect", base);
+    if (url.protocol !== "http:" || !["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname) || url.username || url.password || url.hash || url.search || !(url.pathname === "/settings/open" || url.origin === local.origin && url.pathname === local.pathname)) return null;
+    return url;
+  } catch (_) {return null;}
+}
+function showAccess(mode, detail) {
+  accessMode = mode; authLocked = mode !== "editing"; confirmation = undefined;
+  byId("editing-access").hidden = false; byId("editing-confirmation").hidden = true;
+  byId("enable-editing").hidden = true; byId("reconnect-editing").hidden = true; byId("check-connection").hidden = true;
+  byId("enable-editing").disabled = authBusy; byId("reconnect-editing").disabled = authBusy; byId("check-connection").disabled = authBusy;
+  let heading = "Editing is locked", text = "Confirm editing for " + projectLabel() + ".";
+  if (mode === "editing") {heading = "Editing enabled"; text = "Changes apply only when you select Save Changes.";}
+  else if (mode === "browser_settings_disabled") {heading = "Browser Settings is disabled"; text = "Settings is unavailable for everyone. Re-enable browser_settings_enabled in .flightcheck/project.json through the documented validated configuration-file procedure."; byId("settings").hidden = true; byId("recovery").hidden = true;}
+  else if (mode === "browser_storage_unavailable") {heading = "Browser context storage unavailable"; text = "This browser cannot retain the trusted project context. Your draft is kept; editing cannot be reconnected in this profile.";}
+  else if (mode === "wrong_project") {heading = "This connection belongs to another project"; text = "Your draft is kept. Return to Status and open Settings for the intended project.";}
+  else if (mode === "waiting") {heading = "Reconnecting editing"; text = "The Settings connector is opening the trusted browser context. This page will resume when that exchange completes. Your draft is kept."; byId("check-connection").hidden = false;}
+  else if (mode === "connection_unavailable") {heading = "Settings connector is unavailable"; text = "Your draft is kept. If the connector process is stopped, this browser has no supported native action to start it. Check connection only checks whether it is running."; byId("check-connection").hidden = false;}
+  else if (mode === "transport_interrupted") {heading = "Settings connection interrupted"; text = "Reconnect this project's Settings connection; your draft is kept."; byId("reconnect-editing").hidden = false; byId("reconnect-editing").textContent = "Reconnect Settings connection";}
+  else if (usableOwner(owner)) {heading = mode === "editing_expired" ? "Editing session expired" : mode === "editing_revoked" ? "Editing session was revoked" : "Editing is locked"; text = hasDraft() ? "Your draft is kept. Confirm renewal to continue; renewal does not save changes." : "Confirm editing for " + projectLabel() + "."; byId("enable-editing").hidden = false; byId("enable-editing").textContent = mode.startsWith("editing_") || hasDraft() ? "Renew editing session" : "Enable editing";}
+  else if (recoveryURL() && metadata?.recovery?.state !== "unavailable") {heading = "Trusted browser context is needed"; text = hasDraft() ? "Your Settings connector can re-establish this browser context here. Your draft is kept." : "Use your connected project's Settings opener to enable editing here."; const id = hasDraft() ? "reconnect-editing" : "enable-editing"; byId(id).hidden = false; byId(id).textContent = hasDraft() ? "Reconnect editing" : "Enable editing";}
+  else {heading = "Settings connector is unavailable"; text = "Your draft is kept. This browser has no supported native action to start a stopped Settings connector."; byId("check-connection").hidden = false;}
+  byId("editing-heading").textContent = heading; byId("editing-help").textContent = detail || text;
+  byId("locked").hidden = !authLocked || hasDraft() || mode === "browser_settings_disabled";
+  if (hasDraft() && mode !== "browser_settings_disabled") byId("settings").hidden = false;
+  formState();
+}
+function accessFailure(error) {
+  capability = undefined; forgetContext();
+  if (["context_expired", "context_revoked", "context_missing", "wrong_context"].includes(error.state)) forgetOwner();
+  else owner = readOwner();
+  showAccess(error.state || "editing_expired");
+}
+async function readMetadata() {
+  const data = await request("context");
+  if (data.browser_settings_enabled === false) throw new SettingsError("Browser Settings is disabled for everyone.", 403, "browser_settings_disabled");
+  if (!data.project || current?.context?.project && current.context.project !== data.project) {showAccess("wrong_project"); throw new SettingsError("This Settings connection belongs to another project.", 403, "wrong_project");}
+  metadata = data; return data;
+}
+function askEditingConfirmation() {
+  if (!usableOwner(owner)) return recoverBrowserContext();
+  confirmation = accessMode.startsWith("editing_") || hasDraft() ? "renew" : "enable";
+  byId("editing-confirmation-text").textContent = (confirmation === "renew" ? "Renew editing for " : "Enable editing for ") + projectLabel() + "? Your draft is saved only with Save Changes.";
+  byId("editing-confirmation").hidden = false; byId("enable-editing").hidden = true; byId("reconnect-editing").hidden = true;
+}
+async function grantEditing() {
+  if (!confirmation || authBusy || !usableOwner(owner)) return;
+  const action = confirmation; authBusy = true; byId("confirm-editing").disabled = true;
+  try {
+    const data = await request(action, {confirmed: true}, owner.capability, owner.context);
+    if (!validContext(data.context) || data.context.project !== metadata.project || typeof data.capability !== "string" || !data.capability || expiry(data.expires_at) <= Date.now()) throw new SettingsError("The editing session does not match this project.", 403, "wrong_context");
+    capability = data.capability; context = data.context; navigationExpires = Math.min(expiry(data.expires_at), owner.expires); browserEditor = true; rememberContext();
+    showAccess("editing");
+    if (!hasDraft()) await reload(); else {message(pendingApply ? "Editing renewed. Check the last save result before submitting again." : "Editing renewed. Your draft is kept and has not been saved."); formState();}
+  } catch (error) {if (error.status === 403) accessFailure(error); else showAccess("connection_unavailable", error.message); message(error.message, true);}
+  finally {authBusy = false; byId("confirm-editing").disabled = false; formState();}
+}
+async function recoverBrowserContext() {
+  if (authBusy || accessMode === "browser_settings_disabled" || accessMode === "wrong_project") return;
+  if (!browserStorageAvailable()) {showAccess("browser_storage_unavailable"); return;}
+  const url = recoveryURL();
+  if (!url) {showAccess("connection_unavailable"); return;}
+  authBusy = true; showAccess("waiting");
+  try {
+    const response = await fetch(url.href, {method: "POST", headers: {"Content-Type": "application/json", "X-FlightCheck-Settings-Open": "1"}, body: "{}", credentials: "omit", cache: "no-store"});
+    const data = await response.json();
+    if (["capability", "owner_capability", "bootstrap"].some(key => key in data)) throw new Error("The Settings opener returned an invalid response.");
+    if (!response.ok || !["opened", "opening_requested"].includes(data.status)) {showAccess(data.status === "denied" ? "context_revoked" : "transport_interrupted", data.status === "denied" ? "The trusted Settings opener denied access. Your draft is kept." : "The running Settings opener could not verify its project connection. Reconnect Settings connection to try again; your draft is kept."); return;}
+    owner = readOwner();
+    if (usableOwner(owner)) {showAccess("locked"); askEditingConfirmation();} else showAccess("waiting");
+  } catch (_) {showAccess("connection_unavailable");}
+  finally {authBusy = false; formState();}
+}
+async function checkConnection() {
+  if (authBusy || accessMode === "browser_settings_disabled") return;
+  const url = recoveryURL(); if (!url) {showAccess("connection_unavailable"); return;}
+  authBusy = true;
+  try {
+    const response = await fetch(url.href, {credentials: "omit", cache: "no-store"}), data = await response.json();
+    if (!response.ok || data.status !== "ready") {showAccess("connection_unavailable"); return;}
+    await readMetadata(); owner = readOwner(); showAccess(usableOwner(owner) ? "locked" : "context_missing");
+  } catch (_) {showAccess("connection_unavailable");}
+  finally {authBusy = false; formState();}
+}
+async function initializeAccess() {
+  try {
+    await readMetadata(); owner = readOwner();
+    if (bootstrap) {const oneUseBootstrap = bootstrap; bootstrap = undefined; const data = await request("exchange", {bootstrap: oneUseBootstrap}); saveOwner(data); showAccess("locked"); askEditingConfirmation(); return;}
+    if (capability && validContext(context) && context.project === metadata.project) {await reload(); return;}
+    showAccess("context_missing"); message("Read-only view. Enable editing using this project's trusted Settings connection.");
+  } catch (error) {showAccess(error.status === 403 ? error.state || "context_missing" : "connection_unavailable"); message(error.state === "browser_settings_disabled" ? "Browser Settings is disabled for everyone." : "Read-only view. The trusted browser context must be re-established before editing.", true);}
+}
+if (typeof window !== "undefined") window.addEventListener("storage", async event => {
+  if (event.key !== ownerKey()) return;
+  try {await readMetadata(); owner = readOwner(); if (usableOwner(owner)) {showAccess("locked"); askEditingConfirmation();} else showAccess("context_missing");}
+  catch (error) {showAccess(error.state || "connection_unavailable");}
+});
 function destination(parent, label, value) {
   const url = validDestination(value); if (!url) return;
   const row = node("details"); row.className = "readonly-destination";
@@ -335,13 +487,17 @@ function renderSync(parent, advanced) {
 }
 function render(data) {
   current = data; readers = []; labels = {}; friendlyStatuses = {};
-  byId("save").disabled = false;
+  authLocked = false;
   byId("recovery").hidden = data.status !== "recovery_required";
   if (data.status !== "configuration") {message(data.reason, data.status === "recovery_required"); byId("locked").hidden = data.status === "recovery_required"; byId("settings").hidden = true; return;}
   if (data.authorization_scope !== "project") {byId("settings").hidden = true; byId("locked").hidden = false; message("Authorize project Settings to apply changes to current and future work."); return;}
   byId("locked").hidden = true; byId("settings").hidden = false; byId("groups").hidden = false; byId("groups").replaceChildren(); byId("advanced-fields").replaceChildren();
   const advanced = byId("advanced-fields");
-  const project = section("Project"); renderResources(project);
+  const project = section("Project");
+  const browserSettings = checkbox(project, "browser_settings_enabled", "Enable browser Settings", data.values.browser_settings_enabled !== false);
+  help(browserSettings, "Turning this off disables Settings for everyone. Re-enable it in .flightcheck/project.json through the documented validated configuration-file procedure.");
+  readers.push(result => {if (browserSettings.checked !== (data.values.browser_settings_enabled !== false)) result.browser_settings_enabled = browserSettings.checked;});
+  renderResources(project);
   renderSync(section("Project board"), advanced);
   const workflow = section("Workflow"); const activation = checkbox(workflow, "activation", "Use FlightCheck by default for coding work", data.values.activation === "default-for-coding"); help(activation, "Leave off to opt in for each task.");
   readers.push(result => {const value = activation.checked ? "default-for-coding" : "opt-in"; if (value !== data.values.activation) result.activation = value;});
@@ -378,22 +534,52 @@ function render(data) {
     const confirm = checkbox(byId("provenance"), "confirm-suggestions", "Confirm displayed suggestions", false);
     readers.push(result => {if (confirm.checked) for (const key of suggestions) {if (key.startsWith("resources.")) {const name = key.slice(10); result.resources = {[name]: data.values.resources[name], ...result.resources};} else if (!(key in result)) result[key] = data.values[key];}});
   }
-  rememberContext(); message("Changes apply to this project. Active work adopts them at its next safe boundary.");
+  rememberContext(); showAccess("editing"); message("Changes apply to this project. Active work adopts them at its next safe boundary.");
 }
 async function reload() {render(await api("read"));}
 function changes() {const result = {}; for (const reader of readers) reader(result); if (!Object.keys(result).length) throw new Error("Change a value before saving"); return result;}
 function invalidate() {}
-function action(id, fn) {byId(id).addEventListener("click", async () => {try {await fn();} catch (error) {invalidate(); message(error.message + ". Reload current values and try again.", true); byId("message").focus();}});}
-let saving = false;
-byId("settings").addEventListener("submit", async event => {
-  event.preventDefault(); if (saving) return;
+function action(id, fn) {byId(id).addEventListener("click", async () => {try {await fn();} catch (error) {invalidate(); message(error.message, true); byId("message").focus();}});}
+async function saveChanges(update) {
+  if (saving || authLocked || pendingApply) return;
+  saving = true; formState(); message("Saving changes…");
+  let applying = false;
   try {
-    const update = changes(); saving = true; byId("save").disabled = true; byId("settings").inert = true; message("Saving changes…");
     const result = await api("preview", {changes: update, expected_revision: current.revision});
-    await api("apply", {plan_id: result.plan_id}); location.assign("../");
+    pendingApply = {plan_id: result.plan_id}; applying = true; formState();
+    await api("apply", {plan_id: result.plan_id}); pendingApply = undefined; location.assign("../");
+  } catch (error) {
+    if (!applying || !error.uncertain) pendingApply = undefined;
+    message(pendingApply ? "The last save result is unknown. Your draft is kept. Check its result before submitting again." : error.message, true); byId("message").focus();
+  } finally {saving = false; formState();}
+}
+byId("settings").addEventListener("submit", async event => {
+  event.preventDefault(); if (saving || authLocked || pendingApply || disableUpdate) return;
+  try {
+    const update = changes();
+    if (update.browser_settings_enabled === false) {disableUpdate = update; byId("disable-settings-confirmation").hidden = false; formState(); byId("confirm-disable-settings").focus(); return;}
+    await saveChanges(update);
   } catch (error) {message(error.message, true); byId("message").focus();}
-  finally {saving = false; byId("save").disabled = false; byId("settings").inert = false;}
 });
+action("confirm-disable-settings", async () => {
+  if (!disableUpdate || authLocked || saving || pendingApply) return;
+  const update = disableUpdate; disableUpdate = undefined; byId("disable-settings-confirmation").hidden = true;
+  await saveChanges(update);
+});
+action("cancel-disable-settings", async () => {disableUpdate = undefined; byId("disable-settings-confirmation").hidden = true; formState(); message("Disable cancelled. Your draft is kept and has not been saved.");});
+action("check-save-result", async () => {
+  if (!pendingApply || saving || authLocked) {if (authLocked) message("Renew editing first, then check the last save. Your draft is kept.", true); return;}
+  const result = await api("reconcile", {plan_id: pendingApply.plan_id});
+  if (result.status === "applied") {pendingApply = undefined; location.assign("../");}
+  else if (result.status === "not_applied") {pendingApply = undefined; message("The last save was not applied. Your draft is kept; review it before saving again.");}
+  else message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true);
+  formState();
+});
+action("enable-editing", askEditingConfirmation);
+action("reconnect-editing", recoverBrowserContext);
+action("check-connection", checkConnection);
+action("confirm-editing", grantEditing);
+action("cancel-editing", async () => {confirmation = undefined; byId("editing-confirmation").hidden = true; showAccess(accessMode); message("Editing confirmation cancelled. Your draft is kept.");});
 action("browse-up", async () => {try {await showFolder(picker.parent);} catch (error) {byId("browse-message").textContent = error.message;}});
 action("browse-select", async () => {try {await choosePath(picker.selection);} catch (error) {byId("browse-message").textContent = error.message;}});
 action("browse-clear", async () => {pickerSelection(null, null);});
@@ -405,6 +591,10 @@ action("audit", async () => {
   const seen = new Set(); function links(value, path) {if (typeof value === "string" && !seen.has(value)) {seen.add(value); destination(byId("audit-destinations"), path, value);} else if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) links(item, path + "." + key);}
   links(report, "Audit destination"); byId("audit-report").focus();
 });
-action("forget-settings", async () => {forgetContext(); capability = undefined; byId("settings").hidden = true; byId("locked").hidden = false; message("Settings navigation session cleared. Use the authorized launcher to edit again.");});
-if (capability && context.task === taskFromPath && [context.project, context.task, context.session].every(Boolean)) reload().catch(error => message(error.message, true));
-else message("Read-only view. Authorize Settings for this project to edit its configuration.");
+action("forget-settings", async () => {if (capability) await api("revoke", {}); forgetContext(); capability = undefined; owner = readOwner(); showAccess("editing_revoked"); message("Editing session cleared. Your draft is kept; confirm renewal to edit again.");});
+if (typeof window !== "undefined") {
+  const recheck = async () => {if (typeof document.visibilityState === "string" && document.visibilityState === "hidden") return; if (!metadata) return; try {await readMetadata(); if (metadata.browser_settings_enabled === false) showAccess("browser_settings_disabled"); else if (capability) await api("read");} catch (error) {if (error.status === 403) showAccess(error.state || "context_missing");}};
+  window.addEventListener("pageshow", recheck); window.addEventListener("online", recheck); document.addEventListener?.("visibilitychange", recheck);
+}
+if (capability && !browserEditor && context.task === taskFromPath && validContext(context)) reload().catch(error => {message(error.message, true); if (error.status === 403) initializeAccess();});
+else initializeAccess();

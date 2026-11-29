@@ -5,6 +5,10 @@ Guide: docs/settings.md in source, .flightcheck/docs/settings.md in a copied pro
 import argparse
 import copy
 import hmac
+import math
+import socket
+import tempfile
+from contextlib import contextmanager
 from http.client import HTTPConnection
 import importlib.util
 import json
@@ -46,10 +50,79 @@ class Settings:
         self.token = secrets.token_urlsafe(32)
         self.context = {"project": self.project, "task": self.task, "session": self.session}
         self.plans = {}
+        try:
+            self.legacy_generation = json.loads((self.root / self.engine.CONFIG).read_bytes()).get("_flightcheck", {}).get("browser_settings_generation", 0)
+        except (OSError, ValueError):
+            self.legacy_generation = 0
+        self.legacy_expires_at = time.time() + 30 * 60
+        self._authority = None
 
     def verify_context(self):
         if self.engine.git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir") != self.repository:
             raise ValueError("Settings project identity changed; explicitly launch a new scoped session")
+
+    @property
+    def authority(self):
+        if self._authority is None:
+            self._authority = BrowserAuthority(self)
+        return self._authority
+
+    def policy(self):
+        self.verify_context()
+        pending = tx.pending(self.root)
+        if pending:
+            private, journal = pending
+            if journal.get("target") != str(self.root):
+                raise ValueError("Recovery journal targets another project")
+            raw_current = json.loads(tx.no_links(self.root / self.engine.CONFIG).read_bytes())
+            if raw_current.get("browser_settings_enabled", True) is False:
+                return {"enabled": False, "generation": raw_current.get("_flightcheck", {}).get("browser_settings_generation", 0)}
+            originals = {}
+            for name in (self.engine.CONFIG, self.engine.STATE):
+                row = next((item for item in journal["files"] if item["path"] == name), None)
+                if row:
+                    backup = row.get("backup")
+                    if not isinstance(backup, str) or not re.fullmatch(r"backup-[a-f0-9]{32}/[0-9]+\.bin", backup):
+                        raise ValueError("Invalid Settings recovery backup")
+                    raw = tx.no_links(private / backup).read_bytes()
+                    if sha(raw) != row["before"]: raise ValueError("Settings recovery backup changed")
+                else: raw = tx.no_links(self.root / name).read_bytes()
+                originals[name] = raw
+            state = json.loads(originals[self.engine.STATE])
+            if sha(originals[self.engine.CONFIG]) != state["files"][self.engine.CONFIG]["sha256"]:
+                raise ValueError("Settings recovery configuration does not match integrity state")
+            value = json.loads(originals[self.engine.CONFIG])
+        else:
+            cli.configuration_integrity(self.engine, self.root)
+            value = cli.configuration_model(self.engine, self.root).snapshot(self.root)["values"]
+        enabled = value.get("browser_settings_enabled", True)
+        generation = value.get("_flightcheck", {}).get("browser_settings_generation", 0)
+        if type(enabled) is not bool or type(generation) is not int or generation < 0:
+            raise SettingsAccessError("context_unavailable", "Browser Settings policy is invalid")
+        return {"enabled": enabled, "generation": generation}
+
+    def require_enabled(self):
+        policy = self.policy()
+        if not policy["enabled"]:
+            raise SettingsAccessError("browser_settings_disabled", "Browser Settings is disabled for everyone; use the validated configuration-file administration path")
+        return policy
+
+    def write_access(self, probe_directory=True):
+        self.require_enabled()
+        if tx.pending(self.root):
+            raise ValueError("Recover the interrupted configuration transaction before opening a new Settings context")
+        # Opening for write does not alter configuration. The actual kernel /
+        # sandbox check and replace-directory probe establish this process's
+        # transaction access; uid/root/app presence is not an authorization.
+        for name in (self.engine.CONFIG, self.engine.STATE):
+            path = tx.no_links(self.root / name)
+            descriptor = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
+            os.close(descriptor)
+            if not os.access(path.parent, os.W_OK | os.X_OK):
+                raise PermissionError("Project configuration replacement is not permitted")
+            if probe_directory:
+                with tempfile.TemporaryFile(prefix=".settings-write-probe-", dir=path.parent):
+                    pass
 
     def helpers(self):
         # Select this project's verified installed common helper. Ambient
@@ -88,6 +161,7 @@ class Settings:
         self.verify_context()
         if not (self.root / self.engine.CONFIG).exists() or not (self.root / self.engine.STATE).exists():
             return {"status": "unconfigured", "reason": "Configure this project through shared setup before editing Settings", "context": self.context}
+        self.require_enabled()
         if tx.pending(self.root):
             return {"status": "recovery_required", "reason": "An interrupted common transaction requires explicit recovery", "context": self.context}
         _, pin = cli.configuration_integrity(self.engine, self.root)
@@ -111,7 +185,7 @@ class Settings:
                                  "mandatory": "Checkout verification, ownership, protected branches and safe closeout remain required"}}
 
     def preview(self, data):
-        self.verify_context()
+        self.require_enabled()
         if getattr(cli.configuration_model(self.engine, self.root), "SETTINGS_SCHEMA", None) != 1:
             raise ValueError("Explicit configuration-adapter update required before Settings editing")
         # The local capability already carries the owner's explicit write
@@ -146,14 +220,38 @@ class Settings:
                             "deferred": deferred,
                             "revalidation": "Affected configuration assumptions only; unaffected accepted evidence remains reusable"}}
 
-    def apply(self, data):
-        self.verify_context()
-        plan = self.plans.get(data["plan_id"])
+    def apply(self, data, authorization=None):
+        self.require_enabled()
+        identifier = data["plan_id"]
+        plan = self.plans.get(identifier)
         if plan is None:
             raise ValueError("Unknown or expired preview; preview again")
-        result = cli.configuration_apply(self.engine, self.root, plan, registry=self.registry, adoption=self.project_scope)
+        target = sha(encoded(plan["configuration"]))
+        self.authority.outcome(identifier, {"status": "unknown", "expected_revision": plan["expected_revision"], "target_revision": target})
+        try:
+            result = cli.configuration_apply(self.engine, self.root, plan, registry=self.registry,
+                adoption=self.project_scope, authorize=authorization or self.require_enabled)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.authority.outcome(identifier, {"status": "unknown" if tx.pending(self.root) else "not_applied", "expected_revision": plan["expected_revision"], "target_revision": target})
+            raise
+        self.authority.outcome(identifier, {"status": "applied", "revision": result["revision"]})
         self.plans.clear()
         return result
+
+    def reconcile(self, data):
+        self.require_enabled()
+        row = self.authority.outcome(data["plan_id"])
+        if not row:
+            return {"status": "unknown"}
+        if row["status"] in ("applied", "not_applied"):
+            return {key: value for key, value in row.items() if key in ("status", "revision")}
+        with tx.locked(self.root):
+            if tx.pending(self.root):
+                return {"status": "unknown"}
+            current = cli.configuration_model(self.engine, self.root).snapshot(self.root)
+            if current["revision"] == row["target_revision"]:
+                return {"status": "applied", "revision": current["revision"]}
+        return {"status": "unknown"}
 
     def browse(self, data):
         """List/select project names through this exact private Settings session.
@@ -307,9 +405,11 @@ class Settings:
                                                "options": [{"id": o["id"], "name": o["name"]} for o in field["options"]]}}
         return copy.deepcopy(self._board_details)
 
-    def recover(self):
-        self.verify_context()
+    def recover(self, authorization=None):
+        self.require_enabled()
         with tx.locked(self.root) as state:
+            self.require_enabled()
+            if authorization is not None: authorization()
             record = tx.journal(state)
             interrupted = bool(record and record["status"] in ("prepared", "rollback_required"))
             if interrupted:
@@ -317,7 +417,7 @@ class Settings:
             return {"status": "rolled_back" if interrupted else "nothing_to_recover"}
 
     def audit(self, remote=False):
-        self.verify_context()
+        self.require_enabled()
         if type(remote) is not bool:
             raise ValueError("Audit remote observations require an explicit boolean choice")
         if not self.registry:
@@ -331,87 +431,384 @@ class Settings:
 
 
 
+class SettingsAccessError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def browser_origin(value):
+    """An exact browser-machine loopback origin, including its actual port."""
+    parsed = urlsplit(value)
+    authority = "[::1]" if parsed.hostname == "::1" else parsed.hostname
+    if parsed.port is not None:
+        authority = str(authority) + ":" + str(parsed.port)
+    if (parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+            or parsed.netloc != authority or parsed.port == 0 or parsed.path or parsed.query or parsed.fragment):
+        raise ValueError("Expected an exact loopback browser origin")
+    return value
+
+
+class BrowserAuthority:
+    """Project-private one-use handoffs and finite browser/editor capabilities.
+
+    The HTTP caller never chooses a connection or receives its bootstrap. Only
+    the native/config-writing process registers and mints through this object.
+    A common configuration generation invalidates all listeners, even if none
+    observed the disabled interval.
+    """
+    def __init__(self, settings):
+        self.settings = settings
+        self.directory = tx.private_dir(tx.directory(settings.root) / "settings")
+        self.path = self.directory / "browser.json"
+
+    @contextmanager
+    def locked(self):
+        import fcntl
+        with tx.no_links(self.directory / "browser.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self.path.exists():
+                tx.no_links(self.path)
+                info = self.path.stat()
+                if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                    raise ValueError("Settings authorization state must remain private")
+                value = json.loads(self.path.read_bytes())
+            else:
+                value = {"schema": 1, "project": self.settings.project, "host": socket.gethostname(),
+                         **{key: {} for key in ("connections", "bootstraps", "owners", "editors", "outcomes")}}
+            if value.get("schema") != 1 or value.get("project") != self.settings.project or value.get("host") != socket.gethostname():
+                raise ValueError("Settings authorization belongs to another project")
+            yield value
+            tx.atomic(self.path, encoded(value))
+
+    def register(self, identifier, origin, recovery_url, expires_at, *, local=False, entry_origin=None):
+        self.settings.require_enabled()
+        self.settings.write_access()
+        browser_origin(origin)
+        if entry_origin is not None:
+            browser_origin(entry_origin)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", identifier or ""):
+            raise ValueError("A fixed private Settings connection identity is required")
+        now = time.time()
+        if not isinstance(expires_at, (float, int)) or not math.isfinite(expires_at) or not now < expires_at <= now + 8 * 60 * 60 + 2:
+            raise ValueError("Settings connection lifetime must be at most eight hours")
+        if recovery_url:
+            route = urlsplit(recovery_url)
+            browser_origin(route.scheme + "://" + route.netloc)
+            if not route.path.startswith("/") or route.query or route.fragment:
+                raise ValueError("Expected a fixed loopback Settings recovery endpoint")
+        with self.locked() as state:
+            previous = state["connections"].get(identifier)
+            if previous and (previous["origin"] != origin or previous["expires_at"] < expires_at - 1):
+                raise ValueError("A Settings connection cannot silently change origin or extend its lease")
+            state["connections"][identifier] = {"origin": origin, "recovery_url": recovery_url,
+                "expires_at": expires_at, "local": bool(local), "entry_origins": list(dict.fromkeys([*((previous or {}).get("entry_origins", [])), *([entry_origin] if entry_origin else [])]))[-64:], "created_at": previous["created_at"] if previous else now}
+        return {"status": "registered", "project": self.settings.project, "origin": origin, "expires_at": expires_at}
+
+    def connection(self, origin):
+        browser_origin(origin)
+        with self.locked() as state:
+            matches = [(key, row) for key, row in state["connections"].items() if row["origin"] == origin]
+            matches.sort(key=lambda pair: pair[1]["created_at"], reverse=True)
+            if not matches:
+                return None, None
+            return matches[0]
+
+    def recovery(self, origin):
+        identifier, row = self.connection(origin)
+        return {"url": row.get("recovery_url") if row else None,
+                "state": "ready" if row and row["expires_at"] > time.time() else "unavailable"}
+
+    def mint(self, identifier, origin):
+        policy = self.settings.require_enabled()
+        self.settings.write_access()
+        browser_origin(origin)
+        now = time.time()
+        with self.locked() as state:
+            connection = state["connections"].get(identifier)
+            if not connection or connection["origin"] != origin or connection["expires_at"] <= now:
+                raise SettingsAccessError("connection_unavailable", "The trusted Settings connection is unavailable")
+            token = secrets.token_urlsafe(32)
+            expiry = min(now + 90, connection["expires_at"])
+            state["bootstraps"][sha(token.encode())] = {"origin": origin, "generation": policy["generation"],
+                "expires_at": expiry, "connection": identifier, "context": self.settings.context,
+                "owner_expires_at": min(now + 8 * 60 * 60, connection["expires_at"])}
+            return token, expiry
+
+    def exchange(self, token, origin):
+        policy = self.settings.require_enabled()
+        now = time.time()
+        if not isinstance(token, str) or not token:
+            raise SettingsAccessError("context_missing", "A private Settings browser handoff is required")
+        with self.locked() as state:
+            key = sha(token.encode()); row = state["bootstraps"].get(key)
+            self._check(row, origin, policy, state, "context", now)
+            if row.get("used"):
+                raise SettingsAccessError("context_revoked", "This Settings handoff has already been used")
+            row["used"] = True
+            owner = secrets.token_urlsafe(32)
+            owner_row = dict(row, expires_at=row["owner_expires_at"], used=False)
+            state["owners"][sha(owner.encode())] = owner_row
+            return {"status": "browser_context", "owner_capability": owner, "context": row["context"],
+                    "project": self.settings.project, "expires_at": owner_row["expires_at"], "generation": policy["generation"]}
+
+    def _check(self, row, origin, policy, state, kind, now):
+        if row is None:
+            raise SettingsAccessError(kind + "_missing", "The Settings browser context is unavailable")
+        if row.get("origin") != origin or row.get("context", {}).get("project") != self.settings.project:
+            raise SettingsAccessError("wrong_context", "This Settings context belongs to another project or browser origin")
+        if row.get("revoked") or row.get("generation") != policy["generation"]:
+            raise SettingsAccessError(kind + "_revoked", "This Settings authorization has been revoked")
+        connection = state["connections"].get(row["connection"])
+        if not connection or connection["origin"] != origin or connection["expires_at"] <= now:
+            raise SettingsAccessError("connection_unavailable", "The trusted Settings connection is unavailable")
+        if row["expires_at"] <= now:
+            raise SettingsAccessError(kind + "_expired", "The Settings editing session has expired")
+
+    def validate(self, token, origin, context, kind="editor"):
+        policy = self.settings.require_enabled()
+        with self.locked() as state:
+            row = state["owners" if kind == "owner" else "editors"].get(sha(token.encode())) if isinstance(token, str) else None
+            self._check(row, origin, policy, state, "context" if kind == "owner" else "editing", time.time())
+            if row["context"] != context:
+                raise SettingsAccessError("wrong_context", "The Settings request context does not match its credential")
+            return dict(row)
+
+    def enable(self, owner, origin, context, confirmed):
+        if confirmed is not True:
+            raise SettingsAccessError("confirmation_required", "Confirm editing for this project")
+        policy = self.settings.require_enabled()
+        with self.locked() as state:
+            key = sha(owner.encode()) if isinstance(owner, str) else ""
+            row = state["owners"].get(key)
+            self._check(row, origin, policy, state, "context", time.time())
+            if row["context"] != context:
+                raise SettingsAccessError("wrong_context", "The Settings request context does not match its credential")
+            editor = secrets.token_urlsafe(32); expiry = min(time.time() + 30 * 60, row["expires_at"])
+            state["editors"][sha(editor.encode())] = dict(row, context=self.settings.context, expires_at=expiry, owner=key)
+            return {"status": "editing_enabled", "capability": editor, "context": self.settings.context,
+                    "project": self.settings.project, "expires_at": expiry, "generation": policy["generation"]}
+
+    def clear(self, identifier):
+        with self.locked() as state:
+            state["connections"].pop(identifier, None)
+            for group in ("bootstraps", "owners", "editors"):
+                for row in state[group].values():
+                    if row.get("connection") == identifier:
+                        row["revoked"] = True
+        return {"status": "cleared"}
+
+    def revoke(self, token, owner=False):
+        with tx.locked(self.settings.root):
+            with self.locked() as state:
+                key = sha(token.encode())
+                row = state["owners" if owner else "editors"].get(key)
+                if row:
+                    row["revoked"] = True
+                if owner:
+                    for item in state["editors"].values():
+                        if item.get("owner") == key:
+                            item["revoked"] = True
+        return {"status": "revoked"}
+
+    def outcome(self, identifier, value=None):
+        with self.locked() as state:
+            if value is not None and state["outcomes"].get(identifier, {}).get("status") != "applied":
+                state["outcomes"][identifier] = value
+            return state["outcomes"].get(identifier)
+
+
 class Handler(BaseHTTPRequestHandler):
+    def request_origin(self, strict=False):
+        hosts, origins = self.headers.get_all("Host", []), self.headers.get_all("Origin", [])
+        if len(hosts) != 1 or len(origins) > 1:
+            raise SettingsAccessError("wrong_context", "A single loopback Host and Origin are required")
+        try:
+            host_origin = browser_origin("http://" + hosts[0])
+            if origins: browser_origin(origins[0])
+        except ValueError as error:
+            raise SettingsAccessError("wrong_context", str(error)) from error
+        if origins:
+            browser_origin(origins[0])
+            if strict and origins[0] != host_origin:
+                raise SettingsAccessError("wrong_context", "Settings requests must use their exact browser origin")
+        target = self.requestline.split()[1]
+        if not target.startswith("/") or target.startswith("//"):
+            raise SettingsAccessError("wrong_context", "An origin-relative Settings route is required")
+        return origins[0] if origins else host_origin
+
     def send(self, status, value, content_type="application/json; charset=utf-8"):
         raw = encoded(value) if content_type.startswith("application/json") else value
+        connect = "'self'"
+        try:
+            recovery = self.server.settings.authority.recovery(self.request_origin())
+            if recovery.get("url"):
+                route = urlsplit(recovery["url"])
+                connect += " " + browser_origin(route.scheme + "://" + route.netloc)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
         self.send_response(status)
         for key, val in {"Content-Type": content_type, "Content-Length": str(len(raw)), "Cache-Control": "no-store",
                          "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
-                         "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"}.items():
+                         "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src " + connect + "; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"}.items():
             self.send_header(key, val)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(raw)
 
-    def allowed(self, private=False):
-        from urllib.parse import urlsplit
-        for field in ("Host", "Origin"):
-            values = self.headers.get_all(field, [])
-            if field == "Origin" and not values:
-                continue
+    def request_context(self):
+        result = {}
+        for key in ("project", "task", "session"):
+            values = self.headers.get_all("X-FlightCheck-" + key.title(), [])
             if len(values) != 1:
-                return False
-            try:
-                route = urlsplit(values[0] if field == "Origin" else "http://" + values[0])
-                if route.scheme != "http" or route.hostname not in ("localhost", "127.0.0.1", "::1") or route.username or route.password or route.path or route.query or route.fragment or route.port == 0:
-                    return False
-            except ValueError:
-                return False
-        if private:
-            s = self.server.settings
-            if len(self.headers.get_all("Authorization", [])) != 1:
-                return False
-            if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + s.token):
-                return False
-            if any(self.headers.get_all("X-FlightCheck-" + k.title(), []) != [v] for k, v in s.context.items()):
-                return False
-        return True
+                raise SettingsAccessError("wrong_context", "A matching Settings context is required")
+            result[key] = values[0]
+        return result
+
+    def token(self):
+        values = self.headers.get_all("Authorization", [])
+        if len(values) != 1 or not values[0].startswith("Bearer "):
+            raise SettingsAccessError("context_missing", "Enable editing for this project")
+        return values[0][7:]
+
+    def authorize(self, owner=False):
+        origin = self.request_origin(); s = self.server.settings
+        policy = s.require_enabled(); token = self.token(); context = self.request_context()
+        if not owner and hmac.compare_digest(token, s.token):
+            if context != s.context:
+                raise SettingsAccessError("wrong_context", "The Settings capability belongs to another context")
+            if s.legacy_generation != policy["generation"]:
+                raise SettingsAccessError("editing_revoked", "The Settings capability was revoked by the project policy")
+            if s.legacy_expires_at <= time.time():
+                raise SettingsAccessError("editing_expired", "The Settings editing session has expired")
+            return context
+        s.authority.validate(token, self.request_origin(strict=True), context, "owner" if owner else "editor")
+        return context
+
+    def allowed(self, private=False):
+        try:
+            self.request_origin()
+            if private:
+                self.authorize()
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def policy_gate(self):
+        try:
+            self.request_origin(); self.server.settings.require_enabled()
+            return True
+        except SettingsAccessError as error:
+            self.send(403, {"status": error.status, "error": str(error)})
+        except (OSError, ValueError, KeyError, TypeError):
+            self.send(403, {"status": "context_unavailable", "error": "The project Settings configuration is unavailable"})
+        return False
+
+    def metadata(self):
+        s = self.server.settings; policy = s.require_enabled(); origin = self.request_origin(strict=True)
+        return {"status": "editing_locked", "project": s.project, "project_name": s.root.name, "host": socket.gethostname(),
+                "context": s.context, "browser_settings_enabled": True, "generation": policy["generation"],
+                "recovery": s.authority.recovery(origin), "service_revision": SERVICE_REVISION}
 
     def do_GET(self):
-        if not self.allowed():
-            self.send(403, {"error": "Settings session unavailable"}); return
-        path = urlsplit(self.path).path
-        route = self.server.route
-        if path == getattr(self.server, "status_route", None):
-            # A project landing between flights is not a fabricated flight or
-            # task snapshot. It shares the actual card's typography/navigation.
-            body = ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlightCheck · Project status</title><link rel="stylesheet" href="' + route + 'card.css"><link rel="stylesheet" href="' + route + 'shared.css"></head><body><main class="shell task-card"><header class="masthead"><div class="identity">FlightCheck / Status</div></header><section class="hero"><div><h1>Project status</h1><p class="summary">Project settings are available between flights. Active work adopts saved changes at safe execution boundaries.</p></div></section><nav class="surface-navigation" aria-label="Project navigation"><a class="surface-navigation-link" href="' + route + '">[ SETTINGS ]</a></nav></main></body></html>').encode()
-            self.send(200, body, "text/html; charset=utf-8"); return
-        assets = {route: ("settings.html", "text/html; charset=utf-8"), route + "settings.js": ("settings.js", "text/javascript; charset=utf-8"), route + "card.css": ("card.css", "text/css; charset=utf-8"), route + "settings.css": ("settings.css", "text/css; charset=utf-8"), route + "shared.css": ("shared.css", "text/css; charset=utf-8")}
-        if path in assets:
-            name, kind = assets[path]; self.send(200, (self.server.assets / name).read_bytes(), kind); return
-        if path != route + "api/read" or not self.allowed(True):
-            self.send(403, {"error": "An explicit matching local Settings capability is required"}); return
+        path = urlsplit(self.path).path; route = self.server.route
         try:
-            self.send(200, {**self.server.settings.read(), "service_revision": SERVICE_REVISION})
+            self.request_origin()
+            if path == getattr(self.server, "status_route", None):
+                try: enabled = self.server.settings.policy()["enabled"]
+                except (OSError, ValueError, KeyError, TypeError): enabled = False
+                navigation = '<nav class="surface-navigation" aria-label="Project navigation"><a class="surface-navigation-link" href="' + route + '">[ SETTINGS ]</a></nav>' if enabled else ''
+                status_route = self.server.status_route
+                body = ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlightCheck · Project status</title><link rel="stylesheet" href="' + status_route + 'card.css"><link rel="stylesheet" href="' + status_route + 'shared.css"></head><body><main class="shell task-card"><header class="masthead"><div class="identity">FlightCheck / Status</div></header><section class="hero"><div><h1>Project status</h1><p class="summary">Persistent project settings apply at safe execution boundaries.</p></div></section>' + navigation + '</main></body></html>').encode()
+                self.send(200, body, "text/html; charset=utf-8"); return
+            status_assets = {getattr(self.server, "status_route", "") + name: name for name in ("card.css", "shared.css")}
+            if path in status_assets:
+                self.send(200, (self.server.assets / status_assets[path]).read_bytes(), "text/css; charset=utf-8"); return
+            if not self.policy_gate(): return
+            assets = {route: ("settings.html", "text/html; charset=utf-8"), **{route + name: (name, kind) for name, kind in (("settings.js", "text/javascript; charset=utf-8"), ("card.css", "text/css; charset=utf-8"), ("settings.css", "text/css; charset=utf-8"), ("shared.css", "text/css; charset=utf-8"))}}
+            if path in assets:
+                name, kind = assets[path]; self.send(200, (self.server.assets / name).read_bytes(), kind); return
+            if path == route + "api/context":
+                self.send(200, self.metadata()); return
+            if path == route + "api/reconnect":
+                recovery = self.server.settings.authority.recovery(self.request_origin())
+                self.send(200, {"status": recovery["state"]}); return
+            context = self.authorize()
+            if path != route + "api/read":
+                self.send(404, {"error": "Settings route not found"}); return
+            self.send(200, {**self.server.settings.read(), "context": context, "service_revision": SERVICE_REVISION})
+        except SettingsAccessError as error:
+            self.send(403, {"status": error.status, "error": str(error)})
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.send(409, {"status": "conflict", "error": str(error)})
 
+    do_HEAD = do_GET
+
     def do_POST(self):
+        action = None
         route = self.server.route
-        if not self.allowed(True) or not urlsplit(self.path).path.startswith(route + "api/"):
-            self.send(403, {"error": "An explicit matching local Settings capability is required"}); return
+        if not self.policy_gate(): return
         try:
+            path = urlsplit(self.path).path
+            if not path.startswith(route + "api/"):
+                self.send(404, {"error": "Settings route not found"}); return
             if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
                 raise ValueError("Unsupported Settings request framing")
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 1024 * 1024:
                 raise ValueError("Settings request size is invalid")
             data = json.loads(self.rfile.read(length))
-            action = urlsplit(self.path).path[len(route + "api/"):]
-            s = self.server.settings
-            actions = {"preview": lambda: s.preview(data), "apply": lambda: s.apply(data), "recover": s.recover,
-                       "browse": lambda: s.browse(data),
-                       "board-discover": lambda: s.board_discover(data),
-                       "audit": lambda: s.audit(remote=data.get("remote", False))}
-            if action not in actions:
-                raise ValueError("Unsupported Settings action")
+            if not isinstance(data, dict): raise ValueError("Settings request must be an object")
+            action = path[len(route + "api/"):]; s = self.server.settings; origin = self.request_origin()
+            if action in ("exchange", "enable", "renew", "reconnect"):
+                origin = self.request_origin(strict=True)
+            if action == "exchange":
+                if set(data) != {"bootstrap"}: raise ValueError("Invalid Settings handoff request")
+                self.send(200, s.authority.exchange(data["bootstrap"], origin)); return
+            if action in ("enable", "renew"):
+                self.authorize(owner=True)
+                self.send(200, s.authority.enable(self.token(), origin, self.request_context(), data.get("confirmed"))); return
+            if action == "reconnect":
+                if data: raise ValueError("Settings recovery accepts only the fixed project intent")
+                identifier, connection = s.authority.connection(origin)
+                if not connection or not connection.get("local") or connection["expires_at"] <= time.time():
+                    self.send(503, {"status": "connection_unavailable", "error": "The Settings opener is unavailable; this page cannot start a stopped connector"}); return
+                with s.authority.locked() as state:
+                    row = state["connections"][identifier]; now = time.time(); opens = [item for item in row.get("opens", []) if now - item < 300]
+                    limited = bool(opens and (now - opens[-1] < 30 or len(opens) >= 3))
+                    if not limited: row["opens"] = [*opens, now]
+                if limited:
+                    self.send(429, {"status": "rate_limited", "error": "A Settings opening is already in progress"}); return
+                token, expiry = s.authority.mint(identifier, origin)
+                import webbrowser
+                private_url = origin + route + "#bootstrap=" + token
+                opened = webbrowser.open(private_url)
+                self.send(200 if opened else 503, {"status": "opened" if opened else "connection_unavailable"}); return
+            self.authorize()
+            actions = {"preview": lambda: s.preview(data), "apply": lambda: s.apply(data, authorization=self.authorize),
+                       "reconcile": lambda: s.reconcile(data), "recover": lambda: s.recover(authorization=self.authorize), "browse": lambda: s.browse(data),
+                       "board-discover": lambda: s.board_discover(data), "audit": lambda: s.audit(remote=data.get("remote", False)),
+                       "revoke": lambda: s.authority.revoke(self.token())}
+            if action not in actions: raise ValueError("Unsupported Settings action")
             self.send(200, actions[action]())
+        except SettingsAccessError as error:
+            self.send(403, {"status": error.status, "error": str(error)})
         except (OSError, ValueError, KeyError, TypeError) as error:
-            self.send(409, {"status": "conflict", "error": str(error)})
+            uncertain = False
+            if action == "apply":
+                try:
+                    outcome = self.server.settings.authority.outcome(data.get("plan_id"))
+                    uncertain = bool(outcome and outcome["status"] != "not_applied")
+                except (OSError, ValueError, KeyError, TypeError):
+                    uncertain = True
+            self.send(503 if uncertain else 409, {"status": "unknown" if uncertain else "conflict", "error": str(error)})
+
+    def denied_method(self):
+        if self.policy_gate(): self.send(405, {"error": "Unsupported Settings method"})
+    do_PUT = do_DELETE = do_PATCH = denied_method
 
     def log_message(self, *args):
-        pass  # Tokens, plans, references and private project values stay out of logs.
+        pass  # Private credentials, plans and references never enter request logs.
 
 
 def project_server(service, assets, port=0):
@@ -429,6 +826,7 @@ def project_launch(engine, root, reference, registry=None):
     import fcntl
     state = tx.private_dir(tx.directory(root) / "settings")
     service = Settings(engine, root, registry=registry, reference=reference)
+    service.require_enabled(); service.write_access()
     binding_path, endpoint_path = state / "session.json", state / "endpoint.json"
     with (state / "launch.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -442,12 +840,14 @@ def project_launch(engine, root, reference, registry=None):
             service = Settings(engine, root, registry=registry, reference=reference)
             service.task, service.session = binding["task"], binding["session"]
             service.context.update(task=service.task, session=service.session)
+            service.legacy_generation = binding.get("generation", 0)
+            service.legacy_expires_at = binding.get("expires_at", binding_path.stat().st_mtime + 30 * 60)
             headers = {"Authorization": "Bearer " + binding["token"], **{"X-FlightCheck-" + k.title(): v for k,v in service.context.items()}}
             connection = HTTPConnection("127.0.0.1", endpoint["port"], timeout=2)
             try:
-                connection.request("GET", endpoint["route"] + "api/read", headers=headers)
+                connection.request("GET", endpoint["route"] + "api/context")
                 response = connection.getresponse(); data = json.loads(response.read())
-                if response.status != 200: return False
+                if response.status != 200 or data.get("project") != service.project: return False
                 if data.get("service_revision") != SERVICE_REVISION:
                     return "outdated"
                 return True
@@ -462,7 +862,8 @@ def project_launch(engine, root, reference, registry=None):
             service = Settings(engine, root, registry=registry, reference=reference)
             binding = {"schema": 1, "scope": "project", "root": str(root), "task": service.task,
                        "session": service.session, "token": service.token, "reference": reference,
-                       "registry": str(cli.configuration_registry(engine, root, registry)), "engine": str(Path(engine.__file__).resolve())}
+                       "registry": str(cli.configuration_registry(engine, root, registry)), "engine": str(Path(engine.__file__).resolve()),
+                       "generation": service.policy()["generation"], "expires_at": service.legacy_expires_at}
             if binding_path.exists():
                 tx.atomic(state / ("session-" + secrets.token_hex(8) + ".json"), binding_path.read_bytes())
             tx.atomic(binding_path, encoded(binding))
@@ -537,6 +938,8 @@ def card_request(request, assets):
         engine = cli.load_installer(binding["engine"])
         service = Settings(engine, Path(binding["root"]), task, binding["session"], binding.get("registry"), reference=binding["reference"], project_scope=binding.get("scope") == "project")
         service.token = binding["token"]
+        service.legacy_generation = binding.get("generation", 0)
+        service.legacy_expires_at = binding.get("expires_at", path.stat().st_mtime + 30 * 60)
         request.server.settings_binding = (sha(raw), service)
     return CardRequest(request, request.server.settings_binding[1], request.server.task_route + "settings/", assets)
 
@@ -600,19 +1003,143 @@ def ensure_settings_listener(engine, status, settings, route):
             raise ValueError("Current Settings handler is unavailable on the preserved task route")
 
 
+def policy_projection(root, origin=None):
+    """Read current browser policy for a configured card without authorizing it."""
+    root = Path(root).resolve()
+    if not (root / ".flightcheck/project.json").exists():
+        return {"browser_settings_enabled": True}
+    try:
+        engine = card_engine(root)
+        service = Settings(engine, root, reference="Read-only browser Settings policy")
+        enabled = service.policy()["enabled"]
+        result = {"browser_settings_enabled": enabled}
+        if enabled and origin:
+            browser_origin(origin)
+            with service.authority.locked() as state:
+                connections = [row for row in state["connections"].values() if origin in row.get("entry_origins", []) and row["expires_at"] > time.time()]
+            if connections:
+                connection = max(connections, key=lambda row: row["created_at"])
+                result["browser_settings_url"] = connection["origin"] + "/project/" + service.task + "/settings/"
+        return result
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"browser_settings_enabled": False, "settings_unavailable_reason": "Project Settings configuration is unavailable"}
+
+
+def card_engine(root):
+    state_path = tx.no_links(root / ".flightcheck/installation.json")
+    state = json.loads(state_path.read_bytes())
+    path = tx.no_links(root / ".flightcheck/install.py")
+    record = state.get("files", {}).get(".flightcheck/install.py")
+    if not record or sha(path.read_bytes()) != record["sha256"]:
+        raise ValueError("Installed Settings engine is unavailable or modified")
+    return cli.load_installer(path)
+
+
+def prepare_card_settings(checkout, directory, execution, browser_url=None):
+    """Native caller hook: bind configured project, never from snapshot fields."""
+    root = Path(checkout).resolve()
+    if not (root / ".flightcheck/project.json").is_file():
+        return None
+    engine = card_engine(root)
+    service = Settings(engine, root, reference="Trusted configured project Settings launch")
+    service.require_enabled(); service.write_access()
+    snapshot = json.loads(tx.no_links(directory / "status.json").read_bytes())
+    task = snapshot["task"]
+    binding = {"schema": 1, "scope": "project", "root": str(root), "task": task,
+               "session": "browser-" + service.project[:20], "reference": service.reference,
+               "registry": str(service.registry), "engine": str(root / ".flightcheck/install.py"),
+               "token": secrets.token_urlsafe(32), "generation": service.policy()["generation"],
+               "expires_at": service.legacy_expires_at}
+    path = directory / "settings-session.json"
+    if path.exists():
+        previous = json.loads(tx.no_links(path).read_bytes())
+        if previous.get("root") != str(root) or previous.get("task") != task:
+            raise ValueError("Settings transport belongs to another project")
+        # Never replace an active legacy task scope with project authority.
+        binding = previous
+    else:
+        tx.atomic(path, encoded(binding))
+    if execution == "local" and browser_url and binding.get("scope") == "project":
+        exact = urlsplit(browser_url); entry_origin = browser_origin(exact.scheme + "://" + exact.netloc)
+        # Settings owns a project listener independently of this flight/card.
+        # Native publication supplies trusted project context, not a browser
+        # credential; only the page's fixed opener dispatches the private handoff.
+        launched = project_launch(engine, root, service.reference, service.registry)
+        target = urlsplit(launched["host_preview_url"])
+        origin = browser_origin(target.scheme + "://" + target.netloc)
+        identifier, existing = service.authority.connection(origin)
+        if not existing or existing["expires_at"] <= time.time():
+            identifier = "local-" + secrets.token_hex(12)
+            expiry = time.time() + 8 * 60 * 60
+        else:
+            expiry = existing["expires_at"]
+        service.authority.register(identifier, origin, origin + target.path + "api/reconnect", expiry,
+                                   local=True, entry_origin=entry_origin)
+    return {"status": "available", "project": service.project}
+
+
+def connector_action(engine, root, action, origin=None, recovery_url=None, identifier=None, expires_at=None,
+                     observe_only=False, identity_only=False, entry_origin=None):
+    service = Settings(engine, root, reference="Trusted configured project Settings connection")
+    identity = {"host": socket.gethostname(), "repository": str(Path(service.repository).resolve())}
+    if action == "clear":
+        return service.authority.clear(identifier)
+    service.require_enabled()
+    service.write_access(probe_directory=not observe_only)
+    state = tx.directory(root, create=not observe_only) / "settings"
+    endpoint_file = state / "endpoint.json"
+    if action == "prepare":
+        if not observe_only:
+            project_launch(engine, root, service.reference)
+        endpoint = json.loads(tx.no_links(endpoint_file).read_bytes()) if endpoint_file.exists() else None
+        return {"status": "available", "project": service.project,
+                "host_url": "http://127.0.0.1:" + str(endpoint["port"]) + endpoint["route"] if endpoint else None,
+                "context": service.context, "connection_identity": identity, "service_revision": SERVICE_REVISION}
+    if not origin:
+        raise ValueError("The trusted connector must select its exact browser origin")
+    if action == "register":
+        return service.authority.register(identifier, origin, recovery_url, expires_at, entry_origin=entry_origin)
+    if action == "mint":
+        if not endpoint_file.exists():
+            raise ValueError("The project Settings service is unavailable")
+        endpoint = json.loads(tx.no_links(endpoint_file).read_bytes())
+        token, expiry = service.authority.mint(identifier, origin)
+        return {"status": "browser_bootstrap", "private_url": origin + endpoint["route"] + "#bootstrap=" + token,
+                "project": service.project, "origin": origin, "expires_at": expiry}
+    raise ValueError("Unsupported Settings connector operation")
+
+
 def main(argv, engine):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", default=".")
     parser.add_argument("--task", help="Optional legacy task-card transport")
     parser.add_argument("--session", help="Optional legacy task-card session")
-    parser.add_argument("--authorize-local-settings", required=True, metavar="OWNER_REFERENCE")
+    parser.add_argument("--authorize-local-settings", metavar="OWNER_REFERENCE")
     parser.add_argument("--registry")
     parser.add_argument("--card-status", type=Path, help="Optional existing private task transport")
     parser.add_argument("--project-scope", action="store_true", help="Explicit project editing authorization on an existing task transport")
     parser.add_argument("--serve-project-binding", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--browser-observation", type=Path, help="Existing fresh supported browser observation for this exact connection")
+    parser.add_argument("--connector-action", choices=("prepare", "register", "mint", "clear"), help=argparse.SUPPRESS)
+    parser.add_argument("--browser-origin", help=argparse.SUPPRESS)
+    parser.add_argument("--recovery-url", help=argparse.SUPPRESS)
+    parser.add_argument("--connection-id", help=argparse.SUPPRESS)
+    parser.add_argument("--lease-expires", type=float, help=argparse.SUPPRESS)
+    parser.add_argument("--open-browser", action="store_true", help="Open Settings on this browser machine using verified project context")
     args = parser.parse_args(argv)
     root = cli.target(engine, args.target)
+    if args.connector_action:
+        data = json.loads(sys.stdin.read() or "{}") if not sys.stdin.isatty() else {}
+        result = connector_action(engine, root, args.connector_action,
+            origin=args.browser_origin or data.get("origin"), recovery_url=args.recovery_url or data.get("recovery_url"),
+            identifier=args.connection_id or data.get("connection_id"), expires_at=args.lease_expires or data.get("lease_expires"),
+            observe_only=data.get("observe_only") is True, identity_only=data.get("identity_only") is True, entry_origin=data.get("entry_origin"))
+        print(json.dumps(result))  # Internal authenticated SSH capture, never a public card/log.
+        return 0
+    if not args.authorize_local_settings:
+        args.authorize_local_settings = "Trusted configured project Settings launch"
+    initial = Settings(engine, root, reference=args.authorize_local_settings)
+    initial.require_enabled(); initial.write_access()
     if args.serve_project_binding:
         path = tx.no_links(args.serve_project_binding)
         if path.stat().st_uid != os.geteuid() or stat.S_IMODE(path.stat().st_mode) & 0o077:
@@ -622,6 +1149,8 @@ def main(argv, engine):
             raise ValueError("Project session belongs to another authorization scope")
         service = Settings(engine, root, binding["task"], binding["session"], binding.get("registry"), reference=binding["reference"], project_scope=True)
         service.token = binding["token"]
+        service.legacy_generation = binding.get("generation", 0)
+        service.legacy_expires_at = binding.get("expires_at", path.stat().st_mtime + 30 * 60)
         base = Path(engine.__file__).resolve().parent
         assets = base / "status-card" if base.name == ".flightcheck" else base.parent / "status-card"
         with project_server(service, assets) as server:
@@ -629,7 +1158,17 @@ def main(argv, engine):
             server.serve_forever()
         return 0
     if not args.card_status:
-        print(json.dumps(project_launch(engine, root, args.authorize_local_settings, args.registry)))
+        launched = project_launch(engine, root, args.authorize_local_settings, args.registry)
+        if args.open_browser:
+            url = urlsplit(launched["host_preview_url"]); origin = browser_origin(url.scheme + "://" + url.netloc)
+            identifier = "local-" + secrets.token_hex(12)
+            initial.authority.register(identifier, origin, origin + url.path + "api/reconnect", time.time() + 8 * 60 * 60, local=True)
+            token, expiry = initial.authority.mint(identifier, origin)
+            import webbrowser
+            opened = webbrowser.open(origin + url.path + "#bootstrap=" + token)
+            print(json.dumps({"status": "opening_requested" if opened else "connection_unavailable", "project": initial.project}))
+        else:
+            print(json.dumps(launched))  # Explicit advanced launcher retains its private URL behavior.
         return 0
     if not args.task or not args.session:
         raise ValueError("Legacy task transport needs its matching task and session; omit it for project Settings")
@@ -644,7 +1183,8 @@ def main(argv, engine):
     verify_card_project(engine, root, status, args.task)
     binding = {"schema": 1, "scope": "project" if args.project_scope else "task", "task": args.task, "root": str(root), "session": args.session,
                "registry": args.registry, "reference": args.authorize_local_settings,
-               "engine": str(Path(engine.__file__).resolve()), "token": settings.token}
+               "engine": str(Path(engine.__file__).resolve()), "token": settings.token,
+               "generation": settings.policy()["generation"], "expires_at": settings.legacy_expires_at}
     tx.atomic(status.parent / "settings-session.json", encoded(binding))
     fragment = "&".join(k + "=" + v for k, v in {"cap": settings.token, **settings.context}.items())
     route = prepare_route(engine, status, args.task, args.session, args.browser_observation)

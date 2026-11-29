@@ -665,7 +665,342 @@ def monitor(args, directory, initial, process, clock=time.monotonic, sleep=time.
             state["forward_retained"] = not release_forward(args, process)
 
 
+def settings_remote(args, action, **values):
+    """Private control RPC over the connector's existing authenticated SSH.
+
+    Only this function receives credential-bearing mint output. Callers must
+    never include that object in ordinary output or the connection journal.
+    """
+    installer = ("setup/install.py" if len(PurePosixPath(args.card_dir).parts) == 1
+                 else str(PurePosixPath(args.card_dir).parent / "install.py"))
+    command = [args.remote_python, "-B", installer, "settings", args.checkout,
+               "--connector-action", action]
+    if args.remote_state_dir:
+        command = ["env", "FLIGHTCHECK_STATE_DIR=" + args.remote_state_dir, *command]
+    script = "cd " + shlex.quote(args.checkout) + " && " + shlex.join(command)
+    timeout = min(20, values.pop("_timeout", 20))
+    if timeout <= 0:
+        raise ValueError("Settings connection deadline ended")
+    try:
+        result = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                 "--", args.ssh, script], input=json.dumps(values),
+                                capture_output=True, text=True, timeout=timeout)
+        value = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError("Trusted project Settings connection is unavailable") from None
+    if not isinstance(value, dict):
+        raise ValueError("Trusted project Settings response is invalid")
+    if result.returncode or value.get("status") in ("disabled", "denied", "browser_settings_disabled"):
+        # Never replay raw stdout/stderr: mint output may contain a bootstrap.
+        if value.get("status") in ("disabled", "denied", "browser_settings_disabled"):
+            raise PermissionError("Browser Settings is disabled or unauthorized")
+        raise ValueError("Trusted project Settings request was not accepted")
+    return value
+
+
+def settings_probe(url, project, timeout=1):
+    """Observe the exact forwarded project without editing or opening a browser."""
+    from http.client import HTTPConnection
+    from settings_opener import origin
+    connection = None
+    try:
+        parsed = urlsplit(url)
+        origin(parsed.scheme + "://" + parsed.netloc)
+        if (not parsed.path.startswith("/project/") or not parsed.path.endswith("/settings/")
+                or parsed.query or parsed.fragment):
+            return False
+        connection = HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+        connection.request("GET", parsed.path + "api/context", headers={"Origin": "http://" + parsed.netloc})
+        reply = connection.getresponse()
+        data = json.loads(reply.read(1024 * 1024))
+        return reply.status == 200 and data.get("project") == project
+    except (OSError, ValueError, TypeError):
+        return False
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def settings_opener_probe(url, browser_origin, timeout=2):
+    from http.client import HTTPConnection
+    from settings_opener import origin, OPEN_PATH
+    connection = None
+    try:
+        parsed = urlsplit(url)
+        origin(parsed.scheme + "://" + parsed.netloc)
+        if parsed.path != OPEN_PATH or parsed.query or parsed.fragment:
+            return False
+        connection = HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+        connection.request("GET", parsed.path, headers={"Origin": origin(browser_origin)})
+        reply = connection.getresponse()
+        data = json.loads(reply.read(1024))
+        return ((reply.status == 200 and data.get("status") == "ready")
+                or (reply.status == 503 and data.get("status") == "unavailable"))
+    except (OSError, ValueError, TypeError):
+        return False
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+class SettingsConnection:
+    """Own a persistent project's Settings transport, separately from its card.
+
+    Reconnect occurs only on an explicit Settings opener POST. No card producer
+    lease, card recovery budget or unrelated SSH process is changed here.
+    """
+    def __init__(self, args, *, open_browser=None, clock=time.time):
+        self.args, self.clock, self.open_browser = args, clock, open_browser
+        self.process = self.opener = self.lock = None
+        self.owned = False
+        self._mutex = __import__("threading").RLock()
+        self._action_deadline = time.monotonic() + 40
+        expected = getattr(args, "profile_context", None)
+        if expected is not None:
+            identity = self._rpc("prepare", observe_only=True, identity_only=True).get("connection_identity")
+            if identity != expected:
+                raise ValueError("Settings connection belongs to another host or repository")
+        self.initial = self._rpc("prepare")
+        self.project = self.initial.get("project")
+        self.identity = self.initial.get("connection_identity")
+        self._validate_remote(self.initial)
+        key = hashlib.sha256(json.dumps([args.ssh, self.identity, args.checkout, self.project], sort_keys=True).encode()).hexdigest()[:24]
+        self.directory = maintainer.private_dir(maintainer.private_dir(connection_state() / "project-settings") / key)
+        self.record = {}
+
+    def _rpc(self, action, **values):
+        budget = 20 if self._action_deadline is None else self._action_deadline - time.monotonic()
+        if budget <= 0:
+            raise ValueError("Settings connection deadline ended")
+        return settings_remote(self.args, action, _timeout=min(budget, values.pop("_timeout", 20)), **values)
+
+    def _validate_remote(self, value):
+        from settings_opener import origin
+        identity = value.get("connection_identity")
+        if (value.get("status") != "available" or not isinstance(value.get("project"), str)
+                or not value["project"] or not isinstance(identity, dict)
+                or set(identity) != {"host", "repository"} or not all(isinstance(x, str) and x for x in identity.values())):
+            raise ValueError("Project Settings identity is unavailable")
+        expected = getattr(self.args, "profile_context", None)
+        if expected is not None and identity != expected:
+            raise ValueError("Settings connection belongs to another host or repository")
+        if hasattr(self, "project") and self.project and value["project"] != self.project:
+            raise ValueError("Project Settings identity changed")
+        if hasattr(self, "identity") and self.identity and identity != self.identity:
+            raise ValueError("Settings host or repository changed")
+        parsed = urlsplit(value.get("host_url", ""))
+        origin(parsed.scheme + "://" + parsed.netloc)
+        if (not parsed.path.startswith("/project/") or not parsed.path.endswith("/settings/")
+                or parsed.query or parsed.fragment):
+            raise ValueError("Project Settings endpoint is invalid")
+
+    def _observe(self):
+        value = self._rpc("prepare", observe_only=True, identity_only=True, _timeout=5)
+        if (value.get("status") != "available" or value.get("project") != self.project
+                or value.get("connection_identity") != self.identity):
+            raise ValueError("Project Settings identity changed")
+        return value
+
+    def _authorize(self):
+        if self.clock() >= self.record.get("expires_at", 0):
+            return False
+        self._observe()
+        return True
+
+    def _ensure_forward(self):
+        remote = self._rpc("prepare")
+        self._validate_remote(remote)
+        parsed = urlsplit(remote["host_url"])
+        if parsed.path != self.record["settings_path"]:
+            raise ValueError("Project Settings route changed")
+        if (self.process is not None and self.process.poll() is None
+                and self.record.get("remote_port") == parsed.port
+                and settings_probe(self.record["settings_url"], self.project)):
+            return
+        # Only the actual child handle created by this runtime may be stopped.
+        stop_child(self.process)
+        self.process = None
+        if not available(self.record["local_port"]):
+            raise ValueError("The Settings port is occupied; leave its owner running")
+        self.process = start_forward(self.args, self.directory, self.record["local_port"], parsed.port)
+        deadline = min(time.monotonic() + 10, self._action_deadline or float("inf"))
+        while time.monotonic() < deadline and self.process.poll() is None:
+            if settings_probe(self.record["settings_url"], self.project, timeout=min(1, max(.01, deadline-time.monotonic()))):
+                self.record["remote_port"] = parsed.port
+                self._save()
+                return
+            time.sleep(.05)
+        stop_child(self.process)
+        self.process = None
+        raise ValueError("Project Settings forward could not be verified")
+
+    def _save(self):
+        value = dict(self.record, pid=self.process.pid if self.process else None)
+        maintainer.write_json(self.directory / "connection.json", value)
+
+    def _register(self):
+        values = {"origin": self.record["origin"],
+                  "recovery_url": self.opener.url if self.opener else self.record["recovery_url"],
+                  "lease_expires": self.record["expires_at"], "connection_id": self.record["connection_id"]}
+        entry_origin = getattr(self.args, "settings_entry_origin", None)
+        if entry_origin is not None:
+            from settings_opener import origin
+            values["entry_origin"] = origin(entry_origin)
+        result = self._rpc("register", **values)
+        if result.get("status") != "registered" or result.get("project") != self.project:
+            raise ValueError("Settings registration belongs to another project")
+
+    def _mint(self):
+        from settings_opener import bootstrap_url
+        with self._mutex:
+            if self.clock() >= self.record["expires_at"] or time.monotonic() >= self.lease_deadline:
+                raise PermissionError("Settings opener lifetime ended")
+            self._action_deadline = time.monotonic() + 20
+            try:
+                self._ensure_forward()
+                self._register()
+                result = self._rpc("mint", origin=self.record["origin"],
+                                   connection_id=self.record["connection_id"])
+                if (result.get("status") != "browser_bootstrap" or result.get("project") != self.project
+                        or result.get("origin") != self.record["origin"]):
+                    raise ValueError("Settings bootstrap context changed")
+                return bootstrap_url(result.get("private_url"), self.record["origin"], self.record["settings_path"])
+            finally:
+                self._action_deadline = None
+
+    def start(self):
+        from settings_opener import SettingsOpener
+        self.lock = (self.directory / "owner.lock").open("a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.lock.close(); self.lock = None
+            saved = maintainer.read_json(self.directory / "connection.json")
+            if (saved.get("project") != self.project or saved.get("identity") != self.identity
+                    or saved.get("expires_at", 0) <= self.clock()
+                    or not settings_probe(saved.get("settings_url", ""), self.project)
+                    or not settings_opener_probe(saved.get("recovery_url", ""), saved.get("origin", ""))):
+                raise ValueError("Existing Settings connection is unavailable; leave its owner running")
+            self.record = saved
+            if getattr(self.args, "settings_entry_origin", None):
+                self._register()
+            return self.public()
+        saved = maintainer.read_json(self.directory / "connection.json")
+        parsed = urlsplit(self.initial["host_url"])
+        local_port = getattr(self.args, "settings_local_port", None) or saved.get("local_port")
+        if local_port is None:
+            with socket.socket() as free:
+                free.bind(("127.0.0.1", 0)); local_port = free.getsockname()[1]
+        port(local_port)
+        if not available(local_port):
+            raise ValueError("The preserved Settings port is occupied; leave its owner running")
+        browser_origin = "http://127.0.0.1:" + str(local_port)
+        self.record = {"schema": 1, "project": self.project, "identity": self.identity,
+                       "connection_id": uuid.uuid4().hex, "local_port": local_port,
+                       "remote_port": parsed.port, "origin": browser_origin,
+                       "settings_path": parsed.path, "settings_url": browser_origin + parsed.path,
+                       "expires_at": self.clock() + MONITOR_LIFETIME, "supervisor_pid": os.getpid()}
+        self.owned = True
+        self.lease_deadline = time.monotonic() + max(0, self.record["expires_at"] - self.clock())
+        try:
+            self._ensure_forward()
+            self.opener = SettingsOpener(browser_origin, parsed.path, self._mint,
+                                         authorize=self._authorize, open_browser=self.open_browser,
+                                         expires_at=self.record["expires_at"], clock=self.clock).start()
+            self.record["recovery_url"] = self.opener.url
+            self._register()
+            self._save()
+            remember_profile(self.args, {"context": self.identity})
+            self._action_deadline = None
+            return self.public()
+        except BaseException:
+            self.close()
+            raise
+
+    def public(self):
+        return {"status": "available", "project": self.project,
+                "url": self.record["settings_url"],
+                "recovery": {"url": self.record["recovery_url"], "state": "ready",
+                             "expires_at": self.record["expires_at"]}}
+
+    def open(self):
+        if self.opener is not None:
+            return self.opener.open()
+        # A trusted repeated native launch uses the existing owner endpoint. It
+        # cannot remint privately here or acquire/extend that owner's lease.
+        from http.client import HTTPConnection
+        from settings_opener import origin, OPEN_PATH, ACTION_HEADER
+        parsed = urlsplit(self.record.get("recovery_url", ""))
+        origin(parsed.scheme + "://" + parsed.netloc)
+        if parsed.path != OPEN_PATH or parsed.query or parsed.fragment:
+            raise ValueError("The existing Settings opener is unavailable")
+        connection = HTTPConnection(parsed.hostname, parsed.port, timeout=35)
+        try:
+            connection.request("POST", parsed.path, body=b"{}", headers={
+                "Origin": origin(self.record["origin"]), "Content-Type": "application/json", ACTION_HEADER: "1"})
+            response = connection.getresponse()
+            result = json.loads(response.read(1024))
+            if not isinstance(result, dict) or result.get("status") not in ("opening_requested", "unavailable", "denied", "expired"):
+                raise ValueError("The existing Settings opener response is invalid")
+            return response.status, {"status": result["status"]}
+        finally:
+            connection.close()
+
+    def wait(self):
+        # Independent of card freshness/closure. No automatic transport recovery:
+        # an explicit page POST performs the bounded reconnect when necessary.
+        while self.owned and self.clock() < self.record["expires_at"] and time.monotonic() < self.lease_deadline:
+            time.sleep(min(1, max(0, self.lease_deadline - time.monotonic())))
+
+    def close(self):
+        if self.opener is not None:
+            self.opener.close(); self.opener = None
+        # A request that began before shutdown may still be minting. Serialize
+        # revocation after it; the closed opener refuses its private result.
+        with self._mutex:
+            if self.owned:
+                try:
+                    settings_remote(self.args, "clear", connection_id=self.record.get("connection_id"), _timeout=3)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass  # Expiry still denies the stale registration server-side.
+                stop_child(self.process); self.process = None
+                saved = maintainer.read_json(self.directory / "connection.json")
+                if saved.get("connection_id") == self.record.get("connection_id"):
+                    self.record["closed_at"] = self.clock(); self._save()
+            self.owned = False
+        if self.lock is not None:
+            self.lock.close(); self.lock = None
+
+
+def supervise_settings(args):
+    connection = None
+    try:
+        connection = SettingsConnection(args)
+        public = connection.start()
+        result = {"status": "published", "kind": "project-settings", "settings": public,
+                  "browser_reachability": "verified", "browser_rendering": "unobserved"}
+        if getattr(args, "open_settings", False):
+            code, opened = connection.open()
+            result["opening"] = opened["status"]
+            if code != 200:
+                result["status"] = "unavailable"
+        print(json.dumps(result), flush=True)
+        sys.stdout.close()
+        connection.wait()
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        if not sys.stdout.closed:
+            print(json.dumps({"status": "unavailable", "kind": "project-settings",
+                              "reason": "settings_connection_unavailable"}), flush=True)
+        return 1
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def supervise(args):
+    if getattr(args, "settings", False):
+        return supervise_settings(args)
     directory = connection_directory(args)
     with (directory / "monitor.lock").open("a") as lock:
         try:
@@ -677,6 +1012,17 @@ def supervise(args):
         retained = False
         try:
             result, process = establish(args, directory, allow_start=owns_monitor)
+            # Settings has its own project supervisor/forward lifetime. Closing
+            # this card monitor never keeps or tears down a Settings lease.
+            if result.get("settings", {}).get("status") == "available":
+                card_url = urlsplit(result["user_url"])
+                settings_args = argparse.Namespace(**dict(vars(args), settings=True, open_settings=False,
+                    settings_entry_origin=card_url.scheme + "://" + card_url.netloc))
+                try:
+                    connected = connect(settings_args)
+                    result["settings"] = connected.get("settings", {"status": "unavailable"})
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    result["settings"] = {"status": "unavailable", "reason": "settings_connection_unavailable"}
             result["monitor"] = "active" if owns_monitor else "existing"
             result["monitor_lifetime_seconds"] = MONITOR_LIFETIME
             if owns_monitor:
@@ -708,9 +1054,9 @@ def supervise(args):
 
 def bind_helpers(directory):
     # Installed CLI source is materialized in a temporary directory. Bind only
-    # the four imported Python helpers privately so later bounded probes survive
+    # the imported Python helpers privately so later bounded probes survive
     # that directory disappearing; this is not a project installation.
-    names = ("connect.py", "maintainer.py", "task_status.py", "task_details.py")
+    names = ("connect.py", "maintainer.py", "task_status.py", "task_details.py", "settings_opener.py")
     sources = {name: Path(__file__).with_name(name).read_bytes() for name in names}
     identity = hashlib.sha256(json.dumps({name: hashlib.sha256(body).hexdigest()
                                          for name, body in sources.items()}, sort_keys=True).encode()).hexdigest()
@@ -743,7 +1089,13 @@ def connect(args):
     args = resolve_profile(args)
     args.card_dir = args.card_dir or ".flightcheck/status-card"
     args.remote_python = args.remote_python or "python3"
-    directory = connection_directory(args)
+    if getattr(args, "settings", False):
+        validate(args)
+        key = hashlib.sha256(json.dumps([args.ssh, args.checkout, args.card_dir,
+                                        args.remote_state_dir]).encode()).hexdigest()[:24]
+        directory = maintainer.private_dir(maintainer.private_dir(connection_state() / "settings-launches") / key)
+    else:
+        directory = connection_directory(args)
     helpers = bind_helpers(directory)
     fd, name = tempfile.mkstemp(prefix="supervisor-", suffix=".json", dir=directory)
     with os.fdopen(fd, "w") as stream:
@@ -801,7 +1153,10 @@ def main():
     parser.add_argument("--ssh", help="Existing SSH alias; optional after one compatible successful connection")
     parser.add_argument("--checkout", required=True, help="Exact recorded flight checkout on the SSH worker; never selected by a transport profile")
     parser.add_argument("--profile", help="Select a private saved connection profile when more than one is compatible")
-    parser.add_argument("--task", type=task_id, required=True)
+    parser.add_argument("--task", type=task_id, help="Task card; omitted only for a project Settings connection")
+    parser.add_argument("--settings", action="store_true", help="Internal/native project Settings connection independent of a flight")
+    parser.add_argument("--open-settings", action="store_true", help="Privately open Settings in the selected OS browser")
+    parser.add_argument("--settings-local-port", type=port)
     parser.add_argument("--title")
     parser.add_argument("--card-dir")
     parser.add_argument("--remote-python")
@@ -810,6 +1165,8 @@ def main():
     parser.add_argument("--local-port", type=port)
     parser.add_argument("--reconcile-route", action="store_true", help="Explicitly reconcile a changed saved route without stopping unrelated owners")
     args = parser.parse_args()
+    if (not args.settings and not args.task) or (args.open_settings and not args.settings):
+        parser.error("Supply --task for a card or use --settings; --open-settings requires --settings")
     try:
         result = connect(args)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
