@@ -195,6 +195,33 @@ class Fixture(unittest.TestCase):
         self.git(root, "commit", "-qm", "Pinned fixture source")
         return root
 
+    def renamed_source(self, product, name):
+        """Synthetic source INPUT, identical for original and current engines (not an original product definition).
+
+        Desired assets are the retained original manifest and canonical skill with only the skill path/frontmatter
+        name renamed develop-change -> flightcheck, so the old adapter path is no longer desired. Every other
+        file, including setup/install.py (the engine under test), is the product's own bytes.
+        """
+        original = original_root()
+        old_dir, new_dir = "/" + LEGACY + "/", "/flightcheck/"
+        rows = [[row[0].replace(old_dir, new_dir), row[1].replace(old_dir, new_dir), row[2]]
+                for row in json.loads((original / "setup/manifest.json").read_text())["files"]]
+        root = self.area / name
+        for source_name in sorted({row[0] for row in rows} | {"setup/install.py"}):
+            path = root / source_name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if source_name.startswith("workflow/skills/flightcheck/"):
+                data = (original / source_name.replace(new_dir, old_dir)).read_bytes()
+                data = data.replace(b"name: " + LEGACY.encode() + b"\n", b"name: flightcheck\n", 1)
+            else:
+                data = (product / source_name).read_bytes()
+            path.write_bytes(data)
+        (root / "setup/manifest.json").write_text(json.dumps({"schema": 1, "files": rows}, indent=2) + "\n")
+        self.git(root, "init", "-q", "-b", "trunk")
+        self.git(root, "add", ".")
+        self.git(root, "commit", "-qm", "Synthetic renamed-skill source input")
+        return root
+
     def project(self, name="project", origin=None):
         root = self.area / name
         root.mkdir()
@@ -427,9 +454,11 @@ class UpdateTests(Fixture):
         modified = project / ".claude/skills" / LEGACY / "SKILL.md"
         modified.write_bytes(modified.read_bytes() + b"\nOwner customization.\n")
         before = self.tree(project)
-        current = self.source(PRODUCT, "current-source")
+        # The old adapter must be retired (no longer desired), not merely a desired file that differs.
+        renamed = self.renamed_source(PRODUCT, "renamed-source")
+        self.assertFalse(any(LEGACY in row[1] for row in json.loads((renamed / "setup/manifest.json").read_text())["files"]))
         for command in ("plan", "apply"):
-            code, value = self.run_installer(current, command, project, "both", choices)
+            code, value = self.run_installer(renamed, command, project, "both", choices)
             self.assertNotEqual(code, 0, value)
             self.assertEqual(value.get("status"), "incomplete", value)
             self.assertIn(".claude/skills/" + LEGACY + "/SKILL.md", value.get("error", ""))
