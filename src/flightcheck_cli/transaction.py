@@ -212,7 +212,8 @@ def restore(module, root, state, value):
     directories = []
     ancestors = {str(parent) for row in value["files"] for parent in Path(row["path"]).parents if str(parent) != "."}
     for row in value.get("removed_directories", []):
-        if (row.get("path") not in ancestors or type(row.get("mode")) is not int or row["mode"] < 0 or row["mode"] & ~0o777):
+        # Snapshot records full stat.S_IMODE, including set-ID and sticky bits.
+        if (row.get("path") not in ancestors or type(row.get("mode")) is not int or row["mode"] < 0 or row["mode"] & ~0o7777):
             raise ValueError("Unsafe journaled directory: " + str(row.get("path")))
         path = module.safe_path(root, row["path"] + "/.recovery-path-check").parent
         if path.exists() and not path.is_dir():

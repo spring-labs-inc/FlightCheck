@@ -636,7 +636,10 @@ class UpdateTests(Fixture):
 
     def _public_upgrade_fixture(self):
         project, choices = self.original_install()
-        (project / ".claude/skills" / LEGACY / "references").chmod(0o750)
+        special = project / ".claude/skills" / LEGACY / "references"
+        special.chmod(0o2750)
+        self.assertEqual(stat.S_IMODE(special.stat().st_mode), 0o2750,
+                         "the fixture must actually retain the set-group-ID directory mode")
         (project / ".agents/skills" / LEGACY).chmod(0o711)
         (project / ".claude/skills" / LEGACY / "SKILL.md").chmod(0o640)
         (project / ".flightcheck/installation.json").chmod(0o640)
@@ -981,6 +984,19 @@ class DocsPackageTests(Fixture):
         self.assertNotIn(LEGACY, section)
 
     def test_a13_no_stray_legacy_name(self):
+        audit_guides = {
+            "workflow/skills/flightcheck-audit/SKILL.md": ("## Run", "## Boundary"),
+            "docs/flight-lifecycle.md": ("## Optional on-demand audit", None),
+        }
+        for relative, (start, end) in audit_guides.items():
+            with self.subTest(audit_context_guide=relative):
+                guidance = (PRODUCT / relative).read_text().split(start, 1)[1]
+                if end:
+                    guidance = guidance.split(end, 1)[0]
+                for binding_name in ("FLIGHTCHECK_REGISTRY", "FLIGHTCHECK_FLIGHT"):
+                    self.assertIn(binding_name, guidance,
+                                  "Audit guidance must disclose both names of the existing confirmed Registry binding")
+
         offenders = []
         for path in product_files(PRODUCT):
             relative = path.relative_to(PRODUCT).as_posix()

@@ -16,7 +16,9 @@ python3 -B .flightcheck/install.py audit --offline
 
 With the packaged tool, use `flightcheck audit --offline`. From a FlightCheck source checkout, use `python3 -B setup/install.py audit --checkout /path/to/project --offline`.
 
-Context resolves automatically. The checkout is the current repository root. The Registry is the existing default private FlightCheck Registry for this clone, which is never created. The repository identity comes from that clone's recorded associations, otherwise from the `origin` GitHub remote. The report's `context` names each source. Pass `--registry` or `--repository` only when the user supplies them. If the report says the context is unavailable or ambiguous, relay the limitation and ask one short question, for example for the `owner/repo` identity. Do not guess, scan other private directories, create a Registry or run setup to obtain context.
+Context resolves automatically from the current repository root. An explicit `--registry` overrides automatic Registry selection, including the environment binding; an explicit `--repository` overrides automatic repository identity. Pass these arguments only when the user supplies them. Without `--registry`, the confirmed `FLIGHTCHECK_REGISTRY` / `FLIGHTCHECK_FLIGHT` pair is consulted first: both values must be present, and the named flight must be recorded for this clone. If neither value is set, the clone's existing default private Registry is read, but never created. Repository identity comes from that clone's recorded associations, otherwise from the `origin` GitHub remote. The report's `context` names each source.
+
+A partial binding, missing bound record or binding for another clone returns a limitation instead of falling back to the default Registry or `origin`. Relay the reported limitation and ask one short question suited to it: clarify the existing Registry/flight binding for a binding problem, or the `owner/repo` identity for an identity problem. Supplying only `--repository` does not repair an invalid Registry binding. Do not guess, scan other private directories, create a Registry or run setup to obtain context.
 
 ## Boundary
 

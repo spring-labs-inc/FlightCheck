@@ -32,7 +32,7 @@ FLIGHT_SKILL = "flightcheck"
 EXPLICIT_SKILLS = ("flightcheck-init", "flightcheck-audit")
 # Former skill adapter directories retired by a supported source update. Only
 # files recorded with matching hashes in installation.json are ever removed.
-LEGACY_SKILL_DIRS = {"codex": ".agents/skills/develop-change", "claude": ".claude/skills/develop-change"}
+LEGACY_SKILL_DIRS = {"codex": ".agents/skills/develop-change", "claude": ".claude/skills/develop-change"}  # Former native skill paths.
 SUPPORTS_REMOVAL = True
 
 
