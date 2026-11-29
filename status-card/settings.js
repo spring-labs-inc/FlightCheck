@@ -575,13 +575,18 @@ action("check-save-result", async () => {
     const response = await fetch("../status.json", {credentials: "omit", cache: "no-store"});
     const status = await response.json();
     if (response.ok && typeof pendingApply.target_revision === "string" && pendingApply.target_revision && status.project === pendingApply.project && status.configuration_revision === pendingApply.target_revision && status.browser_settings_enabled === false && status.configuration_pending === false) {
-      pendingApply = undefined; location.assign("../");
-    } else message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true);
-    formState(); return;
+      pendingApply = undefined; location.assign("../"); formState(); return;
+    }
+    // While policy remains enabled, the existing authenticated reconciliation
+    // can distinguish a definite failed transaction from an unresolved result.
+    const editingContext = capability && validContext(context) && context.project === pendingApply.project && navigationExpires > Date.now();
+    if (!(response.ok && status.project === pendingApply.project && status.browser_settings_enabled === true && status.configuration_pending === false && typeof status.configuration_revision === "string" && status.configuration_revision && editingContext)) {
+      message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true); formState(); return;
+    }
   }
   const result = await api("reconcile", {plan_id: pendingApply.plan_id});
   if (result.status === "applied") {pendingApply = undefined; location.assign("../");}
-  else if (result.status === "not_applied") {pendingApply = undefined; message("The last save was not applied. Your draft is kept; review it before saving again.");}
+  else if (result.status === "not_applied") {pendingApply = undefined; showAccess("editing"); message("The last save was not applied. Your draft is kept; review it before saving again.");}
   else message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true);
   formState();
 });

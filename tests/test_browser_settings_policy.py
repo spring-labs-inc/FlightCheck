@@ -264,7 +264,7 @@ class BrowserSettingsPolicyTests(Fixture, unittest.TestCase):
                 def counted_apply(*args,**kwargs):
                     applies.append(1); return actual_apply(*args,**kwargs)
                 def lose_response(handler,status,value,content_type="application/json; charset=utf-8"):
-                    if handler.command=="POST" and handler.path.endswith("/api/apply") and status==200:
+                    if handler.command=="POST" and handler.path.endswith("/api/apply"):
                         handler.close_connection=True
                         handler.connection.shutdown(socket.SHUT_RDWR)
                         handler.connection.close()
@@ -310,6 +310,48 @@ class BrowserSettingsPolicyTests(Fixture, unittest.TestCase):
                     with cli.tx.locked(root) as private: cli.tx.restore(engine,root,private,journal)
                 self.assertEqual(cli.configuration_model(engine,root).snapshot(root)["revision"],target)
                 self.assertEqual(len(applies),1)
+
+        # A separate failed disable attempt must recover its durable
+        # not_applied outcome through normal editing authority while still on.
+        # A public Status mismatch alone neither proves failure nor permits it.
+        import os
+        with self.config_fixture() as (area,root,engine,installed,cli,supplied):
+            service=self.service(engine,root)
+            with self.listener(service) as (server,origin):
+                owner,editor=self.editor(service,origin)
+                credential=(editor["capability"],editor["context"])
+                before=service.read()
+                code,preview=self.request(server,"POST","api/preview",{"changes":{"browser_settings_enabled":False,"review_client":"Uncommitted disable draft"},"expected_revision":before["revision"]},credential)
+                self.assertEqual(code,200)
+                original={name:(root/name).read_bytes() for name in (engine.CONFIG,engine.STATE)}
+                directory=root/".flightcheck";mode=directory.stat().st_mode&0o777;directory.chmod(0o500)
+                applies=[];actual_apply=service.apply
+                try:
+                    if os.access(directory,os.W_OK):self.skipTest("This filesystem/account cannot produce actual transaction write denial")
+                    with patch.object(service,"apply",side_effect=counted_apply),patch.object(settings.Handler,"send",new=lose_response):
+                        with self.assertRaises(http.client.RemoteDisconnected):
+                            self.request(server,"POST","api/apply",{"plan_id":preview["plan_id"]},credential)
+                finally:directory.chmod(mode)
+                self.assertEqual(len(applies),1)
+                self.assertEqual(original,{name:(root/name).read_bytes() for name in original})
+                self.assertIsNone(cli.tx.pending(root))
+                current=cli.configuration_model(engine,root).snapshot(root)
+                self.assertEqual(current["revision"],before["revision"])
+                self.assertIs(current["values"]["browser_settings_enabled"],True)
+                connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+                connection.request("GET",server.status_route+"status.json");response=connection.getresponse();status=json.loads(response.read());connection.close()
+                self.assertEqual(response.status,200)
+                self.assertEqual(status["project"],service.project)
+                self.assertEqual(status["configuration_revision"],before["revision"])
+                self.assertNotEqual(status["configuration_revision"],preview["target_revision"])
+                self.assertIs(status["browser_settings_enabled"],True)
+                self.assertIs(status["configuration_pending"],False)
+                code,outcome=self.request(server,"POST","api/reconcile",{"plan_id":preview["plan_id"]},credential)
+                self.assertEqual(code,200)
+                self.assertEqual(outcome["status"],"not_applied")
+                self.assertEqual(len(applies),1)
+                self.ui("lost-disable-not-applied")
+                self.ui("lost-disable-not-applied-direct")
 
     def test_stale_plan_bound_card_and_old_handoffs_denied(self):
         from flightcheck_cli import settings
