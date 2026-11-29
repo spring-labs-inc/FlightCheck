@@ -325,5 +325,5 @@ class MaintainerCardTests(unittest.TestCase):
         example = ROOT / "examples/existing-project"
         instructions = (example / "AGENTS.md").read_text()
         self.assertIn("when the owner explicitly selects", instructions)
-        self.assertIn("`$develop-change`", instructions)
+        self.assertIn("`$flightcheck`", instructions)
         self.assertEqual(json.loads((example / ".codex/hooks.json").read_text())["hooks"], {})

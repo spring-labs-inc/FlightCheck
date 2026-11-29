@@ -15,7 +15,7 @@ class ProducerCases(unittest.TestCase):
         maintainer=product_module('maintainer')
         sys.path.insert(0,str(ROOT/'workflow/scripts'));import flight_associations,checkout_guard
         with tempfile.TemporaryDirectory(prefix='identity-producer-',dir=os.environ['FLIGHTCHECK_REPORT_DIR']) as folder:
-            home=Path(folder);publisher=home/'publisher';publisher.mkdir();flight=home/'flight';flight.mkdir()
+            home=Path(folder).resolve();publisher=home/'publisher';publisher.mkdir();flight=home/'flight';flight.mkdir()
             def init(path):
                 for args in (('init','-q','-b','fixture'),('config','core.hooksPath','/dev/null'),('config','user.name','Fixture'),('config','user.email','fixture@example.invalid')):
                     subprocess.run(['git','-C',str(path),*args],check=True,capture_output=True)
@@ -76,6 +76,7 @@ class ProducerCases(unittest.TestCase):
         sys.path.insert(0,str(ROOT/'tests'))
         from test_progress import ProgressTests
         fixture=ProgressTests('test_long_silent_check_and_controller_activity');fixture.setUp();self.addCleanup(fixture.doCleanups)
+        fixture.checkout=fixture.checkout.resolve()
         import maintainer,progress,task_status
         sys.path.insert(0,str(ROOT/'workflow/scripts'))
         import flight_associations,checkout_guard

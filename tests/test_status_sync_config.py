@@ -237,7 +237,7 @@ class StatusSyncConfigurationTests(unittest.TestCase):
                 self.assertIn("--registry", result.stdout)
             self.assertIn("](status-synchronization.md)", (root / ".flightcheck/docs/development-workflow.md").read_text())
             self.assertIn("](../../../.flightcheck/docs/status-synchronization.md)",
-                          (root / ".agents/skills/develop-change/SKILL.md").read_text())
+                          (root / ".agents/skills/flightcheck/SKILL.md").read_text())
             @contextlib.contextmanager
             def selected_source():
                 yield engine, PRODUCT, {}, "fixture pinned source"
