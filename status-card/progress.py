@@ -516,10 +516,14 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                     details["links"] = pending_links(details["links"], data, now)
                 if (prepared is not None and current_candidate == prepared_candidate
                         and value.get("links") == (source_value or {}).get("links")):
-                    normalized_links = normalize_details({"links": completed_links(prepared, data, metadata.started_at), "task": data["task"],
+                    # Same-tick source qualification wins over completed metadata
+                    # prepared from a formerly eligible row with the same URL.
+                    latest = {**data, "links": details.get("links", data.get("links", []))}
+                    completed = completed_links(prepared, latest, metadata.started_at)
+                    normalized_links = normalize_details({"links": completed, "task": data["task"],
                                                            "candidate": current_candidate})["links"]
                     if normalized_links != data.get("links"):
-                        details["links"] = completed_links(prepared, data, metadata.started_at)
+                        details["links"] = completed
                 # Individual native results survive an unrelated source update.
                 if "checks" in details:
                     old = {(row["name"], row["candidate"]): row for row in before.get("checks", [])}

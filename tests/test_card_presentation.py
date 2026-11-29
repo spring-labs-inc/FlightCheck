@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import unittest
 
 ROOT=Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT",Path(__file__).resolve().parents[1])).resolve()
@@ -19,3 +20,13 @@ class CardPresentationTests(unittest.TestCase):
     def test_external_destination_details(self):self.exercise("destinations")
     def test_stage_display(self):self.exercise("display")
     def test_freshness_and_selection(self):self.exercise("freshness")
+
+    def producer(self,name):
+        run=subprocess.run([sys.executable,'-B',str(ROOT/'tests/presentation_cases.py'),name],capture_output=True,text=True,timeout=30)
+        self.assertEqual(run.returncode,0,run.stdout+run.stderr)
+    def test_recorded_identity_never_substitutes_publisher(self):self.producer('test_review_producer_identity')
+    def test_metadata_cannot_restore_pending_work(self):self.producer('test_review_monitor_eligibility_race')
+    def test_recorded_work_activity_and_visible_names(self):self.producer('test_review_work_link_order_and_names')
+    def test_stale_identity_verdict_and_recovery(self):self.exercise('review-stale')
+    def test_ci_selection_clears_previous_destination(self):self.exercise('review-ci')
+    def test_heartbeat_and_unavailable_selection_lifecycle(self):self.exercise('review-heartbeat')

@@ -38,6 +38,7 @@ function activityTime(data) {
 }
 
 let selectedObservation;
+let observationPanels = [];
 function observationRow(data, candidate, detail) {
   const row = element("li", "");
   const state = candidate === data.candidate && !data.stale ? data.state : "stale";
@@ -74,7 +75,11 @@ function observationRow(data, candidate, detail) {
         panel.append(arrow);
       } catch { panel.append(element("p", "Destination unavailable.")); }
     }
-    name.addEventListener("click", () => { selectedObservation = selectedObservation === key ? undefined : key; show(); });
+    observationPanels.push({key, show});
+    name.addEventListener("click", () => {
+      selectedObservation = selectedObservation === key ? undefined : key;
+      for (const panel of observationPanels) panel.show();
+    });
     show();
     description.append(panel);
   }
@@ -182,7 +187,7 @@ function renderWorkLinks(links, stages, data) {
       entry.append(element("span", active ? "→ [" : "✓", "work-link-mark"));
       const reference = item.label.replace(/^(?:epic|issue|pr)\s+(?=#)/i, "");
       const shortTitle = item.title && item.title.length > 48 ? `${item.title.slice(0, 48).replace(/\s+\S*$/, "").replace(/[,:;]$/, "")} …` : item.title;
-      const text = kind === "epic" && shortTitle ? `${reference} ${shortTitle}` : reference;
+      const text = shortTitle ? `${reference} ${shortTitle}` : reference;
       const button = element("button", text, "work-link-select");
       button.type = "button";
       button.title = item.title || item.label;
@@ -213,11 +218,13 @@ function renderDetails(data) {
   if (fingerprint !== lastDetails) {
     fill("stages", stageEntries, (entry) => stageRow(entry, data.stage_updated_at?.[entry[0]], data.stage_labels?.[entry[0]] ?? entry[0]));
     byId("evidence").hidden = !checks.length && !ci.length;
+    observationPanels = [];
     fill("checks", checks.filter(check => check.state !== "pending"), (check) => observationRow(check, candidate,
       Object.entries(check.counts).map(([label, count]) => `${count} ${label}`).join(" · ")));
     fill("ci", ci, (run) => observationRow(run, candidate,
       [run.kind === "pr" ? "PR" : "Post-merge", run.attempt && `Attempt ${run.attempt}`, run.commit.slice(0, 12)]
         .filter(Boolean).join(" · ")));
+    if (!observationPanels.some(panel => panel.key === selectedObservation)) selectedObservation = undefined;
     fill("history", history, (event) => {
       const row = element("li", "");
       const description = element("div", "");
@@ -252,7 +259,7 @@ function renderExecution(data, lastKnown = false) {
   if (byId("execution-details")) {
     byId("execution-details").hidden = !path;
     setText("execution-path", path);
-    setText("execution-note", identity.historical ? "Recorded main flight checkout; this is historical identity, not proof that it still exists." : identity.state === "verified" ? "Main execution checkout from the recorded flight binding." : "Recorded Git checkout; selected-flight verification is unavailable.");
+    setText("execution-note", identity.historical ? "Recorded main flight checkout; this is historical identity, not proof that it still exists." : identity.state === "verified" && !lastKnown ? "Main execution checkout from the recorded flight binding." : "Recorded Git checkout; selected-flight verification is unavailable.");
   }
 }
 
@@ -332,6 +339,7 @@ function renderUpdateDetails() {
 
 function unverified(updates = "Unknown", message = observationGap ? "Resuming after gap" : "") {
   setText("verdict", "Pending");
+  byId("verdict").dataset.state = "pending";
   notice(lastSnapshot ? "Updates paused · Showing last known status" : "Update freshness unknown");
   updateState = updates;
   receiptMessage = message;
@@ -386,7 +394,7 @@ async function refresh() {
     setText("summary", data.summary);
     setText("candidate", data.candidate.slice(0, 12) || "Pending");
     byId("candidate").title = data.candidate;
-    renderExecution(data);
+    renderExecution(data, !status.current);
     setText("verdict", current ? data.verdict : "Pending");
     byId("verdict").dataset.state = current ? "recorded" : "pending";
     renderDetails(data);

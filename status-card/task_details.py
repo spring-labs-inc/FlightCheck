@@ -224,7 +224,9 @@ def stages(value, version=LEGACY_WORKFLOW):
 
 
 def latest_activity(row):
-    return max(row.get(field, "") for field in ("observed_at", "updated_at", "created_at"))
+    clocks = [row.get(field, "") for field in ("observed_at", "updated_at", "created_at")]
+    clocks.append((row.get("work_status") or {}).get("observed_at") or "")
+    return max(clocks)
 
 
 def newest_first(items):
