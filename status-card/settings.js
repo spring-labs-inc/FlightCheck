@@ -80,7 +80,7 @@ function formState() {
   byId("groups").inert = Boolean(disableUpdate); byId("advanced").inert = Boolean(disableUpdate);
   byId("save-reconciliation").hidden = !pendingApply;
   for (const id of ["enable-editing", "reconnect-editing", "check-connection", "confirm-editing"]) byId(id).disabled = authBusy;
-  byId("check-save-result").disabled = saving || authLocked;
+  byId("check-save-result").disabled = saving || authLocked && !pendingApply?.disable;
 }
 function projectLabel() {return metadata?.project_name ? metadata.project_name + (metadata.host ? " on " + metadata.host : "") : "this project";}
 function recoveryURL() {
@@ -546,7 +546,7 @@ async function saveChanges(update) {
   let applying = false;
   try {
     const result = await api("preview", {changes: update, expected_revision: current.revision});
-    pendingApply = {plan_id: result.plan_id}; applying = true; formState();
+    pendingApply = {plan_id: result.plan_id, target_revision: result.target_revision, project: context.project, disable: update.browser_settings_enabled === false}; applying = true; formState();
     await api("apply", {plan_id: result.plan_id}); pendingApply = undefined; location.assign("../");
   } catch (error) {
     if (!applying || !error.uncertain) pendingApply = undefined;
@@ -568,7 +568,17 @@ action("confirm-disable-settings", async () => {
 });
 action("cancel-disable-settings", async () => {disableUpdate = undefined; byId("disable-settings-confirmation").hidden = true; formState(); message("Disable cancelled. Your draft is kept and has not been saved.");});
 action("check-save-result", async () => {
-  if (!pendingApply || saving || authLocked) {if (authLocked) message("Renew editing first, then check the last save. Your draft is kept.", true); return;}
+  if (!pendingApply || saving || authLocked && !pendingApply.disable) {if (authLocked) message("Renew editing first, then check the last save. Your draft is kept.", true); return;}
+  if (pendingApply.disable) {
+    // A successful disable closes every Settings endpoint. Ordinary Status can
+    // still attest the exact preview revision without granting editing access.
+    const response = await fetch("../status.json", {credentials: "omit", cache: "no-store"});
+    const status = await response.json();
+    if (response.ok && typeof pendingApply.target_revision === "string" && pendingApply.target_revision && status.project === pendingApply.project && status.configuration_revision === pendingApply.target_revision && status.browser_settings_enabled === false && status.configuration_pending === false) {
+      pendingApply = undefined; location.assign("../");
+    } else message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true);
+    formState(); return;
+  }
   const result = await api("reconcile", {plan_id: pendingApply.plan_id});
   if (result.status === "applied") {pendingApply = undefined; location.assign("../");}
   else if (result.status === "not_applied") {pendingApply = undefined; message("The last save was not applied. Your draft is kept; review it before saving again.");}

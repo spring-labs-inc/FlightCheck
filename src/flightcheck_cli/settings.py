@@ -215,6 +215,7 @@ class Settings:
             if any(row["configuration"]["values"].get("status_sync", {}).get("mode") != "disabled" for row in active):
                 deferred.append("Synchronization needs its existing exact-revision authority reconciled before further writes. Saving does not expand permissions.")
         return {"status": "configuration_preview", "plan_id": identifier, "revision": current["revision"],
+                "target_revision": sha(encoded(plan["configuration"])),
                 "changes": {k: {"before": current["values"].get(k), "after": plan["configuration"].get(k)} for k in data["changes"]},
                 "effects": {"scope": "Persistent settings for this project, applying to current and future work", "operations": plan["operations"],
                             "deferred": deferred,
@@ -714,6 +715,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path; route = self.server.route
         try:
             self.request_origin()
+            if getattr(self.server, "status_route", None) and path == self.server.status_route + "status.json":
+                self.send(200, configuration_status(self.server.settings)); return
             if path == getattr(self.server, "status_route", None):
                 try: enabled = self.server.settings.policy()["enabled"]
                 except (OSError, ValueError, KeyError, TypeError): enabled = False
@@ -1003,6 +1006,33 @@ def ensure_settings_listener(engine, status, settings, route):
             raise ValueError("Current Settings handler is unavailable on the preserved task route")
 
 
+def configuration_status(service):
+    """Passive ordinary Status readback; never grants Settings access.
+
+    A protected preview identifies the exact proposed canonical bytes. Status
+    may confirm those bytes only after the shared transaction has completed and
+    both configuration and installed integrity verify under that same lock.
+    Unknown/pending state publishes no committed revision or draft/plan data.
+    """
+    result = {"project": service.project, "configuration_revision": None,
+              "configuration_pending": None, "browser_settings_enabled": False}
+    try:
+        service.verify_context()
+        with tx.locked(service.root):
+            result["configuration_pending"] = bool(tx.pending(service.root))
+            result["browser_settings_enabled"] = service.policy()["enabled"]
+            if result["configuration_pending"]:
+                return result
+            cli.configuration_integrity(service.engine, service.root)
+            current = cli.configuration_model(service.engine, service.root).snapshot(service.root)
+            result["configuration_revision"] = current["revision"]
+    except (OSError, ValueError, KeyError, TypeError):
+        # Fail closed for completion even if an interrupted/unavailable source
+        # can still render the independent read-only Status surface.
+        result["configuration_revision"] = None
+    return result
+
+
 def policy_projection(root, origin=None):
     """Read current browser policy for a configured card without authorizing it."""
     root = Path(root).resolve()
@@ -1011,8 +1041,8 @@ def policy_projection(root, origin=None):
     try:
         engine = card_engine(root)
         service = Settings(engine, root, reference="Read-only browser Settings policy")
-        enabled = service.policy()["enabled"]
-        result = {"browser_settings_enabled": enabled}
+        result = configuration_status(service)
+        enabled = result["browser_settings_enabled"]
         if enabled and origin:
             browser_origin(origin)
             with service.authority.locked() as state:

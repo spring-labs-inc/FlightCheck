@@ -247,3 +247,153 @@ class BrowserSettingsPolicyTests(Fixture, unittest.TestCase):
             with patch.object(settings.os,"open",side_effect=deny):
                 with self.assertRaises(PermissionError): service.write_access()
                 with self.assertRaises(PermissionError): settings.connector_action(engine,root,"prepare",observe_only=True)
+
+    def test_lost_disable_apply_response_reconciles_via_status(self):
+        from flightcheck_cli import settings
+        import socket
+        with self.config_fixture() as (area,root,engine,installed,cli,supplied):
+            service=self.service(engine,root)
+            with self.listener(service) as (server,origin):
+                owner,editor=self.editor(service,origin)
+                credential=(editor["capability"],editor["context"])
+                before=service.read()
+                code,preview=self.request(server,"POST","api/preview",{"changes":{"browser_settings_enabled":False,"review_client":"Lost response saved once"},"expected_revision":before["revision"]},credential)
+                self.assertEqual(code,200)
+                target=settings.sha(settings.encoded(service.plans[preview["plan_id"]]["configuration"]))
+                sends=settings.Handler.send; applies=[]; actual_apply=service.apply
+                def counted_apply(*args,**kwargs):
+                    applies.append(1); return actual_apply(*args,**kwargs)
+                def lose_response(handler,status,value,content_type="application/json; charset=utf-8"):
+                    if handler.command=="POST" and handler.path.endswith("/api/apply") and status==200:
+                        handler.close_connection=True
+                        handler.connection.shutdown(socket.SHUT_RDWR)
+                        handler.connection.close()
+                        return
+                    return sends(handler,status,value,content_type)
+                with patch.object(service,"apply",side_effect=counted_apply), patch.object(settings.Handler,"send",new=lose_response):
+                    with self.assertRaises(http.client.RemoteDisconnected):
+                        self.request(server,"POST","api/apply",{"plan_id":preview["plan_id"]},credential)
+                committed=cli.configuration_model(engine,root).snapshot(root)
+                self.assertEqual(committed["revision"],target,"The real common transaction committed before its HTTP response was lost")
+                self.assertIs(committed["values"]["browser_settings_enabled"],False)
+                self.assertEqual(committed["values"]["review_client"],"Lost response saved once")
+                self.assertEqual(len(applies),1)
+                for method,path,data in (("GET","api/context",None),("POST","api/reconcile",{"plan_id":preview["plan_id"]}),("POST","api/apply",{"plan_id":preview["plan_id"]}),("POST","api/recover",{})):
+                    self.assertEqual(self.request(server,method,path,data,credential)[0],403)
+                # The client assertion follows the actual committed/lost HTTP
+                # response, before checking any newly introduced Status field.
+                self.ui("lost-disable")
+                self.ui("lost-disable-mismatch")
+                connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+                connection.request("GET",server.status_route+"status.json"); response=connection.getresponse(); raw=response.read(); connection.close()
+                self.assertEqual(response.status,200,"A committed disable with a lost response must remain observable through ordinary Status")
+                status=json.loads(raw)
+                self.assertEqual(status["project"],service.project)
+                self.assertEqual(status["configuration_revision"],target)
+                self.assertIs(status["browser_settings_enabled"],False)
+                self.assertIs(status["configuration_pending"],False)
+                self.assertEqual(preview.get("target_revision"),target)
+                for private in (preview["plan_id"],owner["owner_capability"],editor["capability"],str(root)):
+                    self.assertNotIn(private,raw.decode())
+                # The same canonical bytes with an unfinished transaction must
+                # not be reported as a verified committed outcome.
+                plan,operations=cli.configuration_plan(engine,root,{"review_client":"Pending ordinary edit"},target,"Pending file transaction")
+                with cli.tx.locked(root) as private:
+                    journal=cli.tx.snapshot(engine,root,private,operations)
+                try:
+                    connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
+                    connection.request("GET",server.status_route+"status.json"); response=connection.getresponse(); pending=json.loads(response.read()); connection.close()
+                    self.assertEqual(response.status,200)
+                    self.assertIs(pending["configuration_pending"],True)
+                    self.assertIsNone(pending["configuration_revision"])
+                finally:
+                    with cli.tx.locked(root) as private: cli.tx.restore(engine,root,private,journal)
+                self.assertEqual(cli.configuration_model(engine,root).snapshot(root)["revision"],target)
+                self.assertEqual(len(applies),1)
+
+    def test_stale_plan_bound_card_and_old_handoffs_denied(self):
+        from flightcheck_cli import settings
+        import sys, importlib.util
+        from http.server import ThreadingHTTPServer
+        with self.config_fixture() as (area,root,engine,installed,cli,supplied):
+            first=self.service(engine,root)
+            peer=settings.Settings(engine,root,"bound-card","peer-session",reference="Trusted second listener",project_scope=True)
+            with self.listener(first) as (a,origin_a), self.listener(peer) as (b,origin_b):
+                credentials=[]
+                for service,origin,identifier in ((first,origin_a,"first-listener-136"),(peer,origin_b,"peer-listener-136")):
+                    service.authority.register(identifier,origin,origin+"/fixed-settings-opener",time.time()+3600)
+                    token,_=service.authority.mint(identifier,origin)
+                    owner=service.authority.exchange(token,origin)
+                    editor=service.authority.enable(owner["owner_capability"],origin,owner["context"],True)
+                    credentials.append((editor["capability"],editor["context"]))
+                revision=first.read()["revision"]
+                code,stale=self.request(b,"POST","api/preview",{"changes":{"review_client":"Must never commit from stale peer"},"expected_revision":revision},credentials[1]); self.assertEqual(code,200)
+                card_dir=area/"bound-card"; card_dir.mkdir(mode=0o700)
+                snapshot={"task":"bound-card","title":"Bound flight remains available","mode":"minimal","candidate":"accepted-fixture","checks":[{"name":"Retained evidence","state":"passed","candidate":"accepted-fixture","observed_at":"2026-11-29T00:00:00+00:00","counts":{"passed":1}}]}
+                status_file=card_dir/"status.json"; status_file.write_text(json.dumps(snapshot))
+                evidence=area/"accepted-evidence.txt"; evidence.write_text("Retained accepted evidence bytes\n")
+                (card_dir/"reply-route.json").write_text(json.dumps({"task":"bound-card","checkout":str(root),"execution":"local"}))
+                cli.tx.atomic(card_dir/"settings-session.json",settings.encoded({"schema":1,"scope":"project","root":str(root),"task":peer.task,"session":peer.session,"reference":peer.reference,"registry":str(peer.registry),"engine":str(root/".flightcheck/install.py"),"token":peer.token,"generation":peer.policy()["generation"],"expires_at":peer.legacy_expires_at}))
+                sys.path.insert(0,str(test_settings.PRODUCT/"status-card"))
+                spec=importlib.util.spec_from_file_location("bound_policy_status_listener",test_settings.PRODUCT/"status-card/serve.py")
+                listener=importlib.util.module_from_spec(spec);spec.loader.exec_module(listener)
+                with ThreadingHTTPServer(("127.0.0.1",0),listener.StatusHandler) as card:
+                    card.task_route="/task/bound-card/";card.task_file=status_file;card.snapshot=snapshot
+                    thread=threading.Thread(target=card.serve_forever,daemon=True);thread.start()
+                    def card_get(path,headers=None):
+                        connection=http.client.HTTPConnection("127.0.0.1",card.server_port)
+                        connection.request("GET",card.task_route+path,headers=headers or {})
+                        response=connection.getresponse();raw=response.read();connection.close();return response.status,raw
+                    try:
+                        headers={"Authorization":"Bearer "+peer.token,**{"X-FlightCheck-"+k.title():v for k,v in peer.context.items()}}
+                        self.assertEqual(card_get("settings/api/read",headers)[0],200,"Exercise a genuinely bound card before disabling")
+                        code,disable=self.request(a,"POST","api/preview",{"changes":{"browser_settings_enabled":False},"expected_revision":revision},credentials[0]);self.assertEqual(code,200)
+                        self.assertEqual(self.request(a,"POST","api/apply",{"plan_id":disable["plan_id"]},credentials[0])[0],200)
+                        committed={name:(root/name).read_bytes() for name in (engine.CONFIG,engine.STATE)}
+                        self.assertEqual(self.request(b,"POST","api/apply",{"plan_id":stale["plan_id"]},credentials[1])[0],403)
+                        for path in ("settings/","settings/settings.js","settings/api/read","settings/api/context"):
+                            self.assertEqual(card_get(path,headers)[0],403)
+                        self.assertEqual(committed,{name:(root/name).read_bytes() for name in committed})
+                        self.assertEqual(card_get("")[0],200)
+                        code,raw=card_get("status.json");self.assertEqual(code,200)
+                        flight=json.loads(raw);self.assertEqual(flight["task"],"bound-card");self.assertFalse(flight["browser_settings_enabled"])
+                        self.assertEqual(flight["checks"][0]["state"],"passed")
+                        self.assertEqual(flight["checks"][0]["counts"]["passed"],1)
+                        self.assertEqual(json.loads(status_file.read_text()),snapshot)
+                        self.assertEqual(evidence.read_text(),"Retained accepted evidence bytes\n")
+                    finally: card.shutdown();thread.join(3)
+        # Exercise every old credential class across an unattended transition.
+        with self.config_fixture() as (area,root,engine,installed,cli,supplied):
+            service=self.service(engine,root)
+            with self.listener(service) as (server,origin):
+                owner,editor=self.editor(service,origin)
+                unused,_=service.authority.mint("trusted-connection-136",origin)
+                self.file_save(engine,root,cli,{"browser_settings_enabled":False})
+                self.file_save(engine,root,cli,{"browser_settings_enabled":True})
+                self.assertEqual(self.request(server,"POST","api/exchange",{"bootstrap":unused})[0],403)
+                self.assertEqual(self.request(server,"POST","api/renew",{"confirmed":True},(owner["owner_capability"],owner["context"]))[0],403)
+                self.assertEqual(self.request(server,"GET","api/read",credential=(editor["capability"],editor["context"]))[0],403)
+                fresh,_=service.authority.mint("trusted-connection-136",origin)
+                code,new_owner=self.request(server,"POST","api/exchange",{"bootstrap":fresh});self.assertEqual(code,200)
+                code,new_editor=self.request(server,"POST","api/enable",{"confirmed":True},(new_owner["owner_capability"],new_owner["context"]));self.assertEqual(code,200)
+                self.assertEqual(self.request(server,"GET","api/read",credential=(new_editor["capability"],new_editor["context"]))[0],200)
+
+    def test_denied_common_file_apply_preserves_transaction(self):
+        import os
+        with self.config_fixture() as (area,root,engine,installed,cli,supplied):
+            self.file_save(engine,root,cli,{"browser_settings_enabled":False})
+            revision=cli.configuration_model(engine,root).snapshot(root)["revision"]
+            changes=area/"denied-changes.json";changes.write_text(json.dumps({"review_client":"Must not be written"}))
+            plan=area/"denied-plan.json"
+            self.config_cli("preview",root,"--changes",changes,"--expected-revision",revision,"--reference","Reviewed denied file apply","--plan",plan)
+            before={name:(root/name).read_bytes() for name in (engine.CONFIG,engine.STATE)}
+            directory=root/".flightcheck";mode=directory.stat().st_mode&0o777;directory.chmod(0o500)
+            try:
+                if os.access(directory,os.W_OK):self.skipTest("This filesystem/account cannot produce actual transaction write denial")
+                result=self.config_cli("apply",root,"--apply",plan,expected=1)
+                self.assertEqual(result["status"],"incomplete")
+                self.assertEqual(before,{name:(root/name).read_bytes() for name in before})
+                self.assertIsNone(cli.tx.pending(root))
+                self.assertIs(cli.configuration_model(engine,root).snapshot(root)["values"]["browser_settings_enabled"],False)
+            finally:directory.chmod(mode)
+            cli.configuration_integrity(engine,root)
