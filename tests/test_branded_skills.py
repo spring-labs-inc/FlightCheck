@@ -42,6 +42,41 @@ _ORIGINAL = []
 _LOADED = []
 
 
+PUBLIC_UPGRADE_FAULT_DRIVER = r"""import json, os, runpy, sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+installer, project, choices, boundary, retired_name, marker_name = sys.argv[1:]
+project = Path(project)
+retired = project / retired_name
+marker = Path(marker_name)
+def observed(value):
+    with marker.open('w') as stream:
+        json.dump(value, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+if boundary == 'first-legacy-unlink':
+    original_unlink = Path.unlink
+    def unlink_then_crash(path, *args, **kwargs):
+        result = original_unlink(path, *args, **kwargs)
+        if path == retired:
+            observed({'boundary': boundary, 'retired': retired_name, 'absent': not path.exists()})
+            os._exit(17)
+        return result
+    Path.unlink = unlink_then_crash
+elif boundary == 'verification-after-retirement':
+    def fail_verification(frame, event, arg):
+        if event == 'call' and frame.f_code.co_name == 'verify' and Path(frame.f_code.co_filename) == Path(installer):
+            retired_roots = [project / '.agents/skills/develop-change', project / '.claude/skills/develop-change']
+            observed({'boundary': boundary, 'all_retired': all(not folder.exists() for folder in retired_roots)})
+            sys.setprofile(None)
+            raise ValueError('Injected public-source verification failure after retirement')
+    sys.setprofile(fail_verification)
+else:
+    raise AssertionError('Unknown fixture boundary')
+sys.argv = [installer, 'apply', '--target', str(project), '--agent', 'both', '--config', choices]
+runpy.run_path(installer, run_name='__main__')
+"""
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -599,6 +634,77 @@ class UpdateTests(Fixture):
         self.assertEqual(self.tree(project), before)
 
 
+    def _public_upgrade_fixture(self):
+        project, choices = self.original_install()
+        (project / ".claude/skills" / LEGACY / "references").chmod(0o750)
+        (project / ".agents/skills" / LEGACY).chmod(0o711)
+        (project / ".claude/skills" / LEGACY / "SKILL.md").chmod(0o640)
+        (project / ".flightcheck/installation.json").chmod(0o640)
+        before = self.tree(project)
+        current = self.source(PRODUCT, "current-source")
+        code, plan = self.run_installer(current, "plan", project, "both", choices)
+        self.assertEqual(code, 0, plan)
+        removals = [op["path"] for op in plan["operations"] if op["action"] == "remove"]
+        self.assertTrue(removals, "the public source plan must retire the pristine legacy adapters")
+        self.assertTrue(all(LEGACY in name for name in removals), removals)
+        return project, choices, before, current, removals[0]
+
+    def _public_source_recover(self, current, project):
+        # This is the existing source dispatcher for the shared recovery engine;
+        # it does not need a published bundle or the partially updated project's CLI.
+        recovered = subprocess.run([sys.executable, "-B", str(current / "setup/install.py"), "config", "recover",
+                                    str(project), "--json"], env=self.env,
+                                   capture_output=True, text=True, timeout=120)
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        value = json.loads(recovered.stdout)
+        self.assertEqual(value["status"], "rolled_back", value)
+
+    def test_public_source_upgrade_crash_is_recoverable(self):
+        project, choices, before, current, first_retired = self._public_upgrade_fixture()
+        marker = self.area / "public-upgrade-boundary.json"
+        crashed = subprocess.run([sys.executable, "-B", "-c", PUBLIC_UPGRADE_FAULT_DRIVER,
+                                  str(current / "setup/install.py"), str(project), str(choices),
+                                  "first-legacy-unlink", first_retired, str(marker)],
+                                 env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(crashed.returncode, 17, crashed.stdout + crashed.stderr)
+        observed = json.loads(marker.read_text())
+        self.assertEqual(observed, {"boundary": "first-legacy-unlink", "retired": first_retired, "absent": True})
+        partial = self.tree(project)
+        self.assertNotEqual(partial, before, "the public command must actually have crossed the first unlink")
+        journal = Path(self.env["FLIGHTCHECK_INSTALLER_STATE_DIR"]) / sha(str(project).encode())[:24] / "transaction.json"
+        self.assertTrue(journal.is_file(), "public apply must leave a recognizable durable recovery journal")
+        saved = json.loads(journal.read_text())
+        self.assertEqual(saved["target"], str(project))
+        self.assertIn(saved["status"], ("prepared", "rollback_required"))
+        self.assertTrue([row for row in saved["files"] if row["path"] == first_retired and row["after"] is None])
+        # A repeat cannot silently bless the missing old adapter before recovery.
+        code, blocked = self.run_installer(current, "apply", project, "both", choices)
+        self.assertNotEqual(code, 0, blocked)
+        self.assertIn("recover", blocked.get("error", ""))
+        self.assertEqual(self.tree(project), partial, "pending recovery must preserve the interrupted tree")
+        self._public_source_recover(current, project)
+        self.assertEqual(self.tree(project), before, "recover restores exact files, modes, directories and ownership state")
+        self.assertEqual(json.loads(journal.read_text())["status"], "rolled_back")
+        for base in CLIENT_ROOTS.values():
+            self.assertEqual(skill_dirs(project / base), [LEGACY], "no branded adapter survives rollback")
+
+    def test_public_source_upgrade_verify_failure_restores(self):
+        project, choices, before, current, first_retired = self._public_upgrade_fixture()
+        marker = self.area / "public-upgrade-boundary.json"
+        failed = subprocess.run([sys.executable, "-B", "-c", PUBLIC_UPGRADE_FAULT_DRIVER,
+                                 str(current / "setup/install.py"), str(project), str(choices),
+                                 "verification-after-retirement", first_retired, str(marker)],
+                                env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertEqual(json.loads(marker.read_text()), {"boundary": "verification-after-retirement", "all_retired": True})
+        result = json.loads(failed.stdout)
+        self.assertEqual(result["status"], "incomplete", result)
+        self.assertIn("Injected public-source verification failure after retirement", result.get("error", ""))
+        self.assertEqual(self.tree(project), before, "verification failure restores the exact pre-upgrade tree")
+        # Public recovery remains safe/idempotent after automatic rollback.
+        self._public_source_recover(current, project)
+        self.assertEqual(self.tree(project), before)
+
 class InitSkillTests(Fixture):
     def test_a9_init_skill_delegates_to_existing_setup(self):
         project = self.project()
@@ -802,6 +908,61 @@ class AuditTests(Fixture):
         code, report = self.run_audit(project, "--offline", entry=project / ".flightcheck/install.py")
         self.assert_reported(code, report, "acme/widget")
         self.assertEqual([self.tree(path, include_git=True) for path in watched], before)
+
+
+    def test_review_installed_audit_confirmed_binding(self):
+        project = self.project(name="audit-bound-project")
+        self.install(self.source(PRODUCT, "audit-bound-source"), project)
+        registry = self.area / "confirmed-registry"
+        flight = "confirmed-audit-flight"
+        self.save_record(registry, project, "acme/widget", flight=flight)
+        self.env.update(FLIGHTCHECK_REGISTRY=str(registry), FLIGHTCHECK_FLIGHT=flight)
+        card = self.area / "state/tasks/confirmed-audit-flight/status.json"
+        card.parent.mkdir(parents=True)
+        card.write_text('{"stages":{"Plan":"current"}}\n')
+        (project / "owner-work.txt").write_text("unfinished owner work\n")
+        watched = (project, registry, self.area / "state", self.area / "installer-state", self.area / "home",
+                   self.area / "xdg-config")
+        before = [self.tree(path, include_git=True) for path in watched]
+        self.assertFalse(self.default_registry(project).exists())
+        code, report = self.run_audit(project, "--offline", entry=project / ".flightcheck/install.py")
+        self.assert_reported(code, report, "acme/widget")
+        self.assertEqual(report["coverage"]["associations"]["records"], 1)
+        worktree = next(row for row in report["artifacts"]
+                        if row["kind"] == "worktree" and row["identity"]["path"] == str(project))
+        self.assertEqual([owner["flight"] for owner in worktree["owners"]], [flight])
+        self.assertIs(worktree["active"]["recorded_unfinished_owner"], True)
+        self.assertEqual([self.tree(path, include_git=True) for path in watched], before)
+        self.assertFalse(self.default_registry(project).exists(), "a bound audit never creates the default Registry")
+        self.assertFalse((project / ".git/FETCH_HEAD").exists())
+
+    def test_review_installed_audit_conflicting_binding(self):
+        source = self.source(PRODUCT, "audit-conflict-source")
+        for conflict in ("origin", "foreign-clone"):
+            with self.subTest(conflict=conflict):
+                project = self.project(name="audit-conflict-" + conflict, origin="https://github.com/acme/widget.git")
+                self.install(source, project)
+                registry = self.area / ("confirmed-registry-" + conflict)
+                bound = project if conflict == "origin" else self.project(name="foreign-bound-project")
+                repository = "acme/other" if conflict == "origin" else "acme/widget"
+                flight = "conflicting-audit-flight"
+                self.save_record(registry, bound, repository, flight=flight)
+                with patch.dict(self.env, FLIGHTCHECK_REGISTRY=str(registry), FLIGHTCHECK_FLIGHT=flight):
+                    watched = (project, bound, registry, self.area / "state", self.area / "installer-state",
+                               self.area / "home", self.area / "xdg-config")
+                    before = [self.tree(path, include_git=True) for path in watched]
+                    self.assertFalse(self.default_registry(project).exists())
+                    code, report = self.run_audit(project, "--offline", entry=project / ".flightcheck/install.py")
+                    self.assertNotEqual(code, 0, report)
+                    self.assertEqual(report.get("status"), "unavailable", report)
+                    self.assertIs(report.get("read_only"), True)
+                    self.assertIs(report.get("cleanup_authorized"), False)
+                    reason = report.get("reason", "")
+                    self.assertRegex(reason.lower(), r"conflict|disagree|binding|clone")
+                    self.assertRegex(reason, r"--repository|--registry|FLIGHTCHECK_REGISTRY|FLIGHTCHECK_FLIGHT")
+                    self.assertEqual([self.tree(path, include_git=True) for path in watched], before)
+                    self.assertFalse(self.default_registry(project).exists())
+                    self.assertFalse((project / ".git/FETCH_HEAD").exists())
 
 
 class DocsPackageTests(Fixture):

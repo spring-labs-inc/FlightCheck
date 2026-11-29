@@ -811,29 +811,53 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
 
 
 def resolve_context(checkout, registry=None, repository_id=None):
-    """Explicit values win; otherwise reuse the clone's default Registry and origin.
+    """Explicit values win; otherwise reuse the selected binding or clone Registry.
 
-    Reads only: an absent default Registry stays absent, and no other private
-    location is searched. Missing or conflicting identity is a limitation.
+    The existing flight environment identifies one Registry and flight together.
+    Read that binding without verifying/activating a flight or contacting a
+    provider. An absent default Registry stays absent; no private paths are
+    searched. Missing or conflicting identity is a limitation.
     """
     root = Path(checkout).resolve(strict=True)
+    binding = None
     if registry is not None:
         registry_source = "explicit"
     else:
-        from checkout_guard import default_registry
-        registry, registry_source = default_registry(root).directory, "default"
+        from checkout_guard import _binding, default_registry
+        registry_env, flight_env = os.environ.get("FLIGHTCHECK_REGISTRY"), os.environ.get("FLIGHTCHECK_FLIGHT")
+        binding_hint = "; reconcile FLIGHTCHECK_REGISTRY/FLIGHTCHECK_FLIGHT or pass --registry explicitly"
+        if bool(registry_env) != bool(flight_env):
+            raise AuditUnavailable("Confirmed audit binding requires both FLIGHTCHECK_REGISTRY and FLIGHTCHECK_FLIGHT"
+                                   + binding_hint)
+        if registry_env:
+            binding = _binding({"registry": registry_env, "flight": flight_env})
+            registry, registry_source = Path(binding["registry"]), "environment"
+        else:
+            registry, registry_source = default_registry(root).directory, "default"
     reader = Registry(Path(registry))
     context = {"registry": {"source": registry_source, "exists": reader.path.exists()}}
-    if repository_id is not None:
+    if repository_id is not None and binding is None:
         context["repository"] = {"source": "explicit"}
         return Path(registry), repository_id, context
     common = str(Path(_Reader().text(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve())
     try:
-        recorded = sorted({row["repository"]["id"] for row in reader.read()["records"]
-                           if row["repository"]["git_common_dir"] == common})
-    except (OSError, ValueError):
-        recorded = []
+        records = reader.read()["records"]
+    except (OSError, ValueError) as error:
+        if binding is not None:
+            raise AuditUnavailable("Confirmed audit binding Registry is unavailable" + binding_hint) from error
+        records = []
         context["registry"]["readable"] = False
+    if binding is not None:
+        selected = next((row for row in records if row["flight"] == binding["flight"]), None)
+        if selected is None:
+            raise AuditUnavailable("Confirmed audit binding names no recorded flight" + binding_hint)
+        if selected["repository"]["git_common_dir"] != common:
+            raise AuditUnavailable("Confirmed audit binding belongs to a different clone" + binding_hint)
+    if repository_id is not None:
+        context["repository"] = {"source": "explicit"}
+        return Path(registry), repository_id, context
+    recorded = sorted({row["repository"]["id"] for row in records
+                       if row["repository"]["git_common_dir"] == common})
     origin = _Reader().git(root, "config", "--get-all", "remote.origin.url", allow_failure=True)
     origins = os.fsdecode(origin.stdout).split()
     observed = _github_repository(origins[0]) if len(origins) == 1 else None
@@ -854,7 +878,7 @@ def resolve_context(checkout, registry=None, repository_id=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
-    parser.add_argument("--registry", type=Path, help="Private Registry; default: this clone's existing FlightCheck Registry")
+    parser.add_argument("--registry", type=Path, help="Private Registry; default: confirmed flight binding, then this clone's Registry")
     parser.add_argument("--repository", help="owner/repo; default: this clone's recorded association, else origin")
     parser.add_argument("--offline", action="store_true", help="Report cached remote limits without network queries")
     args = parser.parse_args(argv)

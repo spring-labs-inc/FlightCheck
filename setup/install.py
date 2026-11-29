@@ -735,11 +735,23 @@ def main():
                     raise SetupError("Install into an adopter checkout, not the FlightCheck source checkout")
                 if not args.config:
                     raise SetupError("Supply the reviewed project configuration with --config; inspect lists unresolved fields")
-                result, config, operations = plan_installation(
-                    source, root, manifest, args.agent, json.loads(args.config.read_text()))
+                supplied = json.loads(args.config.read_text())
                 if args.command == "apply":
-                    apply_plan(root, operations)
-                    result = {**verify(root, manifest), **{k: result[k] for k in ("legacy_unmanaged",) if k in result}}
+                    # Use the same durable journal and recovery engine as the
+                    # terminal CLI, including verification inside the transaction.
+                    sys.path.insert(0, str(source / "src"))
+                    from flightcheck_cli import transaction as tx
+                    with tx.locked(root) as state:
+                        existing = tx.journal(state)
+                        if existing and existing["status"] in ("prepared", "rollback_required"):
+                            raise SetupError("Interrupted installation; run this source's config recover first. Journal: "
+                                             + str(state / "transaction.json"))
+                        result, config, operations = plan_installation(source, root, manifest, args.agent, supplied)
+                        verified = tx.apply(sys.modules[__name__], root, operations,
+                                            lambda: verify(root, manifest), state=state)
+                        result = {**verified, **{k: result[k] for k in ("legacy_unmanaged",) if k in result}}
+                else:
+                    result, config, operations = plan_installation(source, root, manifest, args.agent, supplied)
         print(json.dumps(result, indent=2))
         return 0
     except (SetupError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

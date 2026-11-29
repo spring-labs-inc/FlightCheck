@@ -243,6 +243,20 @@ An existing project changes only through an explicit, separately authorized upda
 - An unrecorded skill with the former name is reported and left alone, as are unrelated files.
 - Interruption is recoverable with the existing rollback/recovery.
 
+Source `apply` saves its recovery journal before writing and verifies within the
+same transaction. A verification failure restores the original project where
+safe; a process crash leaves a pending journal and blocks another apply. Use the
+same interpreter and `FLIGHTCHECK_INSTALLER_STATE_DIR` as the interrupted apply:
+
+```sh
+python3 -B /path/to/reviewed/FlightCheck/setup/install.py config recover /path/to/project --json
+```
+
+This existing source recovery route also works when the project's partially
+updated CLI cannot run. It checks affected files before restoring them and keeps
+backups if owner changes require reconciliation. Keep the private installer state
+until recovery is complete.
+
 Untouched pinned installations keep their former entry point until updated; that is old pinned behavior, not an alias shipped by this version. Historical reports and benchmark pins keep the former name deliberately.
 
 ## Source-channel reference
