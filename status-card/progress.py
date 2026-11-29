@@ -405,7 +405,12 @@ def pending_links(rows, data, now):
     for row in rows:
         old = prior.get(link_key(row))
         if old is not None:
-            result.append(old)
+            item = dict(old)
+            if "work_status" in row:
+                item["work_status"] = row["work_status"]
+            else:
+                item.pop("work_status", None)
+            result.append(item)
         else:
             item = bind(row, data["task"], data["candidate"])
             if item["metadata"].get("identity"):
@@ -436,6 +441,12 @@ def completed_links(rows, data, started_at=None):
             item = dict(old)
             item["metadata"] = dict(old_meta, state="stale", ready=False,
                                     reason=meta.get("reason", "Last known details."), source="cache")
+        if old is not None:
+            item = dict(item)
+            if "work_status" in old:
+                item["work_status"] = old["work_status"]
+            else:
+                item.pop("work_status", None)
         result.append(item)
     return result
 
@@ -497,6 +508,10 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 value = json.loads(Path(source).read_text(encoding="utf-8"))
                 before = config.get("source_value", {})
                 details = {key: item for key, item in value.items() if before.get(key) != item}
+                details.pop("checkout_binding", None)
+                identity = maintainer.checkout_details(Path(config["checkout"]), config["task"], value.get("checkout_binding"), current_candidate)
+                if identity.get("execution") != data.get("execution"):
+                    details.update(identity)
                 if "links" in details:
                     details["links"] = pending_links(details["links"], data, now)
                 if (prepared is not None and current_candidate == prepared_candidate

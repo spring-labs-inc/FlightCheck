@@ -20,16 +20,17 @@
         <p class="summary" id="summary">Waiting for task status.</p>
         <p class="candidate">Candidate <code id="candidate">Pending</code></p>
         <p class="candidate" id="checkout-line" hidden><span id="checkout-label"></span> <code id="checkout-name"></code></p>
+        <details id="execution-details" class="execution-details" hidden><summary>Checkout details</summary><code id="execution-path"></code><p id="execution-note"></p></details>
       </div>
       <div class="review">
         <p class="eyebrow">Recorded verdict</p>
         <p class="verdict" id="verdict">Pending</p>
       </div>
     </section>
-    <p id="notice" class="notice" role="status">Update freshness unknown</p>
+
     <div class="task-details" id="task-details" hidden>
       <section class="panel" id="links-panel" aria-labelledby="links-title" hidden>
-        <h2 id="links-title">Work links</h2>
+        <div class="panel-title"><h2 id="links-title">Work Links</h2><span id="link-count" class="muted"></span></div>
         <ul class="work-links" id="links" role="list"></ul>
         <div class="work-link-detail" id="work-link-detail" role="region" aria-labelledby="work-link-title" hidden>
           <div>
@@ -41,7 +42,7 @@
         </div>
       </section>
       <section class="panel" id="stages-panel" aria-labelledby="stages-title" hidden>
-        <h2 id="stages-title">Workflow stages (displayed candidate)</h2>
+        <h2 id="stages-title">Workflow Stages</h2>
         <ol class="task-stages" id="stages" role="list"></ol>
       </section>
       <div class="task-evidence" id="evidence" hidden>
@@ -59,7 +60,7 @@
         <ol class="gates" id="history"></ol>
       </details>
     </div>
-    <footer class="route" aria-label="Task update details">
+    <footer class="route" id="update-surface" aria-label="Task update details">
       <details id="status-diagnostics">
         <summary id="progress-summary">Last progress unknown · Details</summary>
         <div class="route-diagnostics">

@@ -20,7 +20,8 @@ function link(label, url) {
   }
   const anchor = element("a", label);
   anchor.href = destination.href;
-  anchor.rel = "noreferrer";
+  anchor.rel = "noopener noreferrer";
+  anchor.target = "_blank";
   return anchor;
 }
 
@@ -36,22 +37,47 @@ function activityTime(data) {
     .sort((left, right) => Date.parse(right) - Date.parse(left))[0];
 }
 
+let selectedObservation;
 function observationRow(data, candidate, detail) {
   const row = element("li", "");
-  const description = element("div", "");
-  const name = element("span", data.url ? "" : data.name, "gate-name");
-  if (data.url) name.append(link(data.name, data.url));
-  const meta = element("span", detail ? `${detail} · ` : "", "gate-detail");
-  meta.append(dateLabel(activityTime(data)));
   const state = candidate === data.candidate && !data.stale ? data.state : "stale";
-  if (state === "stale") {
-    meta.append(` · Candidate ${data.candidate.slice(0, 12)}`);
-    meta.title = data.candidate;
-    meta.append(` · Was ${data.state}`);
-  }
-  const status = element("span", state.charAt(0).toUpperCase() + state.slice(1), "gate-state");
+  row.dataset.state = state;
+  const description = element("div", "");
+  const name = element(data.url ? "button" : "span", data.name, data.url ? "gate-name observation-select" : "gate-name");
+  const meta = element("span", detail ? `${detail} · ` : "", "gate-detail");
+  const time = activityTime(data);
+  if (time) meta.append(dateLabel(time));
+  if (state === "stale") meta.append(` · Candidate ${data.candidate} · Was ${data.state}`);
+  const marks = {running:"→", passed:"✓", failed:"×", interrupted:"!", unavailable:"!", stale:"!", cancelled:"×", skipped:"-", pending:"·"};
+  const word = state.charAt(0).toUpperCase() + state.slice(1);
+  const status = element("span", state === "running" ? `→ [ ${word} ]` : `${marks[state] ?? "!"} ${word}`, "gate-state");
   status.dataset.state = state;
   description.append(name, meta);
+  if (data.url) {
+    const key = JSON.stringify([data.kind, data.name, data.candidate, data.commit, data.attempt, data.url]);
+    const panel = element("div", "", "observation-detail");
+    name.type = "button";
+    name.setAttribute("aria-label", `${data.name}, ${state}, show recorded details`);
+    function show() {
+      const selected = selectedObservation === key;
+      name.setAttribute("aria-expanded", String(selected));
+      panel.hidden = !selected;
+      panel.replaceChildren();
+      if (!selected) return;
+      panel.append(element("p", `${data.name} · ${word}`), element("p", `Commit ${data.commit ?? "unknown"} · Candidate ${data.candidate}`));
+      if (data.attempt) panel.append(element("p", `Attempt ${data.attempt}`));
+      if (time) panel.append(element("p", `Observed ${time}`));
+      try {
+        const arrow = link(">", data.url);
+        arrow.className = "work-link-open";
+        arrow.setAttribute("aria-label", `Open ${data.name} CI run in a new tab`);
+        panel.append(arrow);
+      } catch { panel.append(element("p", "Destination unavailable.")); }
+    }
+    name.addEventListener("click", () => { selectedObservation = selectedObservation === key ? undefined : key; show(); });
+    show();
+    description.append(panel);
+  }
   row.append(description, status);
   return row;
 }
@@ -67,10 +93,12 @@ function stageRow([name, state], updatedAt, displayName = name) {
   const mark = element("span", marks[state]);
   mark.setAttribute("aria-hidden", "true");
   row.dataset.state = state;
+  row.dataset.stage = name;
   if (updatedAt) row.title = `Updated ${timeFormat.format(new Date(updatedAt))}`;
   if (state === "current") row.setAttribute("aria-current", "step");
+  displayName = ({"Interactive UI Approval":"UI Approval", "Independent Code Review":"Code Review", "Skeptical Evidence Review":"Evidence Review"})[displayName] ?? displayName;
   const label = state === "current" ? `[ ${displayName} ]` : displayName;
-  const status = element("span", ` (${state})`, state === "skipped" ? "" : "visually-hidden");
+  const status = element("span", ` (${state})`, "visually-hidden");
   const description = element("span", label);
   description.append(status);
   row.append(mark, description);
@@ -91,73 +119,88 @@ function renderWorkLinkStage() {
   }
 }
 
-function renderWorkLinks(links, stages) {
-  issueStages = stages;
-  const signature = JSON.stringify(links);
-  if (signature === lastLinks) {
-    renderWorkLinkStage();
-    return;
+function workState(item, data) {
+  const status = item.work_status;
+  if (status) {
+    if (status.candidate !== data.candidate || status.stale) return undefined;
+    if (status.state === "active" && status.basis === "started") return "active";
+    if (status.state === "completed" && (item.kind === "pr" ? status.basis === "merged" : status.basis === "accepted")) return "completed";
+    return undefined;
   }
-  const labels = { epic: "Epic", issue: "Issue", pr: "PR" };
+  const metadata = item.metadata;
+  if (item.kind === "pr" && metadata?.ready && metadata.candidate === data.candidate && metadata.provider_state === "merged") return "completed";
+  if (item.kind === "issue" && item.flight === data.task && Object.values(data.stages ?? {}).includes("current")) return "active";
+  return undefined;
+}
+
+function renderWorkLinks(links, stages, data) {
+  issueStages = stages;
+  const visible = links.map(item => ({...item, displayState:workState(item, data)})).filter(item => item.displayState);
+  const signature = JSON.stringify(visible);
+  if (signature === lastLinks) { renderWorkLinkStage(); return; }
+  const labels = {epic:"Epic", issue:"Issue", pr:"PR"};
   const choices = [];
   const detail = byId("work-link-detail");
-
+  const focusKey = selectedWorkLink && selectedWorkLink.button === document.activeElement ? selectedWorkLink.key : undefined;
   function showSelection() {
-    const selected = choices.find(({ key }) => key === selectedWorkLink?.key);
+    const selected = choices.find(choice => choice.key === selectedWorkLink?.key);
     selectedWorkLink = selected;
-    renderWorkLinkStage();
     for (const choice of choices) choice.button.setAttribute("aria-expanded", String(choice === selected));
     detail.hidden = !selected;
-    if (!selected) {
-      byId("work-link-destination").replaceChildren();
-      return;
-    }
-    const { item } = selected;
+    byId("work-link-destination").replaceChildren();
+    if (!selected) { setText("work-link-title", ""); setText("work-link-description", ""); byId("work-link-stage").hidden = true; return; }
+    const {item} = selected;
     const title = item.title || item.label;
     setText("work-link-title", title);
     const metadata = item.metadata;
     let description = item.description || "Details not loaded.";
     if (metadata?.state === "empty") description = "No description published.";
-    else if (metadata?.state === "stale") {
-      description = `Last known details · ${metadata.reason || "Refresh is due."}${item.description ? ` ${item.description}` : ""}`;
-    } else if (metadata && metadata.state !== "ready") description = metadata.reason || "Details unavailable.";
+    else if (metadata?.state === "stale") description = `Last known details · ${metadata.reason || "Refresh is due."}${item.description ? ` ${item.description}` : ""}`;
+    else if (metadata && metadata.state !== "ready") description = metadata.reason || "Details unavailable.";
     setText("work-link-description", description);
-    const destination = link(">", item.url);
-    destination.className = "work-link-open";
-    destination.target = "_blank";
-    destination.rel = "noopener noreferrer";
-    destination.setAttribute("aria-label", `Open ${title} in a new tab or window`);
-    byId("work-link-destination").replaceChildren(destination);
+    renderWorkLinkStage();
+    try {
+      const arrow = link(">", item.url);
+      arrow.className = "work-link-open";
+      arrow.setAttribute("aria-label", `Open ${labels[item.kind]} ${item.label} in a new tab`);
+      byId("work-link-destination").append(arrow);
+    } catch { byId("work-link-destination").append(element("span", "Destination unavailable.")); }
   }
-
-  const orderedLinks = [...links.filter(item => item.kind === "epic"), ...links.filter(item => item.kind !== "epic")];
-  fill("links", orderedLinks, (item) => {
-    const row = element("li", "", item.kind === "epic" ? "work-link-epic" : "");
-    const entry = element("span", "", item.kind === "epic" ? "work-link-item work-link-item--epic" : "work-link-item");
-    const label = labels[item.kind];
-    entry.append(element("span", label, "pill"), " ");
-    const reference = item.label.replace(/^(?:epic|issue|pr)\s+(?=#)/i, "");
-    const epicTitle = item.title && item.title.length > 48
-      ? `${item.title.slice(0, 48).replace(/\s+\S*$/, "").replace(/[,:;]$/, "")} …` : item.title;
-    const text = item.kind === "epic" && epicTitle ? `${reference} ${epicTitle}` : reference;
-    const key = `${item.kind}:${item.url}`;
-    const button = element("button", text, "work-link-select");
-    button.type = "button";
-    const fullLabel = item.kind === "epic" && item.title ? `${reference} ${item.title}` : text;
-    button.setAttribute("aria-label", `${label} ${fullLabel}`);
-    if (item.kind === "epic" && item.title) button.title = item.title;
-    button.setAttribute("aria-controls", "work-link-detail");
-    const choice = { key, item, button };
-    button.addEventListener("click", () => {
-      selectedWorkLink = selectedWorkLink?.key === key ? undefined : choice;
-      showSelection();
+  byId("links").replaceChildren();
+  const lower = element("li", "", "work-link-group");
+  for (const kind of ["epic", "issue", "pr"]) {
+    const items = visible.filter(item => item.kind === kind);
+    if (!items.length) continue;
+    const row = kind === "epic" ? element("li", "", "work-link-group work-link-epic") : lower;
+    if (kind === "pr" && lower.children.length) row.append(element("span", "|", "work-link-kind-separator"));
+    row.append(element("span", labels[kind], "work-link-group-label"));
+    items.forEach((item, index) => {
+      if (index) row.append(", ");
+      const entry = element("span", "", kind === "epic" ? "work-link-item work-link-item--epic" : "work-link-item");
+      entry.dataset.state = item.displayState;
+      const active = item.displayState === "active";
+      entry.append(element("span", active ? "→ [" : "✓", "work-link-mark"));
+      const reference = item.label.replace(/^(?:epic|issue|pr)\s+(?=#)/i, "");
+      const shortTitle = item.title && item.title.length > 48 ? `${item.title.slice(0, 48).replace(/\s+\S*$/, "").replace(/[,:;]$/, "")} …` : item.title;
+      const text = kind === "epic" && shortTitle ? `${reference} ${shortTitle}` : reference;
+      const button = element("button", text, "work-link-select");
+      button.type = "button";
+      button.title = item.title || item.label;
+      button.setAttribute("aria-controls", "work-link-detail");
+      button.setAttribute("aria-label", `${labels[kind]} ${reference}${item.title ? " " + item.title : ""}, ${item.displayState}`);
+      const choice = {key:`${kind}:${item.url}`, item, button};
+      button.addEventListener("click", () => { selectedWorkLink = selectedWorkLink?.key === choice.key ? undefined : choice; showSelection(); });
+      choices.push(choice); entry.append(button);
+      if (active) entry.append(element("span", "]", "work-link-mark"));
+      row.append(entry, " ");
     });
-    choices.push(choice);
-    entry.append(button);
-    row.append(entry, " ");
-    return row;
-  });
+    if (kind === "epic") byId("links").append(row);
+  }
+  if (lower.children.length) byId("links").append(lower);
+  byId("links-panel").hidden = !visible.length;
+  if (byId("link-count")) setText("link-count", `${visible.length} visible`);
   showSelection();
+  if (focusKey) choices.find(choice => choice.key === focusKey)?.button.focus?.();
   lastLinks = signature;
 }
 
@@ -165,12 +208,12 @@ let lastDetails;
 function renderDetails(data) {
   const { candidate, stages = {}, links = [], checks = [], ci = [], history = [] } = data;
   const stageEntries = Object.entries(stages);
-  renderWorkLinks(links, data.issue_stages ?? {});
+  renderWorkLinks(links, data.issue_stages ?? {}, data);
   const fingerprint = JSON.stringify([candidate, stageEntries, data.stage_updated_at, checks, ci, history]);
   if (fingerprint !== lastDetails) {
     fill("stages", stageEntries, (entry) => stageRow(entry, data.stage_updated_at?.[entry[0]], data.stage_labels?.[entry[0]] ?? entry[0]));
     byId("evidence").hidden = !checks.length && !ci.length;
-    fill("checks", checks, (check) => observationRow(check, candidate,
+    fill("checks", checks.filter(check => check.state !== "pending"), (check) => observationRow(check, candidate,
       Object.entries(check.counts).map(([label, count]) => `${count} ${label}`).join(" · ")));
     fill("ci", ci, (run) => observationRow(run, candidate,
       [run.kind === "pr" ? "PR" : "Post-merge", run.attempt && `Attempt ${run.attempt}`, run.commit.slice(0, 12)]
@@ -191,6 +234,28 @@ function renderDetails(data) {
   byId("task-details").hidden = ![stageEntries, links, checks, ci, history].some((rows) => rows.length);
 }
 
+function renderExecution(data, lastKnown = false) {
+  const identity = data.execution;
+  byId("checkout-line").hidden = false;
+  if (!identity || identity.candidate !== data.candidate || !["verified", "unverified"].includes(identity.state)) {
+    setText("checkout-label", "Checkout");
+    setText("checkout-name", "Identity unavailable");
+    if (byId("execution-details")) byId("execution-details").hidden = true;
+    return;
+  }
+  const path = identity.path || "";
+  const suffix = path.split("/").filter(Boolean).slice(-2).join("/");
+  const branch = identity.branch ? `Branch ${identity.branch}` : `Detached HEAD · ${identity.commit?.slice(0, 12) || "unknown"}`;
+  const recorded = identity.historical ? " · Historical record" : lastKnown || identity.state !== "verified" ? " · Last recorded identity" : "";
+  setText("checkout-label", identity.kind === "worktree" ? "Worktree" : "Checkout");
+  setText("checkout-name", `${suffix} · ${branch}${identity.host ? ` · Host ${identity.host}` : " · Host unknown"}${recorded}`);
+  if (byId("execution-details")) {
+    byId("execution-details").hidden = !path;
+    setText("execution-path", path);
+    setText("execution-note", identity.historical ? "Recorded main flight checkout; this is historical identity, not proof that it still exists." : identity.state === "verified" ? "Main execution checkout from the recorded flight binding." : "Recorded Git checkout; selected-flight verification is unavailable.");
+  }
+}
+
 const pollInterval = 5000;
 const requestDeadline = 4500;
 const staleAfter = 30;
@@ -204,6 +269,8 @@ let refreshTimer;
 let refreshing = false;
 let wakePending = false;
 let observationGap = false;
+let freshnessNotice = "Update freshness unknown";
+let progressLabel = "Last progress unknown";
 
 function freshness(data) {
   const value = data.freshness;
@@ -239,14 +306,21 @@ function renderFreshness(data) {
   const progressKnown = typeof value?.activity_age_seconds === "number"
     && Number.isFinite(value.activity_age_seconds) && value.activity_age_seconds >= 0
     && typeof value.activity_at === "string" && Number.isFinite(Date.parse(value.activity_at));
-  setText("progress-summary", progressKnown
-    ? `Last progress ${relativeAge(value.activity_age_seconds + elapsed)} ago · Details` : "Last progress unknown · Details");
+  progressLabel = progressKnown
+    ? `Last progress ${relativeAge(value.activity_age_seconds + elapsed)} ago` : "Last progress unknown";
+  renderFreshnessSummary();
   return status;
 }
 
+function renderFreshnessSummary() {
+  setText("progress-summary", `${freshnessNotice ? freshnessNotice + " · " : ""}${progressLabel} · Details`);
+  byId("status-diagnostics").dataset.attention = String(Boolean(freshnessNotice));
+  if (byId("update-surface")) byId("update-surface").dataset.attention = String(Boolean(freshnessNotice));
+}
+
 function notice(value) {
-  setText("notice", value);
-  byId("notice").hidden = !value;
+  freshnessNotice = value;
+  renderFreshnessSummary();
 }
 
 function renderUpdateDetails() {
@@ -261,7 +335,7 @@ function unverified(updates = "Unknown", message = observationGap ? "Resuming af
   notice(lastSnapshot ? "Updates paused · Showing last known status" : "Update freshness unknown");
   updateState = updates;
   receiptMessage = message;
-  if (lastSnapshot) renderFreshness(lastSnapshot);
+  if (lastSnapshot) { renderFreshness(lastSnapshot); renderExecution(lastSnapshot, true); }
   renderUpdateDetails();
 }
 
@@ -312,11 +386,9 @@ async function refresh() {
     setText("summary", data.summary);
     setText("candidate", data.candidate.slice(0, 12) || "Pending");
     byId("candidate").title = data.candidate;
-    const checkoutName = data.worktree ?? data.branch;
-    setText("checkout-label", data.worktree ? "Worktree" : "Branch");
-    setText("checkout-name", checkoutName ?? "");
-    byId("checkout-line").hidden = !checkoutName;
+    renderExecution(data);
     setText("verdict", current ? data.verdict : "Pending");
+    byId("verdict").dataset.state = current ? "recorded" : "pending";
     renderDetails(data);
     const reconnected = hadTransportFailure;
     connectionState = "Connected";

@@ -261,7 +261,7 @@ Pass `--details /private/path/details.json` to the same publisher command. Initi
 
 - **Checkout** appears below Candidate. Supply either `"branch"` with the full branch name or `"worktree"` with the linked worktree's display name. Either field replaces the previous checkout label. Use `"branch": null` to clear it. Omit both fields to keep the previous label. Keep filesystem paths in the private workflow record.
 - **Stages** follow the nine legacy identifiers in the captured order; new cards follow the [README](../README.md). Use the states `completed`, `current`, `skipped`, and `pending`, with at most one current stage. Active flights must declare all nine stages and one current stage, or mark a terminal flight completed/skipped with Final Verdict completed. Legacy/minimal maps may default unlisted stages to pending. A completed stage after the current stage resets to pending, including when reading older snapshots or returning to an earlier stage. Publish the new stage map when the workflow advances or returns for repair. State changes record their publication time in `stage_updated_at`. Supply that map explicitly when an original observation time is available. Unchanged stages keep their timestamps on resume. The card clears stages and timestamps on a candidate change unless the update supplies a new stage map.
-- **Links** come from the agreed scope and recorded PR. Use a short reference such as `#12` for the label. Provide a title and a brief description when available. Selecting an item expands its details on the card. The `>` button opens the destination in a new tab or window. Use HTTPS destinations without credentials or query parameters. Include the tracker's `updated_at` and `created_at` timestamps with timezones when available. All link types appear together in recent activity order, with each item's kind identified beside it.
+- **Links** come from the agreed scope and recorded PR. Use a short reference such as `#12` for the label. Provide a title and a brief description when available. Selecting an item expands its details on the card. The `>` button opens the destination in a new tab or window. Use HTTPS destinations without credentials or query parameters. Include the tracker's `updated_at` and `created_at` timestamps with timezones when available. Qualifying references are grouped Epic first, then Issues and PRs, with activity ordering within each kind.
 - **Linked issue stages** require an explicit `flight` on the issue link. Use the flight's task ID. For the displayed flight, the stage comes from its current candidate and stage map. For another flight, publish its observed candidate, recorded stage, and the candidate that stage applies to in `tracked_flights`. Refresh this map from the workflow records when tracked flights advance or change candidates. If no stage applies to the new candidate, publish only its candidate or omit that flight from the replacement map. The card shows a shared label when several linked issues use the same flight. The main stages always come from the displayed task.
 - **Checks** summarize the latest observation per check group from the project's native evidence. Publish starts and outcomes as they occur. For the example capture script, use the `run.json` candidate, start or finish time, status and exit code. Add counts only when the tool reports them. A newer failure, interruption, or incomplete attempt takes the place of an earlier pass. Use `pending`, `running`, `passed`, `failed`, `interrupted`, or `unavailable`.
 - **CI** is optional. Publish an observed `pr` or `post-merge` result with the commit the provider checked and the task candidate it belongs to. Include the run URL and attempt when known. Use `pending`, `running`, `passed`, `failed`, `cancelled`, `skipped`, or `unavailable`. The card shows the recorded observation time and does not query the provider.
@@ -385,3 +385,40 @@ renew evidence, change Workflow Stages, alter ownership, or imply fresh progress
 Technical diagnostics remain in private records; the approved concise warning and
 two-line operational footer are unchanged. #83 retains the separate visual/status
 indicator and canonical-image design scope.
+
+## Canonical presentation and recorded identity
+
+The [card style guide](status-card-style-guide.md) defines semantic tokens,
+qualification, grouping, selection/focus, typography and distribution limits.
+Work Links use orange active number/name text and green completed number/name
+text, with bold active content and normal weight for every other displayed state.
+Pending Work Links and Local Checks stay suppressed; pending Workflow Stages stay
+visible in the saved flight's own captured two-column order.
+
+Controllers can publish an explicit Work Link observation:
+
+```json
+{"work_status":{"state":"active","basis":"started","candidate":"CURRENT_CANDIDATE","observed_at":"2026-01-01T12:00:00Z"}}
+```
+
+Accepted issue/Epic completion uses `state: "completed", basis: "accepted"`;
+confirmed PR merge uses `basis: "merged"`. Pending work uses `basis: "not_started"`.
+A stale or different-candidate observation cannot qualify. OPEN/CLOSED alone is
+insufficient. Keep the parent Epic active while required work remains outstanding.
+Visible counts exclude suppressed references. Metadata acquisition remains under
+the existing bounded preparation/cache contract.
+
+The private details source may retain the existing `checkout_binding` with
+`registry` and `flight`. Maintainer publication consumes it for read-only execution
+identity, then strips the binding locator from the browser projection. The header
+uses the displayed flight's main execution checkout and actual Git identity;
+selected-binding failures show unavailable identity without silently substituting
+the primary or listener checkout. The `execution` projection is candidate-bound,
+with its state, authorized path, worktree/checkout kind, branch or detached commit,
+host and historical marker. The existing monitor updates that projection alongside
+its normal snapshot publication. Closed portable publications retain historical
+identity without claiming a removed checkout exists.
+
+Displayed external destinations in Work Links, CI and Settings read-only resource
+or audit views expand useful context and expose a separate protected new-tab
+arrow. Settings editing controls and direct Save/Cancel navigation are unchanged.
