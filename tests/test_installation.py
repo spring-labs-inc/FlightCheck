@@ -162,12 +162,27 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(self.cli("verify", installed=True)["runtime"]["card_http"], "passed")
         # A new, internally consistent pinned source can still contain a runtime
         # failure. Hash checks alone must not establish card readiness.
+        before = self.files()
         server = self.source / "status-card/serve.py"
         server.write_text("raise SystemExit('synthetic card runtime failure')\n")
         self.git(self.source, "add", ".")
         self.git(self.source, "commit", "-qm", "Runtime failure fixture")
         error = self.cli("apply", expected=1)
         self.assertIn("synthetic card runtime failure", error["error"])
+        self.assertEqual(self.files(), before, "A failed source update must restore the healthy installation")
+        self.assertEqual(self.cli("verify", installed=True)["runtime"]["card_http"], "passed")
+        # Build the internally consistent broken-runtime fixture deliberately;
+        # the public apply above correctly rolled it back after verification.
+        spec = importlib.util.spec_from_file_location("installation_runtime_fixture", self.installer)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        argv = [str(self.installer), "apply", "--target", str(self.target),
+                "--agent", "both", "--config", str(self.config)]
+        with patch.dict(sys.modules, {spec.name: module}), \
+                patch.object(module, "runtime_probe", return_value={"fixture_only": True}), \
+                patch.dict(os.environ, self.env, clear=True), \
+                patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(module.main(), 0)
         self.assertIn("synthetic card runtime failure", self.cli("verify", expected=1, installed=True)["error"])
 
     def test_detect_and_require_explicit_decisions(self):
@@ -341,7 +356,8 @@ class InstallationTests(unittest.TestCase):
                 spec.loader.exec_module(module)
                 argv = [str(self.installer), "apply", "--target", str(self.target),
                         "--agent", "both", "--config", str(self.config)]
-                with patch.object(module, "runtime_probe", return_value={"fixture_only": True}), \
+                with patch.dict(sys.modules, {spec.name: module}), \
+                        patch.object(module, "runtime_probe", return_value={"fixture_only": True}), \
                         patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(module.main(), 0)
                 start = time.monotonic()
