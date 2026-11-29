@@ -44,6 +44,7 @@ class SettingsAuthorizationUIEventsTests(unittest.TestCase):
     def test_stopped_opener_reports_start_capability_blocker(self): self.run_case("stopped")
     def test_interrupted_settings_connection_reconnects_in_page(self): self.run_case("interrupted")
     def test_navigation_fresh_tab_and_restart(self): self.run_case("navigation")
+    def test_concurrent_save_results_preserve_new_pending_plan(self): self.run_case("concurrent-save-results")
     def test_not_applied_disable_after_renewal_keeps_draft(self): self.run_case("lost-disable-not-applied")
     def test_not_applied_disable_with_current_editor_keeps_draft(self): self.run_case("lost-disable-not-applied-direct")
     def test_lost_disable_apply_response_reconciles_on_status(self): self.run_case("lost-disable")

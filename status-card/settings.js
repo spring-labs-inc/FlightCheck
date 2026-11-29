@@ -28,7 +28,7 @@ const equal = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonica
 let friendlyStatuses = {};
 let current, readers = [], labels = {};
 let metadata, owner, authLocked = !capability, accessMode = "locked", confirmation, authBusy = false, disableUpdate, pendingApply;
-let saving = false;
+let saving = false, checkingSave;
 const states = {todo: "To do", ready: "Ready", in_progress: "In progress", review: "In review", done: "Done"};
 function node(tag, text) {const value = document.createElement(tag); if (text !== undefined) value.textContent = text; return value;}
 function message(text, error = false) {const value = byId("message"); value.textContent = text; value.className = error ? "settings-message problem" : "settings-message"; value.setAttribute("role", error ? "alert" : "status");}
@@ -75,12 +75,12 @@ function saveOwner(data) {
   owner = value; try {localStorage.setItem(ownerKey(), JSON.stringify(value));} catch (_) {}
 }
 function formState() {
-  const blocked = authLocked || saving || Boolean(pendingApply);
+  const blocked = authLocked || saving || Boolean(checkingSave) || Boolean(pendingApply);
   byId("save").disabled = blocked || Boolean(disableUpdate); byId("settings").inert = blocked;
   byId("groups").inert = Boolean(disableUpdate); byId("advanced").inert = Boolean(disableUpdate);
   byId("save-reconciliation").hidden = !pendingApply;
   for (const id of ["enable-editing", "reconnect-editing", "check-connection", "confirm-editing"]) byId(id).disabled = authBusy;
-  byId("check-save-result").disabled = saving || authLocked && !pendingApply?.disable;
+  byId("check-save-result").disabled = saving || Boolean(checkingSave) || authLocked && !pendingApply?.disable;
 }
 function projectLabel() {return metadata?.project_name ? metadata.project_name + (metadata.host ? " on " + metadata.host : "") : "this project";}
 function recoveryURL() {
@@ -541,7 +541,7 @@ function changes() {const result = {}; for (const reader of readers) reader(resu
 function invalidate() {}
 function action(id, fn) {byId(id).addEventListener("click", async () => {try {await fn();} catch (error) {invalidate(); message(error.message, true); byId("message").focus();}});}
 async function saveChanges(update) {
-  if (saving || authLocked || pendingApply) return;
+  if (saving || checkingSave || authLocked || pendingApply) return;
   saving = true; formState(); message("Saving changes…");
   let applying = false;
   try {
@@ -554,7 +554,7 @@ async function saveChanges(update) {
   } finally {saving = false; formState();}
 }
 byId("settings").addEventListener("submit", async event => {
-  event.preventDefault(); if (saving || authLocked || pendingApply || disableUpdate) return;
+  event.preventDefault(); if (saving || checkingSave || authLocked || pendingApply || disableUpdate) return;
   try {
     const update = changes();
     if (update.browser_settings_enabled === false) {disableUpdate = update; byId("disable-settings-confirmation").hidden = false; formState(); byId("confirm-disable-settings").focus(); return;}
@@ -568,27 +568,47 @@ action("confirm-disable-settings", async () => {
 });
 action("cancel-disable-settings", async () => {disableUpdate = undefined; byId("disable-settings-confirmation").hidden = true; formState(); message("Disable cancelled. Your draft is kept and has not been saved.");});
 action("check-save-result", async () => {
-  if (!pendingApply || saving || authLocked && !pendingApply.disable) {if (authLocked) message("Renew editing first, then check the last save. Your draft is kept.", true); return;}
-  if (pendingApply.disable) {
-    // A successful disable closes every Settings endpoint. Ordinary Status can
-    // still attest the exact preview revision without granting editing access.
-    const response = await fetch("../status.json", {credentials: "omit", cache: "no-store"});
-    const status = await response.json();
-    if (response.ok && typeof pendingApply.target_revision === "string" && pendingApply.target_revision && status.project === pendingApply.project && status.configuration_revision === pendingApply.target_revision && status.browser_settings_enabled === false && status.configuration_pending === false) {
-      pendingApply = undefined; location.assign("../"); formState(); return;
+  if (!pendingApply || saving || checkingSave) return;
+  if (authLocked && !pendingApply.disable) {message("Renew editing first, then check the last save. Your draft is kept.", true); return;}
+  const pending = pendingApply, editor = {capability, context, expires: navigationExpires};
+  const check = {pending, plan: pending.plan_id}; checkingSave = check; formState();
+  const ownsResult = () => checkingSave === check && pendingApply === pending;
+  const sameEditor = () => capability === editor.capability && context === editor.context;
+  let protectedRequest = false;
+  try {
+    if (pending.disable) {
+      // A successful disable closes every Settings endpoint. Ordinary Status
+      // can still attest this exact preview without granting editing access.
+      const response = await fetch("../status.json", {credentials: "omit", cache: "no-store"});
+      if (!ownsResult()) return;
+      const status = await response.json();
+      if (!ownsResult()) return;
+      if (response.ok && typeof pending.target_revision === "string" && pending.target_revision && status.project === pending.project && status.configuration_revision === pending.target_revision && status.browser_settings_enabled === false && status.configuration_pending === false) {
+        pendingApply = undefined; location.assign("../"); return;
+      }
+      const editingContext = sameEditor() && editor.capability && validContext(editor.context) && editor.context.project === pending.project && editor.expires > Date.now();
+      if (!(response.ok && status.project === pending.project && status.browser_settings_enabled === true && status.configuration_pending === false && typeof status.configuration_revision === "string" && status.configuration_revision && editingContext)) {
+        message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true); return;
+      }
     }
-    // While policy remains enabled, the existing authenticated reconciliation
-    // can distinguish a definite failed transaction from an unresolved result.
-    const editingContext = capability && validContext(context) && context.project === pendingApply.project && navigationExpires > Date.now();
-    if (!(response.ok && status.project === pendingApply.project && status.browser_settings_enabled === true && status.configuration_pending === false && typeof status.configuration_revision === "string" && status.configuration_revision && editingContext)) {
-      message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true); formState(); return;
+    protectedRequest = true;
+    // Capture the credential as well as the plan. An old response or error
+    // cannot clear a newer pending Save or replace a renewed editing context.
+    const result = await request("reconcile", {plan_id: check.plan}, editor.capability, editor.context);
+    if (!ownsResult() || !sameEditor()) return;
+    if (result.status === "applied") {pendingApply = undefined; location.assign("../");}
+    else if (result.status === "not_applied") {pendingApply = undefined; showAccess("editing"); message("The last save was not applied. Your draft is kept; review it before saving again.");}
+    else message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true);
+  } catch (error) {
+    if (!ownsResult() || protectedRequest && !sameEditor()) return;
+    if (protectedRequest) {
+      if (error.status === 403) accessFailure(error);
+      else if (!error.status && metadata) showAccess("transport_interrupted");
     }
+    message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true);
+  } finally {
+    if (checkingSave === check) {checkingSave = undefined; formState();}
   }
-  const result = await api("reconcile", {plan_id: pendingApply.plan_id});
-  if (result.status === "applied") {pendingApply = undefined; location.assign("../");}
-  else if (result.status === "not_applied") {pendingApply = undefined; showAccess("editing"); message("The last save was not applied. Your draft is kept; review it before saving again.");}
-  else message("The last save is still unresolved. Your draft is kept; no second save has been sent.", true);
-  formState();
 });
 action("enable-editing", askEditingConfirmation);
 action("reconnect-editing", recoverBrowserContext);

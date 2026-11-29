@@ -439,3 +439,8 @@ class BrowserSettingsPolicyTests(Fixture, unittest.TestCase):
                 self.assertIs(cli.configuration_model(engine,root).snapshot(root)["values"]["browser_settings_enabled"],False)
             finally:directory.chmod(mode)
             cli.configuration_integrity(engine,root)
+
+    def test_concurrent_save_results_preserve_new_pending_plan(self):
+        # Exercise production event handlers with deferred transport replies:
+        # an old not_applied response must never release a newer unknown Save.
+        self.ui("concurrent-save-results")
