@@ -64,7 +64,8 @@ print(json.dumps(row.get('response',row)))
 
     def links(self):
         return [{'kind': kind, 'label': '#'+str(n), 'url': f'https://github.com/example/project/{route}/{n}',
-                 **({'flight':'metadata-test'} if kind == 'issue' else {})}
+                 **({'flight':'metadata-test'} if kind == 'issue' else {}),
+                 **({'work_status':{'state':'active','basis':'started','candidate':'candidate-one','observed_at':'2026-01-01T00:00:00Z'}} if kind == 'epic' else {})}
                 for kind, route, n in [('epic','issues',1),('issue','issues',2),('pr','pull',3)]]
 
     def details(self, links=None):
@@ -253,10 +254,10 @@ print(json.dumps(row.get('response',row)))
     def render_preserved_selection(self, snapshots, label='#1 ', title='Tracker title 1', description='Source summary 1.', allow_stale=False):
         file=self.root/'snapshots.json';file.write_text(json.dumps(snapshots))
         program="""const fs=require('fs'),assert=require('assert/strict');const {harness,snapshot}=require(process.argv[1]);
-(async()=>{const rows=JSON.parse(fs.readFileSync(process.argv[4])),expected=JSON.parse(process.argv[5]);const h=await harness(fs.readFileSync(process.argv[2],'utf8'),fs.readFileSync(process.argv[3],'utf8'));
+(async()=>{const rows=JSON.parse(fs.readFileSync(process.argv[4])),expected=JSON.parse(process.argv[5]);const h=await harness(fs.readFileSync(process.argv[2],'utf8'),fs.readFileSync(process.argv[3],'utf8'),{task:rows[0].task});
 function buttons(n){return (n.tagName==='button'?[n]:[]).concat(...n.children.filter(c=>typeof c!=='string').map(buttons))}
-await h.start(snapshot({links:rows[0].links,candidate:rows[0].candidate,stages:rows[0].stages}));buttons(h.byId('links')).find(b=>b.textContent.includes(expected.label)).dispatch('click');
-for(let i=0;i<rows.length;i++){if(i){h.queue.push({data:snapshot({links:rows[i].links,candidate:rows[i].candidate,stages:rows[i].stages})});await h.advance(5000)}
+await h.start(snapshot({task:rows[0].task,links:rows[0].links,candidate:rows[0].candidate,stages:rows[0].stages}));buttons(h.byId('links')).find(b=>b.textContent.includes(expected.label)).dispatch('click');
+for(let i=0;i<rows.length;i++){if(i){h.queue.push({data:snapshot({task:rows[i].task,links:rows[i].links,candidate:rows[i].candidate,stages:rows[i].stages})});await h.advance(5000)}
 assert.equal(h.byId('work-link-detail').hidden,false);assert.equal(h.byId('work-link-title').textContent,expected.title);assert.equal(h.byId('candidate').textContent,rows[i].candidate.slice(0,12));if(expected.allow_stale)assert.ok(h.byId('work-link-description').textContent.includes(expected.description));else assert.equal(h.byId('work-link-description').textContent,expected.description)}
 console.log('preserved selection across pending/failure/recovery')})().catch(e=>{console.error(e);process.exitCode=1})"""
         result=subprocess.run(['node','-e',program,str(ROOT/'tests/progress_dom.cjs'),str(ROOT/'status-card/task.js'),
@@ -306,7 +307,7 @@ console.log('preserved selection across pending/failure/recovery')})().catch(e=>
         for consume_first,failed_worker in ((False,False),(True,False),(False,True)):
             with self.subTest(completed_result_previously_applied=consume_first,failed_worker=failed_worker):
                 directory,data,details,source=self.monitor_fixture('refresh-'+str(consume_first)+str(failed_worker))
-                changed=copy.deepcopy(details);new={'kind':'issue','label':'#4','url':'https://github.com/example/project/issues/4'}
+                changed=copy.deepcopy(details);new={'kind':'issue','label':'#4','url':'https://github.com/example/project/issues/4','flight':'metadata-test'}
                 changed['links'].append(new);source.write_text(json.dumps(changed));worker=progress.LinkPreparation()
                 if failed_worker:self.rows['repos/example/project/issues/4']={'error':'HTTP 503'};self.save()
                 with patch('maintainer.candidate',return_value='candidate-one'):
@@ -362,7 +363,10 @@ console.log('preserved selection across pending/failure/recovery')})().catch(e=>
                     for row in latest['links']:
                         if row['label']=='#4':row.update(label='#7',url='https://github.com/example/project/issues/7')
                     latest['branch']='progress-with-deferred-target'
-                    if transition:current[0]='candidate-two';latest['stages']['Plan']='completed'
+                    if transition:
+                        current[0]='candidate-two';latest['stages']['Plan']='completed'
+                        for row in latest['links']:
+                            if row.get('work_status'):row['work_status']['candidate']=current[0]
                     source.write_text(json.dumps(latest));before=time.monotonic()
                     progress.monitor_step(directory,'owned',probe=False,metadata=worker)
                     self.assertLess(time.monotonic()-before,0.2,'Pending provider work cannot block ordinary publication')

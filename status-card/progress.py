@@ -510,8 +510,11 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 details = {key: item for key, item in value.items() if before.get(key) != item}
                 details.pop("checkout_binding", None)
                 identity = maintainer.checkout_details(Path(config["checkout"]), config["task"], value.get("checkout_binding"), current_candidate)
-                if identity.get("execution") != data.get("execution"):
-                    details.update(identity)
+                execution = normalize_details({"execution": identity["execution"]})["execution"]
+                if execution != data.get("execution"):
+                    # Refresh selected-flight identity without replacing source-owned
+                    # legacy branch/worktree metadata during provider work.
+                    details["execution"] = execution
                 if "links" in details:
                     details["links"] = pending_links(details["links"], data, now)
                 if (prepared is not None and current_candidate == prepared_candidate
