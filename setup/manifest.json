@@ -83,6 +83,8 @@
     ["status-card/settings.js", ".flightcheck/status-card/settings.js", "shared"],
     ["docs/settings.md", ".flightcheck/docs/settings.md", "shared"],
     ["docs/settings-external-links.json", ".flightcheck/docs/settings-external-links.json", "shared"],
-    ["status-card/settings.css", ".flightcheck/status-card/settings.css", "shared"]
+    ["status-card/settings.css", ".flightcheck/status-card/settings.css", "shared"],
+    ["docs/status-card-style-guide.md", ".flightcheck/docs/status-card-style-guide.md", "shared"],
+    ["status-card/example-task.json", ".flightcheck/status-card/example-task.json", "shared"]
   ]
 }

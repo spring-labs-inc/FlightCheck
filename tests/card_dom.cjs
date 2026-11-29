@@ -38,13 +38,21 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), context);
       assert.equal(byId('connection-status').textContent, 'Connection: Connected · Updates: Live');
       assert.equal(byId('task-details').hidden, false);
       assert.equal(byId('stages').children.length, 9);
-      const state = byId('checks').children[0].children[1].textContent;
-      assert.equal(state, i === 5 ? 'Stale' : 'Pending');
+      if (i === 0) {
+        assert.equal(byId('checks').children.length, 0, 'Pending checks stay suppressed');
+        assert.equal(byId('checks-panel').hidden, true);
+      } else {
+        assert.equal(byId('checks').children.length, 1);
+        assert.equal(byId('checks').children[0].dataset.state, 'stale');
+        assert.equal(byId('checks').children[0].children[1].textContent, '! Stale');
+      }
     } else {
       assert.equal(byId('task-details').hidden, false);
       assert.equal(byId('stages').children.length, 9);
       assert.equal(byId('connection-status').textContent, i === 4 ? 'Connection: Disconnected · Updates: Unknown' : 'Connection: Connected · Updates: Unavailable');
-      assert.equal(byId('notice').textContent, 'Updates paused · Showing last known status');
+      assert.equal(byId('status-diagnostics').dataset.attention, 'true');
+      assert.ok(byId('progress-summary').textContent.startsWith('Updates paused · Showing last known status · Last progress'));
+      assert.equal(byId('notice').textContent, '', 'No separate freshness warning surface');
 
     }
     if (i + 1 < observations.length) await poll();

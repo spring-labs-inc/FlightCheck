@@ -14,3 +14,53 @@
 .surface-navigation-link { color: var(--cyan); font: 620 var(--task-navigation-size)/1.5 var(--mono); text-decoration: none; }
 .surface-navigation-link:hover { text-decoration: underline; }
 .task-card .surface-navigation .surface-navigation-link:focus-visible { outline: 2px solid var(--cyan); outline-offset: 4px; }
+
+/* Canonical card semantics. Palette consumers can override these aliases. */
+:root { --heading:var(--cyan); --primary:var(--ink); --support:var(--muted); --active:var(--warn); --success:var(--good); --attention:var(--warn); --danger:var(--failed); --selection:var(--ink); --focus:var(--cyan); }
+.task-card h2 { color:var(--heading); }
+.task-card .verdict { color:var(--support); }
+.task-card .verdict[data-state="recorded"] { color:var(--success); }
+.execution-details { margin-top:3px; color:var(--support); font-size:.75rem; }
+.execution-details code { overflow-wrap:anywhere; }
+.execution-details p { margin:2px 0 0; }
+.work-links .work-link-group { display:block; }
+.work-link-group-label { margin-right:5px; color:var(--support); font-size:.75rem; }
+.work-link-kind-separator { margin:0 7px; color:var(--support); }
+.work-link-item { display:inline-flex; gap:3px; align-items:baseline; max-width:100%; color:var(--active); font-weight:700; }
+.work-link-item[data-state="completed"] { color:var(--success); font-weight:400; }
+.work-link-item .work-link-select { min-width:0; padding:0 3px; border:1px solid transparent; border-radius:2px; color:inherit; font:inherit; text-decoration:none; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.work-link-item .work-link-select[aria-expanded="true"] { color:inherit; border-color:var(--selection); }
+.work-link-item .work-link-select:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+.work-link-mark { font-family:var(--mono); }
+.task-stages li > span:last-child { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.task-card .task-stages li { font-weight:400; }
+.task-card .task-stages li[data-state="current"] { font-weight:700; }
+.task-card .gates li .gate-name, .task-card .gates li .gate-state { font-weight:400; }
+.task-card .gates li[data-state="running"] .gate-name, .task-card .gates li[data-state="running"] .gate-state { font-weight:700; }
+.task-card .gate-name { color:var(--primary); }
+.task-card .gates li > div { min-width:0; }
+.task-card .gate-state { white-space:nowrap; flex-shrink:0; }
+.task-card .gate-state[data-state="running"] { color:var(--active); }
+.task-card .gate-state[data-state="passed"] { color:var(--success); }
+.task-card .gate-state[data-state="failed"] { color:var(--danger); }
+.task-card .gate-state[data-state="pending"], .task-card .gate-state[data-state="skipped"] { color:var(--support); }
+.observation-select { border:0; padding:0; background:none; cursor:pointer; font:inherit; text-align:left; }
+.observation-select:focus-visible { outline:2px solid var(--focus); outline-offset:3px; }
+.observation-select[aria-expanded="true"] { outline:1px solid var(--selection); outline-offset:2px; }
+.observation-detail { padding-top:4px; color:var(--support); font-size:var(--task-help-size); }
+.observation-detail p { margin:2px 0; }
+.readonly-destination > summary { cursor:pointer; color:var(--primary); font-weight:400; }
+.readonly-destination > p { color:var(--support); overflow-wrap:anywhere; }
+@media (prefers-color-scheme: light) {
+ :root { color-scheme:light; --ink:#17262f; --muted:#56646b; --line:#c8d3d8; --frame:#94aab6; --cyan:#006581; --good:#176743; --warn:#805800; --failed:#a92222; --panel:#fff; --raised:#edf3f5; --canvas:#f7f9fa; }
+ .task-card .hero { background:var(--raised); }
+ .task-card .notice { background:#fff4d4; border-color:#bc9137; }
+}
+
+/* Freshness truth stays in one collapsed bottom surface. */
+.task-card .route[data-attention="true"] { border-color:var(--attention); background:var(--raised); }
+.task-card .route details[data-attention="true"] summary { color:var(--attention); }
+
+.work-link-group.work-link-epic { display:flex; align-items:baseline; gap:4px; }
+.work-link-epic .work-link-group-label { flex-shrink:0; }
+.work-link-epic .work-link-item { min-width:0; }

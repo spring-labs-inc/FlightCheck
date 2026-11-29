@@ -1,0 +1,129 @@
+{
+  "mode": "flight",
+  "task": "synthetic-card-example",
+  "title": "Refine saved-filter guidance",
+  "summary": "Synthetic example \u00b7 all work, destinations and execution details are illustrative.",
+  "candidate": "synthetic-candidate-02",
+  "verdict": "Pending",
+  "workflow_version": "ui-after-plan-v1",
+  "stages": {
+    "Plan": "completed",
+    "Interactive UI Approval": "completed",
+    "Implement": "current",
+    "Cheap Tests": "pending",
+    "Independent Code Review": "pending",
+    "Authoritative Gates": "pending",
+    "Skeptical Evidence Review": "pending",
+    "Final Verdict": "pending",
+    "PR & Merge": "pending"
+  },
+  "check_plan": [
+    "Whitespace",
+    "Presentation checks",
+    "Contributor suite"
+  ],
+  "checks": [
+    {
+      "name": "Whitespace",
+      "candidate": "synthetic-candidate-02",
+      "state": "passed",
+      "observed_at": "2026-11-29T12:00:00+00:00",
+      "counts": {}
+    },
+    {
+      "name": "Presentation checks",
+      "candidate": "synthetic-candidate-02",
+      "state": "running",
+      "observed_at": "2026-11-29T12:00:00+00:00",
+      "counts": {}
+    },
+    {
+      "name": "Contributor suite",
+      "candidate": "synthetic-candidate-02",
+      "state": "pending",
+      "observed_at": "2026-11-29T12:00:00+00:00",
+      "counts": {}
+    }
+  ],
+  "links": [
+    {
+      "kind": "epic",
+      "label": "#40",
+      "title": "Improve the flight lifecycle",
+      "description": "Synthetic recorded context. Select the arrow to open this illustrative tracker destination.",
+      "url": "https://github.com/example/project/issues/40",
+      "updated_at": "2026-11-29T12:00:00+00:00",
+      "work_status": {
+        "state": "active",
+        "candidate": "synthetic-candidate-02",
+        "basis": "started",
+        "observed_at": "2026-11-29T12:00:00+00:00"
+      }
+    },
+    {
+      "kind": "issue",
+      "label": "#43",
+      "title": "Refine saved-filter guidance",
+      "description": "Synthetic recorded context. Select the arrow to open this illustrative tracker destination.",
+      "url": "https://github.com/example/project/issues/43",
+      "updated_at": "2026-11-29T12:00:00+00:00",
+      "work_status": {
+        "state": "active",
+        "candidate": "synthetic-candidate-02",
+        "basis": "started",
+        "observed_at": "2026-11-29T12:00:00+00:00"
+      },
+      "flight": "synthetic-card-example"
+    },
+    {
+      "kind": "issue",
+      "label": "#42",
+      "title": "Project settings",
+      "description": "Synthetic recorded context. Select the arrow to open this illustrative tracker destination.",
+      "url": "https://github.com/example/project/issues/42",
+      "updated_at": "2026-11-29T12:00:00+00:00",
+      "work_status": {
+        "state": "completed",
+        "candidate": "synthetic-candidate-02",
+        "basis": "accepted",
+        "observed_at": "2026-11-29T12:00:00+00:00"
+      }
+    },
+    {
+      "kind": "pr",
+      "label": "#44",
+      "title": "Accepted settings delivery",
+      "description": "Synthetic recorded context. Select the arrow to open this illustrative tracker destination.",
+      "url": "https://github.com/example/project/pull/44",
+      "updated_at": "2026-11-29T12:00:00+00:00",
+      "work_status": {
+        "state": "completed",
+        "candidate": "synthetic-candidate-02",
+        "basis": "merged",
+        "observed_at": "2026-11-29T12:00:00+00:00"
+      }
+    }
+  ],
+  "ci": [
+    {
+      "kind": "pr",
+      "name": "PR build",
+      "candidate": "synthetic-candidate-02",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "attempt": 2,
+      "state": "running",
+      "observed_at": "2026-11-29T12:00:00+00:00",
+      "url": "https://github.com/example/project/actions/runs/123456789"
+    }
+  ],
+  "execution": {
+    "state": "verified",
+    "candidate": "synthetic-candidate-02",
+    "path": "/workspace/flight-a/SpringDev",
+    "kind": "worktree",
+    "branch": "codex/saved-filter-guidance",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "host": "example-workstation",
+    "historical": false
+  }
+}

@@ -30,13 +30,58 @@ def git_path(cwd, *args):
     return Path(os.fsdecode(git(cwd, "rev-parse", *args).rstrip(b"\n"))).resolve()
 
 
-def checkout_details(checkout):
+def checkout_details(checkout, task=None, binding=None, current=None):
+    """Project the existing #82 association; never select, recover or adopt work."""
+    checkout = Path(checkout).resolve()
     git_dir = git_path(checkout, "--path-format=absolute", "--git-dir")
     common_dir = git_path(checkout, "--path-format=absolute", "--git-common-dir")
-    if git_dir != common_dir:
-        return {"worktree": checkout.name}
-    branch = os.fsdecode(git(checkout, "branch", "--show-current").rstrip(b"\n"))
-    return {"branch": branch or None}
+    branch = os.fsdecode(git(checkout, "branch", "--show-current").rstrip(b"\n")) or None
+    legacy = {"worktree": checkout.name} if git_dir != common_dir else {"branch": branch}
+    # Keep the legacy helper's default return shape for callers that did not ask
+    # to publish a task. Selected task publication always carries explicit identity.
+    if task is None:
+        return legacy
+    current = current or candidate(checkout)
+    execution = {"state":"unknown", "candidate":current,
+                 "reason":"No recorded identity is available for the displayed flight."}
+    try:
+        import sys
+        helpers = next(path for path in (Path(__file__).resolve().parents[1] / "workflow/scripts", Path(__file__).resolve().parents[1] / "scripts") if (path / "flight_associations.py").is_file())
+        sys.path.insert(0, str(helpers))
+        from flight_associations import Registry
+        from checkout_guard import default_registry, observe
+        registry = Registry(binding["registry"]) if binding else default_registry(checkout)
+        records = registry.read()["records"]
+        record = registry.get(binding["flight"]) if binding else next((row for row in records if row["card"] == task), None)
+        if record is not None:
+            if record["card"] != task:
+                raise ValueError("Displayed flight and publisher checkout mismatch")
+            if record["lifecycle"]["state"] == "closed":
+                historical = record["checkout"]
+                anchor = record.get("checkout_guard", {}).get("anchors", {}).get(historical["path"], {})
+                execution.update(state="verified" if historical.get("execution_host") and anchor.get("git_dir") else "unverified", path=historical["path"], branch=historical["branch"], commit=historical["commit"], historical=True)
+                execution.pop("host", None)
+                execution.pop("kind", None)
+                if historical.get("execution_host"):
+                    execution["host"] = historical["execution_host"]
+                if anchor.get("git_dir"):
+                    execution["kind"] = "checkout" if anchor["git_dir"] == record["repository"]["git_common_dir"] else "worktree"
+            else:
+                if record["checkout"]["path"] != str(checkout):
+                    raise ValueError("Displayed active flight and publisher checkout mismatch")
+                actual = observe(checkout)
+                anchor = record.get("checkout_guard", {}).get("anchors", {}).get(str(checkout), {})
+                if (actual["git_common_dir"] != record["repository"]["git_common_dir"] or actual["git_dir"] != anchor.get("git_dir") or actual["branch"] != record["checkout"]["branch"] or actual["execution_host"] != anchor.get("execution_host")):
+                    raise ValueError("Recorded execution identity requires reconciliation")
+                execution = {"state":"verified", "candidate":current, "path":str(checkout),
+                             "kind":"worktree" if actual["git_dir"] != actual["git_common_dir"] else "checkout",
+                             "branch":actual["branch"], "commit":actual["commit"], "host":actual["execution_host"]}
+        elif binding:
+            raise ValueError("Selected flight identity is missing")
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, ImportError, subprocess.SubprocessError):
+        execution = {"state":"unknown", "candidate":current,
+                     "reason":"Recorded flight identity is unavailable or mismatched; reconcile its existing checkout binding."}
+    return {**legacy, "execution":execution}
 
 
 def candidate(checkout):
@@ -157,7 +202,7 @@ def current_card(task, port, expected_candidate, publication_port=None, timeout=
 
 
 def card_matches(status, data):
-    fields = ("branch", "worktree", "stages", "stages_declared", "stage_updated_at", "links", "checks", "ci", "history",
+    fields = ("branch", "worktree", "execution", "stages", "stages_declared", "stage_updated_at", "links", "checks", "ci", "history",
               "mode", "completeness", "check_plan", "checks_unavailable", "links_unavailable",
               "verdict", "verdict_candidate", "verdict_evidence")
     freshness = data.get("freshness")
@@ -274,7 +319,8 @@ def show_card(checkout, state, args):
             raise ValueError("Expected a details object")
         details.pop("branch", None)
         details.pop("worktree", None)
-        details.update(checkout_details(checkout))
+        binding = details.pop("checkout_binding", None)
+        details.update(checkout_details(checkout, args.task, binding, current))
         publish_locked(snapshot, data, details, record_verdict=bool(args.verdict))
     # Listener recovery must not hold up status producers for its 15s budget.
     # A separate lock serializes service ownership; card.lock only protects
