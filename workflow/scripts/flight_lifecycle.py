@@ -969,6 +969,13 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     observed = _advertised(root, endpoint, item["identity"])
                 row["observed_oid"] = observed
                 if observed is None:
+                    manual = _manual_done(root, record, item, head)
+                    if manual:
+                        row.update(method="owner_cli", manual_reconciliation=manual,
+                                   native_archive_success=False,
+                                   native_archive_coverage="Not established by owner manual removal")
+                    elif any(event.get("event") == "owner_manual" for event in previous_outcomes):
+                        raise LifecycleError("Recorded owner manual cleanup requires its exact current verification evidence")
                     row["state"] = "already_absent"
                 elif completed:
                     raise _Preserve("reappeared", "Branch reappeared after completed cleanup; a separate decision is required")

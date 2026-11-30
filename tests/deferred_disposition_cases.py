@@ -121,6 +121,61 @@ class DeferredDispositionCases(LifecycleCases):
         return self.life.reconcile_owner(self.root, self.registry, 'fixture', result['amendment'], result,
                                          delivery=self.delivery, policy=self.policy)
 
+    def ref_only_manual_fixture(self, kind):
+        """Preserve the live source owner; independently remove only one ref."""
+        if kind == 'local_branch':
+            self.git(self.source, 'switch', '--detach', self.head)
+            self.guard.reconcile(self.registry, 'fixture', self.source,
+                'Owner observed safely detached original native checkout before ref maintenance',
+                client_observation=self.observation, policy=self.policy)
+        planned = self.plan()
+        self.assertEqual([x['kind'] for x in planned['artifacts']], [kind])
+        self.assertEqual(planned['artifacts'][0]['state'], 'eligible')
+        execute = self.life._git
+        def refused(root, *args, **kwargs):
+            if args[0] in ('update-ref', 'push'):
+                return subprocess.CompletedProcess(['git', *args], 1, b'', b'Known fixture CLI refusal')
+            return execute(root, *args, **kwargs)
+        with patch.object(self.life, '_git', side_effect=refused):
+            self.assertFalse(self.apply(planned)['complete'])
+        record = self.registry.get('fixture')
+        item = record['cleanup']['inventory'][0]
+        scoped = {key: item[key] for key in ('id', 'identity')}
+        scoped['expected_oid'] = self.head
+        if kind == 'remote_branch':
+            scoped['endpoint'] = item['endpoint']
+        proof = self.handoff()
+        decision = {'schema': 1, 'authority': 'owner', 'kind': 'manual-removal', 'flight': 'fixture',
+            'reference': 'Owner independently completes only this exact ref cleanup',
+            'original_binding_sha256': self.life._hash(record['cleanup']['frozen_binding']),
+            'source_head': self.head, 'artifacts': [scoped], 'handoff': proof}
+        directory = self.area / 'ref-recovery'; directory.mkdir(mode=0o700)
+        bundle = directory / 'history.bundle'; self.git(self.source, 'bundle', 'create', str(bundle), 'HEAD')
+        archive = directory / 'source.tar.gz'
+        files = [{'path': str(path.relative_to(self.source)), 'mode': stat.S_IMODE(path.stat().st_mode),
+                  'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                 for path in sorted(self.source.rglob('*')) if path.is_file() and not path.is_symlink()]
+        with tarfile.open(archive, 'w:gz') as tar:
+            for row in files:
+                tar.add(self.source / row['path'], arcname=row['path'], recursive=False)
+        manifest = self.evidence('ref-recovery-baseline.json', {'flight': 'fixture', 'source_head': self.head, 'files': files})
+        if kind == 'local_branch':
+            self.git(self.root, 'update-ref', '-d', item['identity'], self.head)
+        else:
+            self.git(self.root, 'push', '--quiet', '--force-with-lease=' + item['identity'] + ':' + self.head,
+                     'origin', ':' + item['identity'])
+        amended = self.life.amend_owner(self.root, self.registry, 'fixture', decision)
+        observation = self.evidence('ref-owner-observation.json', {'flight': 'fixture', 'source_head': self.head,
+            'artifacts': [scoped], 'removed_by_owner': True, 'preservation_verified': True,
+            'owner_action_reference': 'Actual disposable fixture owner CLI removed only the exact ref'})
+        result = {'schema': 1, 'flight': 'fixture', 'amendment': amended['amendment'], 'method': 'owner_cli',
+            'native_archive_performed': False, 'observation': observation,
+            'recovery': {'bundle': self.pointer(bundle), 'archive': self.pointer(archive), 'manifest': manifest}}
+        self.reconcile(result)
+        eligible = self.plan()
+        self.assertTrue(eligible['cleanup_complete'])
+        return result, eligible
+
     def cli_lifecycle(self, action, *arguments, expected=0):
         command = [sys.executable, '-B', str(PRODUCT / 'setup/install.py'), 'lifecycle', action,
                    '--checkout', str(self.root), '--registry', str(self.registry.directory), '--flight', 'fixture',
