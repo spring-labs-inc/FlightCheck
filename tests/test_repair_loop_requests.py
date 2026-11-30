@@ -1,4 +1,6 @@
 """Witnesses for independently requested repair-loop checkpoint and freshness checks."""
+import copy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -65,6 +67,168 @@ class RepairLoopRequestTests(unittest.TestCase):
                              'reason': 'Actual reviewer access for this packet is unverified'})
             self.assertEqual(result['review_superseded']['checkpoint_native_review']['reference'][:8], 'reviews/')
             self.assert_superseded()
+
+    def copy_fixture(self):
+        self.handoff('preflight', 0)
+        self.pass_all()
+        packet = self.ready_packet()
+        # Deliberate formatting distinguishes exact retention from reserialization.
+        report = self.evidence / 'reviewer-access.json'
+        raw = (' \n' + json.dumps(json.loads(report.read_bytes()), indent=3) + '\n\n').encode()
+        report.write_bytes(raw)
+        packet = self.handoff('review', 0)
+        retained = self.evidence / 'reviews' / ('access-' + hashlib.sha256(raw).hexdigest() + '.json')
+        retained.parent.mkdir(exist_ok=True)
+        review = self.review_file(packet, sufficient=('a', 'b'), findings=[self.blocker('c')])
+        return retained, raw, review
+
+    def injected_copy_verdict(self, review, retained, mode):
+        # Exercise the actual public verdict command in a separate process. The
+        # injection observes final-path visibility while a write is incomplete.
+        events = self.root / 'copy-events.json'
+        code = r"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import handoff
+mode, destination, events = sys.argv[5], Path(sys.argv[6]), Path(sys.argv[7])
+task_path = Path(sys.argv[2])
+observed = {'attempts': [], 'during': [], 'guard_rejected': False, 'injected': False}
+real_claim, real_verify = handoff.claim_checkpoint, handoff.verify_checkout
+real_save = handoff.write_json
+real_write, real_replace = Path.write_bytes, Path.replace
+prepared = False
+before = destination.read_bytes() if destination.exists() else None
+
+def is_copy(path):
+    return path.parent == destination.parent and path.name.startswith(('access-', '.access-'))
+
+def claim(*args, **kwargs):
+    global prepared
+    result = real_claim(*args, **kwargs)
+    prepared = True
+    return result
+
+def verify(*args, **kwargs):
+    if prepared and mode == 'guard':
+        observed['guard_rejected'] = True
+        raise ValueError('Injected checkout rejection before retention')
+    return real_verify(*args, **kwargs)
+
+def write(path, data):
+    if is_copy(path):
+        observed['attempts'].append(str(path))
+        if mode in ('interrupt', 'write-failure'):
+            real_write(path, data[:17])
+            current = destination.read_bytes() if destination.exists() else None
+            observed['during'].append(current == before)
+            observed['injected'] = True
+            if mode == 'interrupt':
+                raise KeyboardInterrupt('Injected during access copy write')
+            raise OSError('Injected during access copy write')
+    return real_write(path, data)
+
+def replace(path, target):
+    if is_copy(path) and Path(target) == destination and mode == 'publish-failure':
+        # The task reference must precede publication, so an interrupted process
+        # cannot leave a final retained report unreferenced by its checkpoint.
+        task = json.loads(task_path.read_bytes())
+        observed['during'].append(task.get('review_checkpoint', {}).get('access', {}).get('reference')
+                                  == 'reviews/' + destination.name and not destination.exists())
+        observed['injected'] = True
+        raise OSError('Injected atomic publication failure')
+    return real_replace(path, target)
+
+def save(path, value):
+    if mode == 'metadata-failure' and path == task_path and 'review_checkpoint' in value:
+        observed['during'].append(not destination.exists())
+        observed['injected'] = True
+        raise OSError('Injected checkpoint metadata write failure')
+    return real_save(path, value)
+
+handoff.write_json = save
+handoff.claim_checkpoint, handoff.verify_checkout = claim, verify
+Path.write_bytes, Path.replace = write, replace
+sys.argv = ['handoff.py', 'verdict', '--task', sys.argv[2], '--evidence-dir', sys.argv[3], '--review', sys.argv[4]]
+try:
+    handoff.main()
+except BaseException as error:
+    observed['error'] = type(error).__name__
+finally:
+    real_write(events, json.dumps(observed).encode())
+"""
+        self.manifest.write_text(json.dumps(self.task))
+        result = subprocess.run([sys.executable, '-B', '-c', code, str(SCRIPTS), str(self.manifest),
+                                 str(self.evidence), str(review), mode, str(retained), str(events)],
+                                cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.task = json.loads(self.manifest.read_text())
+        observed = json.loads(events.read_text())
+        observed['output'] = result.stdout + result.stderr
+        return observed
+
+    def test_access_copy_guard_before_retention(self):
+        retained, raw, review = self.copy_fixture()
+        initial = copy.deepcopy(self.task)
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                self.task = copy.deepcopy(initial)
+                if existing:
+                    retained.write_bytes(raw)
+                observed = self.injected_copy_verdict(review, retained, 'guard')
+                self.assertTrue(observed['guard_rejected'])
+                self.assertEqual(observed['attempts'], [], 'The guard must run before even staging the copy')
+                self.assertNotIn('review_checkpoint', self.task)
+                self.assertEqual(retained.read_bytes() if retained.exists() else None, raw if existing else None)
+
+    def test_access_copy_atomic_interruption(self):
+        retained, raw, review = self.copy_fixture()
+        initial = copy.deepcopy(self.task)
+        for mode in ('interrupt', 'write-failure', 'metadata-failure', 'publish-failure'):
+            with self.subTest(mode=mode):
+                self.task = copy.deepcopy(initial)
+                observed = self.injected_copy_verdict(review, retained, mode)
+                self.assertTrue(observed['injected'], observed)
+                self.assertTrue(observed['during'] and all(observed['during']), observed)
+                self.assertFalse(retained.exists(), 'An interrupted first publication must not leave a retained orphan')
+                self.assertEqual(list(retained.parent.glob('.access-*.tmp')), [])
+                self.assertNotIn('review_checkpoint', self.task)
+        # An uninterrupted publication retains exact input bytes and digest.
+        self.handoff('verdict', 1, review)
+        self.assertEqual(retained.read_bytes(), raw)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), self.task['review_checkpoint']['access']['sha256'])
+        for mode in ('interrupt', 'write-failure', 'publish-failure'):
+            with self.subTest(preexisting=mode):
+                self.task = copy.deepcopy(initial)
+                observed = self.injected_copy_verdict(review, retained, mode)
+                self.assertEqual(observed['attempts'], [], 'A complete identical copy needs no rewrite')
+                self.assertEqual(retained.read_bytes(), raw)
+                self.assertEqual(self.task['review_checkpoint']['access']['sha256'], hashlib.sha256(raw).hexdigest())
+
+    def test_access_copy_existing_bytes_preserved(self):
+        retained, raw, review = self.copy_fixture()
+        retained.write_bytes(raw)
+        self.handoff('verdict', 1, review)
+        original = copy.deepcopy(self.task)
+        self.assertEqual(retained.read_bytes(), raw)
+        self.assertEqual(self.states(self.handoff('review')), {'a': 'accepted', 'b': 'accepted', 'c': 'reopened'})
+        for mismatch in ('digest', 'session', 'basis'):
+            with self.subTest(mismatch=mismatch):
+                self.task = copy.deepcopy(original)
+                if mismatch == 'digest':
+                    retained.write_bytes(raw + b' ')
+                elif mismatch == 'session':
+                    self.task['review_checkpoint']['access']['session'] = 'wrong-session'
+                else:
+                    self.task['review_checkpoint']['incremental_context']['decision_basis_sha256'] = '0' * 64
+                packet = self.handoff('review')
+                self.assertTrue(any(item.startswith('incremental claim checkpoint:') for item in packet['blockers']))
+                self.assertNotIn('accepted', self.states(packet).values())
+                if mismatch == 'digest':
+                    retained.write_bytes(raw)
+                self.assertEqual(retained.read_bytes(), raw)
+        self.task = original
+        self.assertEqual(self.states(self.handoff('review'))['a'], 'accepted')
 
     def test_checkpoint_retains_own_obligations(self):
         self.handoff('preflight', 0)

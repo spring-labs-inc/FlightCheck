@@ -624,9 +624,6 @@ def claim_checkpoint(task, root, packet, review, native_review_sha256, obligatio
     report = inside(root, evidence["access_report"])
     raw = report.read_bytes()
     access_sha = hashlib.sha256(raw).hexdigest()
-    retained = root / "reviews" / ("access-" + access_sha + ".json")
-    if not retained.exists():
-        retained.write_bytes(raw)
     return {"kind": "claim-checkpoint", "candidate": task["candidate"], "verdict": "REVISE",
             "ready_for_approval": False, **selected,
             "unresolved_obligations": sorted(row["kind"] + ":" + row["id"] for row in

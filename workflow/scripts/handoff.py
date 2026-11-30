@@ -5,9 +5,11 @@ import copy
 from collections import Counter
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from capture_check import (digest, evidence_directory, fingerprint, latest_run, matches_pass, same_pass_checkout,
@@ -40,6 +42,42 @@ EARLY_CODE_CRITERIA = (
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_checkpoint(task_path, saved_task, root, checkpoint, report):
+    """Publish exact access bytes only after their checkpoint reference is saved.
+
+    The caller checks the checkout before any staging. A process interruption
+    can leave a missing copy (which blocks reuse), never an unreferenced retained
+    copy. Ordinary failures restore prior metadata and remove the staged file.
+    """
+    raw = evidence_path(root, report).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != checkpoint["access"]["sha256"]:
+        raise ValueError("Checkpoint access report changed before retention")
+    retained = evidence_path(root, checkpoint["access"]["reference"])
+    if retained.exists():
+        if retained.read_bytes() != raw:
+            raise ValueError("Retained checkpoint access report does not match its digest")
+        write_json(task_path, saved_task)
+        return
+    before = read_json(task_path)
+    descriptor, name = tempfile.mkstemp(prefix=".access-", suffix=".tmp", dir=retained.parent)
+    os.close(descriptor)
+    pending = Path(name)
+    try:
+        pending.write_bytes(raw)
+        # Publish the reference first: even a hard interruption between these
+        # atomic replacements cannot leave an orphaned retained access report.
+        write_json(task_path, saved_task)
+        pending.replace(retained)
+    except BaseException:
+        # A replace may have succeeded just before interruption. In that case
+        # its saved checkpoint already references the complete retained bytes.
+        if not retained.exists():
+            write_json(task_path, before)
+        raise
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def checkout_task(task, root, phase):
@@ -659,7 +697,11 @@ def main():
                             # finding-unlinked claims for dependency-aware reuse.
                             saved_task["review_checkpoint"] = checkpoint
                         saved_task.pop("review_superseded", None)
-                        write_json(args.task, saved_task)
+                        if checkpoint:
+                            save_checkpoint(args.task, saved_task, root, checkpoint,
+                                            reviewed_packet["incremental_evidence"]["access_report"])
+                        else:
+                            write_json(args.task, saved_task)
                     elif supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
                                               packet["claim_checkpoint"]["reason"]):
                         packet["review_superseded"] = read_json(args.task)["review_superseded"]
