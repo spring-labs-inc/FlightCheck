@@ -83,7 +83,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    flightcheck doctor .
    ```
 
-   Setup confirms your project choices, previews changes, and asks before applying them, preserving existing instructions, permissions, dependencies, and delivery policy.
+   Installing the CLI does not configure a project. Setup confirms your choices, previews changes, and asks before applying them, preserving existing instructions, permissions, dependencies, and delivery policy. It also installs the project’s agent skills; no separate skill installation is needed afterward.
 
    Use `--agent codex` or `--agent both` for those clients.
 
@@ -91,12 +91,17 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Available skills**
 
+These names are available in current source. Published `0.1.0` still uses `develop-change`; see [source setup and skill upgrades](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#branded-skills-discovery-and-upgrades).
+
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |
-| `flightcheck-init` | Set up FlightCheck in a repository through the reviewed terminal initializer. Setup only; it never starts a flight. | `$flightcheck-init` | `/flightcheck-init` |
+| `flightcheck-init` | Optional guided project setup through the same initializer. Never starts a flight. | `$flightcheck-init` | `/flightcheck-init` |
 | `flightcheck` | Start or resume a bounded development flight through checks, reviews and authorized delivery. | `$flightcheck` | `/flightcheck` |
 | `flightcheck-audit` | Report branches, worktrees, cleanup candidates and coverage limits. Read-only; it starts no flight and cleans nothing up. | `$flightcheck-audit` | `/flightcheck-audit` |
+
 The [Setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) covers installation prerequisites, additional options, and configuration limits.
+
+To use `flightcheck-init` before configuring a project, [install it once at user scope](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#before-a-project-is-configured). This is optional; the terminal command in step 2 performs the same setup.
 
 ## Guides
 
