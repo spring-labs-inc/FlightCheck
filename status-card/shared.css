@@ -24,7 +24,7 @@
 .execution-details code { overflow-wrap:anywhere; }
 .execution-details p { margin:2px 0 0; }
 .work-links .work-link-group { display:block; }
-.work-link-group-label { margin-right:5px; color:var(--support); font-size:.75rem; }
+.work-link-group-label { margin-right:5px; color:var(--heading); font-size:.75rem; }
 .work-link-kind-separator { margin:0 7px; color:var(--support); }
 .work-link-item { display:inline-flex; gap:3px; align-items:baseline; max-width:100%; color:var(--active); font-weight:700; }
 .work-link-item[data-state="completed"] { color:var(--success); font-weight:400; }
@@ -64,3 +64,14 @@
 .work-link-group.work-link-epic { display:flex; align-items:baseline; gap:4px; }
 .work-link-epic .work-link-group-label { flex-shrink:0; }
 .work-link-epic .work-link-item { min-width:0; }
+
+/* Identity values retain the card's shared typography and semantic colors. */
+.identity-label { color:var(--heading); }
+.identity-value { padding:0; border:0; background:none; color:var(--support); font:inherit; font-family:var(--mono); cursor:pointer; user-select:text; overflow-wrap:anywhere; text-align:left; }
+.identity-value:hover:not(:disabled) { text-decoration:underline; text-underline-offset:.2em; }
+.identity-value:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+.identity-value:disabled { cursor:default; opacity:1; }
+.task-card .identity-panel { margin-top:6px; }
+#copy-feedback-layer { pointer-events:none; }
+.identity-copy-toast { position:fixed; z-index:1000; pointer-events:none; max-width:calc(100vw - 16px); padding:3px 7px; border:1px solid var(--frame); border-radius:3px; background:var(--raised); color:var(--primary); font:var(--task-help-size)/1.4 var(--mono); opacity:1; transition:opacity .2s; }
+.identity-copy-toast[data-fading="true"] { opacity:0; }

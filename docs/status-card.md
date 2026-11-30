@@ -390,8 +390,12 @@ indicator and canonical-image design scope.
 
 The [card style guide](status-card-style-guide.md) defines semantic tokens,
 qualification, grouping, selection/focus, typography and distribution limits.
-Work Links use orange active number/name text and green completed number/name
-text, with bold active content and normal weight for every other displayed state.
+Active items retain orange brackets and bold content without a leading status
+arrow; completed references retain green checks and normal weight. Blue Epic,
+Issue and PR labels each start a separate nonempty row. Issue/PR buttons show
+only numbers; Epics retain concise titles, and full selected/accessibility details
+remain. The visible count and group separator are omitted; underlying data and
+qualification are unchanged.
 Pending Work Links and Local Checks stay suppressed; pending Workflow Stages stay
 visible in the saved flight's own captured two-column order.
 
@@ -405,19 +409,29 @@ Accepted issue/Epic completion uses `state: "completed", basis: "accepted"`;
 confirmed PR merge uses `basis: "merged"`. Pending work uses `basis: "not_started"`.
 A stale or different-candidate observation cannot qualify. OPEN/CLOSED alone is
 insufficient. Keep the parent Epic active while required work remains outstanding.
-Visible counts exclude suppressed references. Metadata acquisition remains under
+Underlying qualifying counts still exclude suppressed references; the card omits
+the visible count annotation. Metadata acquisition remains under
 the existing bounded preparation/cache contract.
 
 The private details source may retain the existing `checkout_binding` with
 `registry` and `flight`. Maintainer publication consumes it for read-only execution
-identity, then strips the binding locator from the browser projection. The header
-uses the displayed flight's main execution checkout and actual Git identity;
+identity, then strips the binding locator from the browser projection. The
+headerless identity group below CI/task details and above Card Status uses the
+displayed flight's main execution checkout and actual Git identity;
 selected-binding failures show unavailable identity without silently substituting
 the primary or listener checkout. The `execution` projection is candidate-bound,
 with its state, authorized path, worktree/checkout kind, branch or detached commit,
 host and historical marker. The existing monitor updates that projection alongside
 its normal snapshot publication. Closed portable publications retain historical
-identity without claiming a removed checkout exists.
+identity without claiming a removed checkout exists. Host data remains internal;
+Candidate, Worktree, Branch and Checkout appear as blue labels with compact,
+keyboard-accessible copy values. Candidate copies its full identifier, Checkout
+the full path, and Branch the actual branch or full detached commit. A successful
+current write shows `Copied` 25px right of the cursor (or below the focused
+control for keyboard use), with a cursor-clear viewport fallback and two-second
+fade. Hover alone does not copy; pending/failed attempts never report success.
+Historical/unverified identity remains concise and explicit. The group stays
+visible when CI/task details are absent, and the verdict remains in the hero.
 
 Displayed external destinations in Work Links, CI and Settings read-only resource
 or audit views expand useful context and expose a separate protected new-tab
