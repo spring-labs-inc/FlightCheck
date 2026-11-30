@@ -1,4 +1,5 @@
 """Public-entrypoint witnesses for repair-loop reuse, routing and preparation."""
+import copy
 import hashlib
 import json
 import os
@@ -109,12 +110,14 @@ class RepairLoopTests(unittest.TestCase):
     def review_file(self, packet, *, sufficient=CRITERIA, findings=(), requests=(), **changes):
         review = {'candidate': self.task['candidate'], 'role': 'EVIDENCE', 'phase': 'final',
                   'verdict': 'REVISE' if findings and any(f['severity'] == 'BLOCKER' for f in findings) or requests else 'APPROVE',
-                  'decision_basis_sha256': packet['incremental_evidence']['decision_basis_sha256'],
+                  'decision_basis_sha256': packet.get('incremental_evidence', {}).get('decision_basis_sha256'),
                   'coverage': 'Inspected the synthetic packet and its native receipts',
                   'criteria': [{'id': name, 'sufficient': name in sufficient,
                                 'reason': f'Assessed criterion {name} against its receipt'} for name in CRITERIA],
                   'challenge': 'Considered broken inputs and stale receipts',
                   'findings': list(findings), 'test_requests': list(requests)}
+        if 'incremental_evidence' not in packet:
+            review.pop('decision_basis_sha256')
         review.update(changes)
         path = self.evidence / f'native-review-{time.monotonic_ns()}.json'
         path.write_text(json.dumps(review))
@@ -436,15 +439,36 @@ class RepairLoopTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
-    def decisions(self, include_verdict=True):
+    def decisions(self, include_verdict=True, approval=False, preserve_legacy=False):
         observed = {}
+        self.route_outputs = {}
+        original = copy.deepcopy(self.task)
+        captured_contract = (self.evidence / 'acceptance-contract.json').read_bytes()
+
+        def observe_record(route):
+            if preserve_legacy:
+                persisted = json.loads(self.manifest.read_text())
+                for key in ('workflow_version', 'plan', 'preview', 'stages', 'stage'):
+                    self.assertEqual({key: persisted[key]} if key in persisted else {},
+                                     {key: original[key]} if key in original else {}, (route, key))
+                self.assertEqual((self.evidence / 'acceptance-contract.json').read_bytes(), captured_contract, route)
+                self.assertNotIn('workflow_version', persisted, route)
+                self.assertNotIn('workflow_version', json.loads(captured_contract), route)
+
         for route in ROUTES:
+            self.task = copy.deepcopy(original)
             output = self.handoff(route, target='final' if route == 'next-action' else None)
             observed[route] = output.get('workflow_prerequisite')
+            self.route_outputs[route] = output
+            observe_record(route)
         if include_verdict:
-            verdict = self.handoff('verdict', 1, review=self.review_file(self.bound_packet()))
-            self.assertFalse(verdict['ready_for_approval'])
+            self.task = copy.deepcopy(original)
+            verdict = self.handoff('verdict', 0 if approval else 1, review=self.review_file(self.bound_packet()))
+            self.assertEqual(verdict['ready_for_approval'], approval)
             observed['verdict'] = verdict.get('workflow_prerequisite')
+            self.route_outputs['verdict'] = verdict
+            observe_record('verdict')
+        self.task = original
         return observed
 
     def test_public_routes_share_one_prerequisite_decision(self):
@@ -453,6 +477,11 @@ class RepairLoopTests(unittest.TestCase):
         for label, change, allowed in (
                 ('plan-incomplete', lambda t: t.__setitem__('plan', {'complete': False}), False),
                 ('non-ui', lambda t: None, True),
+                ('prototype-pending', lambda t: t.update(preview={'surface': 'S1', 'approved_surface': 'S0'}), False),
+                ('approved', lambda t: t.update(plan={'complete': True, 'prototype_ready': True, 'loading_checks_passed': True},
+                                                preview={'surface': 'S1', 'approved_surface': 'S1', 'decision_reference': 'owner.json'}), True),
+                ('reused', lambda t: t.update(plan={'complete': True, 'prototype_ready': True, 'loading_checks_passed': True},
+                                              preview={'surface': 'S1', 'approved_surface': 'S1', 'decision_reference': 'owner.json', 'approval_reused': True}), True),
                 ('ui-pending', lambda t: t.update(plan={'complete': True, 'prototype_ready': True, 'loading_checks_passed': True},
                                                    preview={'surface': 'S1', 'approved_surface': 'S0'}), False),
                 ('waived', lambda t: t.update(plan={'complete': True, 'prototype_ready': True, 'loading_checks_passed': True},
@@ -466,6 +495,61 @@ class RepairLoopTests(unittest.TestCase):
                 self.assertTrue(all(value == values[0] for value in values), observed)
                 self.assertEqual(values[0]['implementation_allowed'], allowed)
                 self.assertEqual(values[0]['review_blockers'], [] if allowed else ['workflow prerequisite'])
+                expected = {
+                    'plan-incomplete': ('Plan', 'plan', None, None),
+                    'prototype-pending': ('Plan', 'plan', None, None),
+                    'non-ui': ('Implement', 'implement', 'not-applicable', None),
+                    'ui-pending': ('Interactive UI Approval', 'ui_approval', 'stale', None),
+                    'approved': ('Implement', 'implement', 'current', 'approved'),
+                    'reused': ('Implement', 'implement', 'current', 'reused'),
+                    'waived': ('Implement', 'implement', 'missing', 'waived'),
+                }[label]
+                for route, decision in observed.items():
+                    approval_state = decision.get('ui_approval', {})
+                    self.assertEqual((decision['stage'], decision['action'], approval_state.get('status'),
+                                      approval_state.get('outcome')), expected, (label, route))
+                    self.assertEqual(decision['stages'], [LEGACY_STAGES[0], LEGACY_STAGES[3],
+                                                        *LEGACY_STAGES[1:3], *LEGACY_STAGES[4:]])
+                    if label == 'prototype-pending':
+                        self.assertIn('Load the minimal interactive prototype', decision['reason'])
+                    elif label == 'plan-incomplete':
+                        self.assertIn('Complete bounded Plan', decision['reason'])
+
+        # Use the same seven-route loop for a genuinely markerless historical
+        # contract. Each caller starts from equivalent state, including verdict.
+        contract_path = self.evidence / 'acceptance-contract.json'
+        contract = json.loads(contract_path.read_text())
+        contract.pop('workflow_version')
+        contract.pop('review_protocol')
+        contract_path.write_text(json.dumps(contract))
+        captured = contract_path.read_bytes()
+        self.task.pop('workflow_version', None)
+        self.task.pop('plan')
+        self.task['resume_state'] = {'phase': 'awaiting_final_review', 'pending_work': False,
+                                     'pending_decisions': False, 'active_processes': False}
+        for preview, approved, resumable in (
+                ({'surface': 'S1', 'approved_surface': 'S0'}, False, False),
+                ({'surface': 'S1', 'approved_surface': 'S1', 'decision_reference': 'owner.json'}, True, True),
+                ({'surface': 'S2', 'waiver': 'owner-waiver.json'}, True, False)):
+            with self.subTest(markerless=preview):
+                self.task['preview'] = preview
+                observed = self.decisions(approval=approved, preserve_legacy=True)
+                self.assertEqual(set(observed), {*ROUTES, 'verdict'})
+                decision = observed['brief']
+                self.assertTrue(all(value == decision for value in observed.values()), observed)
+                self.assertEqual(decision['workflow_version'], 'legacy-v1')
+                self.assertEqual(decision['stages'], LEGACY_STAGES)
+                self.assertTrue(decision['implementation_allowed'])
+                self.assertEqual(decision['review_blockers'], [] if approved else ['preview approval'])
+                self.assertEqual(decision['resume_allowed'], resumable)
+                self.assertEqual(self.route_outputs['brief']['stages'], LEGACY_STAGES)
+                self.assertEqual(self.route_outputs['resume']['route'], 'final_review' if resumable else 'resume_work')
+                self.assertEqual('preview approval' in self.route_outputs['review']['blockers'], not approved)
+                self.assertEqual(self.route_outputs['code-review']['action'], 'start')
+                self.assertEqual(self.task['preview'], preview)
+                self.assertNotIn('workflow_version', json.loads(self.manifest.read_text()))
+                self.assertNotIn('workflow_version', json.loads(contract_path.read_text()))
+                self.assertEqual(contract_path.read_bytes(), captured)
 
     def test_legacy_prerequisite_unchanged(self):
         contract = {'acceptance': self.task['acceptance'], 'required_gates': list(CRITERIA),

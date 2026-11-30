@@ -5,9 +5,11 @@ import copy
 from collections import Counter
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from capture_check import (digest, evidence_directory, fingerprint, latest_run, matches_pass, same_pass_checkout,
@@ -40,6 +42,38 @@ EARLY_CODE_CRITERIA = (
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_checkpoint(task_path, saved_task, root, checkpoint, report):
+    """Publish exact access bytes only after their checkpoint reference is saved.
+
+    The caller checks the checkout before any staging. A process interruption
+    can leave a missing copy (which blocks reuse), never an unreferenced retained
+    copy. Never restore older acceptance on failure: the caller atomically
+    retires an incomplete replacement through the existing supersession path.
+    """
+    raw = evidence_path(root, report).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != checkpoint["access"]["sha256"]:
+        raise ValueError("Checkpoint access report changed before retention")
+    retained = evidence_path(root, checkpoint["access"]["reference"])
+    if retained.exists():
+        if retained.read_bytes() != raw:
+            raise ValueError("Retained checkpoint access report does not match its digest")
+        write_json(task_path, saved_task)
+        return
+    pending = None
+    try:
+        # Save the replacement reference before staging. An abrupt interruption
+        # during the write leaves missing-copy invalidation, never older reuse.
+        write_json(task_path, saved_task)
+        descriptor, name = tempfile.mkstemp(prefix=".access-", suffix=".tmp", dir=retained.parent)
+        pending = Path(name)
+        os.close(descriptor)
+        pending.write_bytes(raw)
+        pending.replace(retained)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 def checkout_task(task, root, phase):
@@ -517,21 +551,28 @@ def preflight(task, root, amendment=None):
     return result
 
 
-def supersede_acceptance(task_path, task, root, review_path, context, guard_phase, reason):
+def supersede_acceptance(task_path, task, root, review_path, context, guard_phase, reason, validated=None):
     """A recorded or attempted final EVIDENCE judgment that neither approves nor
     leaves a checkpoint is the newest final decision: retire older reuse."""
-    try:
-        review = json.loads(review_path.read_bytes())
-    except (OSError, ValueError):
-        return False
+    if validated is None:
+        try:
+            review = json.loads(review_path.read_bytes())
+        except (OSError, ValueError):
+            return False
+    else:
+        review, source = validated
     if (not isinstance(review, dict) or review.get("role") != "EVIDENCE" or review.get("candidate") != task["candidate"]
             or review.get("phase") in ("code", "disposition")):
         return False
     verify_checkout(Path.cwd(), task, context, guard_phase)
     saved_task = read_json(task_path)
     previous = saved_task.pop("review_checkpoint", None)
+    # A failed copy may have saved an incomplete replacement already. Retain
+    # the earlier native provenance without ever restoring its reusable state.
+    previous = task.get("review_checkpoint") or previous
     saved_task["review_superseded"] = {
-        "review_sha256": digest(review_path), "verdict": review.get("verdict"), "reason": reason,
+        "review_sha256": digest(review_path) if validated is None else source,
+        "verdict": review.get("verdict"), "reason": reason,
         "checkpoint_native_review": (previous or {}).get("incremental_context", {}).get("native_review"),
         "validation_native_review": (saved_task.get("review_validation") or {}).get("incremental_context", {}).get("native_review")}
     write_json(task_path, saved_task)
@@ -622,7 +663,14 @@ def main():
                 reviewed_packet = (build_packet(task, root, final=True)
                                    if args.mode == "verdict" and review_protocol(root) == INCREMENTAL_PROTOCOL else None)
                 try:
-                    review = record_review(task, root, args.review)
+                    def retire_prior(review, source):
+                        if review_protocol(root) == INCREMENTAL_PROTOCOL and review["verdict"] == "REVISE":
+                            # Retire from the validated incoming judgment, never
+                            # an unchecked cached representation. Keep task in
+                            # memory unchanged for basis/checkpoint use.
+                            supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
+                                                 "Final REVISE review is being recorded", validated=(review, source))
+                    review = record_review(task, root, args.review, before_record=retire_prior)
                 except (OSError, KeyError, TypeError, ValueError) as error:
                     if (reviewed_packet is not None and supersede_acceptance(
                             args.task, task, root, args.review, context, guard_phase,
@@ -659,7 +707,24 @@ def main():
                             # finding-unlinked claims for dependency-aware reuse.
                             saved_task["review_checkpoint"] = checkpoint
                         saved_task.pop("review_superseded", None)
-                        write_json(args.task, saved_task)
+                        if checkpoint:
+                            try:
+                                save_checkpoint(args.task, saved_task, root, checkpoint,
+                                                reviewed_packet["incremental_evidence"]["access_report"])
+                            except BaseException:
+                                retained = evidence_path(root, checkpoint["access"]["reference"])
+                                complete = (read_json(args.task).get("review_checkpoint") == checkpoint
+                                            and retained.is_file()
+                                            and digest(retained) == checkpoint["access"]["sha256"])
+                                # A complete replacement survives late interruption.
+                                # Otherwise retire incomplete state in one write,
+                                # retaining the original task's native provenance.
+                                if not complete:
+                                    supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
+                                        "Checkpoint access report retention failed; replacement not recorded")
+                                raise
+                        else:
+                            write_json(args.task, saved_task)
                     elif supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
                                               packet["claim_checkpoint"]["reason"]):
                         packet["review_superseded"] = read_json(args.task)["review_superseded"]
