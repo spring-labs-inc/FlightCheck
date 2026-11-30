@@ -13,10 +13,24 @@ from .source import installer, sha
 
 def execute(action, project, arguments):
     with installer() as (module, source, manifest, identity):
-        if action == "connect":
+        if action in ("connect", "recover"):
             # The browser machine needs only the installed CLI. Its remote
             # project owns the persistent worker helper and interpreter.
-            command = [sys.executable, "-B", str(source / "status-card/connect.py"), *arguments]
+            helper = "connect.py" if action == "connect" else "recovery.py"
+            if action == "recover":
+                # Browser recovery needs no local project; a worker's installed
+                # project still receives the same integrity/runtime checks.
+                role_parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+                role_parser.add_argument("--machine", choices=("auto", "worker", "browser"), default="auto")
+                try:
+                    machine = role_parser.parse_known_args(arguments)[0].machine
+                except argparse.ArgumentError as error:
+                    raise ValueError(str(error)) from None
+                configured = (Path(project) / ".flightcheck/project.json").is_file()
+                if machine != "browser" and configured:
+                    return execute("recover-worker", project, arguments)
+                arguments = ["--project", str(Path(project).resolve()), "--json", *arguments]
+            command = [sys.executable, "-B", str(source / "status-card" / helper), *arguments]
             return subprocess.run(command, capture_output=True, text=True)
         from .cli import PIN, runtime_identity, target
         root = target(module, project)
@@ -35,13 +49,16 @@ def execute(action, project, arguments):
             raise ValueError("Pinned project Python changed; restore its configured runtime")
         env = dict(os.environ)
         env.setdefault("FLIGHTCHECK_STATE_DIR", str(Path(config["evidence_dir"]) / "status-card"))
-        command = [config["python"], "-B", str(root / ".flightcheck/status-card/reply.py"), action, *arguments]
+        command = ([config["python"], "-B", str(root / ".flightcheck/status-card/recovery.py"),
+                    "--machine", "worker", "--project", str(root), "--json", *arguments]
+                   if action == "recover-worker" else
+                   [config["python"], "-B", str(root / ".flightcheck/status-card/reply.py"), action, *arguments])
         return subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
 
 
 def main(argv):
     arguments = list(argv)
-    action = arguments.pop(0) if arguments and arguments[0] in ("prepare", "check", "connect") else "prepare"
+    action = arguments.pop(0) if arguments and arguments[0] in ("prepare", "check", "connect", "recover") else "prepare"
     parser = argparse.ArgumentParser(
         prog="flightcheck card " + action,
         description="Start/verify a project card, check a reply, or connect from the browser machine over SSH. Shared helper options follow --project/--json.",

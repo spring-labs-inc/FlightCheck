@@ -21,7 +21,7 @@
 
 # FlightCheck
 
-<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/ad14a3f522cb152fd5adb14640e99d7a0667ecdc/docs/status-card-preview.png" alt="Synthetic FlightCheck task status card with an expanded issue, workflow stages, local checks, and CI observations">
+<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/3af087f7891a3fca1651f1fa1730b5d6e864d9ba/docs/status-card-preview.png" alt="Synthetic FlightCheck task status card with Work Links, workflow stages, local checks, CI observations and checkout identity">
 
 FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.
 
@@ -91,13 +91,16 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Available skills**
 
-These names are available in current source. Published `0.1.0` still uses `develop-change`; see [source setup and skill upgrades](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#branded-skills-discovery-and-upgrades).
+These names are available in current source. Published `0.1.0` uses the former development entry point; see [source setup and skill upgrades](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#branded-skills-discovery-and-upgrades).
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |
 | `flightcheck-init` | Optional guided project setup through the same initializer. Never starts a flight. | `$flightcheck-init` | `/flightcheck-init` |
 | `flightcheck` | Start or resume a bounded development flight through checks, reviews and authorized delivery. | `$flightcheck` | `/flightcheck` |
 | `flightcheck-audit` | Report branches, worktrees, cleanup candidates and coverage limits. Read-only; it starts no flight and cleans nothing up. | `$flightcheck-audit` | `/flightcheck-audit` |
+| `flightcheck-card` | Open or recover an existing flight's status card. Starts no development flight. | `$flightcheck-card` | `/flightcheck-card` |
+
+Healthy configured cards open automatically. For on-demand recovery, invoke `flightcheck-card` in the worker session; if it names the browser machine as the next step, invoke the same skill in an actual local session on that machine. See [card recovery setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#card-recovery-on-the-browser-machine) for the installed helper and optional browser-machine skill.
 
 The [Setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) covers installation prerequisites, additional options, and configuration limits.
 

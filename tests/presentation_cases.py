@@ -111,8 +111,8 @@ class ProducerCases(unittest.TestCase):
 (async()=>{const rows=JSON.parse(fs.readFileSync(process.argv[4])),expected=rows[0].execution;const h=await harness(fs.readFileSync(process.argv[2],'utf8'),fs.readFileSync(process.argv[3],'utf8'));
 function all(n){return [n,...n.children.filter(c=>typeof c!=='string').flatMap(all)]}
 for(let i=0;i<rows.length;i++){const data=snapshot(rows[i]);if(i){h.queue.push({data});await h.advance(5000)}else await h.start(data);
-assert.ok(h.byId('checkout-line').textContent.includes(expected.host),'Header must retain the recorded host on tick '+i);assert.ok(all(h.document).some(n=>n.textContent===expected.path),'Checkout disclosure must retain the recorded path');
-assert.ok(!h.byId('checkout-line').textContent.includes('alternate.synthetic.invalid'),'No alternate host on the changed-source tick');assert.ok(!all(h.document).some(n=>n.textContent.includes('/synthetic/alternate-checkout')),'No alternate path in disclosure');}
+assert.ok(!h.byId('identity-panel').textContent.includes(expected.host),'Recorded host remains internal on tick '+i);assert.equal(h.byId('execution-path').textContent,expected.path,'Checkout field must retain the recorded path');
+assert.ok(!h.byId('checkout-line').textContent.includes('alternate.synthetic.invalid'),'No alternate host on the changed-source tick');assert.ok(!all(h.document).some(n=>n.textContent.includes('/synthetic/alternate-checkout')),'No alternate path in identity group');}
 console.log('Actual monitored snapshots retain verified identity on initial, changed and following ticks');})().catch(e=>{console.error(e);process.exitCode=1})"""
         result=subprocess.run(['node','-e',program,str(ROOT/'tests/progress_dom.cjs'),str(ROOT/'status-card/task.js'),str(ROOT/'status-card/task.html'),str(observations)],capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)

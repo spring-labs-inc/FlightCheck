@@ -206,8 +206,8 @@ def execute(root, plan_path, json_output):
             # Keep the same cooperating lock from plan comparison through verify.
             result = tx.apply(module, root, operations, lambda: doctor_during_apply(module, root), state=state)
     result["project"] = str(root)
-    result["next"] = ("Start a fresh " + reviewed["agent"] + " session in the project, verify discovery of flightcheck, flightcheck-init and flightcheck-audit, and select flightcheck for a flight."
-                      " Use flightcheck-init for setup, repair or recovery and flightcheck-audit for a read-only audit; neither starts a flight. Native client/reviewer/browser qualification remains pending.")
+    result["next"] = ("Start a fresh " + reviewed["agent"] + " session in the project, verify discovery of flightcheck, flightcheck-init, flightcheck-audit and flightcheck-card, and select flightcheck for a flight."
+                      " Use flightcheck-init for project setup or installation repair, flightcheck-audit for a read-only audit and flightcheck-card for existing-card recovery; these start no flight. Healthy configured cards still open automatically. Native client/reviewer/browser qualification remains pending.")
     output(result, json_output)
     return 0
 

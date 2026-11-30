@@ -1,14 +1,17 @@
 # Skills and reviewers
 
-FlightCheck installs three skills for your selected coding tool. The [flightcheck skill](../workflow/skills/flightcheck/SKILL.md) coordinates planning, implementation, checks, evidence handoff, review, and delivery. Both clients' adapters render from that one canonical skill.
+FlightCheck installs four skills for your selected coding tool. The [flightcheck skill](../workflow/skills/flightcheck/SKILL.md) coordinates planning, implementation, checks, evidence handoff, review, and delivery. Both clients' adapters render from that one canonical skill.
 
 | Skill | Purpose | Codex | Claude Code |
 | --- | --- | --- | --- |
 | [flightcheck-init](../workflow/skills/flightcheck-init/SKILL.md) | Set up a repository through the existing `flightcheck init` preview/apply/recover flow. | `$flightcheck-init` | `/flightcheck-init` |
 | [flightcheck](../workflow/skills/flightcheck/SKILL.md) | Start or resume a development flight. | `$flightcheck` | `/flightcheck` |
 | [flightcheck-audit](../workflow/skills/flightcheck-audit/SKILL.md) | Summarize the read-only [repository audit](flight-lifecycle.md#optional-on-demand-audit). | `$flightcheck-audit` | `/flightcheck-audit` |
+| [flightcheck-card](../workflow/skills/flightcheck-card/SKILL.md) | Open or recover an existing flight card using its recorded connection. | `$flightcheck-card` | `/flightcheck-card` |
 
-`flightcheck` follows the project's configured activation (explicit opt-in by default). `flightcheck-init` and `flightcheck-audit` are always explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters ship `agents/openai.yaml` with `policy.allow_implicit_invocation: false`. Neither starts a flight or publishes a task card.
+`flightcheck` follows the project's configured activation (explicit opt-in by default). `flightcheck-init`, `flightcheck-audit` and `flightcheck-card` are always explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters ship `agents/openai.yaml` with `policy.allow_implicit_invocation: false`. These operational skills start no development flight. Init and audit do not publish a card; card recovery restores the existing one without changing its stages or evidence.
+
+Healthy configured cards launch automatically. Card recovery may need the same skill in two execution contexts: the worker's project session and an actual local session on the machine displaying the browser. An SSH-backed desktop chat is still a worker session. The [browser-machine setup](../setup/README.md#card-recovery-on-the-browser-machine) uses the installed CLI and existing outbound SSH profile; it needs no browser-side source checkout and grants no Settings editing authority.
 
 The former `develop-change` name is retired with no alias. See [branded skills and upgrades](../setup/README.md#branded-skills-discovery-and-upgrades).
 
