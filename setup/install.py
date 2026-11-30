@@ -162,8 +162,30 @@ def project_model(root=None):
 def configuration(root, supplied):
     try:
         saved = safe_path(root, CONFIG)
-        trusted = saved.exists() and json.loads(saved.read_bytes()) == supplied
-        return project_model(root).normalize(root, supplied, inspect_project(root), origin="setup", trusted_metadata=trusted)
+        previous = read_state(root)
+        raw = saved.read_bytes() if saved.exists() else None
+        prior = json.loads(raw) if raw is not None else None
+        if previous:
+            if not isinstance(prior, dict):
+                raise SetupError("Existing configuration must be a verified object before source upgrade")
+            record = previous["files"].get(CONFIG, {})
+            if raw is None or record.get("kind") != "file" or sha(raw) != record.get("sha256"):
+                raise SetupError("Existing configuration integrity changed; preserve it and use validated configuration recovery before source upgrade")
+        trusted = previous is not None and prior == supplied
+        # A full source upgrade installs this source's common model. Its new
+        # policy fields must be validated even when the prior adapter predates
+        # them; caller-supplied internal metadata never establishes authority.
+        config = project_model().normalize(root, supplied, inspect_project(root), origin="setup", trusted_metadata=trusted)
+        if previous:
+            metadata = prior.get("_flightcheck", {})
+            if not isinstance(metadata, dict):
+                raise SetupError("Invalid existing browser Settings policy metadata")
+            generation = metadata.get("browser_settings_generation", 0)
+            enabled = prior.get("browser_settings_enabled", True)
+            if type(generation) is not int or generation < 0 or type(enabled) is not bool:
+                raise SetupError("Invalid existing browser Settings policy metadata")
+            config["_flightcheck"]["browser_settings_generation"] = generation + (config["browser_settings_enabled"] != enabled)
+        return config
     except ValueError as error:
         raise SetupError(str(error)) from error
 
@@ -600,7 +622,11 @@ def verify(root, manifest):
     state = read_state(root)
     if state is None:
         raise SetupError("No installation manifest; run plan and apply first")
-    config = configuration(root, json.loads(safe_path(root, CONFIG).read_text()))
+    # Verification reads and validates the installed choices, then checks every
+    # managed hash below. It must not derive a source-upgrade generation or
+    # replace actionable model diagnostics with an update-only integrity gate.
+    config = project_model(root).normalize(root, json.loads(safe_path(root, CONFIG).read_text()),
+                                          inspect_project(root), origin="setup", trusted_metadata=True)
     agent = state["agent"]
     required = {row[1] for row in selected(manifest, agent)} | {CONFIG, ".flightcheck/docs/status.md", ".flightcheck/.gitignore"}
     required |= ({"AGENTS.md"} if agent in ("codex", "both") else set())

@@ -4,6 +4,15 @@ const byId = (id) => document.getElementById(id);
 const setText = (id, value) => { byId(id).textContent = value; };
 const verdicts = new Set(["APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS", "REVISE"]);
 const taskPath = location.pathname;
+const defaultSettingsURL = "settings/";
+function settingsDestination(value) {
+  if (value === undefined) return defaultSettingsURL;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && !url.username && !url.password && !url.search && !url.hash && /^\/project\/[^/]+\/settings\/$/.test(url.pathname)) return url.href;
+  } catch (_) {}
+  return null;
+}
 const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
 function element(tag, content, className) {
@@ -338,6 +347,8 @@ function renderUpdateDetails() {
 }
 
 function unverified(updates = "Unknown", message = observationGap ? "Resuming after gap" : "") {
+  if (byId("settings-link")) byId("settings-link").hidden = true;
+  if (byId("settings-navigation")) byId("settings-navigation").hidden = true;
   setText("verdict", "Pending");
   byId("verdict").dataset.state = "pending";
   notice(lastSnapshot ? "Updates paused · Showing last known status" : "Update freshness unknown");
@@ -398,6 +409,10 @@ async function refresh() {
     setText("verdict", current ? data.verdict : "Pending");
     byId("verdict").dataset.state = current ? "recorded" : "pending";
     renderDetails(data);
+    const settingsURL = settingsDestination(data.browser_settings_url);
+    const settingsVisible = data.browser_settings_enabled !== false && Boolean(settingsURL);
+    if (byId("settings-link")) {byId("settings-link").hidden = !settingsVisible; if (settingsVisible) byId("settings-link").href = settingsURL;}
+    if (byId("settings-navigation")) byId("settings-navigation").hidden = !settingsVisible;
     const reconnected = hadTransportFailure;
     connectionState = "Connected";
     updateState = status.closed ? "Closed" : status.unknown ? "Unknown" : status.current ? "Live" : "Paused";

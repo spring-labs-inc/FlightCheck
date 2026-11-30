@@ -16,10 +16,10 @@ CONFIG = ".flightcheck/project.json"
 SETTINGS_SCHEMA = 1
 PRIVATE_FILES = (CONFIG, ".flightcheck/docs/status.md")
 META = "_flightcheck"
-MUTABLE = {"checkout_policy", "protected_branches", "default_branch", "checks", "resources", "status_sync",
+MUTABLE = {"browser_settings_enabled", "checkout_policy", "protected_branches", "default_branch", "checks", "resources", "status_sync",
            "activation", "activation_reference", "required_runtimes", "preview", "cleanup_policy",
            "evidence_dir", "reviewer_access", "review_client", "delivery", "nit_tracker", "policy_reference"}
-PUBLIC = {"checkout_policy", "protected_branches", "default_branch", "activation"}
+PUBLIC = {"browser_settings_enabled", "checkout_policy", "protected_branches", "default_branch", "activation"}
 HOST = {"python", "observed_python", "evidence_dir", "checks", "reviewer_access", "delivery",
         "policy_reference", "activation_reference", "nit_tracker"}
 
@@ -146,6 +146,9 @@ def normalize(root, supplied, detected=None, origin="legacy", trusted_metadata=F
         raise ValueError("Configuration must be an object")
     value = copy.deepcopy(supplied)
     detected = detected or {}
+    value.setdefault("browser_settings_enabled", True)
+    if type(value["browser_settings_enabled"]) is not bool:
+        raise ValueError("browser_settings_enabled must be a boolean")
     value.setdefault("activation", "opt-in")
     value.setdefault("delivery", "No provider writes without owner approval")
     value.setdefault("python", detected.get("python"))
@@ -261,7 +264,10 @@ def normalize(root, supplied, detected=None, origin="legacy", trusted_metadata=F
         fields[key] = previous or {"source": source, "scope": scope,
                                   "confirmed": source == "supplied", "confirmation_reference": value["policy_reference"] if source == "supplied" else None,
                                   "last_validation": {"status": "valid", "validator": "project-config-v1"}, "value_sha256": value_sha}
-    value[META] = {"schema": 1, "fields": fields}
+    generation = old_meta.get("browser_settings_generation", 0)
+    if type(generation) is not int or generation < 0:
+        raise ValueError("Invalid browser Settings generation")
+    value[META] = {"schema": 1, "fields": fields, "browser_settings_generation": generation}
     encoded(value)  # Refuse nonfinite or unserializable extension values.
     return value
 
@@ -329,6 +335,8 @@ def propose(root, current, changes, expected_revision, reference, runtime_observ
             for name in change:
                 value[META]["fields"].pop("resources." + name, None)
     result = normalize(root, value, trusted_metadata=True, probe_runtime=False)
+    if result["browser_settings_enabled"] != current["values"].get("browser_settings_enabled", True):
+        result[META]["browser_settings_generation"] += 1
     for key in changes:
         result[META]["fields"][key].update(source="explicit-update", confirmed=True, confirmation_reference=reference)
     if runtime_observation is not None:

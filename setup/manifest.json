@@ -31,6 +31,7 @@
     ["status-card/maintainer.py", ".flightcheck/status-card/maintainer.py", "shared"],
     ["status-card/reply.py", ".flightcheck/status-card/reply.py", "shared"],
     ["status-card/connect.py", ".flightcheck/status-card/connect.py", "shared"],
+    ["status-card/settings_opener.py", ".flightcheck/status-card/settings_opener.py", "shared"],
     ["status-card/task_tab.py", ".flightcheck/status-card/task_tab.py", "shared"],
     ["workflow/skills/flightcheck/SKILL.md", ".agents/skills/flightcheck/SKILL.md", "codex"],
     ["workflow/skills/flightcheck/references/task-status.md", ".agents/skills/flightcheck/references/task-status.md", "codex"],

@@ -18,29 +18,126 @@ a running worker, rewrites historical results or expands its permissions. Only
 affected checks and assumptions need revalidation; unaffected accepted evidence
 remains available under the existing incremental review rules.
 
-## Open and authorize
+## Open, enable and renew editing
 
-Settings is available between flights with project editing authorization; users
-need no task or flight identifier:
+Browser Settings is enabled by default for new and compatible configured projects.
+Open **[ SETTINGS ]** from Status, choose **Enable editing**, then **Confirm**.
+Use **Renew editing session** when prompted. The normal flow needs no terminal
+command, owner-reference record, manually constructed URL, token or flight ID.
+There is no approval inbox or request to another assistant.
 
-```sh
-python3 -B setup/install.py settings /path/to/project \
-  --authorize-local-settings /private/owner-settings-decision.json
+The existing trusted project connection supplies a private browser binding. The
+Settings service verifies the exact project and execution host, configuration
+integrity, current browser policy and actual configuration-write permission.
+Local opening happens on the browser machine; SSH opening uses the existing
+authenticated connector and its verified browser-facing origin. A one-use private
+handoff is removed from the address bar immediately. It never belongs in a shared
+card link, snapshot or ordinary log. Merely opening a shared URL or pressing an
+arbitrary Confirm does not confer editing authority.
+
+The project browser context lasts at most eight hours. An editor session lasts
+at most thirty minutes and cannot exceed that context's deadline. The server
+checks expiry, revocation, project, host, origin and policy generation on every
+operation. Same-profile/origin navigation and fresh tabs can reuse valid project
+context; a legacy task capability stays limited to its exact original task.
+Settings remains a project surface between flights, independent of a task card.
+
+**Reconnect editing** restores lost or expired browser context through the
+running Settings-only opener. The connector opens a fresh private handoff in the
+selected browser; confirm to continue on the original page. The existing form,
+revision and draft stay intact, including an unsaved policy change. Another
+profile or origin receives neither authority nor the draft. Generic system
+opening cannot promise to target an arbitrary embedded-browser profile.
+
+If the opener is running but its SSH transport is interrupted, **Reconnect
+Settings connection** makes a bounded attempt using the existing saved connection
+and credentials. It does not edit SSH configuration or recover unrelated cards.
+If the opener process itself is stopped, **Check connection** only checks
+reachability: no supported browser-to-native start handler is currently exposed
+for starting that process. The page reports this limitation and keeps the draft;
+it does not claim successful reconnection or redirect the user to an approval
+conversation. Connection probes and navigation do not extend authorization leases.
+
+Renewal and reconnect never save the draft or replay an uncertain Save. When the
+last Save result is unknown, reconcile it before another submission. Validation,
+conflict and recovery feedback remains inline. Successful Save and Cancel keep
+their approved return to Status.
+
+## Enable browser Settings
+
+One project policy, `browser_settings_enabled`, lives in the existing private
+`.flightcheck/project.json`; an absent value means `true`. The authorized form
+shows one **Enable browser Settings** checkbox. Turning it off takes effect only
+through **Save Changes** and this confirmation:
+
+> Settings will be disabled for all users. Re-enable it in the project configuration file.
+
+A successful disable returns to Status and removes Settings navigation. Every
+Settings page, asset and API is denied across applicable listeners, including
+entry, renewal, browsing, preview/apply, interrupted-update recovery and existing
+editing sessions. A stale tab, saved capability or Settings launcher's authorization
+flag cannot bypass the policy. Status, flight execution and evidence remain
+available. There is no browser-only administrator exception.
+
+The common configuration metadata advances its internal policy generation on
+each enabled/disabled transition. File-based re-enabling does not resurrect old
+browser/editor sessions, even if no listener observed the disabled interval.
+A fresh trusted browser binding is still required.
+
+## Configuration-file administration while Settings is disabled
+
+An administrator is someone with actual permission to modify the project's
+configuration and transaction files on the execution host. OS root/admin group
+membership is not required. People sharing the same OS account and configuration
+write access have equivalent authority; this interface does not distinguish them.
+Changing the policy adds no filesystem, client, network or provider permission.
+
+The canonical policy location is `.flightcheck/project.json` →
+`browser_settings_enabled`. Preserve the existing integrity contract: edit a
+JSON **changes file**, then use the common configuration preview/apply transaction
+to update that canonical file and its recorded integrity together. Do not raw-edit
+hash-managed `project.json` or its installation hashes and expect reload to accept
+it. This file-based path also permits other configuration changes while browser
+Settings is disabled.
+
+For example, in a private file outside the project, save:
+
+```json
+{"browser_settings_enabled": true}
 ```
 
-`flightcheck settings` and a current copied `.flightcheck/install.py settings`
-accept the same arguments. The launcher supplies internal session identifiers and
-reuses the existing HTTP surface and supported preview/connection transport. The
-checkout-host listener address is distinct from the client's forwarded browser
-address, including over SSH. No additional forwarding service is introduced.
+From the configured project, use the existing configuration commands:
 
-An existing task card is an optional transport. Its launcher can supply matching
-`--task`, `--session`, private `--card-status`, and explicit `--project-scope`.
-An old task-scoped token is never silently promoted to project editing authority.
-Keep capability URLs private: the page removes the fragment and retains authorized
-navigation only in same-origin, exact-context session storage for that tab, for up
-to 30 minutes. Requests still require server authorization; public links, a fresh
-tab, loopback Host validation and merely opening Settings grant no edit access.
+```sh
+flightcheck config read . --json
+flightcheck config preview . --changes /private/settings-change.json \
+  --expected-revision REVISION_FROM_READ --reference local-file-administration \
+  --plan /private/settings-plan.json
+flightcheck config apply . --apply /private/settings-plan.json
+```
+
+Inspect the preview before applying it. `REVISION_FROM_READ` is the exact byte
+revision returned by Read, not a policy generation or flight identifier. The
+source entry point `python3 -B setup/install.py config ...` and installed
+`python3 -B .flightcheck/install.py config ...` use the same operations. Invalid
+values, stale plans, changed reviewed inputs, insufficient write access or modified
+managed components are rejected without silently weakening integrity. Use the
+existing common configuration recovery operation for an interrupted file update.
+
+Listeners read the committed common policy on subsequent requests; no separate
+browser defaults or manual reload of an integrity file is needed. After re-enable,
+return to Status and establish fresh editing context. Old sessions remain invalid.
+Existing pinned projects receive new helpers only through their separately
+reviewed supported adapter/update path; live installations are never upgraded by
+opening Settings.
+
+## Advanced launcher
+
+The explicit `flightcheck settings PROJECT --authorize-local-settings REFERENCE`
+launcher remains an optional advanced entry point for a trusted host context. It
+is not required for ordinary enabled-mode editing and cannot override a disabled
+browser policy. Internal project/task identifiers and private handoffs are supplied
+by the existing project connection, not entered into the page by the user.
 
 ## Defaults, saved values and scope
 
@@ -165,7 +262,7 @@ and change no frozen decisions, retention obligations or reservations.
 | Details: validation and provenance | Inspect configuration source, scope, confirmation and structural validation. | Collapsed by default; metadata is read-only and not duplicated as ordinary input. Structural validity is not a claim of runtime/resource/provider access. |
 | Confirm displayed suggestions | Deliberately confirm currently unconfirmed values. | Initially unchecked; appears only when applicable. Save records these exact displayed values through the common updater. Unchanged, unconfirmed suggestions are not silently elevated by an unrelated Save. |
 | Runtime validation | Read-only status of the pinned executable and observation. | Uses the existing runtime identity; it is not a runtime selector or execution button. An unavailable/changed pin must be reconciled through the explicitly authorized terminal operation below. |
-| Clear Settings navigation session | Revoke this tab's retained navigation context. | Clears session storage and locks the editing surface. It neither resets configuration nor grants access elsewhere; reopening editing requires the authorized launcher. |
+| Clear Settings navigation session | Forget this browser's retained editing context. | Clears retained context and locks the editing surface without changing configuration. Use the page's Settings-only recovery action to establish a fresh context. |
 | Recover interrupted update | Restore the previous complete configuration after an interrupted transaction. | Shown only when recovery is actually needed. Uses the existing common recovery journal/backups; it does not discard unknown concurrent bytes or rewrite evidence. |
 | Include permitted read-only remote observations | Add current remote observations to an explicit repository audit. | Unchecked by default; action-specific, not another persistent configuration setting. Uses existing permissions; no fetch/prune/provider mutation. |
 | Run read-only audit | Inspect branches/worktrees, exact ownership, retained items and limitations. | Separate explicit action. No delete/archive/stash/commit/switch/native mutation, and no cleanup authority is granted. Individual retention records remain here rather than editable Settings inputs. |
@@ -190,7 +287,7 @@ project folder. No nonexistent selection is invented.
 | Chooser Cancel | Close the dialog and leave the textbox draft unchanged. Distinct from page-level Cancel changes. |
 | Save Changes | One action validates, internally prepares and applies the existing authorized transaction. Success returns to Status; failure keeps the draft with an inline error. There is no second review screen. |
 | Cancel changes | Discard unsaved page edits by returning to Status in the same tab/context. No configuration API write occurs. |
-| [ STATUS ] / [ SETTINGS ] | Matching bottom-right navigation preserves the exact authorized tab context. A public/fresh context remains read-only. |
+| [ STATUS ] / [ SETTINGS ] | Matching bottom-right navigation reuses valid project context. Disabled policy hides Settings; a public context still needs private project binding. |
 
 ## Transaction, adoption and evidence details
 

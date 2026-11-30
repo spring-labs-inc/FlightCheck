@@ -19,7 +19,7 @@ ADAPTER_COMPONENTS = (
     "workflow/scripts/project_config.py", "workflow/scripts/status_sync_config.py", "workflow/scripts/flight_associations.py", "workflow/scripts/checkout_guard.py", "workflow/scripts/capture_check.py", "workflow/scripts/handoff.py", "workflow/scripts/flight_lifecycle.py", "setup/install.py",
     "src/flightcheck_cli/__init__.py", "src/flightcheck_cli/cli.py", "src/flightcheck_cli/transaction.py",
     "src/flightcheck_cli/source.py", "src/flightcheck_cli/settings.py",
-    "status-card/serve.py", "status-card/settings.html", "status-card/settings.js", "status-card/settings.css", "status-card/card.css", "status-card/shared.css", "status-card/task.html",
+    "status-card/settings_opener.py", "status-card/connect.py", "status-card/reply.py", "status-card/serve.py", "status-card/settings.html", "status-card/settings.js", "status-card/settings.css", "status-card/card.css", "status-card/shared.css", "status-card/task.html", "status-card/task.js",
     "docs/settings.md", "docs/settings-external-links.json",
 )
 
@@ -493,10 +493,12 @@ def configuration_registry(module, root, registry=None):
     return tx.no_links(base / sha(os.fsencode(Path(common).resolve()))[:24] / "flight-associations")
 
 
-def configuration_apply(module, root, reviewed, allow_runtime_execution=False, registry=None, *, adoption=True, flight=None):
+def configuration_apply(module, root, reviewed, allow_runtime_execution=False, registry=None, *, adoption=True, flight=None, authorize=None):
     if reviewed.get("kind") != "configuration-only-v1" or reviewed.get("target") != str(root):
         raise ValueError("Reviewed configuration plan targets another project or operation")
     with tx.locked(root) as private:
+        if authorize is not None:
+            authorize()  # Recheck browser policy/session at the serialized commit boundary.
         if reviewed.get("runtime_reconciliation"):
             if not allow_runtime_execution:
                 raise ValueError("Runtime reconciliation requires explicit terminal --execute-approved-runtime; unavailable through Settings Save")

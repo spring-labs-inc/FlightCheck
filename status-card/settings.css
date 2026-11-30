@@ -55,3 +55,9 @@
 .browse-actions > span { flex: 1; }
 .settings-card .primary { background: #164f64; color: #fff; border-color: #164f64; }
 #browse-selection { color: var(--muted); font-size: var(--task-help-size); margin: .4rem 0; }
+
+.editing-access { border-block: 1px solid var(--frame); padding: .75rem 0; margin: 1rem 0; }
+.editing-access h2 { margin: 0 0 .4rem; }
+.settings-card .settings-actions { align-items: center; }
+.settings-card form[inert] { opacity: .75; }
+@media (pointer: coarse) { .settings-card button, .settings-card input:not([type="checkbox"]), .settings-card select { min-height: 44px; } }
