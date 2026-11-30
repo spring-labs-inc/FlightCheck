@@ -60,7 +60,7 @@ function observationRow(data, candidate, detail) {
   if (state === "stale") meta.append(` · Candidate ${data.candidate} · Was ${data.state}`);
   const marks = {running:"→", passed:"✓", failed:"×", interrupted:"!", unavailable:"!", stale:"!", cancelled:"×", skipped:"-", pending:"·"};
   const word = state.charAt(0).toUpperCase() + state.slice(1);
-  const status = element("span", state === "running" ? `→ [ ${word} ]` : `${marks[state] ?? "!"} ${word}`, "gate-state");
+  const status = element("span", state === "running" ? `[ ${word} ]` : `${marks[state] ?? "!"} ${word}`, "gate-state");
   status.dataset.state = state;
   description.append(name, meta);
   if (data.url) {
@@ -102,7 +102,7 @@ function fill(id, rows, render) {
 }
 
 function stageRow([name, state], updatedAt, displayName = name) {
-  const marks = { completed: "✓", current: "→", skipped: "-", pending: "·" };
+  const marks = { completed: "✓", current: "", skipped: "-", pending: "·" };
   const row = element("li", "");
   const mark = element("span", marks[state]);
   mark.setAttribute("aria-hidden", "true");
@@ -181,22 +181,20 @@ function renderWorkLinks(links, stages, data) {
     } catch { byId("work-link-destination").append(element("span", "Destination unavailable.")); }
   }
   byId("links").replaceChildren();
-  const lower = element("li", "", "work-link-group");
   for (const kind of ["epic", "issue", "pr"]) {
     const items = visible.filter(item => item.kind === kind);
     if (!items.length) continue;
-    const row = kind === "epic" ? element("li", "", "work-link-group work-link-epic") : lower;
-    if (kind === "pr" && lower.children.length) row.append(element("span", "|", "work-link-kind-separator"));
+    const row = element("li", "", kind === "epic" ? "work-link-group work-link-epic" : "work-link-group");
     row.append(element("span", labels[kind], "work-link-group-label"));
     items.forEach((item, index) => {
       if (index) row.append(", ");
       const entry = element("span", "", kind === "epic" ? "work-link-item work-link-item--epic" : "work-link-item");
       entry.dataset.state = item.displayState;
       const active = item.displayState === "active";
-      entry.append(element("span", active ? "→ [" : "✓", "work-link-mark"));
+      entry.append(element("span", active ? "[" : "✓", "work-link-mark"));
       const reference = item.label.replace(/^(?:epic|issue|pr)\s+(?=#)/i, "");
       const shortTitle = item.title && item.title.length > 48 ? `${item.title.slice(0, 48).replace(/\s+\S*$/, "").replace(/[,:;]$/, "")} …` : item.title;
-      const text = shortTitle ? `${reference} ${shortTitle}` : reference;
+      const text = kind === "epic" && shortTitle ? `${reference} ${shortTitle}` : reference;
       const button = element("button", text, "work-link-select");
       button.type = "button";
       button.title = item.title || item.label;
@@ -208,9 +206,8 @@ function renderWorkLinks(links, stages, data) {
       if (active) entry.append(element("span", "]", "work-link-mark"));
       row.append(entry, " ");
     });
-    if (kind === "epic") byId("links").append(row);
+    byId("links").append(row);
   }
-  if (lower.children.length) byId("links").append(lower);
   byId("links-panel").hidden = !visible.length;
   if (byId("link-count")) setText("link-count", `${visible.length} visible`);
   showSelection();
@@ -250,26 +247,84 @@ function renderDetails(data) {
   byId("task-details").hidden = ![stageEntries, links, checks, ci, history].some((rows) => rows.length);
 }
 
+function identityValue(id, value, label, shown = value) {
+  const button = byId(id);
+  if (button.dataset.copyValue !== (value || "") && activeCopyField === id) { ++copyNoticeRevision; byId("copy-feedback-layer").replaceChildren(); setText("identity-copy-live", ""); activeCopyField = null; }
+  button.textContent = shown || "Unavailable";
+  button.dataset.copyValue = value || "";
+  button.dataset.copyLabel = label;
+  button.disabled = !value;
+  button.title = value ? `Copy full ${label.toLowerCase()}: ${value}` : `${label} unavailable`;
+  button.setAttribute("aria-label", button.title);
+}
+let copyNoticeRevision = 0;
+let activeCopyField;
+function copyNotice(text, button, event, revision) {
+  if (revision !== copyNoticeRevision) return;
+  activeCopyField = button.id;
+  const toast = element("span", text, "identity-copy-toast");
+  const layer = byId("copy-feedback-layer");
+  layer.replaceChildren(toast);
+  const control = button.getBoundingClientRect?.() || {left:8, bottom:8};
+  const pointer = event.detail > 0 && Number.isFinite(event.clientX) && Number.isFinite(event.clientY);
+  const box = toast.getBoundingClientRect?.() || {width:180, height:28};
+  const width = window.innerWidth || 1024, height = window.innerHeight || 768;
+  const right = pointer ? event.clientX + 25 : control.left;
+  const horizontal = pointer && right + box.width > width - 8 ? event.clientX - box.width - 25 : right;
+  const left = Math.max(8, Math.min(horizontal, width - box.width - 8));
+  const top = Math.max(8, Math.min(pointer ? event.clientY : control.bottom + 6, height - box.height - 8));
+  toast.style.left = `${left}px`;
+  toast.style.top = `${top}px`;
+  setText("identity-copy-live", text);
+  setTimeout(() => { if (revision === copyNoticeRevision) toast.dataset.fading = "true"; }, 2000);
+  setTimeout(() => { if (revision === copyNoticeRevision) { layer.replaceChildren(); setText("identity-copy-live", ""); activeCopyField = null; } }, 2200);
+}
+for (const id of ["candidate", "checkout-name", "branch-name", "execution-path"]) {
+  byId(id).addEventListener("click", async (event = {}) => {
+    const button = byId(id), value = button.dataset.copyValue;
+    if (!value) return;
+    const revision = ++copyNoticeRevision;
+    byId("copy-feedback-layer").replaceChildren();
+    setText("identity-copy-live", "");
+    if (!globalThis.navigator?.clipboard?.writeText) {
+      copyNotice("clipboard unavailable", button, event, revision);
+      return;
+    }
+    try {
+      await globalThis.navigator.clipboard.writeText(value);
+      if (button.dataset.copyValue !== value) return;
+      copyNotice("Copied", button, event, revision);
+    } catch (_) {
+      if (button.dataset.copyValue === value) copyNotice("could not copy", button, event, revision);
+    }
+  });
+}
+
 function renderExecution(data, lastKnown = false) {
   const identity = data.execution;
   byId("checkout-line").hidden = false;
-  if (!identity || identity.candidate !== data.candidate || !["verified", "unverified"].includes(identity.state)) {
-    setText("checkout-label", "Checkout");
-    setText("checkout-name", "Identity unavailable");
-    if (byId("execution-details")) byId("execution-details").hidden = true;
+  const usable = identity && identity.candidate === data.candidate && ["verified", "unverified"].includes(identity.state);
+  if (!usable) {
+    setText("checkout-label", "Worktree");
+    identityValue("checkout-name", "", "Worktree", "Identity unavailable");
+    identityValue("branch-name", "", "Branch");
+    identityValue("execution-path", "", "Checkout path");
+    byId("branch-line").hidden = true;
+    byId("checkout-path-line").hidden = true;
+    byId("identity-context").hidden = true;
     return;
   }
   const path = identity.path || "";
   const suffix = path.split("/").filter(Boolean).slice(-2).join("/");
-  const branch = identity.branch ? `Branch ${identity.branch}` : `Detached HEAD · ${identity.commit?.slice(0, 12) || "unknown"}`;
-  const recorded = identity.historical ? " · Historical record" : lastKnown || identity.state !== "verified" ? " · Last recorded identity" : "";
-  setText("checkout-label", identity.kind === "worktree" ? "Worktree" : "Checkout");
-  setText("checkout-name", `${suffix} · ${branch}${identity.host ? ` · Host ${identity.host}` : " · Host unknown"}${recorded}`);
-  if (byId("execution-details")) {
-    byId("execution-details").hidden = !path;
-    setText("execution-path", path);
-    setText("execution-note", identity.historical ? "Recorded main flight checkout; this is historical identity, not proof that it still exists." : identity.state === "verified" && !lastKnown ? "Main execution checkout from the recorded flight binding." : "Recorded Git checkout; selected-flight verification is unavailable.");
-  }
+  setText("checkout-label", identity.kind === "worktree" ? "Worktree" : "Checkout name");
+  identityValue("checkout-name", suffix, "Worktree name");
+  byId("branch-line").hidden = false;
+  identityValue("branch-name", identity.branch || identity.commit || "", identity.branch ? "Branch" : "Detached commit", identity.branch || `Detached HEAD · ${identity.commit?.slice(0, 12) || "unknown"}`);
+  byId("checkout-path-line").hidden = !path;
+  identityValue("execution-path", path, "Checkout path");
+  const state = identity.historical ? "Historical checkout" : lastKnown || identity.state !== "verified" ? "Last recorded identity" : "";
+  byId("identity-context").hidden = !state;
+  setText("identity-context", state);
 }
 
 const pollInterval = 5000;
@@ -403,8 +458,7 @@ async function refresh() {
     const current = status.current && data.candidate && data.candidate === data.verdict_candidate && verdicts.has(data.verdict);
     setText("title", data.title);
     setText("summary", data.summary);
-    setText("candidate", data.candidate.slice(0, 12) || "Pending");
-    byId("candidate").title = data.candidate;
+    identityValue("candidate", data.candidate, "Candidate", data.candidate.slice(0, 12) || "Pending");
     renderExecution(data, !status.current);
     setText("verdict", current ? data.verdict : "Pending");
     byId("verdict").dataset.state = current ? "recorded" : "pending";

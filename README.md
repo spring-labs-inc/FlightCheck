@@ -21,7 +21,7 @@
 
 # FlightCheck
 
-<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/ad14a3f522cb152fd5adb14640e99d7a0667ecdc/docs/status-card-preview.png" alt="Synthetic FlightCheck task status card with an expanded issue, workflow stages, local checks, and CI observations">
+<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/3af087f7891a3fca1651f1fa1730b5d6e864d9ba/docs/status-card-preview.png" alt="Synthetic FlightCheck task status card with Work Links, workflow stages, local checks, CI observations and checkout identity">
 
 FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.
 

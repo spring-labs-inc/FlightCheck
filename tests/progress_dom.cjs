@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 class Node {
-  constructor(tag = '') { this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {}; this.events = {}; this.hidden = false; this._text = ''; }
+  constructor(tag = '') { this.tagName = tag; this.children = []; this.dataset = {}; this.attributes = {}; this.style = {}; this.events = {}; this.hidden = false; this._text = ''; }
   get textContent() { return this._text + this.children.map(item => typeof item === 'string' ? item : item.textContent).join(''); }
   set textContent(value) { this._text = String(value); this.children = []; }
   append(...items) { this.children.push(...items); }
@@ -11,7 +11,7 @@ class Node {
   replaceChildren(...items) { this._text = ''; this.children = items; }
   setAttribute(name, value) { this.attributes[name] = String(value); if (name === 'id') this.id = value; if (name === 'hidden') this.hidden = true; }
   addEventListener(name, fn) { (this.events[name] ??= []).push(fn); }
-  dispatch(name) { for (const fn of this.events[name] ?? []) fn(); }
+  dispatch(name, event = {}) { for (const fn of this.events[name] ?? []) fn(event); }
 }
 function fixture(html) {
   const root = new Node('document'), stack = [root], ids = new Map();
@@ -43,13 +43,13 @@ function snapshot(overrides = {}) {
     freshness:{activity_at:timestamp,published_at:timestamp,publisher_heartbeat_at:timestamp,owner_expires_at:'2026-01-01T00:02:00Z',revision:1,state:'active',
       activity_age_seconds:120,publication_age_seconds:0,heartbeat_age_seconds:0,owner_remaining_seconds:120},...overrides};
 }
-async function harness(script, html, {task = "test-change"} = {}) {
+async function harness(script, html, {task = "test-change", navigator} = {}) {
   const document = fixture(html), window = new Node('window');
   let now = 0, timerId = 0, requests = 0, aborted = 0, revision = 0;
   const timers = new Map(), queue = [];
   function setTimeout(fn, delay) { const id = ++timerId; timers.set(id,{at:now+delay,fn}); return id; }
   async function drain() { for (let i = 0; i < 16; i++) await Promise.resolve(); }
-  const context = vm.createContext({document,window,location:{pathname:`/task/${encodeURIComponent(task)}/`,port:'31337'},URL,Intl,AbortController,
+  const context = vm.createContext({document,window,navigator,location:{pathname:`/task/${encodeURIComponent(task)}/`,port:'31337'},URL,Intl,AbortController,
     performance:{now:() => now},setTimeout,clearTimeout:id=>timers.delete(id),
     fetch:async (url, options) => {
       requests++; assert.equal(url,'status.json'); assert.equal(options.cache,'no-store');
