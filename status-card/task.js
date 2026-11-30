@@ -192,7 +192,8 @@ function renderWorkLinks(links, stages, data) {
       entry.dataset.state = item.displayState;
       const active = item.displayState === "active";
       entry.append(element("span", active ? "[" : "✓", "work-link-mark"));
-      const reference = item.label.replace(/^(?:epic|issue|pr)\s+(?=#)/i, "");
+      const label = item.label.replace(/^(?:epic|issue|pr)\s+(?=#)/i, "");
+      const reference = kind === "epic" ? label : (label.match(/^#\d+\b/)?.[0] ?? label);
       const shortTitle = item.title && item.title.length > 48 ? `${item.title.slice(0, 48).replace(/\s+\S*$/, "").replace(/[,:;]$/, "")} …` : item.title;
       const text = kind === "epic" && shortTitle ? `${reference} ${shortTitle}` : reference;
       const button = element("button", text, "work-link-select");
