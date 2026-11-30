@@ -1,4 +1,4 @@
-"""#135 witnesses: branded skill install, render, update, conflict, recovery, audit context and package.
+"""#135/#140 witnesses: branded skill install, update, recovery, audit context and package.
 
 Every test exercises public installer/audit/package behavior in disposable
 repositories and a disposable HOME. FLIGHTCHECK_PRODUCT_ROOT selects the product
@@ -26,8 +26,8 @@ import yaml
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT") or Path(__file__).resolve().parents[1]).resolve()
 BASE_REVISION = "d7e7c7db3b938c1eae43ff789ee31b50f53f6926"
-SKILLS = ("flightcheck", "flightcheck-audit", "flightcheck-init")
-EXPLICIT_ONLY = ("flightcheck-audit", "flightcheck-init")
+SKILLS = ("flightcheck", "flightcheck-audit", "flightcheck-init", "flightcheck-card")
+EXPLICIT_ONLY = ("flightcheck-audit", "flightcheck-init", "flightcheck-card")
 LEGACY = "develop-change"
 CLIENT_ROOTS = {"codex": ".agents/skills", "claude": ".claude/skills"}
 INSTRUCTIONS = {"codex": ("AGENTS.md", "$flightcheck"), "claude": ("CLAUDE.md", "/flightcheck")}
@@ -708,6 +708,90 @@ class UpdateTests(Fixture):
         self._public_source_recover(current, project)
         self.assertEqual(self.tree(project), before)
 
+class CardRecoverySkillTests(Fixture):
+    """Public installation upgrade and user-scope recovery discovery contracts."""
+
+    def three_skill_source(self):
+        # This is the actual merged #135/#136 source, not a synthetic engine
+        # which merely omits the fourth entry from the current manifest.
+        revision = "1b28ecdf3decc2181d1a9d78f92b6741fcdf3296"
+        root = self.area / "delivered-three-skill-product"
+        root.mkdir()
+        archive = subprocess.run(["git", "-C", str(PRODUCT), "archive", "--format=tar", revision],
+                                 capture_output=True, env=self.env)
+        self.assertEqual(archive.returncode, 0, archive.stderr.decode(errors="replace"))
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as stream:
+            stream.extractall(root, filter="data")
+        return self.source(root, "delivered-three-skill-source")
+
+    def test_card_upgrade_from_three_skills_preserves_policy_and_repeats(self):
+        project = self.project()
+        choices = self.choices(browser_settings_enabled=False, activation="default-for-coding",
+                               activation_reference="Fixture owner's existing automatic-flight policy")
+        self.install(self.three_skill_source(), project, choices=choices)
+        for base in CLIENT_ROOTS.values():
+            self.assertEqual(skill_dirs(project / base), ["flightcheck", "flightcheck-audit", "flightcheck-init"])
+        prior = json.loads((project / ".flightcheck/project.json").read_text())
+        source = self.source(PRODUCT, "card-recovery-source")
+        before_plan = self.tree(project, include_git=True)
+        self.install(source, project, choices=choices, command="plan")
+        self.assertEqual(self.tree(project, include_git=True), before_plan, "upgrade preview is read-only")
+        self.install(source, project, choices=choices)
+        installed = self.tree(project, include_git=True)
+        current = json.loads((project / ".flightcheck/project.json").read_text())
+        self.assertIs(current["browser_settings_enabled"], False, "card recovery must not re-enable Settings")
+        self.assertEqual(current["_flightcheck"]["browser_settings_generation"],
+                         prior["_flightcheck"]["browser_settings_generation"])
+        self.assertEqual(current["activation"], prior["activation"], "adding recovery does not weaken configured activation")
+        for client, base in CLIENT_ROOTS.items():
+            self.assertEqual(skill_dirs(project / base), sorted(SKILLS))
+            entry = INSTRUCTIONS[client][1] + "-card"
+            self.assertIn(entry, managed_block(project / INSTRUCTIONS[client][0]))
+            self.assertIs(frontmatter(project / base / "flightcheck-card/SKILL.md").get("disable-model-invocation"), True)
+        self.assertIs(codex_policy(project / ".agents/skills/flightcheck-card"), False)
+        self.assertTrue((project / ".flightcheck/status-card/recovery.py").is_file())
+        self.install(source, project, choices=choices)
+        self.assertEqual(self.tree(project, include_git=True), installed, "identical explicit upgrade is idempotent")
+
+    def test_card_upgrade_keeps_owner_skill_and_all_existing_files_on_conflict(self):
+        project = self.project()
+        choices = self.choices()
+        self.install(self.three_skill_source(), project, choices=choices)
+        owned = project / ".claude/skills/flightcheck-card/SKILL.md"
+        owned.parent.mkdir()
+        owned.write_text("---\nname: flightcheck-card\ndescription: Owner's existing operation\n---\n\nKeep this exact owner skill.\n")
+        before = self.tree(project, include_git=True)
+        code, result = self.run_installer(self.source(PRODUCT, "conflicting-card-source"),
+                                          "apply", project, "both", choices)
+        self.assertNotEqual(code, 0, result)
+        self.assertIn(".claude/skills/flightcheck-card/SKILL.md", result.get("error", ""))
+        self.assertEqual(self.tree(project, include_git=True), before, "card discovery must not overwrite owner files")
+
+    def test_card_skill_user_scope_needs_no_local_project_or_source_checkout(self):
+        canonical = PRODUCT / "workflow/skills/flightcheck-card"
+        files = {path.relative_to(canonical).as_posix() for path in canonical.rglob("*") if path.is_file()}
+        self.assertEqual(files, SKILL_FILES, "the skill delegates to installed helpers, not another connector")
+        for base in CLIENT_ROOTS.values():
+            destination = self.area / "home" / base / "flightcheck-card"
+            shutil.copytree(canonical, destination)
+            value = frontmatter(destination / "SKILL.md")
+            self.assertEqual(value["name"], "flightcheck-card")
+            self.assertIs(value.get("disable-model-invocation"), True)
+            self.assertIs(codex_policy(destination), False)
+            text = (destination / "SKILL.md").read_text()
+            for target in re.findall(r"\]\(([^)\s]+)\)", text):
+                if re.match(r"[a-z]+:", target) or target.startswith("#"):
+                    continue
+                resolved = (destination / target.split("#", 1)[0]).resolve()
+                self.assertTrue(resolved.exists() and destination.resolve() in (resolved, *resolved.parents),
+                                "standalone browser-machine skill has an unresolved project link: " + target)
+            self.assertIn("flightcheck card recover --json --machine browser", code_text(text))
+            self.assertIn("flightcheck card recover --json --project . --machine worker", code_text(text))
+            for entry in FLIGHT_ENTRY:
+                self.assertNotIn(entry, code_text(text), "operational skill must not call development lifecycle")
+            self.assertFalse((destination / ".flightcheck").exists())
+
+
 class InitSkillTests(Fixture):
     def test_a9_init_skill_delegates_to_existing_setup(self):
         project = self.project()
@@ -981,7 +1065,8 @@ class DocsPackageTests(Fixture):
         for name in SKILLS:
             for prefix in ("$", "/"):
                 self.assertRegex(section, re.escape(prefix + name) + r"(?![\w-])", prefix + name)
-        self.assertNotIn(LEGACY, section)
+        rows = "\n".join(line for line in lines[start:end] if line.startswith("|"))
+        self.assertNotIn(LEGACY, rows, "published historical names are not an available current skill or alias")
 
     def test_a13_no_stray_legacy_name(self):
         audit_guides = {

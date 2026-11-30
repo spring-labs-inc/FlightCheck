@@ -12,128 +12,10 @@ import tarfile
 import unittest
 from unittest.mock import patch
 
-from lifecycle_cases import LifecycleCases
+from deferred_disposition_cases import DeferredDispositionCases
 
 
-class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
-    deferred = None
-    extra_unknown = False
-
-    def record(self, *args, **kwargs):
-        record = super().record(*args, **kwargs)
-        if self.deferred is not None:
-            values = copy.deepcopy(record['configuration']['values'])
-            values.pop(self.config.META, None)
-            values['cleanup_policy']['deferred_disposition'] = self.deferred
-            values['policy_reference'] = 'Fixture owner explicitly approves persistent deferred handoff'
-            values = self.config.normalize(args[0], values, {'default_branch': 'trunk'}, origin='setup')
-            record['configuration'] = {'revision': self.config.revision(self.config.encoded(values)), 'values': values}
-        return record
-
-    def inventory(self, *args, **kwargs):
-        result = super().inventory(*args, **kwargs)
-        if self.extra_unknown:
-            result.append({'id': 'unknown-B', 'kind': 'native_operation', 'identity': 'native-request-B',
-                           'client': 'codex', 'requested_name': 'unresolved-B', 'outcome': 'unknown',
-                           'observation_reference': 'Actual fixture native request has no known physical target',
-                           'reservations': {'paths': [], 'refs': ['refs/heads/unresolved-B'], 'names': ['unresolved-B']}})
-        return result
-
-    @staticmethod
-    def policy():
-        return {'schema': 1, 'authority': 'owner', 'reference': 'Fixture setup owner decision',
-                'allowed_reasons': {reason: {'next_action': 'Independent maintenance revalidates exact scoped cleanup',
-                                            'responsible': 'Fixture owner'}
-                                    for reason in ('deferred_primary', 'client_protection', 'checked_out', 'native_failed', 'native_unknown')}}
-
-    def pointer(self, path):
-        return {'reference': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
-
-    def evidence(self, name, value):
-        directory = self.area / 'private-handoff'; directory.mkdir(exist_ok=True); directory.chmod(0o700)
-        path = directory / name
-        path.write_text(json.dumps(value, sort_keys=True) + '\n'); path.chmod(0o600)
-        return self.pointer(path)
-
-    def handoff(self):
-        native_review = self.evidence('accepted-review.json', {'fixture': 'Accepted source review, no replay'})
-        acceptance = self.evidence('source-acceptance.json', {'accepted': True, 'source_head': self.head,
-            'reference': 'Fixture accepted original source/check/review', 'evidence': [native_review]})
-        result = {'flight': 'fixture', 'source_head': self.head, 'source_acceptance': acceptance}
-        for kind in ('helper_runtime', 'card_history', 'private_preservation'):
-            retained = self.evidence(kind + '-bytes.json', {'kind': kind, 'bytes': 'retained independent fixture runtime/history'})
-            result[kind] = self.evidence(kind + '.json', {'schema': 1, 'flight': 'fixture', 'kind': kind,
-                                                         'verified': True, 'files': [retained]})
-        return result
-
-    def manual_fixture(self, scope_local_ref=False):
-        plan = self.plan()
-        self.apply(plan, native_cleanup=lambda request: dict(request, success=False, reason='Native primary owner refusal'))
-        record = self.registry.get('fixture')
-        binding = record['cleanup']['frozen_binding']
-        proof = self.handoff()
-        item = next(x for x in record['cleanup']['inventory'] if x['kind'] == 'worktree')
-        scoped = {'id': item['id'], 'identity': item['identity'], 'expected_oid': self.head, 'git_dir': item['git_dir']}
-        decision = {'schema': 1, 'authority': 'owner', 'kind': 'manual-removal', 'flight': 'fixture',
-                    'reference': 'Fixture owner separately authorizes and performs exact external cleanup',
-                    'original_binding_sha256': self.life._hash(binding), 'source_head': self.head,
-                    'artifacts': [scoped], 'handoff': proof}
-        directory = self.area / 'manual-recovery'; directory.mkdir(); directory.chmod(0o700)
-        bundle = directory / 'history.bundle'; self.git(self.source, 'bundle', 'create', str(bundle), 'HEAD')
-        archive = directory / 'worktree.tar.gz'
-        manifest = []
-        for path in sorted(self.source.rglob('*')):
-            if path.is_file() and not path.is_symlink():
-                manifest.append({'path': str(path.relative_to(self.source)), 'mode': stat.S_IMODE(path.stat().st_mode),
-                                 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
-        with tarfile.open(archive, 'w:gz') as tar:
-            for entry in manifest:
-                tar.add(self.source / entry['path'], arcname=entry['path'], recursive=False)
-        manifest_pointer = self.evidence('archive-baseline.json', {'flight': 'fixture', 'source_head': self.head, 'files': manifest})
-        self.git(self.root, 'worktree', 'remove', str(self.source))
-        if scope_local_ref:
-            local = next(x for x in record['cleanup']['inventory'] if x['kind'] == 'local_branch')
-            self.git(self.root, 'update-ref', '-d', local['identity'], self.head)
-            decision['artifacts'].append({'id': local['id'], 'identity': local['identity'], 'expected_oid': self.head})
-        amended = self.life.amend_owner(self.root, self.registry, 'fixture', decision)
-        observation = self.evidence('owner-observation.json', {'flight': 'fixture', 'source_head': self.head,
-            'artifacts': decision['artifacts'], 'removed_by_owner': True, 'preservation_verified': True,
-            'owner_action_reference': 'Actual fixture CLI removal and independently verified original archive'})
-        result = {'schema': 1, 'flight': 'fixture', 'amendment': amended['amendment'], 'method': 'owner_cli',
-                  'native_archive_performed': False, 'observation': observation,
-                  'recovery': {'bundle': self.pointer(bundle), 'archive': self.pointer(archive), 'manifest': manifest_pointer}}
-        return decision, result, record
-
-    def reconcile(self, result):
-        return self.life.reconcile_owner(self.root, self.registry, 'fixture', result['amendment'], result,
-                                         delivery=self.delivery, policy=self.policy)
-
-    def independent_worker(self):
-        path = self.area / 'independent-worker'
-        branch = 'independent-integrated-worker'
-        self.git(self.root, 'worktree', 'add', '-q', '-b', branch, str(path), self.head)
-        record = self.record(self.source)
-        for key in ('checkout_guard', 'cleanup'):
-            record.pop(key, None)
-        record.update(flight='independent', task='independent', card='independent', issues=[999], pull_requests=[])
-        record['checkout'].update(path=str(path), branch=branch, commit=self.head, management='manual', kind='disposable-temporary')
-        values = copy.deepcopy(record['configuration']['values']); values.pop(self.config.META, None)
-        values['checkout_policy'].update(git_fallback=True, fallback_reference='Fixture owner explicitly grants independent Git-managed worker')
-        values = self.config.normalize(path, values, {'default_branch': 'trunk'}, origin='setup')
-        record['configuration'] = {'revision': self.config.revision(self.config.encoded(values)), 'values': values}
-        inventory = [{'id': 'independent-worker', 'kind': 'worktree', 'identity': str(path), 'git_managed': True},
-                     {'id': 'independent-ref', 'kind': 'local_branch', 'identity': 'refs/heads/' + branch}]
-        reference = 'Fixture owner grants exact independent integrated worker cleanup'
-        record['grants'] = {'cleanup': [{'authority': 'owner', 'reference': reference, 'inventory': inventory}], 'delivery': []}
-        observation = dict(self.observation, selection='manual')
-        self.guard.adopt(path, self.registry, record, base=self.base, client_observation=observation,
-                         decision={'reference': reference, 'dependent_flight': True}, policy=self.policy)
-        self.life.register_cleanup(self.root, self.registry, 'independent', inventory=inventory, reference=reference)
-        delivery = copy.deepcopy(self.delivery)
-        plan = self.life.plan(self.root, self.registry, 'independent', delivery=delivery, policy=self.policy,
-                              client_state=self.client_state)
-        return path, plan, delivery, copy.deepcopy(self.client_state)
-
+class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
     def test_deferred_policy(self):
         # A fresh adoption captures confirmed persistent owner choice. Reloading
         # the Registry must not depend on a caller-supplied eligibility flag.
@@ -212,14 +94,17 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
         self.deferred = None
 
     def test_safe_maintenance(self):
+        self.extra_unknown = True
+        self.addCleanup(setattr, self, 'extra_unknown', False)
         # The original eligibility path must keep checking current data. Global
         # delivery failure is scoped to its own flight; unrelated work is intact.
-        for drift in ('dirty', 'locked', 'source', 'private', 'owner', 'protection', 'integration', 'active', 'preservation', 'ref_oid'):
+        for drift in ('dirty', 'locked', 'source', 'private', 'owner', 'protection', 'integration', 'active', 'preservation', 'ref_oid', 'authority'):
             with self.subTest(drift=drift), self.world():
                 planned = self.plan()
                 independent, independent_plan, independent_delivery, independent_client = self.independent_worker()
                 unrelated = self.worktree(self.area / 'unrelated', 'unrelated-topic')
                 unrelated_before = self.snapshot([unrelated])
+                unknown = copy.deepcopy(next(x for x in self.registry.get('fixture')['cleanup']['inventory'] if x['id'] == 'unknown-B'))
                 if drift == 'dirty': (self.source / 'tool.sh').write_text('unfinished')
                 elif drift == 'locked': self.git(self.root, 'worktree', 'lock', str(self.source))
                 elif drift == 'source': self.commit(self.source)
@@ -230,12 +115,32 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
                 elif drift == 'active': self.client_state['safely_left'] = False
                 elif drift == 'preservation': self.saved_assets['producer']['sha256'] = '0' * 64
                 elif drift == 'ref_oid': self.advance_remote()
+                elif drift == 'authority':
+                    state = self.registry.read(); changed = self.registry.get('fixture')
+                    changed['grants']['cleanup'][0]['authority'] = 'unapproved-caller'
+                    changed['grant_reference'] = 'Malformed fixture authority negative'
+                    self.registry.save(changed, expected_revision=state['revision'])
                 else: self.delivery['merged'] = False
                 calls = []
+                before_operations = copy.deepcopy(self.registry.get('fixture')['cleanup']['operations'])
+                before_path = self.snapshot([self.source])
+                before_local = self.life._local_ref(self.root, 'refs/heads/' + self.topic)
+                before_remote = self.remote_tip()
                 selected = self.row(planned, 'remote_branch')['id'] if drift == 'ref_oid' else None
                 self.client_state['claimed_eligible'] = True
-                result = self.apply(planned, artifact_id=selected, native_cleanup=lambda request: calls.append(request))
+                if drift == 'authority':
+                    with self.assertRaises(ValueError):
+                        self.apply(planned, artifact_id=selected, native_cleanup=lambda request: calls.append(request))
+                    result = {'blocked': True}
+                else:
+                    result = self.apply(planned, artifact_id=selected, native_cleanup=lambda request: calls.append(request))
                 self.assertFalse(calls, result)
+                self.assertEqual(self.snapshot([self.source]), before_path)
+                self.assertEqual(self.life._local_ref(self.root, 'refs/heads/' + self.topic), before_local)
+                if drift in ('owner', 'protection', 'integration', 'authority'):
+                    self.assertEqual(self.registry.get('fixture')['cleanup']['operations'], before_operations)
+                    self.assertEqual(self.remote_tip(), before_remote)
+                self.assert_unknown_reservation(self.registry.get('fixture'), unknown)
                 self.assertTrue(self.source.exists())
                 if drift in ('dirty', 'locked', 'source', 'private', 'active', 'preservation'):
                     self.assertIsNone(self.remote_tip(), 'Per-artifact A hold must not prevent independent eligible same-flight remote cleanup')
@@ -244,10 +149,21 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
                                        delivery=independent_delivery, policy=self.policy, client_state=independent_client)
                 self.assertTrue(other['cleanup_complete'], other)
                 self.assertFalse(independent.exists())
+                self.assertNotEqual(independent_delivery['head'], self.head)
+                self.assertNotEqual(independent_delivery['merge_commit'], self.merge)
+                self.assertNotEqual(independent_delivery['pull_request'], self.delivery['pull_request'])
+                self.assert_unknown_reservation(self.registry.get('fixture'), unknown)
         with self.world():
+            independent, independent_plan, independent_delivery, independent_client = self.independent_worker()
+            unknown = copy.deepcopy(next(x for x in self.registry.get('fixture')['cleanup']['inventory'] if x['id'] == 'unknown-B'))
             result = self.apply(self.plan(), native_cleanup=self.remove_native)
-            self.assertTrue(result['cleanup_complete'])
+            self.assertTrue(all(x['state'] in ('removed', 'already_absent') for x in result['artifacts'] if x['kind'] != 'native_operation'))
             self.assertFalse(self.source.exists())
+            self.assertIsNone(self.remote_tip())
+            other = self.life.apply(self.root, self.registry, 'independent', independent_plan,
+                                   delivery=independent_delivery, policy=self.policy, client_state=independent_client)
+            self.assertTrue(other['cleanup_complete']); self.assertFalse(independent.exists())
+            self.assert_unknown_reservation(self.registry.get('fixture'), unknown)
         # Attachment claims do not satisfy actual owner cleanup or absence.
         with self.world():
             planned = self.plan()
@@ -419,3 +335,397 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
             self.assertEqual(workflow.workflow_prerequisite(historical, self.area / 'historical-evidence')['stages'], expected)
             for call in invoked.call_args_list:
                 self.assertEqual(call.args[0][0], 'git', 'Operational disposition must not replay source checks/reviews')
+
+    def test_request01_persistent_policy_public_manual_composition(self):
+        self.deferred = DeferredDispositionCases.policy()
+        self.deferred['allowed_reasons'].pop('native_unknown')
+        try:
+            with self.world():
+                decision, result, before = self.manual_fixture(scope_local_ref=True)
+                amended = self.cli_lifecycle('amend-owner', '--decision', self.cli_input('public-decision.json', decision))
+                self.assertEqual(amended['amendment'], result['amendment'])
+                for defect in ('missing', 'mismatched'):
+                    bad = copy.deepcopy(decision); bad['reference'] += '-' + defect
+                    if defect == 'missing': bad.pop('handoff')
+                    else: bad['handoff']['source_head'] = self.base
+                    snapshot = self.registry.read()
+                    self.cli_lifecycle('amend-owner', '--decision', self.cli_input('public-bad-' + defect + '.json', bad), expected=2)
+                    self.assertEqual(self.registry.read(), snapshot)
+                    self.assertFalse(self.cli_lifecycle('status', expected=2)['disposition_complete'])
+                    with self.assertRaises(ValueError):
+                        self.guard.release(self.registry, 'fixture', 'Invalid admission cannot close',
+                            policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+                    self.assertEqual(self.registry.read(), snapshot)
+                snapshot = self.registry.read()
+                self.git(self.root, 'push', '--quiet', 'origin', self.base + ':refs/heads/trunk', '--force')
+                self.cli_lifecycle('reconcile-owner', '--amendment', result['amendment'],
+                    '--result', self.cli_input('public-result.json', result), expected=2)
+                self.assertEqual(self.registry.read(), snapshot)
+                self.git(self.root, 'push', '--quiet', 'origin', self.merge + ':refs/heads/trunk', '--force')
+                value = self.cli_lifecycle('reconcile-owner', '--amendment', result['amendment'],
+                    '--result', self.cli_input('public-result.json', result))
+                self.assertEqual(value['method'], 'owner_cli'); self.assertFalse(value['native_archive_success'])
+                current = self.registry.get('fixture')
+                for key in ('inventory', 'registration', 'frozen_binding', 'frozen_delivery', 'grant_sha256'):
+                    self.assertEqual(current['cleanup'][key], before['cleanup'][key])
+                self.assertEqual(current['grants'], before['grants'])
+                self.assertEqual(current['cleanup']['operations'][:len(before['cleanup']['operations'])], before['cleanup']['operations'])
+                snapshot = self.registry.read()
+                repeated = self.cli_lifecycle('reconcile-owner', '--amendment', result['amendment'],
+                    '--result', self.cli_input('public-result.json', result))
+                self.assertTrue(repeated['idempotent']); self.assertEqual(self.registry.read(), snapshot)
+                status = self.cli_lifecycle('status')
+                self.assertTrue(status['cleanup_complete']); self.assertTrue(status['disposition_complete'])
+                released = self.guard.release(self.registry, 'fixture', 'Persistent manual owner release',
+                    policy=self.policy, control_checkout=self.root)
+                self.assertEqual(released['record']['lifecycle']['state'], 'closed')
+        finally:
+            self.deferred = None
+
+    def test_request01_deferred_close_then_manual_without_native_attempt(self):
+        self.deferred = DeferredDispositionCases.policy()
+        try:
+            with self.world(kinds=('worktree',)):
+                proof = self.handoff()
+                self.client_state.update(primary_checkout=str(self.source), safely_left=False,
+                    reference='Observed owning primary: defer without futile native action', handoff=proof)
+                with patch.object(self.guard, '_gh', return_value=self.delivery):
+                    closed = self.guard.release(self.registry, 'fixture', 'Original approved deferred close',
+                        policy=self.policy, control_checkout=self.root, client_state=self.client_state,
+                        preservation=self.saved_assets)['record']
+                self.assertTrue(closed['cleanup']['closure']['disposition_complete'])
+                self.assertFalse(closed['cleanup']['closure']['cleanup_complete'])
+                self.assertEqual(closed['cleanup']['operations'], [])
+                self.assertEqual(closed['cleanup']['frozen_binding']['source_head'], self.head)
+                original_closure = copy.deepcopy(closed['cleanup']['closure'])
+                decision, result, _ = self.owner_cli_fixture(closed, proof)
+                amendment = next(x for x in self.registry.get('fixture')['cleanup']['owner_amendments']
+                                 if x['id'] == result['amendment'])
+                self.life._verify_manual(self.root, self.registry.get('fixture'), amendment, result)
+                self.cli_lifecycle('reconcile-owner', '--amendment', result['amendment'],
+                    '--result', self.cli_input('deferred-later-manual.json', result))
+                status = self.cli_lifecycle('status')
+                self.assertTrue(status['cleanup_complete']); self.assertTrue(status['disposition_complete'])
+                current = self.registry.get('fixture')
+                self.assertEqual(current['cleanup']['closure'], original_closure)
+                self.assertFalse(any(x.get('event') in ('intent', 'native_ack') for x in current['cleanup']['operations']))
+                self.assertEqual(len([x for x in current['cleanup']['operations'] if x['event'] == 'owner_manual']), 1)
+                self.assertFalse(self.associations.reservation_conflicts(current, path=str(self.source)))
+                repeated = self.guard.release(self.registry, 'fixture', 'Original approved deferred close',
+                    policy=self.policy, control_checkout=self.root)
+                self.assertTrue(repeated['idempotent'])
+                self.assertEqual(self.registry.get('fixture'), current)
+        finally:
+            self.deferred = None
+
+    def test_request02_manual_provenance_survives_apply_release_replay(self):
+        with self.world():
+            decision, result, original = self.manual_fixture(scope_local_ref=True)
+            self.reconcile(result)
+            before = self.registry.get('fixture')
+            per_artifact = {x['id']: [e for e in before['cleanup']['operations'] if e['artifact_id'] == x['id']]
+                            for x in decision['artifacts']}
+            plan = self.cli_lifecycle('plan')
+            self.cli_lifecycle('apply', '--plan', self.cli_input('post-manual-plan.json', plan))
+            self.registry = self.associations.Registry(self.registry.directory)
+            after = self.registry.get('fixture')
+            for item in decision['artifacts']:
+                self.assertEqual([e for e in after['cleanup']['operations'] if e['artifact_id'] == item['id']], per_artifact[item['id']])
+            status = self.cli_lifecycle('status')
+            for item in decision['artifacts']:
+                row = next(x for x in status['artifacts'] if x['id'] == item['id'])
+                self.assertEqual(row['last_operation']['event'], 'owner_manual')
+                self.assertEqual(row['method'], 'owner_cli'); self.assertIs(row['native_archive_success'], False)
+            intent = next(e for e in original['cleanup']['operations'] if e['event'] == 'intent'
+                          and e['artifact_id'] == decision['artifacts'][0]['id'])
+            claimed = {'client': 'codex', 'path': str(self.source), 'operation_id': intent['operation_id'], 'success': True}
+            snapshot = self.registry.read()
+            self.cli_lifecycle('ack-native', '--plan', self.cli_input('original-bound-plan.json', plan),
+                '--artifact', decision['artifacts'][0]['id'], '--result', self.cli_input('not-native-success.json', claimed), expected=2)
+            self.assertEqual(self.registry.read(), snapshot)
+            released = self.guard.release(self.registry, 'fixture', 'Manual replay-safe final release',
+                                          policy=self.policy, control_checkout=self.root)
+            self.assertEqual(released['record']['lifecycle']['state'], 'closed')
+            self.cli_lifecycle('apply', '--plan', self.cli_input('post-manual-plan.json', plan))
+            self.cli_lifecycle('reconcile-owner', '--amendment', result['amendment'],
+                '--result', self.cli_input('manual-replay.json', result))
+            final = self.registry.get('fixture')
+            for item in decision['artifacts']:
+                self.assertEqual([e for e in final['cleanup']['operations'] if e['artifact_id'] == item['id']], per_artifact[item['id']])
+            self.assertEqual([e for e in final['cleanup']['operations'] if e['event'] == 'native_ack'],
+                             [e for e in original['cleanup']['operations'] if e['event'] == 'native_ack'])
+
+    def test_scoped_bundle_ref_must_match_accepted_oid(self):
+        for conflicting in (True, False):
+            with self.subTest(conflicting=conflicting), self.world():
+                decision, result, _ = self.manual_fixture(scope_local_ref=True)
+                self.git(self.root, 'update-ref', 'refs/tags/accepted-source', self.head)
+                refs = ['refs/tags/accepted-source']
+                if conflicting:
+                    tree = self.git(self.root, 'rev-parse', self.head + '^{tree}')
+                    later = self.git(self.root, 'commit-tree', tree, '-p', self.head, '-m', 'Post-merge same-tree source work')
+                    self.assertNotEqual(later, self.head)
+                    self.git(self.root, 'update-ref', 'refs/heads/' + self.topic, later)
+                    refs.append('refs/heads/' + self.topic)
+                else:
+                    refs.append('refs/heads/trunk')
+                bundle = self.area / ('contradictory.bundle' if conflicting else 'unrelated-target.bundle')
+                self.git(self.root, 'bundle', 'create', str(bundle), *refs)
+                if conflicting:
+                    self.git(self.root, 'update-ref', '-d', 'refs/heads/' + self.topic, later)
+                result['recovery']['bundle'] = self.pointer(bundle)
+                snapshot = self.registry.read()
+                self.cli_lifecycle('reconcile-owner', '--amendment', result['amendment'],
+                    '--result', self.cli_input('ref-bound-result.json', result), expected=2 if conflicting else 0)
+                if conflicting:
+                    self.assertEqual(self.registry.read(), snapshot)
+                else:
+                    self.assertTrue(self.cli_lifecycle('status')['cleanup_complete'])
+    def test_request06_installed_policy_fresh_process(self):
+        """T-150-06: real installer -> saved config -> fresh installed CLI owner.
+
+        Integration note: append to DeferredDispositionTests; do not inherit
+        InstallationTests. PRODUCT is selected by FLIGHTCHECK_PRODUCT_ROOT.
+        Requires the normal fixture Git/gh shim plus loopback for installer
+        verification. No normalize()/record() fixture override supplies policy.
+        """
+        import hashlib
+        import shutil
+        import stat
+        import subprocess
+        import sys
+        from checkout_guard_cases import PRODUCT
+
+        for choice in ('allow', 'deny', 'absent'):
+            with self.subTest(persisted_setup_choice=choice), self.fixture():
+                self.prepare_base()
+                self.transport()
+                self.topic = 'installed-primary'
+                self.source = self.area / 'installed-project'
+                # Native Git fixture selection, deliberately without worktree()
+                # or configure(): the actual installer writes project.json.
+                self.git(self.root, 'worktree', 'add', '-q', '-b', self.topic, str(self.source), self.base)
+                pinned = self.area / 'pinned-flightcheck-source'
+                pinned.mkdir()
+                manifest = json.loads((PRODUCT / 'setup/manifest.json').read_text())
+                for name in sorted({row[0] for row in manifest['files']}):
+                    destination = pinned / name
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(PRODUCT / name, destination)
+                self.git(pinned, 'init', '-q', '--template=', '-b', 'trunk')
+                for key, value in (('user.email', 'fixture@example.invalid'), ('user.name', 'Persisted setup fixture'),
+                                   ('core.hooksPath', os.devnull), ('commit.gpgsign', 'false')):
+                    self.git(pinned, 'config', key, value)
+                self.git(pinned, 'add', '.')
+                self.git(pinned, 'commit', '-qm', 'Pinned intended product bytes')
+                self.assertEqual(self.git(pinned, 'status', '--porcelain'), '')
+                policy = DeferredDispositionCases.policy()
+                preferences = {'local_branches': False, 'remote_branches': False, 'temporary_worktrees': False,
+                               'retained_artifacts': []}
+                if choice != 'absent':
+                    preferences['deferred_disposition'] = policy if choice == 'allow' else False
+                owner_reference = 'Owner confirms persisted ' + choice + ' deferred-disposition setup'
+                checks_marker = self.area / 'configured-check-must-not-run'
+                choices = {'python': sys.executable, 'evidence_dir': str(self.area / 'retained-evidence'),
+                    'nit_tracker': 'Private fixture notes', 'policy_reference': owner_reference,
+                    'default_branch': 'trunk', 'protected_branches': ['trunk', 'release'],
+                    'checkout_policy': {'mode': 'worktree-required', 'git_fallback': False},
+                    'cleanup_policy': preferences,
+                    'checks': [{'name': 'Recorded only', 'phase': 'cheap', 'command': [sys.executable, '-B', '-c',
+                        'from pathlib import Path;Path(' + repr(str(checks_marker)) + ').write_text("bad")']}]}
+                choices_path = self.area / 'setup-choices.json'
+                choices_path.write_text(json.dumps(choices)); choices_path.chmod(0o600)
+                environment = dict(self.env, FLIGHTCHECK_INSTALLER_STATE_DIR=str(self.area / 'installer-state'))
+                # No ambient selected flight/session or user's global client
+                # configuration participates in the child process.
+                for name in ('PYTHONPATH', 'FLIGHTCHECK_PRODUCT_ROOT', 'FLIGHTCHECK_ORIGINAL_ROOT'):
+                    environment.pop(name, None)
+                installed = self.source / '.flightcheck/install.py'
+                def execute(arguments, expected=0, *, parse=True):
+                    command = [sys.executable, '-B', *map(str, arguments)]
+                    completed = subprocess.run(command, cwd=self.root, env=environment,
+                        capture_output=True, text=True, timeout=60)
+                    self.assertEqual(completed.returncode, expected,
+                        json.dumps(command) + '\n' + completed.stdout + completed.stderr)
+                    return json.loads(completed.stdout) if parse else completed.stdout
+                applied = execute([pinned / 'setup/install.py', 'apply', '--target', self.source,
+                    '--agent', 'both', '--config', choices_path])
+                self.assertEqual(applied['status'], 'ready_for_client_probe')
+                self.assertEqual(applied['runtime']['card_http'], 'passed')
+                config_path = self.source / '.flightcheck/project.json'
+                persisted_bytes = config_path.read_bytes()
+                persisted = json.loads(persisted_bytes)
+                field = persisted['_flightcheck']['fields']['cleanup_policy']
+                self.assertIs(field['confirmed'], True)
+                if choice == 'absent':
+                    self.assertNotIn('deferred_disposition', persisted['cleanup_policy'])
+                else:
+                    self.assertEqual(persisted['cleanup_policy']['deferred_disposition'], preferences['deferred_disposition'])
+                self.assertFalse(checks_marker.exists())
+                self.git(self.source, 'add', '.')
+                self.git(self.source, 'commit', '-qm', 'Accepted installed-project fixture source')
+                self.head = self.git(self.source, 'rev-parse', 'HEAD')
+                self.git(self.root, 'merge', '--no-ff', '--no-edit', self.topic)
+                self.merge = self.git(self.root, 'rev-parse', 'HEAD')
+                self.git(self.root, 'push', '--quiet', 'origin', 'refs/heads/trunk:refs/heads/trunk')
+                # Fresh CLI provider lookup is served by fixture metadata, not
+                # by patching lifecycle delivery in the test's Python process.
+                delivery = {'repository': 'fixture/repo', 'merged': True, 'source_base': self.base,
+                    'head': self.head, 'merge_commit': self.merge, 'target': 'trunk',
+                    'method': 'merge', 'pull_request': 181}
+                provider = json.loads(self.provider_control.read_text()); provider['delivery'] = delivery
+                self.provider_control.write_text(json.dumps(provider))
+                gh = self.area / 'tools/gh'
+                text = gh.read_text()
+                old = " elif e=='repos/fixture/repo/rulesets?includes_parents=true&per_page=100&page=1':v=[]\n"
+                self.assertIn(old, text)
+                text = text.replace(old, old + " elif e=='repos/fixture/repo/pulls/181':v=c['delivery']\n")
+                gh.write_text(text)
+                # Every generated ignored asset has exact known producer bytes,
+                # modes and an external copy, including all installed helpers.
+                ignored = self.git(self.source, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')
+                ignored_names = [name for name in ignored.split('\0') if name]
+                preserved = self.area / 'preserved-installed-assets'; preserved.mkdir(mode=0o700)
+                rows = []
+                for number, name in enumerate(sorted(ignored_names)):
+                    original = self.source / name
+                    self.assertTrue(original.is_file() and not original.is_symlink(), name)
+                    target = preserved / ('asset-' + str(number))
+                    shutil.copyfile(original, target)
+                    mode = stat.S_IMODE(original.stat().st_mode); target.chmod(mode)
+                    rows.append({'path': name, 'mode': mode, 'sha256': hashlib.sha256(original.read_bytes()).hexdigest(),
+                                 'copy': str(target)})
+                producer = self.evidence('installed-producer.json', {'schema': 1, 'kind': 'generated-private-assets',
+                    'flight': 'fixture', 'checkout': str(self.source), 'reference': owner_reference,
+                    'source': 'Actual pinned installer applied the exact isolated project assets',
+                    'files': [{key: row[key] for key in ('path', 'mode', 'sha256')} for row in rows]})
+                preservation = {'flight': 'fixture', 'checkout': str(self.source), 'producer': producer, 'files': rows}
+                preservation_path = self.area / 'preservation.json'; preservation_path.write_text(json.dumps(preservation))
+                proof = self.handoff()
+                caller = {'client': 'codex', 'available': True, 'safely_left': False, 'protected': True,
+                    'primary_checkout': str(self.source), 'reference': 'Sanitized actual primary fixture observation',
+                    'handoff': proof, 'allow_deferred': True, 'retention': policy, 'claimed_eligible': True}
+                caller_path = self.area / 'caller-state.json'; caller_path.write_text(json.dumps(caller))
+                observation_path = self.area / 'native-selection.json'
+                observation_path.write_text(json.dumps({'client': 'codex', 'session': 'session-1',
+                    'available': True, 'selection': 'native', 'capabilities': {'qualification': 'Sanitized fixture only'}}))
+                decision_path = self.area / 'adoption-decision.json'
+                decision_path.write_text(json.dumps({'reference': owner_reference}))
+                record_path = self.area / 'adoption-record.json'
+                inventory_path = self.area / 'inventory.json'
+                driver = self.area / 'read-installed-config.py'
+                driver.write_text('''import json,sys
+from pathlib import Path
+target,control,registry,head,record_path,inventory_path,reference=sys.argv[1:]
+sys.path.insert(0,str(Path(target)/'.flightcheck/scripts'))
+import project_config,flight_associations
+snapshot=project_config.snapshot(target)
+inventory=[{'id':'installed-primary','kind':'worktree','identity':target,'owned_ignored_prefixes':['.flightcheck/']}]
+record={'schema':1,'flight':'fixture','task':'fixture','card':'fixture',
+ 'repository':flight_associations.repository_identity(control,'fixture/repo'),'issues':[81],'pull_requests':[181],
+ 'client':{'name':'codex','sessions':['session-1']},'checkout':{'path':target,'branch':'installed-primary',
+ 'commit':head,'kind':'disposable-temporary','management':'native'},'children':[],
+ 'configuration':snapshot,'grants':{'delivery':[],'cleanup':[{'authority':'owner','reference':reference,'inventory':inventory}]},
+ 'lifecycle':{'state':'active','disposition':'pending'},'delivery':{'target':'trunk'}}
+for path,value in ((record_path,record),(inventory_path,inventory)):
+ p=Path(path);p.write_text(json.dumps(value));p.chmod(0o600)
+print(json.dumps({'configuration':snapshot,'registry':registry}))
+''')
+                loaded = execute([driver, self.source, self.root, self.registry.directory, self.head,
+                    record_path, inventory_path, owner_reference])
+                self.assertEqual(loaded['configuration']['revision'], hashlib.sha256(persisted_bytes).hexdigest())
+                execute([installed, 'checkout', 'adopt', '--checkout', self.source, '--registry', self.registry.directory,
+                    '--record', record_path, '--base', self.base, '--client-observation', observation_path,
+                    '--decision', decision_path])
+                execute([installed, 'lifecycle', 'register', '--checkout', self.root, '--registry', self.registry.directory,
+                    '--flight', 'fixture', '--inventory', inventory_path, '--reference', owner_reference])
+                # The following plan and release each load installed modules and
+                # Registry from disk in a new process. No test override supplies
+                # policy, delivery, normalization or an accepted plan result.
+                trace_start = len(self.git_calls.read_text().splitlines())
+                report = execute([installed, 'lifecycle', 'plan', '--checkout', self.root, '--registry', self.registry.directory,
+                    '--flight', 'fixture', '--client-state', caller_path, '--preservation', preservation_path],
+                    expected=0 if choice == 'allow' else 2)
+                initial_raw = json.loads(self.registry.path.read_bytes())
+                initial = next(x for x in initial_raw['records'] if x['flight'] == 'fixture')
+                if choice == 'allow':
+                    self.assertEqual(initial['grants']['retention'], policy)
+                    self.assertEqual(initial['cleanup']['registration']['retention_policy'], policy)
+                    self.assertTrue(report['disposition_complete'])
+                    self.assertFalse(report['cleanup_complete'])
+                    self.assertEqual(report['artifacts'][0]['reason_code'], 'deferred_primary')
+                else:
+                    self.assertNotIn('retention', initial['grants'])
+                    self.assertNotIn('retention_policy', initial['cleanup']['registration'])
+                    self.assertFalse(report['disposition_complete'])
+                released = execute([installed, 'checkout', 'release', '--registry', self.registry.directory,
+                    '--flight', 'fixture', '--reference', 'Accepted persisted-policy fixture handoff',
+                    '--control-checkout', self.root, '--client-state', caller_path, '--preservation', preservation_path],
+                    expected=0 if choice == 'allow' else 2)
+                final_raw = json.loads(self.registry.path.read_bytes())
+                final = next(x for x in final_raw['records'] if x['flight'] == 'fixture')
+                self.assertEqual(final['lifecycle']['state'], 'closed' if choice == 'allow' else 'active')
+                self.assertEqual(final['client'], {'name': 'codex', 'sessions': ['session-1']})
+                self.assertEqual(final['configuration']['revision'], loaded['configuration']['revision'])
+                self.assertEqual(config_path.read_bytes(), persisted_bytes)
+                self.assertTrue(self.source.exists())
+                self.assertFalse(checks_marker.exists())
+                self.assertEqual(final['cleanup']['operations'], [])
+                calls = [json.loads(line)['args'] for line in self.git_calls.read_text().splitlines()[trace_start:]]
+                for argv in calls:
+                    self.assertFalse(set(argv) & {'fetch', 'prune', 'push', 'update-ref', 'archive', 'remove', 'switch'}, argv)
+                if choice != 'allow':
+                    self.assertEqual(final_raw, initial_raw, 'Denied/absent policy must preserve exact persisted ownership')
+
+    def test_request04_attachment_preserves_original_native_authority(self):
+        # Sanitized current model of accepted live attachment/refusal evidence:
+        # links expose a target; only the native owning task can archive it.
+        # This deterministic engine is not a new native-client qualification.
+        for actor in ('attached-task', 'native-owner'):
+            with self.subTest(actor=actor), self.world():
+                original = self.registry.get('fixture')
+                plan = self.plan()
+                links, attempts, removals = [], [], []
+                native_owner = original['client']['sessions'][0]
+                def attach(caller, path):
+                    link = {'caller': caller, 'path': str(path), 'native_owner': native_owner}
+                    links.append(link)
+                    return link
+                link = attach('attached-task', self.source)
+                self.assertEqual(self.registry.get('fixture'), original)
+                with self.assertRaises(ValueError):
+                    self.guard.verify(self.source, self.registry, 'fixture', policy=self.policy,
+                        session={'client': 'codex', 'session': link['caller']}, phase='delivery')
+                def native_archive(request):
+                    caller = link['caller'] if actor == 'attached-task' else native_owner
+                    attempts.append({'caller': caller, 'native_owner': native_owner, 'request': copy.deepcopy(request)})
+                    if caller != native_owner:
+                        return {'client': 'codex', 'path': str(self.source), 'operation_id': request['operation_id'],
+                                'success': False, 'caller_session': caller, 'owner_session': native_owner,
+                                'reason': 'Native owning-task protection; attachment grants no archival rights'}
+                    value = self.remove_native(request); removals.append(str(self.source))
+                    return dict(value, caller_session=caller, owner_session=native_owner)
+                result = self.apply(plan, native_cleanup=native_archive)
+                current = self.registry.get('fixture')
+                self.assertEqual(current['client'], original['client'])
+                self.assertEqual(current['checkout'], original['checkout'])
+                self.assertEqual(current['grants'], original['grants'])
+                self.assertEqual(current['cleanup']['frozen_binding'], plan['binding'])
+                self.assertEqual(len(attempts), 1)
+                events = [x for x in current['cleanup']['operations'] if x.get('event') == 'native_ack']
+                self.assertEqual(len(events), 1)
+                if actor == 'attached-task':
+                    self.assertEqual(removals, [])
+                    self.assertTrue(self.source.exists())
+                    self.assertFalse(result['complete'])
+                    self.assertEqual(events[0]['state'], 'failed')
+                    self.assertEqual(events[0]['operation_state'], 'failed')
+                    self.assertEqual(events[0]['result']['caller_session'], 'attached-task')
+                    self.assertEqual(self.life._local_ref(self.root, 'refs/heads/' + self.topic), self.head)
+                    self.assertEqual(self.remote_tip(), self.head)
+                    self.assertEqual(self.guard.verify(self.source, self.registry, 'fixture', policy=self.policy)['flight'], 'fixture')
+                else:
+                    self.assertEqual(removals, [str(self.source)])
+                    self.assertFalse(self.source.exists())
+                    self.assertTrue(result['cleanup_complete'])
+                    self.assertEqual(events[0]['state'], 'removed')

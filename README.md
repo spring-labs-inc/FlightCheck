@@ -98,6 +98,9 @@ These names are available in current source. Published `0.1.0` uses the former d
 | `flightcheck-init` | Optional guided project setup through the same initializer. Never starts a flight. | `$flightcheck-init` | `/flightcheck-init` |
 | `flightcheck` | Start or resume a bounded development flight through checks, reviews and authorized delivery. | `$flightcheck` | `/flightcheck` |
 | `flightcheck-audit` | Report branches, worktrees, cleanup candidates and coverage limits. Read-only; it starts no flight and cleans nothing up. | `$flightcheck-audit` | `/flightcheck-audit` |
+| `flightcheck-card` | Open or recover an existing flight's status card. Starts no development flight. | `$flightcheck-card` | `/flightcheck-card` |
+
+Healthy configured cards open automatically. For on-demand recovery, invoke `flightcheck-card` in the worker session; if it names the browser machine as the next step, invoke the same skill in an actual local session on that machine. See [card recovery setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#card-recovery-on-the-browser-machine) for the installed helper and optional browser-machine skill.
 
 The [Setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) covers installation prerequisites, additional options, and configuration limits.
 

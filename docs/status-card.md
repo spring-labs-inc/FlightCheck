@@ -25,6 +25,26 @@ The shared [controller status instructions](../workflow/skills/flightcheck/refer
 
 ### Start a card over SSH
 
+For ordinary activation/resume, the shared recovery routine uses the existing
+confirmed flight and connection. Healthy configured launch needs no manual skill
+invocation. For on-demand recovery, use `$flightcheck-card` (Codex) or
+`/flightcheck-card` (Claude). It restores the current card without starting a
+development flight or changing its stages/evidence. See the
+[browser-machine setup](../setup/README.md#card-recovery-on-the-browser-machine)
+for installed helper discovery and the supported two-sided worker/local skill
+journey. An SSH-backed desktop chat executes on the worker; the browser-side
+invocation must execute on the machine displaying the browser. The installed
+browser-machine CLI needs no FlightCheck source checkout.
+
+The agent-facing entry points are `flightcheck card recover --json --project .
+--machine worker` in the confirmed project and `flightcheck card recover --json
+--machine browser` in the actual browser-machine context. The same routine
+resolves existing private flight/profile metadata and supplies any necessary
+host-specific next action. Recovery does not grant Settings editing authority.
+The explicit connector commands below remain the transport interface for
+integration and initial setup; ordinary recovery does not require the owner to
+construct them or copy internal parameters.
+
 Service readiness on an SSH worker does not establish a route from the machine
 running the browser. The worker detects `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`,
 `CODESPACES` and `REMOTE_CONTAINERS` as hints. Managed workers can omit these
@@ -152,6 +172,18 @@ checkout in the same clone. Matching current helpers are required for these sour
 an unsupported identity operation reports unavailable and never upgrades an
 installed project implicitly.
 
+A changed OS-reported browser-machine name leaves the saved profile blocked by
+`browser-host-identity`; it does not prove that the physical machine changed. In
+the actual browser-machine session, confirm that this is the same machine, then
+repeat `flightcheck card recover --json --machine browser --reconcile-route`.
+The helper verifies the unchanged effective SSH destination/user/port and
+authenticated worker/project before atomically updating only the selected
+private binding. Ordinary recovery keeps the wrong-host guard. Pending native
+opening intent remains tied to its exact flight, route and client session;
+reconciliation supplies no fresh opening or rendering observation. Direct
+`connect` does not migrate a browser-machine identity; use the recovery entry
+point first. Preserve OS/SSH configuration, other profiles and Settings authority.
+
 Resume preserves its established route. If the route must move, explicitly use
 `--reconcile-route` with the verified replacement observation, or the connector's
 replacement `--local-port`. A saved occupied/mismatched port is never reclaimed
@@ -160,12 +192,18 @@ can use one OS-assigned loopback port without scanning. Existing owned-process
 recovery, bounded attempts and authentication remain unchanged.
 
 Some desktop APIs return only a queued request; browser inventory or browser
-machine execution can also be unavailable. Report those concrete limits and offer
-the existing connector command once per connection. An owner may observe that the
-queued card rendered while its URL remains unavailable to automation; retain both
-facts. Optional rendering does not add a new delivery gate. Route setup does not
-approve changed product UI or bypass mandatory publication. Existing installed
-copies and immutable packages remain pinned until separately authorized delivery.
+machine execution can also be unavailable. Evaluate native opening independently
+of inspection, retain the actual requested activation and avoid duplicate opens.
+Consume the shared recovery result and its machine-specific local skill/setup
+next action instead of asking the owner to construct connector parameters. If
+actual local execution, helper availability or authentication is missing, report
+that failed layer and preserve the flight. An owner may observe that a queued
+card rendered while its URL remains unavailable to automation; retain both facts.
+Ordinary optional rendering does not add a delivery gate; an explicitly scoped
+actual-journey requirement still needs its required observations. Route setup does
+not approve changed product UI, bypass mandatory publication or grant Settings
+editing authority. Existing installed copies and immutable packages remain pinned
+until separately authorized delivery.
 
 The tunnel uses a separate foreground SSH connection. For that invocation only,
 the connector disables connection sharing (`-S none`, `ControlMaster=no`,

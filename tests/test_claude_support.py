@@ -20,21 +20,31 @@ def reviewer_pointer(wrapper, source):
 
 
 EXPLICIT_SKILLS = ('flightcheck-init', 'flightcheck-audit')
+EXAMPLE_ONLY_SKILLS = {
+    'flightcheck-card': (
+        'Read and follow the [shared flightcheck-card procedure]({link}). '
+        'This operational recovery starts no development flight and grants no additional authority. '
+        'Use the actual worker or browser-machine execution context; healthy automatic launch remains automatic.'
+    ),
+}
 
 
 def thin_skill_pointer(name, link):
+    if name in EXAMPLE_ONLY_SKILLS:
+        return EXAMPLE_ONLY_SKILLS[name].format(link=link)
     return ('Read and follow the [shared ' + name + ' procedure](' + link + '). '
             'It is explicit-only and starts no flight or task card. '
             'This adapter adds no permissions, hooks, delivery grant or separate policy.')
 
 
 def explicit_skill_errors(root):
-    """Init/audit source wrappers delegate to their canonical skill and stay explicit-only."""
+    """Declared source wrappers delegate to their canonical skill and stay explicit-only."""
     errors = []
     wrappers = [(root/'.claude/skills', True), (root/'examples/existing-project/.claude/skills', True),
                 (root/'examples/existing-project/.agents/skills', False)]
     for base, claude in wrappers:
-        for name in EXPLICIT_SKILLS:
+        names = EXPLICIT_SKILLS + (tuple(EXAMPLE_ONLY_SKILLS) if base != root/'.claude/skills' else ())
+        for name in names:
             file = base/name/'SKILL.md'
             label = str(file.relative_to(root))
             if not file.is_file():
@@ -62,8 +72,9 @@ def source_layout_errors(root):
         'existing-project/.claude/agents/workflow-evidence-reviewer.md',
         'existing-project/.claude/skills/flightcheck/SKILL.md',
         *('existing-project/' + client + '/skills/' + name + '/SKILL.md'
-          for client in ('.agents', '.claude') for name in EXPLICIT_SKILLS),
-        *('existing-project/.agents/skills/' + name + '/agents/openai.yaml' for name in EXPLICIT_SKILLS),
+          for client in ('.agents', '.claude') for name in (*EXPLICIT_SKILLS, *EXAMPLE_ONLY_SKILLS)),
+        *('existing-project/.agents/skills/' + name + '/agents/openai.yaml'
+          for name in (*EXPLICIT_SKILLS, *EXAMPLE_ONLY_SKILLS)),
         'existing-project/.codex/agents/workflow-code-reviewer.toml',
         'existing-project/.codex/agents/workflow-evidence-reviewer.toml',
         'existing-project/.codex/hooks.json',

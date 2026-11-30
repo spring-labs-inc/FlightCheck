@@ -198,12 +198,21 @@ For manual removal, the result names `schema: 1`, `flight`, the returned
 independent `observation` pointer and `recovery` pointers for `bundle`, `archive`
 and `manifest`. The source-bound observation must match the exact decision's
 artifacts, identify the owner action, and establish removal and preservation.
-The recovery bundle must retain the accepted source OID; the archive's baseline
+The recovery bundle must retain the accepted source OID. If it advertises a
+scoped source branch, that ref must also equal the accepted OID; an unrelated
+accepted tag cannot excuse a changed source branch. The archive's baseline
 files, modes and symlink targets must match the independent manifest. Current
 filesystem/Git/provider observations must establish the exact disposition.
 Missing paths/refs alone cannot establish owner cleanup. A moved/recreated
 artifact, changed source/ref, invalid backup or genuinely unknown native outcome
 blocks reconciliation and retains its relevant reservations.
+
+A previously approved deferred closeout can later admit verified owner cleanup
+without a native attempt. Its frozen closure must contain the exact retained
+artifact, accepted delivery, accountable handoff and verified external private
+copies. Reconciliation revalidates those copies and the owner recovery evidence;
+it preserves the original closure and creates no native intent or success.
+When a native intent exists, its original preservation proof remains required.
 
 `reconcile-owner` observes an already completed owner action; it contains no
 deletion path. It records the manual method separately and preserves original

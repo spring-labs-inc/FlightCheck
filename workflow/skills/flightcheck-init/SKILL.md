@@ -52,4 +52,4 @@ This is also the supported explicit update for an installed project. It retires 
 
 ## Boundaries
 
-Setup does not install dependencies, enable hooks, grant provider or reviewer permissions, change global client configuration or write user-scope skill folders. Afterwards, tell the user to start a fresh client session in the project and use `$flightcheck` / `/flightcheck` for a flight or `$flightcheck-audit` / `/flightcheck-audit` for a read-only report. Native client discovery still needs a fresh-session check.
+Setup does not install dependencies, enable hooks, grant provider or reviewer permissions, change global client configuration or write user-scope skill folders. Afterwards, tell the user to start a fresh client session in the project and use `$flightcheck` / `/flightcheck` for a flight, `$flightcheck-audit` / `/flightcheck-audit` for a read-only report, or `$flightcheck-card` / `/flightcheck-card` for existing-card recovery. Healthy configured cards still open automatically. Native client discovery still needs a fresh-session check.

@@ -17,10 +17,30 @@ def discover(task, candidate, browser, publication_port):
     """
     missing = {"action": "fallback", "user_url": None,
                "browser_reachability": "unobserved", "browser_rendering": "unobserved",
-               "browser_visibility": "unobserved", "route_attempts": ["native"]}
-    if not isinstance(browser, dict) or not isinstance(browser.get("tabs"), list):
+               "browser_visibility": "unobserved", "inspection": "unavailable", "route_attempts": ["native"]}
+    if not isinstance(browser, dict):
         return dict(missing, reason="Browser inventory unavailable; use the existing browser-machine connector.")
-    candidates = list(browser["tabs"])
+    inventory = browser.get("tabs")
+    # Native navigation and inspection are independent client capabilities.
+    # Opening is an adapter action, never an endpoint/rendering observation.
+    if not isinstance(inventory, list):
+        activation = browser.get("activation", {})
+        requested_url = activation.get("url") if isinstance(activation, dict) else None
+        try:
+            validate_task_url(requested_url, task)
+            current_request = activation.get("candidate") == candidate
+        except (ValueError, TypeError):
+            current_request = False
+        if current_request and activation.get("status") in ("queued", "unknown"):
+            return dict(missing, action="requested", native_open=activation["status"],
+                        reason="Native opening requested; browser inspection is unavailable. Do not open another tab.")
+        if browser.get("can_open") is True:
+            return dict(missing, action="open", native_open="available", inspection="unavailable",
+                        reason="Attempt native preview opening independently; its route and rendering remain unobserved.")
+        return dict(missing, native_open="unavailable", inspection="unavailable",
+                    reason="Native opening and browser inspection are unavailable; run flightcheck-card on the browser machine.")
+    missing["inspection"] = "observed"
+    candidates = list(inventory)
     endpoints = browser.get("endpoints", [])
     if isinstance(endpoints, list):
         candidates += endpoints
@@ -59,7 +79,7 @@ def discover(task, candidate, browser, publication_port):
             and activation.get("url") == selected["url"] and not tab_matches):
         decision = {"action": "requested"}
     return dict(decision, user_url=selected["url"], browser_reachability="verified",
-                route_attempts=missing["route_attempts"],
+                route_attempts=missing["route_attempts"], inspection=missing["inspection"],
                 browser_visibility="visible" if selected.get("visible") is True and tab_matches else "unobserved",
                 browser_rendering="verified" if selected.get("rendered_candidate") == candidate else "unobserved")
 

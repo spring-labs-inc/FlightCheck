@@ -22,10 +22,20 @@ import subprocess
 import sys
 import time
 import uuid
+import threading
+import webbrowser
 from urllib.parse import urlsplit
 
 import maintainer
 from task_status import task_id, validate_task_url
+
+
+class ConnectionUnavailable(ValueError):
+    def __init__(self, layer, message, *, next_action=None, inspection=None):
+        super().__init__(message)
+        self.layer = layer
+        self.next_action = next_action
+        self.inspection = inspection
 
 
 def port(value):
@@ -33,6 +43,29 @@ def port(value):
     if not 1 <= number <= 65535:
         raise ValueError("Port must be between 1 and 65535")
     return number
+
+
+def ssh_command(args, *, verbose=False):
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
+            *(["-v"] if verbose else []), "--", args.ssh]
+
+
+def qualify_profile(args):
+    """Observe the browser machine's effective existing profile, never edit it."""
+    result = subprocess.run(["ssh", "-G", "-o", "BatchMode=yes", "--", args.ssh],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
+    fields = {}
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("hostname", "user", "port") and key not in fields:
+            fields[key] = value.strip()
+    if result.returncode or set(fields) != {"hostname", "user", "port"}:
+        raise ConnectionUnavailable("ssh-profile", "Existing SSH profile unavailable on " + socket.gethostname() + "; choose its configured worker connection once")
+    fields["port"] = port(fields["port"])
+    fields.update(authentication="unobserved", host_trust="unobserved",
+                  host_key_fingerprint="unavailable", execution_host=socket.gethostname())
+    return fields
 
 
 def remote_path(value):
@@ -66,7 +99,16 @@ def ssh_failure(phase, code, diagnostic="", log=None):
         message += ": " + detail
     if log:
         message += "; SSH log: " + str(log)
-    return ValueError(message)
+    layer = "endpoint-readiness" if phase == "SSH forward" and code is None else "ssh-transport"
+    if "Permission denied" in diagnostic:
+        layer = "ssh-authentication"
+    elif "Host key verification failed" in diagnostic or "HOST IDENTIFICATION HAS CHANGED" in diagnostic:
+        layer = "ssh-host-trust"
+    elif "Could not resolve hostname" in diagnostic:
+        layer = "ssh-profile"
+    elif "No such file" in diagnostic or "not found" in diagnostic:
+        layer = "worker-helper"
+    return ConnectionUnavailable(layer, message)
 
 
 def prepare_remote(args, user_url=None, confirmation=None):
@@ -85,7 +127,7 @@ def prepare_remote(args, user_url=None, confirmation=None):
         command = ["env", "FLIGHTCHECK_STATE_DIR=" + args.remote_state_dir, *command]
     script = "cd " + shlex.quote(args.checkout) + " && " + shlex.join(command)
     result = subprocess.run(
-        ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", args.ssh, script],
+        [*ssh_command(args), script],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
     )
     try:
@@ -112,7 +154,7 @@ def connection_observation_remote(args, confirmation, renew=False, timeout=20):
     if args.remote_state_dir:
         command = ["env", "FLIGHTCHECK_STATE_DIR=" + args.remote_state_dir, *command]
     script = "cd " + shlex.quote(args.checkout) + " && " + shlex.join(command)
-    result = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", args.ssh, script],
+    result = subprocess.run([*ssh_command(args), script],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     try:
         value = json.loads(result.stdout)
@@ -159,48 +201,146 @@ def connection_state():
 
 
 def resolve_profile(args):
-    """Reuse only confirmed connector configuration, never an old task URL.
-
-    A unique compatible profile supplies existing SSH authentication parameters.
-    The remote host/repository is checked again before forwarding. Ambiguity is
-    a once-per-connection selection, not another task-URL interview.
-    """
+    """Resolve recorded transport; stage an explicit local-name reconciliation only."""
     args = argparse.Namespace(**vars(args))
-    if not getattr(args, "checkout", None):
+    recovery = getattr(args, "recovery", False)
+    if not getattr(args, "checkout", None) and not recovery:
         raise ValueError("Select the exact recorded flight checkout with --checkout; a transport profile cannot select execution ownership")
     profiles = connection_state() / "connection-profiles"
     name = getattr(args, "profile", None)
     if name and not re.fullmatch(r"[a-f0-9]{24}", name):
         raise ValueError("Choose the recorded 24-character connection profile ID")
-    selected = []
+    selected, renamed = [], []
     if profiles.exists():
         maintainer.private_dir(profiles)
         paths = [profiles / (name + ".json")] if name else sorted(profiles.glob("*.json"))
         for path in paths:
             if path.is_symlink() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o077:
                 raise ValueError("Connection profiles must remain private regular files")
-            value = maintainer.read_json(path)
+            raw = path.read_bytes()
+            value = json.loads(raw)
             settings = value.get("settings", {})
             if (value.get("schema") != 1 or not isinstance(value.get("context"), dict)
                     or not isinstance(settings, dict)):
                 raise ValueError("Invalid saved connection profile; reconcile it explicitly")
-            # Checkout/task/state root are flight configuration. An explicit
-            # private state override must not prevent transport/auth reuse;
-            # the new worker still proves its identity before publication.
-            if all(getattr(args, key, None) in (None, settings.get(key))
-                   for key in ("ssh", "card_dir", "remote_python")):
-                selected.append((path.stem, value))
-    if getattr(args, "ssh", None) and getattr(args, "checkout", None) and not name:
-        return args
+            if not all(getattr(args, key, None) in (None, settings.get(key))
+                       for key in ("ssh", "card_dir", "remote_python")):
+                continue
+            row = (path.stem, value, hashlib.sha256(raw).hexdigest())
+            if value.get("browser_host") not in (None, socket.gethostname()):
+                renamed.append(row)
+            else:
+                selected.append(row)
+    staged = False
+    if not selected and renamed:
+        if not recovery or not getattr(args, "reconcile_route", False):
+            reason = "The saved browser-machine name differs from " + socket.gethostname() + "; confirm the same physical machine before explicitly reconciling its existing connection, or select this machine's connection"
+            if getattr(args, "reconcile_route", False):
+                reason = "Reconcile the browser-machine name through flightcheck-card locally before using direct connect"
+            raise ConnectionUnavailable("browser-host-identity", reason, next_action={"machine": socket.gethostname(), "context": "confirm same browser machine and explicitly reconcile or select its existing connection", "action": "confirm-browser-host-reconciliation", "codex": "$flightcheck-card", "claude": "/flightcheck-card"})
+        if len(renamed) != 1:
+            raise ConnectionUnavailable("browser-host-identity", "More than one saved connection has an earlier browser-machine name; choose the existing profile once before reconciliation")
+        selected, staged = renamed, True
+    explicit = getattr(args, "ssh", None) and getattr(args, "checkout", None) and not name
+    if explicit and not staged:
+        if not selected or not any(row[1].get("browser_host_reconciliations") for row in selected):
+            return args
+        # Reuse still permits a distinct recorded flight checkout. The remote
+        # identity preflight binds its repository before any preparation, and
+        # opening callers separately bind task/candidate/route/session.
+        if len(selected) != 1:
+            raise ConnectionUnavailable("browser-host-identity", "Choose the existing connection once before direct connect after a browser-machine name reconciliation")
+    if recovery and getattr(args, "ssh", None) and not selected:
+        return args  # Existing first setup: discover the configured worker project.
     if len(selected) != 1:
         raise ValueError("No unique compatible connection profile; run connect once on the browser machine with --ssh EXISTING_ALIAS and --checkout, or select --profile ID. No URL is needed.")
-    ident, value = selected[0]
+    ident, value, digest = selected[0]
     for key, setting in value["settings"].items():
         if key in ("ssh", "card_dir", "remote_python", "remote_state_dir") and getattr(args, key, None) is None:
             setattr(args, key, setting)
     args.profile = ident
     args.profile_context = value["context"]
+    args.expected_ssh_profile = value.get("ssh_profile")
+    args.browser_host_reconciliations = value.get("browser_host_reconciliations", [])
+    discovery = value.get("discovery", {})
+    if recovery and not getattr(args, "checkout", None):
+        args.checkout = discovery.get("checkout")
+        if not args.checkout:
+            raise ValueError("This older connection has no confirmed project discovery binding; select its configured project once on the browser machine")
+    args.discovery = discovery
+    if staged:
+        expected = args.expected_ssh_profile
+        if (not isinstance(value.get("browser_host"), str) or not value["browser_host"]
+                or not isinstance(expected, dict)
+                or any(not expected.get(key) for key in ("hostname", "user", "port"))
+                or expected.get("authentication") != "verified" or expected.get("host_trust") != "verified"):
+            raise ConnectionUnavailable("browser-host-identity", "The saved browser binding lacks a previously verified SSH profile; no automatic host-name adoption is available")
+        args.pending_browser_host_reconciliation = {"profile": ident, "digest": digest,
+            "from": value["browser_host"], "to": socket.gethostname(), "context": value["context"]}
     return args
+
+
+def reconcile_browser_host(args):
+    """Commit one explicitly staged local binding after read-only authentication."""
+    pending = getattr(args, "pending_browser_host_reconciliation", None)
+    if not pending:
+        return
+    if (not getattr(args, "reconcile_route", False) or pending["profile"] != args.profile
+            or pending["to"] != socket.gethostname() or pending["context"] != args.profile_context
+            or args.ssh_profile.get("authentication") != "verified"
+            or args.ssh_profile.get("host_trust") != "verified"
+            or any(args.expected_ssh_profile.get(key) != args.ssh_profile.get(key)
+                   for key in ("hostname", "user", "port"))):
+        raise ConnectionUnavailable("browser-host-identity", "Browser-machine name reconciliation needs the unchanged authenticated worker profile and project")
+    profiles = maintainer.private_dir(connection_state() / "connection-profiles")
+    lock_path = profiles / "profiles.lock"
+    if lock_path.is_symlink():
+        raise ValueError("Connection profile lock cannot be a symlink")
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = profiles / (args.profile + ".json")
+        if path.is_symlink() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o077:
+            raise ValueError("Connection profiles must remain private regular files")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != pending["digest"]:
+            raise ConnectionUnavailable("browser-host-identity", "The selected connection changed during verification; retry explicit reconciliation without replacing it")
+        value = json.loads(raw)
+        if value.get("browser_host") != pending["from"] or value.get("context") != pending["context"]:
+            raise ConnectionUnavailable("browser-host-identity", "The selected browser binding changed; no reconciliation was written")
+        history = value.get("browser_host_reconciliations", [])
+        if not isinstance(history, list):
+            raise ValueError("Invalid private browser reconciliation provenance")
+        provenance = {"profile": args.profile, "from": pending["from"], "to": pending["to"],
+                      "context": pending["context"], "at": time.time(), "source": "explicit --reconcile-route"}
+        value["browser_host"] = pending["to"]
+        value["browser_host_reconciliations"] = [*history[-7:], provenance]
+        maintainer.write_json(path, value)
+        args.browser_host_reconciliations = value["browser_host_reconciliations"]
+        args.pending_browser_host_reconciliation = None
+
+
+def opening_context_matches(args, context):
+    """Preserve an exact operation across its explicitly reconciled local name."""
+    current = {"host": socket.gethostname(), "session": getattr(args, "session", None)}
+    if context == current:
+        return True
+    if (not isinstance(context, dict) or set(context) != set(current)
+            or context.get("session") != current["session"]):
+        return False
+    history = getattr(args, "browser_host_reconciliations", [])
+    if not isinstance(history, list) or not isinstance(context.get("host"), str):
+        return False
+    # Follow only the existing bounded, explicitly verified same-profile chain.
+    # The intent itself is never rewritten, including after another rename.
+    names = {context["host"]}
+    for row in history[-8:]:
+        if (isinstance(row, dict) and row.get("profile") == getattr(args, "profile", None)
+                and row.get("context") == getattr(args, "profile_context", None)
+                and row.get("source") == "explicit --reconcile-route"
+                and isinstance(row.get("from"), str) and isinstance(row.get("to"), str)
+                and row["from"] in names):
+            names.add(row["to"])
+    return current["host"] in names
 
 
 def remember_profile(args, remote):
@@ -230,11 +370,27 @@ def remember_profile(args, remote):
             if (value.get("schema") == 1 and value.get("context") == context
                     and isinstance(saved, dict)
                     and all(saved.get(k) == v for k, v in identity.items())):
-                return  # Preserve the original profile bytes and state default.
+                if value.get("browser_host") not in (None, socket.gethostname()):
+                    raise ConnectionUnavailable("browser-host-identity", "The saved browser-machine name differs; use explicit same-machine profile reconciliation before continuing")
+                # Extend the established profile in place; never replace its
+                # transport defaults with a new flight's private state root.
+                if getattr(args, "discovery", None) and not value.get("discovery"):
+                    value["discovery"] = args.discovery
+                if getattr(args, "ssh_profile", None):
+                    value["ssh_profile"] = args.ssh_profile
+                value["browser_host"] = socket.gethostname()
+                maintainer.write_json(path, value)
+                return
         path = profiles / (key + ".json")
         if path.exists() or path.is_symlink():
             raise ValueError("Connection profile identity conflicts; reconcile it explicitly")
-        maintainer.write_json(path, {"schema": 1, "settings": settings, "context": context})
+        value = {"schema": 1, "settings": settings, "context": context, "browser_host": socket.gethostname(),
+                 "discovery": getattr(args, "discovery", None) or
+                 {"checkout": args.checkout, "card_dir": args.card_dir,
+                  "remote_state_dir": args.remote_state_dir, "remote_python": args.remote_python}}
+        if getattr(args, "ssh_profile", None):
+            value["ssh_profile"] = args.ssh_profile
+        maintainer.write_json(path, value)
 
 
 def connection_directory(args):
@@ -249,7 +405,7 @@ def identify_remote(args):
     """Check a saved profile before any mutating remote preparation."""
     command = [args.remote_python, "-B", str(PurePosixPath(args.card_dir) / "reply.py"), "identify", "--task", args.task]
     script = "cd " + shlex.quote(args.checkout) + " && " + shlex.join(command)
-    result = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", args.ssh, script],
+    result = subprocess.run([*ssh_command(args), script],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
     try:
         value = json.loads(result.stdout)
@@ -337,14 +493,25 @@ def establish(args, directory, allow_start=True):
                     or confirmed["host_url"] != remote["host_url"]
                     or confirmed.get("context") != route_confirmation.get("context")):
                 raise ValueError("Remote card or forwarded route changed during verification; retry on the same route")
-            maintainer.write_json(directory / "connection.json", {
+            current = {
                 "task": args.task, "local_port": local_port, "remote_port": remote_port,
                 "user_url": url, "candidate": remote["candidate"],
                 "pid": process.pid if process else saved.get("pid"),
                 "supervisor_pid": saved.get("supervisor_pid"),
                 "helper_directory": saved.get("helper_directory"),
                 "confirmation": route_confirmation,
-            })
+            }
+            opening = saved.get("opening")
+            if (saved.get("task") == args.task and isinstance(opening, dict)
+                    and opening.get("url") == url and opening.get("candidate") == remote["candidate"]
+                    and isinstance(opening.get("context"), dict)
+                    and opening_context_matches(args, opening["context"])
+                    and isinstance(saved.get("confirmation"), dict)
+                    and saved["confirmation"].get("context") == route_confirmation.get("context")):
+                # Every card connection writer uses connection.lock. This is
+                # the current intent, not a stale pre-opening manifest copy.
+                current["opening"] = opening
+            maintainer.write_json(directory / "connection.json", current)
             confirmed.update(status="published", user_url=url, footer="FlightCheck: [&lt; status /&gt;](" + url + ")",
                              browser_reachability="verified", browser_rendering="unobserved",
                              guidance="Forwarded task and candidate verified on this machine. Open the status link in your regular browser.")
@@ -413,6 +580,7 @@ def start_forward(args, directory, local_port, remote_port):
             ["ssh", "-N", "-T", "-S", "none", "-o", "ControlMaster=no",
              "-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no",
              "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+             "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
              "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
              "-L", forward, "--", args.ssh], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
@@ -429,7 +597,7 @@ def remote_observation(args, recover=False, timeout=4.5):
         command = ["env", "FLIGHTCHECK_STATE_DIR=" + args.remote_state_dir, *command]
     script = "cd " + shlex.quote(args.checkout) + " && " + shlex.join(command)
     result = subprocess.run(
-        ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", args.ssh, script],
+        [*ssh_command(args), script],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     try:
         data = json.loads(result.stdout)
@@ -682,8 +850,7 @@ def settings_remote(args, action, **values):
     if timeout <= 0:
         raise ValueError("Settings connection deadline ended")
     try:
-        result = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                                 "--", args.ssh, script], input=json.dumps(values),
+        result = subprocess.run([*ssh_command(args), script], input=json.dumps(values),
                                 capture_output=True, text=True, timeout=timeout)
         value = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1010,8 +1177,17 @@ def supervise(args):
             owns_monitor = False
         process = None
         retained = False
+        stop_watching = threading.Event()
+        watcher = None
         try:
             result, process = establish(args, directory, allow_start=owns_monitor)
+            open_card(args, directory, result)
+            if getattr(args, "watch_cards", False):
+                ready = threading.Event()
+                watcher = threading.Thread(target=watch_requests, args=(args, stop_watching, ready), daemon=True)
+                watcher.start()
+                ready.wait(1)
+                result["discovery"] = "active" if watcher.is_alive() else "existing"
             # Settings has its own project supervisor/forward lifetime. Closing
             # this card monitor never keeps or tears down a Settings lease.
             if result.get("settings", {}).get("status") == "available":
@@ -1026,15 +1202,22 @@ def supervise(args):
             result["monitor"] = "active" if owns_monitor else "existing"
             result["monitor_lifetime_seconds"] = MONITOR_LIFETIME
             if owns_monitor:
-                saved = maintainer.read_json(directory / "connection.json")
-                saved["supervisor_pid"] = os.getpid()
-                saved["helper_directory"] = str(Path(__file__).resolve().parent)
-                maintainer.write_json(directory / "connection.json", saved)
+                with (directory / "connection.lock").open("a") as connection_lock:
+                    fcntl.flock(connection_lock, fcntl.LOCK_EX)
+                    saved = maintainer.read_json(directory / "connection.json")
+                    saved["supervisor_pid"] = os.getpid()
+                    saved["helper_directory"] = str(Path(__file__).resolve().parent)
+                    maintainer.write_json(directory / "connection.json", saved)
             print(json.dumps(result), flush=True)
             sys.stdout.close()
             if owns_monitor:
                 final = monitor(args, directory, result, process)
                 retained = final.get("forward_retained", False)
+                # Release this flight's ownership before retaining the same
+                # bounded browser-machine supervisor for later requests.
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                if watcher is not None:
+                    watcher.join(MONITOR_LIFETIME)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             if isinstance(error, RetainedForward):
                 process, retained = error.process, True
@@ -1042,11 +1225,17 @@ def supervise(args):
                 maintainer.write_json(directory / "monitor.json", {"task": args.task, "status": "unavailable",
                                       "transport": "unobserved", "error": str(error)})
             else:
-                print(json.dumps({"status": "unavailable", "task": args.task,
-                                  "footer": "FlightCheck: &lt; status /&gt;", "error": str(error),
-                                  "browser_reachability": "unobserved", "browser_rendering": "unobserved"}), flush=True)
+                unavailable = {"status": "unavailable", "task": args.task,
+                               "footer": "FlightCheck: &lt; status /&gt;", "error": str(error),
+                               "failed_layer": getattr(error, "layer", "connector"),
+                               "browser_inspection": getattr(error, "inspection", None) or "unavailable",
+                               "browser_reachability": "unobserved", "browser_rendering": "unobserved"}
+                if getattr(error, "next_action", None):
+                    unavailable["next_action"] = error.next_action
+                print(json.dumps(unavailable), flush=True)
             return 1
         finally:
+            stop_watching.set()
             if not retained:
                 release_forward(args, process)
     return 0
@@ -1056,7 +1245,7 @@ def bind_helpers(directory):
     # Installed CLI source is materialized in a temporary directory. Bind only
     # the imported Python helpers privately so later bounded probes survive
     # that directory disappearing; this is not a project installation.
-    names = ("connect.py", "maintainer.py", "task_status.py", "task_details.py", "settings_opener.py")
+    names = ("connect.py", "maintainer.py", "task_status.py", "task_details.py", "settings_opener.py", "task_tab.py")
     sources = {name: Path(__file__).with_name(name).read_bytes() for name in names}
     identity = hashlib.sha256(json.dumps({name: hashlib.sha256(body).hexdigest()
                                          for name, body in sources.items()}, sort_keys=True).encode()).hexdigest()
@@ -1146,6 +1335,301 @@ def internal_main():
         finally:
             connection.close()
     return None
+
+
+def remote_targets(args, timeout=8):
+    """Read confirmed registered requests through the established SSH direction."""
+    discovery = getattr(args, "discovery", None) or {
+        "checkout": args.checkout, "card_dir": args.card_dir,
+        "remote_state_dir": args.remote_state_dir, "remote_python": args.remote_python}
+    command = [discovery.get("remote_python") or args.remote_python, "-B",
+               str(PurePosixPath(discovery.get("card_dir") or args.card_dir) / "reply.py"), "recovery-targets"]
+    if discovery.get("remote_state_dir"):
+        command = ["env", "FLIGHTCHECK_STATE_DIR=" + discovery["remote_state_dir"], *command]
+    script = "cd " + shlex.quote(discovery["checkout"]) + " && " + shlex.join(command)
+    run = subprocess.run([*ssh_command(args, verbose=True), script], stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=timeout)
+    if run.returncode:
+        if (run.returncode == 2 and re.search(
+                r"(?m)^reply\.py: error: argument command: invalid choice: ['\"]recovery-targets['\"](?:\s|$)", run.stderr)):
+            machine = (getattr(args, "profile_context", None) or {}).get("host") or args.ssh
+            raise ConnectionUnavailable("worker-helper",
+                "The configured worker helper does not support card recovery discovery. Use flightcheck-init's reviewed helper update on that worker, then retry card recovery.",
+                next_action={"machine": machine, "context": "configured worker project",
+                             "action": "reviewed-helper-update", "codex": "$flightcheck-init", "claude": "/flightcheck-init"})
+        raise ssh_failure("Browser-machine authenticated project discovery", run.returncode, run.stderr)
+    value = json.loads(run.stdout)
+    if value.get("status") != "recovery-targets" or not isinstance(value.get("targets"), list):
+        raise ValueError("The worker helper cannot discover registered cards; use flightcheck-init's reviewed helper update on that worker")
+    expected = getattr(args, "profile_context", None)
+    if expected and any(value.get("context", {}).get(key) != expected.get(key) for key in ("host", "repository")):
+        raise ConnectionUnavailable("worker-identity", "The authenticated SSH destination is a different worker/project; no connection was started")
+    if getattr(args, "ssh_profile", None) is not None:
+        args.ssh_profile.update(authentication="verified", host_trust="verified")
+        match = re.search(r"Server host key: [^\s]+ (SHA256:[A-Za-z0-9+/=]+)", run.stderr)
+        if match:
+            args.ssh_profile["host_key_fingerprint"] = match.group(1)
+    return value
+
+
+def bootstrap_discovery(args):
+    """Use only the host's existing registered active-checkouts index.
+
+    This small standard-library read needs no FlightCheck source checkout on
+    the browser machine and does not search the worker filesystem for projects.
+    """
+    script = '''import json,os
+from pathlib import Path
+base=Path(os.environ.get("XDG_STATE_HOME") or Path.home()/".local/state")/"flightcheck"
+rows=[]
+if base.exists():
+ for p in sorted(base.glob("*/active-checkouts/*.json"))[:32]:
+  if p.is_symlink() or p.stat().st_uid!=os.geteuid() or p.stat().st_mode&0o077: continue
+  v=json.loads(p.read_text())
+  if isinstance(v,dict) and v.get("checkout_binding") and v.get("checkout") not in [r["checkout"] for r in rows]: rows.append(v)
+print(json.dumps(rows))'''
+    run = subprocess.run([*ssh_command(args, verbose=True), shlex.join([args.remote_python, "-B", "-c", script])],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    if run.returncode:
+        raise ssh_failure("Browser-machine existing SSH access", run.returncode, run.stderr)
+    rows = json.loads(run.stdout)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("No configured active project is registered on the worker. Run flightcheck-card in that worker's existing flight; if helpers are absent, use flightcheck-init's reviewed setup first.")
+    if args.checkout:
+        rows = [row for row in rows if row.get("checkout") == args.checkout]
+    if len(rows) != 1:
+        return rows
+    row = rows[0]
+    args.checkout = row["checkout"]
+    # Installed projects publish their actual helper path in their request;
+    # try the recorded source form only after resolving this exact project.
+    args.remote_state_dir = str(Path(row["state"]).parent)
+    args.card_dir = row.get("card_dir") or args.card_dir
+    args.remote_python = row.get("remote_python") or args.remote_python
+    args.discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
+                      "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
+    return rows
+
+
+def open_card(args, directory, result):
+    """Browser-machine-only OS opening, after exact endpoint verification."""
+    if not getattr(args, "open_card", False):
+        return
+    connection_path = directory / "connection.json"
+    with (directory / "connection.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        saved = maintainer.read_json(connection_path)
+        if any(saved.get(key) != result.get(key) for key in ("task", "candidate", "user_url")):
+            raise ValueError("The owned connection changed before native opening; retry recovery on the same recorded route")
+        previous = saved.get("opening", {})
+        url = result["user_url"]
+        observer = getattr(args, "session", None)
+        current_context = {"host": socket.gethostname(), "session": observer}
+        observed_path = getattr(args, "browser_observation", None)
+        result["browser_inspection"] = "unavailable"
+        action = None
+        inventory_confirms_absence = False
+        if observed_path:
+            from task_tab import discover
+            try:
+                observation_path = Path(observed_path)
+                info = observation_path.stat()
+                if observation_path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    raise ValueError("Browser observation must remain private")
+                observed = maintainer.read_json(observation_path)
+                if not isinstance(observed, dict):
+                    raise ValueError("Browser observation must be an object")
+                if (observed.get("schema") != 1 or observed.get("context") != result.get("context") or
+                        not -5 <= time.time() - observed.get("observed_at", 0) <= 30):
+                    raise ValueError("Browser observation is stale or belongs to another worker/session")
+            except (OSError, ValueError, TypeError) as error:
+                raise ConnectionUnavailable("browser-observation", str(error), inspection="rejected") from None
+            plan = discover(args.task, result["candidate"], observed, urlsplit(result["host_url"]).port)
+            result["browser_inspection"] = plan["inspection"]
+            action = plan["action"]
+            selected_url = plan.get("user_url")
+            activation = observed.get("activation", {})
+            if not selected_url and action == "requested" and isinstance(activation, dict):
+                selected_url = activation.get("url")
+            if selected_url and selected_url != url:
+                # Rendering/navigation observations belong to their exact
+                # route. They cannot silently replace this owned connector.
+                result.update(browser_action="fallback", opening="unavailable", browser_rendering="unobserved",
+                              guidance="The browser observation identifies another route for this card. Reconcile the existing connection explicitly before using that tab.")
+                return
+            result["browser_action"] = action
+            result["browser_rendering"] = plan.get("browser_rendering", "unobserved")
+            if action == "fallback":
+                result["opening"] = "unavailable"
+                result["guidance"] = plan.get("reason", "Refresh the existing card through supported native controls; no duplicate tab was opened.")
+                return
+            if action in ("keep", "reveal", "requested"):
+                if plan.get("tab_id"):
+                    result["tab_id"] = plan["tab_id"]
+                result["opening"] = "requested" if action == "requested" else "already-open" if action == "keep" else "reveal-required"
+                return
+            inventory_confirms_absence = (isinstance(observed.get("tabs"), list)
+                                          and action == "open" and selected_url == url)
+        same_request = (previous.get("url") == url and previous.get("candidate") == result["candidate"]
+                        and opening_context_matches(args, previous.get("context")))
+        if same_request and previous.get("status") in ("requested", "unknown") and not inventory_confirms_absence:
+            result["opening"] = previous["status"]
+            if action == "open":
+                result["browser_action"] = "requested"
+            return
+        if not maintainer.current_card(args.task, urlsplit(url).port, result["candidate"], urlsplit(result["host_url"]).port):
+            raise ValueError("The browser-facing candidate changed before opening")
+        # Retain intent before the external request. An interruption is unknown,
+        # never permission to repeatedly open duplicate tabs.
+        saved["opening"] = {"url": url, "candidate": result["candidate"], "context": current_context,
+                             "status": "unknown", "at": time.time()}
+        maintainer.write_json(connection_path, saved)
+        outcome = []
+        def request():
+            try:
+                outcome.append(bool(webbrowser.open(url)))
+            except (OSError, webbrowser.Error):
+                outcome.append(False)
+        opening = threading.Thread(target=request, daemon=True)
+        opening.start()
+        opening.join(3)
+        saved["opening"]["status"] = "unknown" if opening.is_alive() else "requested" if outcome and outcome[0] else "unavailable"
+        maintainer.write_json(connection_path, saved)
+        result["opening"] = saved["opening"]["status"]
+        result["browser_rendering"] = "unobserved"
+
+
+def watch_requests(args, stop, ready):
+    """Extend the existing bounded connector supervisor to later flights."""
+    identity = hashlib.sha256(json.dumps([args.ssh, args.profile_context], sort_keys=True).encode()).hexdigest()[:24]
+    directory = maintainer.private_dir(maintainer.private_dir(connection_state() / "connection-profiles") / identity)
+    with (directory / "discovery.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            ready.set()
+            return
+        ready.set()
+        deadline = time.monotonic() + MONITOR_LIFETIME
+        failures = 0
+        seen = {(args.checkout, args.task): getattr(args, "request_at", 0)}
+        while not stop.wait(MONITOR_INTERVAL) and time.monotonic() < deadline:
+            try:
+                observed = remote_targets(args, timeout=4.5)
+                failures = 0
+                for row in observed["targets"][:32]:
+                    key = row["checkout"], row["task"]
+                    if key == (args.checkout, args.task) or seen.get(key, 0) >= row["requested_at"]:
+                        continue
+                    child = target_args(args, row, watch=False)
+                    result = connect(child)
+                    if result.get("status") == "published":
+                        seen[key] = row["requested_at"]
+                maintainer.write_json(directory / "discovery.json", {"status": "observed", "at": time.time(),
+                                      "host": observed["context"].get("host")})
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                failures += 1
+                maintainer.write_json(directory / "discovery.json", {"status": "unavailable", "reason": str(error), "at": time.time()})
+                if failures >= RECOVERY_ATTEMPTS:
+                    return
+
+
+def target_args(args, target, watch=True):
+    values = dict(vars(args), checkout=target["checkout"], task=target["task"],
+                  card_dir=target["card_dir"], remote_state_dir=target["remote_state_dir"],
+                  remote_python=target.get("remote_python") or args.remote_python,
+                  settings=False, open_settings=False, open_card=True, watch_cards=watch,
+                  request_at=target["requested_at"], title=None, details=None, local_port=None,
+                  settings_local_port=None, recovery=False)
+    if isinstance(values.get("browser_observation"), Path):
+        values["browser_observation"] = str(values["browser_observation"])
+    if getattr(args, "task", None) not in (None, target["task"]):
+        values["browser_observation"] = None
+    return argparse.Namespace(**values)
+
+
+def recover_browser(args):
+    # A remote execution context cannot become a browser machine by changing a
+    # role flag. Native remote desktop clients must invoke their local skill.
+    if any(os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        return {"status": "blocked", "failed_layer": "browser-machine-execution",
+                "error": "This session executes on the SSH worker. Run flightcheck-card in a local session on the machine displaying the browser.",
+                "next_action": {"context": "browser-machine local execution", "codex": "$flightcheck-card", "claude": "/flightcheck-card"},
+                "footer": "FlightCheck: &lt; status /&gt;"}
+    args = argparse.Namespace(**dict(vars(args), recovery=True, settings=False, open_settings=False,
+                                     title=None, details=None, settings_local_port=None))
+    try:
+        args = resolve_profile(args)
+    except ConnectionUnavailable:
+        raise
+    except ValueError as error:
+        if not str(error).startswith(("No unique compatible", "This older connection")):
+            raise
+        aliases = []
+        config = Path.home() / ".ssh/config"
+        if config.is_file():
+            for line in config.read_text().splitlines():
+                fields = shlex.split(line, comments=True)
+                if fields and fields[0].lower() == "host":
+                    aliases += [value for value in fields[1:] if not any(char in value for char in "*?!")]
+        return {"status": "blocked", "failed_layer": "ssh-profile", "machine": "browser",
+                "choices": [{"ssh": alias, "label": alias} for alias in sorted(set(aliases))[:32]],
+                "error": "On " + socket.gethostname() + ", choose the existing SSH connection to the worker once. The skill will discover its registered project/card; no URLs, ports or private paths are needed.",
+                "next_action": {"machine": socket.gethostname(), "context": "local existing SSH connection selection"},
+                "footer": "FlightCheck: &lt; status /&gt;"}
+    args.card_dir = args.card_dir or ".flightcheck/status-card"
+    args.remote_python = args.remote_python or "python3"
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]*", args.ssh):
+        raise ValueError("Choose an existing SSH alias, without SSH options")
+    args.ssh_profile = qualify_profile(args)
+    previous_profile = getattr(args, "expected_ssh_profile", None)
+    if (getattr(args, "pending_browser_host_reconciliation", None)
+            and any(previous_profile.get(key) != args.ssh_profile[key] for key in ("hostname", "user", "port"))):
+        raise ConnectionUnavailable("ssh-profile", "A browser-machine name reconciliation cannot also change its effective SSH destination, user or port")
+    if (isinstance(previous_profile, dict) and any(previous_profile.get(key) != args.ssh_profile[key]
+            for key in ("hostname", "user", "port")) and not args.reconcile_route):
+        raise ValueError("The browser machine's effective SSH destination/user/port changed; reconcile this recorded connection explicitly")
+    if not getattr(args, "discovery", None):
+        if args.checkout:
+            args.discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
+                              "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
+        else:
+            rows = bootstrap_discovery(args)
+            if len(rows) != 1:
+                return {"status": "blocked", "failed_layer": "project-selection", "choices": rows,
+                        "error": "Choose the configured worker project once; no URL or flight identifiers are needed.",
+                        "footer": "FlightCheck: &lt; status /&gt;"}
+    observed = remote_targets(args)
+    args.profile_context = {key: observed["context"].get(key) for key in ("host", "repository")}
+    choices = [row for row in observed["targets"] if not args.task or row["task"] == args.task]
+    if len(choices) != 1:
+        return {"status": "blocked", "failed_layer": "flight-selection", "choices": choices,
+                "error": "Choose the existing flight to recover." if choices else "Run flightcheck-card in the worker's existing flight first; no eligible card request is currently registered.",
+                "footer": "FlightCheck: &lt; status /&gt;"}
+    selected = target_args(args, choices[0])
+    if choices[0].get("producer_state") in ("expired", "stale"):
+        return {"status": "blocked", "failed_layer": "worker-producer",
+                "error": "The existing flight's producer lease ended. Resume that flight on " + str(observed["context"].get("host")) + "; then invoke flightcheck-card there and on this browser machine.",
+                "next_action": {"machine": observed["context"].get("host"), "context": "existing worker flight", "codex": "$flightcheck-card", "claude": "/flightcheck-card"},
+                "footer": "FlightCheck: &lt; status /&gt;"}
+    reconcile_browser_host(selected)
+    result = connect(selected)
+    result["ssh_profile"] = selected.ssh_profile
+    result["machine"] = "browser"
+    result["execution_host"] = socket.gethostname()
+    result["browser_machine_context"] = "Explicit local skill context; qualify this observed host through the native client"
+    if result.get("status") == "published":
+        result["status"] = "already-connected" if result.get("monitor") == "existing" else "recovered"
+    else:
+        result["status"] = "blocked"
+        result.setdefault("failed_layer", "connector")
+    result["layers"] = {"publication": result.get("publication", "unobserved"),
+                        "native_open": result.get("opening", "unobserved"), "inspection": result.get("browser_inspection", "unavailable"),
+                        "local_execution": "browser-machine", "ssh_profile": "verified",
+                        "connector": result.get("monitor", "unavailable"),
+                        "endpoint": result.get("browser_reachability", "unobserved"),
+                        "rendering": result.get("browser_rendering", "unobserved")}
+    return result
 
 
 def main():

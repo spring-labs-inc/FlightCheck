@@ -24,6 +24,19 @@ from task_status import task_id, validate_task_url
 PHASES = ("start", "update", "approval", "blocker", "repair", "resume", "end")
 
 
+def recovery_module():
+    # The workflow has a different recovery.py; never depend on sys.path order
+    # or import a previously cached workflow module under that generic name.
+    import importlib.util
+    name = "flightcheck_card_recovery"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("recovery.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
 def published_card(task, port, candidate):
     return maintainer.current_card(task, port, candidate) if port else None
 
@@ -317,7 +330,9 @@ def prepare(checkout, state, args):
                         record["route_unverified"] = True
                 except ValueError as error:
                     record["route_unverified"] = True
-                    native = {"action": "fallback", "reason": str(error)}
+                    inspected = native.get("inspection", "rejected") if native else "rejected"
+                    native = {"action": "fallback", "reason": str(error), "inspection": inspected,
+                              "failed_layer": "browser-route" if native else "browser-observation"}
             maintainer.write_json(directory / "reply-route.json", record)
             result = observation(record, current, live, live["verdict"] if live else "Pending",
                                  configured_route(record, context, checkout, directory))
@@ -338,6 +353,10 @@ def prepare(checkout, state, args):
                 result["settings"] = {"status": "unavailable"}
             if native:
                 result["browser_action"] = native["action"]
+                result["browser_inspection"] = native.get("inspection", "unavailable")
+                if native.get("reason"):
+                    result["native_diagnostic"] = native["reason"]
+                    result["failed_layer"] = native.get("failed_layer", "browser-endpoint")
                 result["route_attempts"] = native.get("route_attempts", ["native"])
                 result["browser_visibility"] = native.get("browser_visibility", "unobserved")
                 if native.get("tab_id"):
@@ -350,6 +369,13 @@ def prepare(checkout, state, args):
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result = observation(record, maintainer.candidate(checkout), False)
             result["error"] = str(error)
+        # Both ordinary activation/resume and the explicit recovery skill use
+        # the same decision/request routine. Failure here cannot hide a card
+        # that was already published through the existing compatibility path.
+        try:
+            result = recovery_module().automatic(checkout, state, args, result)
+        except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
+            result["recovery"] = {"routine": "existing-card-v1", "request": "unavailable", "reason": str(error)}
         return result
 
 
@@ -487,7 +513,7 @@ def observe(checkout, state, args, recover=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "check", "observe", "recover", "identify", "reject-connection", "confirm-connection"))
+    parser.add_argument("command", choices=("prepare", "check", "observe", "recover", "identify", "recovery-targets", "reject-connection", "confirm-connection"))
     parser.add_argument("--context", choices=("controller", "ordinary", "reviewer"), default="controller")
     parser.add_argument("--task", type=task_id)
     parser.add_argument("--title")
@@ -513,20 +539,22 @@ def main():
         return 0
     result = None
     try:
-        if not args.task:
+        if not args.task and args.command != "recovery-targets":
             raise ValueError("Select an active flight with --task")
         if bool(args.verdict) != bool(args.verdict_candidate):
             raise ValueError("Pass --verdict and --verdict-candidate together")
         if args.user_url:
             browser_url(args.user_url, args.task)
         checkout = maintainer.git_path(Path.cwd(), "--show-toplevel")
-        if args.command == "identify":
+        if args.command == "recovery-targets":
+            result = recovery_module().targets(checkout)
+        elif args.command == "identify":
             # Read-only profile compatibility probe: no state directory, task
             # publication, monitor, listener or configuration is created.
             result = {"status": "identified", "task": args.task, "context": route_context(checkout, args.session)}
         else:
             state = maintainer.state_dir(checkout)
-        if args.command == "identify":
+        if args.command in ("identify", "recovery-targets"):
             pass
         elif args.command in ("observe", "recover"):
             result = observe(checkout, state, args, args.command == "recover")
@@ -547,7 +575,7 @@ def main():
                   "footer": footer(None), "known_url": known_url,
                   "publication": "unavailable", "browser_reachability": "unobserved", "browser_rendering": "unobserved"}
     print(json.dumps(result, indent=2))
-    return 0 if result["status"] in ("published", "observed", "identified", "connection-rejected", "connection-superseded", "connection-confirmed") else 1
+    return 0 if result["status"] in ("published", "observed", "identified", "recovery-targets", "connection-rejected", "connection-superseded", "connection-confirmed") else 1
 
 
 if __name__ == "__main__":

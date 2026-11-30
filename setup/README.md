@@ -230,17 +230,39 @@ The [qualification record](https://github.com/spring-labs-inc/FlightCheck/blob/m
 
 ## Branded skills, discovery and upgrades
 
-Installation adds three project skills per selected client: `.agents/skills/<name>/` for Codex and `.claude/skills/<name>/` for Claude.
+Installation adds four project skills per selected client: `.agents/skills/<name>/` for Codex and `.claude/skills/<name>/` for Claude.
 
 | Skill | Codex | Claude | Purpose |
 | --- | --- | --- | --- |
 | `flightcheck-init` | `$flightcheck-init` | `/flightcheck-init` | Setup through the existing initializer. |
 | `flightcheck` | `$flightcheck` | `/flightcheck` | Start or resume a flight. |
 | `flightcheck-audit` | `$flightcheck-audit` | `/flightcheck-audit` | Read-only repository audit summary. |
+| `flightcheck-card` | `$flightcheck-card` | `/flightcheck-card` | Open or recover an existing flight card. |
 
-Start a fresh session after installation. Type `$` (Codex) or `/` (Claude) and confirm that all three appear, or invoke one by name. `flightcheck` keeps the configured activation. Init and audit are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
+Start a fresh session after installation. Type `$` (Codex) or `/` (Claude) and confirm that all four appear, or invoke one by name. `flightcheck` keeps the configured activation. Init, audit and card recovery are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
 
-The terminal commands remain the alternatives: `flightcheck init`, `flightcheck doctor`, `flightcheck recover`, `flightcheck audit`, and the Settings audit action. `flightcheck init` is a terminal command, not an automatically registered slash command.
+The terminal commands remain the alternatives: `flightcheck init`, `flightcheck doctor`, `flightcheck recover` for an interrupted installation, `flightcheck audit`, `flightcheck card recover` for an existing card, and the Settings audit action. `flightcheck init` is a terminal command, not an automatically registered slash command.
+
+### Card recovery on the browser machine
+
+Healthy configured flights open their cards automatically. Use `$flightcheck-card` in Codex or `/flightcheck-card` in Claude when an existing card needs recovery. The skill calls the same `flightcheck card recover` helper used by activation/resume; it does not start another development flight, reset stages, run project checks or grant editing authority.
+
+For an SSH-backed flight, distinguish the two machines. The worker owns the project and card listener. The machine displaying the browser owns the connector and outbound SSH connection. In the supported airJoker → mac-mini example, an SSH-backed Codex Desktop chat executes on mac-mini. If recovery names airJoker as the next step, run the skill in an actual **local session on airJoker**, using `$flightcheck-card` or `/flightcheck-card`. There is no reverse-SSH requirement and no need to copy a source checkout or shuttle task IDs, paths, ports or URLs between sessions. Once both required invocations have run, they resume the confirmed connection.
+
+The browser machine needs the installed FlightCheck CLI containing `card recover`, its existing `ssh` executable, and a configured authenticated SSH profile with trusted host identity for the worker. Confirm the reviewed tool/source version; published `0.1.0` predates this recovery entry point. Installation/update uses the existing package or reviewed-source procedures and requires the owner's normal setup decision. Recovery never installs packages, creates keys, accepts unknown host keys or changes SSH/client configuration.
+
+The agent uses `flightcheck card recover --json --machine browser` in that browser-machine session. The worker uses `flightcheck card recover --json --project . --machine worker` from the confirmed execution checkout. A compatible saved profile supplies known transport settings; first setup may require one short choice of an existing worker profile/project. A configured project with only installed helpers can use its configured Python and `.flightcheck/status-card/recovery.py` instead of the CLI. The browser-machine CLI needs no local project installation or FlightCheck source checkout.
+
+To make the skill available before any project is configured on the browser machine, explicitly install only `workflow/skills/flightcheck-card` at user scope through the native skill mechanism. With GitHub CLI, select the reviewed commit containing this skill and use one of:
+
+```sh
+gh skill install spring-labs-inc/FlightCheck workflow/skills/flightcheck-card --pin REVIEWED_COMMIT --agent codex --scope user
+gh skill install spring-labs-inc/FlightCheck workflow/skills/flightcheck-card --pin REVIEWED_COMMIT --agent claude-code --scope user
+```
+
+Replace `REVIEWED_COMMIT` with that reviewed commit; a published tag predating the skill cannot supply it. Confirm your client's options with `gh skill install --help`. The built-in Codex `$skill-installer` can install the same repository/path. This is a one-time owner-approved skill setup and needs no local source checkout. Keep an existing conflicting skill and reconcile it explicitly; do not use `--force`. The skill's instructions are self-contained; the installed CLI supplies the helper. Installing the CLI does not silently install user-scope skills.
+
+A live connector can recover its interrupted owned SSH child. A fully stopped connector requires observed browser-machine native startup or the local skill invocation; a saved profile or HTTP check alone cannot start it. The result distinguishes helper availability, execution context, authenticated profile/project, connector process, endpoint task/candidate and actual rendering. If native local execution, inspection or authentication is unavailable, retain the existing flight and report that exact failed layer and supported next action. A queued native open is not rendering proof. Repeated invocations preserve the route and other flights; restoring transport does not renew revoked/expired Settings authorization or bypass disabled Settings.
 
 ### Before a project is configured
 

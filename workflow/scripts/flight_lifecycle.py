@@ -594,12 +594,23 @@ def _preserved(record, item, files, preservation):
     return {"verified": True, "producer": producer, "files": observed, "receipt_sha256": _hash(receipt)}
 
 
-def _saved_preservation(record, item):
-    """After native removal, verify the actual external copies bound beforehand."""
+def _saved_preservation(record, item, *, allow_retained=False):
+    """Verify external copies bound before native action or approved retention."""
     intent = next((row for row in reversed(_events(record, item["id"])) if row.get("event") == "intent"), None)
-    if not intent or not isinstance(intent.get("preservation"), dict):
+    proof = intent.get("preservation") if intent else None
+    if intent is None and allow_retained:
+        cleanup = record["cleanup"]
+        closure = cleanup.get("closure", {})
+        row = next((x for x in closure.get("artifacts", []) if x.get("id") == item["id"]), {})
+        if (record["lifecycle"]["state"] == "closed" and closure.get("disposition_complete") is True
+                and closure.get("binding") == cleanup.get("frozen_binding")
+                and row.get("identity") == item["identity"]
+                and row.get("expected_oid") == cleanup["frozen_binding"]["source_head"]
+                and row.get("disposition") == "retained_accepted"):
+            verify_handoff(record, closure.get("accountable_handoff"), cleanup["frozen_binding"]["source_head"])
+            proof = row.get("preservation")
+    if not isinstance(proof, dict):
         raise LifecycleError("Native removal lacks its pre-action preservation observation")
-    proof = intent["preservation"]
     if not proof.get("verified"):
         raise LifecycleError("Private preservation was not verified before native removal")
     roots = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "worktree"]
@@ -988,8 +999,14 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                              if x.get("decision", {}).get("kind") == "deferred-disposition"), None)
     if retention and (isinstance(persistent_deferred, dict) or amended_deferred):
         try:
+            manual_handoff = next((amendment["decision"].get("handoff")
+                for event in reversed(cleanup["operations"]) if event.get("event") == "owner_manual"
+                for amendment in cleanup.get("owner_amendments", [])
+                if amendment["id"] == event.get("amendment_id")
+                and amendment["decision"].get("kind") == "manual-removal"
+                and event.get("expected_oid") == head), None)
             report["accountable_handoff"] = verify_handoff(record,
-                amended_deferred["handoff"] if amended_deferred else (client_state or {}).get("handoff"), head)
+                amended_deferred["handoff"] if amended_deferred else (client_state or {}).get("handoff", manual_handoff), head)
         except (OSError, ValueError, KeyError) as error:
             report["blockers"].append(str(error))
     report["global_blockers"] = list(report["blockers"])
@@ -1065,6 +1082,8 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
         external_request = (row.get("reason_code") == "native_pending" and native_cleanup is not None)
         if row["state"] not in ("eligible", "already_absent") and not external_request:
             continue  # Blocked/retained rows cannot suppress independent eligible actions.
+        if row["state"] == "already_absent" and row.get("last_operation", {}).get("event") == "owner_manual":
+            continue  # Fresh planning verified the manual proof; preserve its actual method/history.
         operation_id = "cleanup-" + _hash({"plan": current["plan_sha256"], "artifact": row["id"]})[:24]
         event = {"event": "intent", "artifact_id": row["id"], "operation_id": operation_id,
                  "expected_oid": row["expected_oid"], "state": "started"}
@@ -1300,6 +1319,12 @@ def _verify_manual(root, record, amendment, result):
     heads = _out(root, "bundle", "list-heads", str(bundle))
     if not any(line.split()[0] == binding["source_head"] for line in heads.splitlines()):
         raise LifecycleError("Recovery bundle does not preserve the exact accepted source OID")
+    source_refs = {item["identity"] for item in binding["inventory"] if item["kind"] in ("local_branch", "remote_branch")}
+    source_refs |= {"refs/heads/" + item["branch"] for item in binding["inventory"]
+                    if item["kind"] == "worktree" and item.get("branch")}
+    if any(ref in source_refs and oid != binding["source_head"]
+           for oid, ref in (line.split() for line in heads.splitlines())):
+        raise LifecycleError("Recovery bundle advertises a changed scoped source ref; preserve its new work")
     archive = _evidence_file(record, recovery.get("archive"))
     manifest = _evidence_object(record, recovery.get("manifest"))
     if (manifest.get("flight") != record["flight"] or manifest.get("source_head") != binding["source_head"]
@@ -1388,7 +1413,7 @@ def _verify_manual(root, record, amendment, result):
                 current_tip = _local_ref(root, "refs/heads/" + item["branch"])
                 if current_tip is not None and current_tip != binding["source_head"]:
                     raise LifecycleError("Source ref changed after accepted delivery; preserve its new work")
-            _saved_preservation(record, item)
+            _saved_preservation(record, item, allow_retained=True)
             # The preserved worktree's Git pointer binds archived bytes to the
             # registered administrative identity, rather than a lookalike path.
             pointer = expected.get(".git")
@@ -1419,7 +1444,8 @@ def reconcile_owner(control_checkout, registry, flight, amendment_id, result, *,
     amendment = next((x for x in record.get("cleanup", {}).get("owner_amendments", []) if x["id"] == amendment_id), None)
     if amendment is None:
         raise LifecycleError("Unknown amendment; use amend-owner with exact frozen scope first")
-    report = _build_plan(root, registry, flight, delivery=delivery, policy=policy)
+    report = _build_plan(root, registry, flight, delivery=delivery, policy=policy,
+                         client_state={"handoff": amendment["decision"].get("handoff")})
     if report.get("global_blockers") or report.get("binding") != record["cleanup"].get("frozen_binding"):
         raise LifecycleError("Current source/integration/authority verification blocks owner reconciliation: " + "; ".join(report.get("blockers", [])))
     verified = _verify_manual(root, record, amendment, result)
