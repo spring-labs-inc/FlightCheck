@@ -147,6 +147,19 @@ function workState(item, data) {
   return undefined;
 }
 
+function workReference(item) {
+  const label = item.label.replace(/^(?:epic|issue|pr)\s+(?=#)/i, "");
+  if (item.kind === "epic") return label;
+  try {
+    const destination = new URL(item.url);
+    const identity = destination.pathname.match(/^\/[^/]+\/[^/]+\/(issues|pull)\/([1-9][0-9]*)\/?$/);
+    if (destination.protocol === "https:" && destination.hostname === "github.com"
+        && !destination.port && !destination.username && !destination.password && !destination.search
+        && identity && (item.kind === "pr") === (identity[1] === "pull")) return `#${identity[2]}`;
+  } catch { /* Legacy links may not expose a known destination identity. */ }
+  return label.match(/#[1-9][0-9]*\b/)?.[0] ?? "#?";
+}
+
 function renderWorkLinks(links, stages, data) {
   issueStages = stages;
   const visible = links.map(item => ({...item, displayState:workState(item, data)})).filter(item => item.displayState);
@@ -192,15 +205,15 @@ function renderWorkLinks(links, stages, data) {
       entry.dataset.state = item.displayState;
       const active = item.displayState === "active";
       entry.append(element("span", active ? "[" : "✓", "work-link-mark"));
-      const label = item.label.replace(/^(?:epic|issue|pr)\s+(?=#)/i, "");
-      const reference = kind === "epic" ? label : (label.match(/^#\d+\b/)?.[0] ?? label);
+      const reference = workReference(item);
+      const fullTitle = item.title || item.label;
       const shortTitle = item.title && item.title.length > 48 ? `${item.title.slice(0, 48).replace(/\s+\S*$/, "").replace(/[,:;]$/, "")} …` : item.title;
       const text = kind === "epic" && shortTitle ? `${reference} ${shortTitle}` : reference;
       const button = element("button", text, "work-link-select");
       button.type = "button";
-      button.title = item.title || item.label;
+      button.title = fullTitle;
       button.setAttribute("aria-controls", "work-link-detail");
-      button.setAttribute("aria-label", `${labels[kind]} ${reference}${item.title ? " " + item.title : ""}, ${item.displayState}`);
+      button.setAttribute("aria-label", `${labels[kind]} ${reference}${fullTitle !== reference ? " " + fullTitle : ""}, ${item.displayState}`);
       const choice = {key:`${kind}:${item.url}`, item, button};
       button.addEventListener("click", () => { selectedWorkLink = selectedWorkLink?.key === choice.key ? undefined : choice; showSelection(); });
       choices.push(choice); entry.append(button);
