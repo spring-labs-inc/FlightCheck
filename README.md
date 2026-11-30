@@ -91,7 +91,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Available skills**
 
-These names are available in current source. Published `0.1.0` still uses `develop-change`; see [source setup and skill upgrades](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#branded-skills-discovery-and-upgrades).
+These names are available in current source. Published `0.1.0` uses the former development entry point; see [source setup and skill upgrades](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#branded-skills-discovery-and-upgrades).
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |

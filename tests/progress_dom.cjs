@@ -215,7 +215,7 @@ async function runMetadata(script, html) {
   const pr={work_status:{state:'completed',basis:'merged',candidate:'candidate-one',observed_at:'2026-01-01T00:00:00Z'},kind:'pr',label:'#119',url:'https://github.com/example/project/pull/119',title:'PR title',metadata:{state:'empty'}};
   // Source activity order cannot put an issue or PR above the Epic.
   const e=await harness(script,html);await e.start(snapshot({links:[issue,pr,epic]}));
-  assert.equal(e.byId('links').children.length,2);assert.match(e.byId('links').children[0].textContent,/^Epic/);assert.match(e.byId('links').children[1].textContent,/Issue.*PR/);
+  assert.equal(e.byId('links').children.length,3);assert.match(e.byId('links').children[0].textContent,/^Epic/);assert.match(e.byId('links').children[1].textContent,/^Issue/);assert.match(e.byId('links').children[2].textContent,/^PR/);
   assert.match(css,/\.work-links li\.work-link-epic\s*\{[^}]*display:\s*block/,'Epic owns the first line; issues and PRs follow below');
   function firstButton(node) { return node.tagName==='button' ? node : node.children.filter(c=>typeof c!=='string').map(firstButton).find(Boolean); }
   let epicButton=firstButton(e.byId('links'));
