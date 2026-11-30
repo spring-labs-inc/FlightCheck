@@ -21,7 +21,7 @@
 
 # FlightCheck
 
-<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/ad14a3f522cb152fd5adb14640e99d7a0667ecdc/docs/status-card-preview.png" alt="Synthetic FlightCheck task status card with an expanded issue, workflow stages, local checks, and CI observations">
+<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/3af087f7891a3fca1651f1fa1730b5d6e864d9ba/docs/status-card-preview.png" alt="Synthetic FlightCheck task status card with Work Links, workflow stages, local checks, CI observations and checkout identity">
 
 FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.
 
@@ -91,7 +91,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Available skills**
 
-These names are available in current source. Published `0.1.0` still uses `develop-change`; see [source setup and skill upgrades](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#branded-skills-discovery-and-upgrades).
+These names are available in current source. Published `0.1.0` uses the former development entry point; see [source setup and skill upgrades](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#branded-skills-discovery-and-upgrades).
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |

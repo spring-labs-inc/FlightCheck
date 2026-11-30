@@ -22,9 +22,11 @@ Every other displayed item state uses **400**, including completed, failed,
 unavailable, interrupted, stale, cancelled, skipped and pending. Headings and
 Settings editing controls retain their existing typography.
 
-Work Links use orange `→ [ item ]` for active work and green `✓ item` for accepted
-completion. The number/name shares its indicator's color, including completed
-Epics and PRs. Selection adds only a contrasting border; moving focus changes
+Active items use orange `[ item ]` without a leading status arrow. This applies
+to Work Links, current Workflow Stages, running Local Checks and applicable CI.
+Accepted Work Link completion uses green `✓ item`, including completed Epics and
+PRs. The reference shares its indicator's color. Navigation, disclosure and
+separate external-destination arrows retain their existing purposes. Selection adds only a contrasting border; moving focus changes
 only the focus outline. It never changes an item's status color or weight.
 
 The existing light-appearance media query supplies readable equivalents. Palette
@@ -45,10 +47,11 @@ current stage. A current prepared PR observation can establish confirmed merge.
 Parent Epics remain active until their required work has accepted completion;
 controllers publish the agreed Epic classification and actual parent observation.
 
-Visible Epics lead with their number and concise title. Issues and PRs share the
-next row, with one label per nonempty kind, comma-separated references, and a
-separator between groups. Existing activity ordering remains within each kind.
-Counts describe visible qualifying references. A newly hidden/removed item loses
+Each nonempty kind has its own row, with a blue Epic, Issue or PR label. Epics
+retain their number and concise title; Issue and PR buttons display only their
+numbers, with comma-separated references within each kind and no group separator.
+Full titles remain in accessible names and selected details. Existing activity
+ordering, underlying counts and eligibility remain; no count annotation is shown. A newly hidden/removed item loses
 selection, details and its actionable destination; an outage retains last-known
 qualifying data with a warning. An old activity timestamp alone is not invalidity.
 
@@ -76,14 +79,29 @@ configuration/permission model retain their accepted purposes.
 
 ## Execution identity and freshness
 
-The header displays the main flight checkout, branch or detached commit, and
-execution host. A distinct path suffix disambiguates repeated repository basenames;
-Checkout details exposes the authorized full local path. Private paths stay on the
+An accessible group with no visible section heading appears below CI/task
+details and above Card Status, even when those details are absent. Its four blue
+labels are Candidate, Worktree, Branch and Checkout. The verdict stays in the
+hero. A distinct Worktree path suffix disambiguates repeated repository basenames;
+the Checkout field displays the authorized full local path. Host data remains
+in the recorded identity and API without appearing in this group. Private paths stay on the
 local/private card. The publisher consumes the existing checkout association and
 actual Git observation; it does not select, adopt or recover a checkout. Missing,
 mismatched and unbound identity is explicit, without a primary-checkout fallback.
 A retained closed snapshot records historical execution rather than current
-worktree existence. Browser localhost/forwarding ports are not execution hosts.
+worktree existence. Concise historical or last-recorded qualifiers appear only
+when needed. Browser localhost/forwarding ports are not execution hosts.
+
+Each value is a keyboard-accessible copy control with a normal pointer and hover
+underline. Candidate copies its full identifier even when visually shortened;
+Worktree copies the displayed name, Branch its actual branch (or full detached
+commit), and Checkout the full path. Missing or unrelated identity cannot be
+copied. After a successful current write, a noninteractive `Copied` popup appears
+25px right of the click at the same vertical position. At the right edge it flips
+left with cursor clearance; keyboard activation uses the focused control's
+position. It fades after two seconds and is then removed. Pending or failed writes
+never show success; unavailable or denied access gives concise feedback. There
+is no inline or bottom success message, and hover alone never writes the clipboard.
 
 One expandable bottom Details surface carries the concise attention warning in
 its collapsed summary and exactly two expanded operational lines. It consumes the existing progress/publication/connection observations.
