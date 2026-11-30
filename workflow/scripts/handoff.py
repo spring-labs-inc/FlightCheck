@@ -61,14 +61,15 @@ def save_checkpoint(task_path, saved_task, root, checkpoint, report):
         write_json(task_path, saved_task)
         return
     before = read_json(task_path)
-    descriptor, name = tempfile.mkstemp(prefix=".access-", suffix=".tmp", dir=retained.parent)
-    os.close(descriptor)
-    pending = Path(name)
+    pending = None
     try:
-        pending.write_bytes(raw)
-        # Publish the reference first: even a hard interruption between these
-        # atomic replacements cannot leave an orphaned retained access report.
+        # Save the replacement reference before staging. An abrupt interruption
+        # during the write leaves missing-copy invalidation, never older reuse.
         write_json(task_path, saved_task)
+        descriptor, name = tempfile.mkstemp(prefix=".access-", suffix=".tmp", dir=retained.parent)
+        pending = Path(name)
+        os.close(descriptor)
+        pending.write_bytes(raw)
         pending.replace(retained)
     except BaseException:
         # A replace may have succeeded just before interruption. In that case
@@ -77,7 +78,8 @@ def save_checkpoint(task_path, saved_task, root, checkpoint, report):
             write_json(task_path, before)
         raise
     finally:
-        pending.unlink(missing_ok=True)
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 def checkout_task(task, root, phase):
@@ -698,8 +700,21 @@ def main():
                             saved_task["review_checkpoint"] = checkpoint
                         saved_task.pop("review_superseded", None)
                         if checkpoint:
-                            save_checkpoint(args.task, saved_task, root, checkpoint,
-                                            reviewed_packet["incremental_evidence"]["access_report"])
+                            try:
+                                save_checkpoint(args.task, saved_task, root, checkpoint,
+                                                reviewed_packet["incremental_evidence"]["access_report"])
+                            except BaseException:
+                                retained = evidence_path(root, checkpoint["access"]["reference"])
+                                complete = (read_json(args.task).get("review_checkpoint") == checkpoint
+                                            and retained.is_file()
+                                            and digest(retained) == checkpoint["access"]["sha256"])
+                                # An interruption after publication leaves a valid
+                                # replacement. Otherwise the newer final judgment
+                                # must retire any older reuse restored on failure.
+                                if not complete:
+                                    supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
+                                        "Checkpoint access report retention failed; replacement not recorded")
+                                raise
                         else:
                             write_json(args.task, saved_task)
                     elif supersede_acceptance(args.task, task, root, args.review, context, guard_phase,

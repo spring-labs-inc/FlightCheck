@@ -193,7 +193,9 @@ finally:
                 self.assertFalse(retained.exists(), 'An interrupted first publication must not leave a retained orphan')
                 self.assertEqual(list(retained.parent.glob('.access-*.tmp')), [])
                 self.assertNotIn('review_checkpoint', self.task)
-        # An uninterrupted publication retains exact input bytes and digest.
+        # An uninterrupted control starts from its equivalent initial state;
+        # failed trials may legitimately retire earlier reuse.
+        self.task = copy.deepcopy(initial)
         self.handoff('verdict', 1, review)
         self.assertEqual(retained.read_bytes(), raw)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), self.task['review_checkpoint']['access']['sha256'])
@@ -229,6 +231,44 @@ finally:
                 self.assertEqual(retained.read_bytes(), raw)
         self.task = original
         self.assertEqual(self.states(self.handoff('review'))['a'], 'accepted')
+
+    def test_failed_checkpoint_replacement_retires_stale_reuse(self):
+        for mode in ('write-failure', 'publish-failure', 'success'):
+            with self.subTest(mode=mode):
+                # Each trial has an independent old checkpoint and obligation ledger.
+                self.setUp()
+                old_copy, old_raw, old_review = self.copy_fixture()
+                self.handoff('verdict', 1, old_review)
+                self.assertEqual(self.task['review_checkpoint']['claims'], ['a', 'b'])
+                packet = self.ready_packet()
+                new_raw = (self.evidence / 'reviewer-access.json').read_bytes()
+                new_copy = old_copy.parent / ('access-' + hashlib.sha256(new_raw).hexdigest() + '.json')
+                self.assertNotEqual(old_copy, new_copy)
+                review = self.review_file(packet, sufficient=('a',),
+                    findings=[self.blocker('c', kind='functional', ident='replacement-defect-c')])
+                review_sha = hashlib.sha256(review.read_bytes()).hexdigest()
+                if mode == 'success':
+                    result = self.handoff('verdict', 1, review)
+                    self.assertFalse(result['ready_for_approval'])
+                    self.assertEqual(self.task['review_checkpoint']['claims'], ['a'])
+                    self.assertEqual(new_copy.read_bytes(), new_raw)
+                else:
+                    observed = self.injected_copy_verdict(review, new_copy, mode)
+                    self.assertTrue(observed['injected'], observed)
+                    self.assertFalse(new_copy.exists())
+                    self.assertNotIn('review_validation', self.task)
+                self.assertEqual(old_copy.read_bytes(), old_raw)
+                self.assertEqual((old_copy.parent / (review_sha + '.json')).read_bytes(), review.read_bytes())
+                ledger = json.loads((self.evidence / 'review-obligations.json').read_text())
+                finding = ledger['findings']['replacement-defect-c']
+                self.assertEqual(finding['review_sha256'], review_sha)
+                self.assertEqual(finding['spec']['dependency_ids'], ['criterion-c'])
+                later = self.handoff('review')
+                self.assertNotEqual(self.states(later)['b'], 'accepted',
+                    'The newer review marked unchanged b insufficient; a copy failure must not revive its older acceptance')
+                self.assertIn('regression:replacement-defect-c', later['blockers'])
+                if mode == 'success':
+                    self.assertEqual(self.states(later)['a'], 'accepted')
 
     def test_checkpoint_retains_own_obligations(self):
         self.handoff('preflight', 0)

@@ -439,21 +439,35 @@ class RepairLoopTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
-    def decisions(self, include_verdict=True, approval=False):
+    def decisions(self, include_verdict=True, approval=False, preserve_legacy=False):
         observed = {}
         self.route_outputs = {}
         original = copy.deepcopy(self.task)
+        captured_contract = (self.evidence / 'acceptance-contract.json').read_bytes()
+
+        def observe_record(route):
+            if preserve_legacy:
+                persisted = json.loads(self.manifest.read_text())
+                for key in ('workflow_version', 'plan', 'preview', 'stages', 'stage'):
+                    self.assertEqual({key: persisted[key]} if key in persisted else {},
+                                     {key: original[key]} if key in original else {}, (route, key))
+                self.assertEqual((self.evidence / 'acceptance-contract.json').read_bytes(), captured_contract, route)
+                self.assertNotIn('workflow_version', persisted, route)
+                self.assertNotIn('workflow_version', json.loads(captured_contract), route)
+
         for route in ROUTES:
             self.task = copy.deepcopy(original)
             output = self.handoff(route, target='final' if route == 'next-action' else None)
             observed[route] = output.get('workflow_prerequisite')
             self.route_outputs[route] = output
+            observe_record(route)
         if include_verdict:
             self.task = copy.deepcopy(original)
             verdict = self.handoff('verdict', 0 if approval else 1, review=self.review_file(self.bound_packet()))
             self.assertEqual(verdict['ready_for_approval'], approval)
             observed['verdict'] = verdict.get('workflow_prerequisite')
             self.route_outputs['verdict'] = verdict
+            observe_record('verdict')
         self.task = original
         return observed
 
@@ -481,6 +495,25 @@ class RepairLoopTests(unittest.TestCase):
                 self.assertTrue(all(value == values[0] for value in values), observed)
                 self.assertEqual(values[0]['implementation_allowed'], allowed)
                 self.assertEqual(values[0]['review_blockers'], [] if allowed else ['workflow prerequisite'])
+                expected = {
+                    'plan-incomplete': ('Plan', 'plan', None, None),
+                    'prototype-pending': ('Plan', 'plan', None, None),
+                    'non-ui': ('Implement', 'implement', 'not-applicable', None),
+                    'ui-pending': ('Interactive UI Approval', 'ui_approval', 'stale', None),
+                    'approved': ('Implement', 'implement', 'current', 'approved'),
+                    'reused': ('Implement', 'implement', 'current', 'reused'),
+                    'waived': ('Implement', 'implement', 'missing', 'waived'),
+                }[label]
+                for route, decision in observed.items():
+                    approval_state = decision.get('ui_approval', {})
+                    self.assertEqual((decision['stage'], decision['action'], approval_state.get('status'),
+                                      approval_state.get('outcome')), expected, (label, route))
+                    self.assertEqual(decision['stages'], [LEGACY_STAGES[0], LEGACY_STAGES[3],
+                                                        *LEGACY_STAGES[1:3], *LEGACY_STAGES[4:]])
+                    if label == 'prototype-pending':
+                        self.assertIn('Load the minimal interactive prototype', decision['reason'])
+                    elif label == 'plan-incomplete':
+                        self.assertIn('Complete bounded Plan', decision['reason'])
 
         # Use the same seven-route loop for a genuinely markerless historical
         # contract. Each caller starts from equivalent state, including verdict.
@@ -500,7 +533,7 @@ class RepairLoopTests(unittest.TestCase):
                 ({'surface': 'S2', 'waiver': 'owner-waiver.json'}, True, False)):
             with self.subTest(markerless=preview):
                 self.task['preview'] = preview
-                observed = self.decisions(approval=approved)
+                observed = self.decisions(approval=approved, preserve_legacy=True)
                 self.assertEqual(set(observed), {*ROUTES, 'verdict'})
                 decision = observed['brief']
                 self.assertTrue(all(value == decision for value in observed.values()), observed)
