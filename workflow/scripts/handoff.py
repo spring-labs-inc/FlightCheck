@@ -659,16 +659,14 @@ def main():
                 reviewed_packet = (build_packet(task, root, final=True)
                                    if args.mode == "verdict" and review_protocol(root) == INCREMENTAL_PROTOCOL else None)
                 try:
-                    if review_protocol(root) == INCREMENTAL_PROTOCOL:
-                        incoming = read_json(args.review)
-                        if isinstance(incoming, dict) and incoming.get("verdict") == "REVISE":
-                            # Retire persisted older reuse before the newer final
-                            # judgment or its ledger can become durable. Keep
-                            # the original task in memory for native-basis
-                            # validation and replacement checkpoint construction.
-                            supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
+                    def retire_prior(review, source):
+                        if review_protocol(root) == INCREMENTAL_PROTOCOL and review["verdict"] == "REVISE":
+                            # Use the exact retained, validated original. Keep
+                            # task in memory unchanged for basis/checkpoint use.
+                            supersede_acceptance(args.task, task, root,
+                                                 root / "responses" / (source + ".json"), context, guard_phase,
                                                  "Final REVISE review is being recorded")
-                    review = record_review(task, root, args.review)
+                    review = record_review(task, root, args.review, before_record=retire_prior)
                 except (OSError, KeyError, TypeError, ValueError) as error:
                     if (reviewed_packet is not None and supersede_acceptance(
                             args.task, task, root, args.review, context, guard_phase,

@@ -399,6 +399,61 @@ handoff.main()
                 self.assertTrue(result['ready_for_approval'])
                 self.assertEqual(self.task['review_validation']['verdict'], verdict)
 
+    def test_rejected_native_response_exact_retention(self):
+        for writer in ('requests', 'verdict'):
+            with self.subTest(writer=writer):
+                self.setUp()
+                old_copy, old_raw, old_review = self.copy_fixture()
+                self.handoff('verdict', 1, old_review)
+                original_ledger = (self.evidence / 'review-obligations.json').read_bytes()
+                original_copies = {path.name: path.read_bytes()
+                                   for path in old_copy.parent.glob('access-*.json')}
+                # Deliberately truncated, with distinct noncanonical whitespace
+                # for each public writer. Rejected originals must not be lost.
+                raw = (b' \n\t{ "role" : "EVIDENCE",\n "verdict": "REVISE", '
+                       + (b'\t  ' if writer == 'requests' else b' \t\t') + b'\n')
+                review = self.evidence / 'truncated-native-review.json'
+                review.write_bytes(raw)
+                self.handoff(writer, 2, review)
+                self.assertNotIn('review_validation', self.task)
+                self.assertEqual((self.evidence / 'review-obligations.json').read_bytes(), original_ledger)
+                self.assertEqual(old_copy.read_bytes(), old_raw)
+                self.assertEqual({path.name: path.read_bytes()
+                                  for path in old_copy.parent.glob('access-*.json')}, original_copies)
+                retained = self.evidence / 'responses' / (hashlib.sha256(raw).hexdigest() + '.json')
+                self.assertTrue(retained.is_file(), 'The malformed native response must be retained before parsing')
+                self.assertEqual(retained.read_bytes(), raw)
+
+    def test_stale_requests_preserves_valid_checkpoint(self):
+        old_copy, old_raw, old_review = self.copy_fixture()
+        self.handoff('verdict', 1, old_review)
+        original_checkpoint = copy.deepcopy(self.task['review_checkpoint'])
+        packet = self.ready_packet()
+        original_ledger = (self.evidence / 'review-obligations.json').read_bytes()
+        original_copies = {path.name: path.read_bytes()
+                           for path in old_copy.parent.glob('access-*.json')}
+        review = self.review_file(packet, sufficient=('a',), findings=[self.blocker(
+            'c', kind='functional', ident='rejected-stale-defect-c')], decision_basis_sha256='0' * 64)
+        raw = review.read_bytes()
+        self.handoff('requests', 2, review)
+        self.assertEqual((self.evidence / 'responses' / (hashlib.sha256(raw).hexdigest() + '.json')).read_bytes(), raw)
+        self.assertEqual((self.evidence / 'review-obligations.json').read_bytes(), original_ledger)
+        self.assertEqual(old_copy.read_bytes(), old_raw)
+        self.assertEqual({path.name: path.read_bytes()
+                          for path in old_copy.parent.glob('access-*.json')}, original_copies)
+        self.assertNotIn('review_validation', self.task)
+        # Inspect the rejected caller's exact persisted state in a fresh public
+        # process, without resetting its checkpoint from fixture memory.
+        reader = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'handoff.py'), 'review',
+            '--task', str(self.manifest), '--evidence-dir', str(self.evidence)],
+            cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertIn(reader.returncode, (0, 1), reader.stdout + reader.stderr)
+        later = json.loads(reader.stdout)
+        self.assertEqual(self.states(later), {'a': 'accepted', 'b': 'accepted', 'c': 'reopened'},
+                         'A rejected stale requests response must preserve valid prior reuse')
+        self.assertEqual(self.task['review_checkpoint'], original_checkpoint)
+        self.assertNotIn('review_superseded', self.task)
+
     def test_checkpoint_retains_own_obligations(self):
         self.handoff('preflight', 0)
         self.pass_all()

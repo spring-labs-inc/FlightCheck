@@ -275,13 +275,13 @@ def ledger(root):
     return read(path) if path.exists() else {"requests": {}, "findings": {}}
 
 
-def record_review(task, root, path):
+def record_review(task, root, path, before_record=None):
     with (root / "review-obligations.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _record_review(task, root, path)
+        return _record_review(task, root, path, before_record)
 
 
-def _record_review(task, root, path):
+def _record_review(task, root, path, before_record=None):
     """Retain native reviewer output and append obligations; omission cannot clear them."""
     from handoff_schema import response
     raw, review, _ = response(root, path, "review")
@@ -352,6 +352,11 @@ def _record_review(task, root, path):
         state.setdefault("withdrawals", {}).update(withdrawals)
     if revisions:
         state.setdefault("withdrawal_history", []).extend(revisions)
+    # Exact rejected originals have already been retained, and every binding
+    # and obligation has been validated. Retire prior reuse before publishing
+    # this bound judgment, never in response to an invalid submission.
+    if before_record is not None:
+        before_record(review, source)
     directory = root / "reviews"
     directory.mkdir(mode=0o700, exist_ok=True)
     retained = directory / (source + ".json")
