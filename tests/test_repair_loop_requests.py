@@ -318,8 +318,9 @@ finally:
                 self.assertIn('regression:interrupted-replacement-defect-c', later['blockers'])
 
     def test_stop_after_native_review_recording(self):
-        for writer in ('verdict', 'requests'):
-            with self.subTest(writer=writer):
+        for writer, cache in (('verdict', 'normal'), ('verdict', 'corrupt'),
+                              ('requests', 'normal'), ('requests', 'corrupt')):
+            with self.subTest(writer=writer, cache=cache):
                 self.setUp()
                 old_copy, old_raw, old_review = self.copy_fixture()
                 self.handoff('verdict', 1, old_review)
@@ -330,6 +331,13 @@ finally:
                 review = self.review_file(packet, sufficient=('a',), findings=[self.blocker(
                     'c', kind='functional', ident='recorded-revise-defect-c')])
                 review_sha = hashlib.sha256(review.read_bytes()).hexdigest()
+                cached = self.evidence / 'responses' / (review_sha + '.json')
+                self.assertFalse(cached.exists())
+                cached_raw = b' \n\t{"cached": ' if cache == 'corrupt' else review.read_bytes()
+                if cache == 'corrupt':
+                    # A corrupt optional response representation must neither
+                    # replace validated incoming data nor be silently repaired.
+                    cached.write_bytes(cached_raw)
                 events = self.root / 'record-review-events.json'
                 code = r"""
 import json, os, sys
@@ -355,6 +363,7 @@ handoff.main()
                     cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 89, result.stdout + result.stderr)
                 self.assertTrue(json.loads(events.read_text())['record_review_returned'])
+                self.assertEqual(cached.read_bytes(), cached_raw)
                 self.assertEqual((old_copy.parent / (review_sha + '.json')).read_bytes(), review.read_bytes())
                 ledger = json.loads((self.evidence / 'review-obligations.json').read_text())
                 finding = ledger['findings']['recorded-revise-defect-c']

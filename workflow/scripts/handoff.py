@@ -551,13 +551,16 @@ def preflight(task, root, amendment=None):
     return result
 
 
-def supersede_acceptance(task_path, task, root, review_path, context, guard_phase, reason):
+def supersede_acceptance(task_path, task, root, review_path, context, guard_phase, reason, validated=None):
     """A recorded or attempted final EVIDENCE judgment that neither approves nor
     leaves a checkpoint is the newest final decision: retire older reuse."""
-    try:
-        review = json.loads(review_path.read_bytes())
-    except (OSError, ValueError):
-        return False
+    if validated is None:
+        try:
+            review = json.loads(review_path.read_bytes())
+        except (OSError, ValueError):
+            return False
+    else:
+        review, source = validated
     if (not isinstance(review, dict) or review.get("role") != "EVIDENCE" or review.get("candidate") != task["candidate"]
             or review.get("phase") in ("code", "disposition")):
         return False
@@ -568,7 +571,8 @@ def supersede_acceptance(task_path, task, root, review_path, context, guard_phas
     # the earlier native provenance without ever restoring its reusable state.
     previous = task.get("review_checkpoint") or previous
     saved_task["review_superseded"] = {
-        "review_sha256": digest(review_path), "verdict": review.get("verdict"), "reason": reason,
+        "review_sha256": digest(review_path) if validated is None else source,
+        "verdict": review.get("verdict"), "reason": reason,
         "checkpoint_native_review": (previous or {}).get("incremental_context", {}).get("native_review"),
         "validation_native_review": (saved_task.get("review_validation") or {}).get("incremental_context", {}).get("native_review")}
     write_json(task_path, saved_task)
@@ -661,11 +665,11 @@ def main():
                 try:
                     def retire_prior(review, source):
                         if review_protocol(root) == INCREMENTAL_PROTOCOL and review["verdict"] == "REVISE":
-                            # Use the exact retained, validated original. Keep
-                            # task in memory unchanged for basis/checkpoint use.
-                            supersede_acceptance(args.task, task, root,
-                                                 root / "responses" / (source + ".json"), context, guard_phase,
-                                                 "Final REVISE review is being recorded")
+                            # Retire from the validated incoming judgment, never
+                            # an unchecked cached representation. Keep task in
+                            # memory unchanged for basis/checkpoint use.
+                            supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
+                                                 "Final REVISE review is being recorded", validated=(review, source))
                     review = record_review(task, root, args.review, before_record=retire_prior)
                 except (OSError, KeyError, TypeError, ValueError) as error:
                     if (reviewed_packet is not None and supersede_acceptance(
