@@ -622,7 +622,11 @@ def verify(root, manifest):
     state = read_state(root)
     if state is None:
         raise SetupError("No installation manifest; run plan and apply first")
-    config = configuration(root, json.loads(safe_path(root, CONFIG).read_text()))
+    # Verification reads and validates the installed choices, then checks every
+    # managed hash below. It must not derive a source-upgrade generation or
+    # replace actionable model diagnostics with an update-only integrity gate.
+    config = project_model(root).normalize(root, json.loads(safe_path(root, CONFIG).read_text()),
+                                          inspect_project(root), origin="setup", trusted_metadata=True)
     agent = state["agent"]
     required = {row[1] for row in selected(manifest, agent)} | {CONFIG, ".flightcheck/docs/status.md", ".flightcheck/.gitignore"}
     required |= ({"AGENTS.md"} if agent in ("codex", "both") else set())
