@@ -685,7 +685,7 @@ def _operation_problem(record, item, retention):
     if retention is None:
         return None  # Existing registered contracts retain their recovery behavior.
     events = _events(record, item["id"])
-    outcomes = [x for x in events if x.get("event") in ("outcome", "native_ack")]
+    outcomes = [x for x in events if x.get("event") in ("outcome", "native_ack", "owner_manual")]
     last = outcomes[-1] if outcomes else None
     native = item.get("management") == "native"
     if last and last.get("state") in ("failed", "unknown"):
@@ -819,9 +819,12 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
         row.update(state="eligible", expected_oid=head, observed_oid=None, blockers=[],
                    owner={"flight": flight, "client": record["client"]["name"]})
         previous_outcomes = [event for event in _events(record, item["id"])
-                             if event.get("event") in ("outcome", "native_ack")]
+                             if event.get("event") in ("outcome", "native_ack", "owner_manual")]
         if previous_outcomes:
             row["last_operation"] = copy.deepcopy(previous_outcomes[-1])
+            if previous_outcomes[-1].get("event") == "owner_manual":
+                row.update(method="owner_cli", native_archive_success=False,
+                           native_archive_coverage="Not established by owner manual removal")
         if item["kind"] == "worktree":
             row.update({key: copy.deepcopy(item.get(key)) for key in ("management", "git_dir", "client", "branch")})
         try:
@@ -837,7 +840,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                 row["reservation_conflicts"] = conflicts
                 raise _Preserve("native_unknown" if any(x.get("kind") == "native_operation" for x in conflicts) else "active",
                                 "Retained ownership or an unresolved operation prohibits this conflicting mutation", "unknown")
-            completed = any(event.get("state") in ("removed", "already_absent") and event.get("event") in ("outcome", "native_ack")
+            completed = any(event.get("state") in ("removed", "already_absent") and event.get("event") in ("outcome", "native_ack", "owner_manual")
                             for event in _events(record, item["id"]))
             for other in state["records"]:
                 if other["flight"] == flight or other["lifecycle"]["state"] == "closed":
@@ -860,7 +863,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                         raise _Preserve("native_unknown", "Missing native worktree needs observed native request/ack reconciliation", "unknown")
                     row["preservation"] = manual["preservation"] if manual else _saved_preservation(record, item)
                     if manual:
-                        row.update(method="owner_manual", manual_reconciliation=manual, native_archive_coverage="Not established by owner manual removal")
+                        row.update(method="owner_cli", manual_reconciliation=manual, native_archive_coverage="Not established by owner manual removal")
                     row["state"] = "already_absent"
                 else:
                     row["existence"] = "present" if path.exists() else "unknown"
@@ -1370,7 +1373,7 @@ def _verify_manual(root, record, amendment, result):
         events = _events(record, item["id"])
         # A known refusal is history, not successful archival. A genuinely unknown
         # dispatched operation still reserves its namespace until independently resolved.
-        outcomes = [x for x in events if x.get("event") in ("outcome", "native_ack")]
+        outcomes = [x for x in events if x.get("event") in ("outcome", "native_ack", "owner_manual")]
         intents = [x for x in events if x.get("event") == "intent"]
         pending = intents and not any(x.get("operation_id") == intents[-1]["operation_id"] for x in outcomes)
         if pending or outcomes and outcomes[-1].get("operation_state", outcomes[-1].get("state")) == "unknown":

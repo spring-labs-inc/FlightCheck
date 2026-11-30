@@ -121,7 +121,9 @@ def _resolved_artifact(cleanup, row):
             binding = cleanup.get("frozen_binding", {})
             scoped = next((x for x in decision.get("artifacts", []) if x.get("id") == row.get("id")), None)
             later = events[events.index(event) + 1:]
-            if (scoped and scoped.get("identity") == row.get("identity")
+            if (decision.get("kind") == "manual-removal" and event.get("method") == "owner_cli"
+                    and event.get("native_archive_success") is False
+                    and scoped and scoped.get("identity") == row.get("identity")
                     and scoped.get("expected_oid") == row.get("expected_oid") == binding.get("source_head")
                     and decision.get("source_head") == binding.get("source_head")
                     and decision.get("original_binding_sha256") == digest(encoded(binding))

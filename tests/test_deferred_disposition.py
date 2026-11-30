@@ -66,7 +66,7 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
                                                          'verified': True, 'files': [retained]})
         return result
 
-    def manual_fixture(self):
+    def manual_fixture(self, scope_local_ref=False):
         plan = self.plan()
         self.apply(plan, native_cleanup=lambda request: dict(request, success=False, reason='Native primary owner refusal'))
         record = self.registry.get('fixture')
@@ -91,9 +91,13 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
                 tar.add(self.source / entry['path'], arcname=entry['path'], recursive=False)
         manifest_pointer = self.evidence('archive-baseline.json', {'flight': 'fixture', 'source_head': self.head, 'files': manifest})
         self.git(self.root, 'worktree', 'remove', str(self.source))
+        if scope_local_ref:
+            local = next(x for x in record['cleanup']['inventory'] if x['kind'] == 'local_branch')
+            self.git(self.root, 'update-ref', '-d', local['identity'], self.head)
+            decision['artifacts'].append({'id': local['id'], 'identity': local['identity'], 'expected_oid': self.head})
         amended = self.life.amend_owner(self.root, self.registry, 'fixture', decision)
         observation = self.evidence('owner-observation.json', {'flight': 'fixture', 'source_head': self.head,
-            'artifacts': [scoped], 'removed_by_owner': True, 'preservation_verified': True,
+            'artifacts': decision['artifacts'], 'removed_by_owner': True, 'preservation_verified': True,
             'owner_action_reference': 'Actual fixture CLI removal and independently verified original archive'})
         result = {'schema': 1, 'flight': 'fixture', 'amendment': amended['amendment'], 'method': 'owner_cli',
                   'native_archive_performed': False, 'observation': observation,
@@ -194,9 +198,13 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
         self.deferred = self.policy() if callable(self.policy) else DeferredDispositionTests.policy()
         with self.world(kinds=('worktree',)):
             self.client_state.update(primary_checkout=str(self.source), reference='Primary-only complete approved handoff', handoff=self.handoff())
-            with patch.object(self.life, '_git', wraps=self.life._git) as calls:
+            def provider(endpoint, deadline):
+                self.assertEqual(endpoint, 'repos/fixture/repo/pulls/181')
+                return copy.deepcopy(self.delivery)
+            with patch.object(self.guard, '_gh', side_effect=provider) as observed_provider, patch.object(self.life, '_git', wraps=self.life._git) as calls:
                 result = self.guard.release(self.registry, 'fixture', 'No physical removal needed', policy=self.policy,
                     control_checkout=self.root, client_state=self.client_state, preservation=self.saved_assets)
+            observed_provider.assert_called_once()
             self.assertEqual(result['record']['cleanup']['frozen_binding']['source_head'], self.head)
             self.assertEqual(result['record']['cleanup']['frozen_delivery']['head'], self.head)
             self.assertTrue(self.source.exists())
@@ -243,10 +251,19 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
         # Attachment claims do not satisfy actual owner cleanup or absence.
         with self.world():
             planned = self.plan()
-            result = self.apply(planned, native_cleanup=lambda request: dict(request, client='attached-chat', success=True))
+            # Even an independently performed owner removal cannot make an
+            # attached caller's mismatched native identity a successful archive.
+            def attached_result(request):
+                actual = self.remove_native(request)
+                return dict(actual, client='attached-chat')
+            result = self.apply(planned, native_cleanup=attached_result)
             self.assertFalse(result['complete'])
-            self.assertTrue(self.source.exists())
-            self.assertEqual(self.registry.get('fixture')['client']['name'], 'codex')
+            self.assertFalse(self.source.exists())
+            record = self.registry.get('fixture')
+            self.assertEqual(record['client']['name'], 'codex')
+            native = [x for x in record['cleanup']['operations'] if x.get('event') == 'native_ack']
+            self.assertTrue(native)
+            self.assertTrue(all(x['state'] == 'failed' for x in native))
 
     def test_manual_amendment(self):
         with self.world():
@@ -277,8 +294,22 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
             self.assertFalse(self.associations._resolved_artifact(sibling, reservation))
             self.assertTrue(self.apply(self.plan())['disposition_complete'])
 
+    def test_recreated_manual_artifact(self):
+        with self.world():
+            decision, result, _ = self.manual_fixture(scope_local_ref=True)
+            self.reconcile(result)
+            self.git(self.root, 'worktree', 'add', '-q', '-b', self.topic, str(self.source), self.head)
+            planned = self.plan()
+            self.assertEqual(self.row(planned, 'worktree').get('reason_code'), 'reappeared')
+            self.assertEqual(self.row(planned, 'local_branch').get('reason_code'), 'reappeared')
+            invoked = []
+            self.apply(planned, native_cleanup=lambda request: invoked.append(request))
+            self.assertFalse(invoked)
+            self.assertTrue(self.source.exists())
+            self.assertEqual(self.git(self.root, 'rev-parse', 'refs/heads/' + self.topic), self.head)
+
     def test_uncertain_replay(self):
-        for defect in ('scope', 'authority', 'same-reference', 'preservation', 'provenance', 'source', 'archive', 'reappeared', 'unknown', 'replay'):
+        for defect in ('scope', 'authority', 'same-reference', 'preservation', 'provenance', 'source', 'archive', 'reappeared', 'moved', 'changed-ref', 'unknown', 'replay'):
             with self.subTest(defect=defect), self.world():
                 decision, result, before = self.manual_fixture()
                 if defect in ('scope', 'authority', 'source', 'same-reference'):
@@ -293,6 +324,11 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
                 elif defect == 'provenance': result['observation'] = self.evidence('wrong-observation.json', {'removed_by_owner': True})
                 elif defect == 'archive': Path(result['recovery']['archive']['reference']).write_bytes(b'corrupt')
                 elif defect == 'reappeared': self.source.mkdir()
+                elif defect == 'moved': self.git(self.root, 'worktree', 'add', '-q', str(self.area / 'moved-original'), self.topic)
+                elif defect == 'changed-ref':
+                    actor = self.worktree(self.area / 'later-owner', 'later-owner-topic')
+                    new_tip = self.commit(actor)
+                    self.git(self.root, 'update-ref', 'refs/heads/' + self.topic, new_tip, self.head)
                 elif defect == 'unknown':
                     state = self.registry.read(); record = self.registry.get('fixture'); last = copy.deepcopy(record['cleanup']['operations'][-1]); last.update(event='native_ack', artifact_id=decision['artifacts'][0]['id'], operation_state='unknown', state='unknown'); record['cleanup']['operations'].append(last); self.registry.save(record, expected_revision=state['revision'])
                 elif defect == 'replay':
@@ -357,9 +393,29 @@ class DeferredDispositionTests(LifecycleCases, unittest.TestCase):
             record = self.registry.get('fixture')
             self.assertNotIn('owner_amendments', record['cleanup'])
             self.assertNotIn('deferred_disposition', record['configuration']['values']['cleanup_policy'])
-            original = copy.deepcopy(record)
+            accepted = {'candidate': self.head, 'review': self.evidence('legacy-accepted-review.json', {'accepted': True}),
+                        'source_checks': 'Already accepted original checks; do not run them for disposition'}
+            record['accepted_evidence'] = copy.deepcopy(accepted)
+            state = self.registry.read(); self.registry.save(record, expected_revision=state['revision'])
+            original = copy.deepcopy(self.registry.get('fixture'))
+            workflow = self.feature('handoff')
+            historical = {'preview': {'applicable': False, 'reason': 'Saved non-UI flight'}, 'accepted_evidence': accepted}
+            decision = workflow.workflow_prerequisite(historical, self.area / 'historical-evidence')
+            expected = ['Plan', 'Implement', 'Cheap Tests', 'Interactive UI Approval', 'Independent Code Review',
+                        'Authoritative Gates', 'Skeptical Evidence Review', 'Final Verdict', 'PR & Merge']
+            self.assertEqual(decision['workflow_version'], 'legacy-v1')
+            self.assertEqual(decision['stages'], expected)
+            self.assertEqual(historical['accepted_evidence'], accepted)
             planned = self.plan()
             self.assertTrue(planned['integration']['verified'])
             self.assertEqual(self.registry.get('fixture'), original)
-            guide = (Path(__file__).resolve().parents[1] / 'workflow/docs/development-workflow.md').read_text()
-            self.assertIn('nine stages', guide)
+            with patch.object(self.life.subprocess, 'run', wraps=self.life.subprocess.run) as invoked:
+                complete = self.apply(planned, native_cleanup=self.remove_native)
+                self.assertTrue(complete['cleanup_complete'])
+                released = self.guard.release(self.registry, 'fixture', 'Saved flight operational closeout',
+                                              policy=self.policy, control_checkout=self.root)
+            self.assertEqual(released['record']['accepted_evidence'], accepted)
+            self.assertEqual(released['record']['cleanup']['inventory'], original['cleanup']['inventory'])
+            self.assertEqual(workflow.workflow_prerequisite(historical, self.area / 'historical-evidence')['stages'], expected)
+            for call in invoked.call_args_list:
+                self.assertEqual(call.args[0][0], 'git', 'Operational disposition must not replay source checks/reviews')
