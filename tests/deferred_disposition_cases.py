@@ -123,6 +123,8 @@ class DeferredDispositionCases(LifecycleCases):
 
     def ref_only_manual_fixture(self, kind):
         """Preserve the live source owner; independently remove only one ref."""
+        proof = self.handoff()
+        self.client_state['handoff'] = proof
         if kind == 'local_branch':
             self.git(self.source, 'switch', '--detach', self.head)
             self.guard.reconcile(self.registry, 'fixture', self.source,
@@ -144,7 +146,6 @@ class DeferredDispositionCases(LifecycleCases):
         scoped['expected_oid'] = self.head
         if kind == 'remote_branch':
             scoped['endpoint'] = item['endpoint']
-        proof = self.handoff()
         decision = {'schema': 1, 'authority': 'owner', 'kind': 'manual-removal', 'flight': 'fixture',
             'reference': 'Owner independently completes only this exact ref cleanup',
             'original_binding_sha256': self.life._hash(record['cleanup']['frozen_binding']),

@@ -43,6 +43,22 @@ class _Preserve(LifecycleError):
         self.code, self.operation_state = code, operation_state
 
 
+class _RequiredVerification(_Preserve):
+    def __init__(self, message, operation_state="blocked"):
+        super().__init__("required_verification", message, operation_state)
+
+
+def _required_verification(verify, *args, operation_state="blocked", **kwargs):
+    """Retention cannot waive evidence required to rely on a removal outcome."""
+    try:
+        return verify(*args, **kwargs)
+    except _RequiredVerification:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as error:
+        raise _RequiredVerification("Required disposition evidence could not be verified: " + str(error),
+                                    operation_state) from error
+
+
 def _text(value, name):
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise LifecycleError(name + " must be explicit nonempty text")
@@ -737,7 +753,7 @@ def _dispositions(report, retention):
             row.setdefault("operation_state", "pending" if row["state"] == "eligible" else "blocked")
             policy = _artifact_policy(retention, row["id"])
             rule = policy and policy["allowed_reasons"].get(row.get("reason_code"))
-            if row["state"] != "eligible" and rule:
+            if row["state"] != "eligible" and rule and not row.get("verification_blocked"):
                 row.update(disposition="retained_accepted", policy_reference=policy["reference"],
                            next_action=rule["next_action"] + " [" + row["identity"] + "]",
                            responsible=rule["responsible"], reason="; ".join(row["blockers"]))
@@ -871,8 +887,11 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     row["existence"] = "absent"
                     manual = _manual_done(root, record, item, head)
                     if item["management"] == "native" and not _native_done(record, item) and not manual:
+                        if any(event.get("event") == "intent" for event in _events(record, item["id"])):
+                            row["preservation"] = _required_verification(_saved_preservation, record, item,
+                                                                        operation_state="unknown")
                         raise _Preserve("native_unknown", "Missing native worktree needs observed native request/ack reconciliation", "unknown")
-                    row["preservation"] = manual["preservation"] if manual else _saved_preservation(record, item)
+                    row["preservation"] = manual["preservation"] if manual else _required_verification(_saved_preservation, record, item)
                     if manual:
                         row.update(method="owner_cli", manual_reconciliation=manual, native_archive_coverage="Not established by owner manual removal")
                     row["state"] = "already_absent"
@@ -975,7 +994,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                                    native_archive_success=False,
                                    native_archive_coverage="Not established by owner manual removal")
                     elif any(event.get("event") == "owner_manual" for event in previous_outcomes):
-                        raise LifecycleError("Recorded owner manual cleanup requires its exact current verification evidence")
+                        raise _RequiredVerification("Recorded owner manual cleanup requires its exact current verification evidence")
                     row["state"] = "already_absent"
                 elif completed:
                     raise _Preserve("reappeared", "Branch reappeared after completed cleanup; a separate decision is required")
@@ -989,6 +1008,8 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             row["state"] = "retained"
             row["reason_code"] = error.code if isinstance(error, _Preserve) else "uncertain"
             row["operation_state"] = error.operation_state if isinstance(error, _Preserve) else "blocked"
+            if isinstance(error, _RequiredVerification):
+                row["verification_blocked"] = True
             row["blockers"].append(str(error))
         report["artifacts"].append(row)
     binding = {"flight": flight, "repository": record["repository"], "inventory": cleanup["inventory"],
@@ -1409,7 +1430,7 @@ def _verify_manual(root, record, amendment, result):
         intents = [x for x in events if x.get("event") == "intent"]
         pending = intents and not any(x.get("operation_id") == intents[-1]["operation_id"] for x in outcomes)
         if pending or outcomes and outcomes[-1].get("operation_state", outcomes[-1].get("state")) == "unknown":
-            raise LifecycleError("Unknown native operation remains reserved; independently reconcile its exact result first")
+            raise _RequiredVerification("Unknown native operation remains reserved; independently reconcile its exact result first", "unknown")
         if item["kind"] == "worktree":
             if (os.path.lexists(item["identity"]) or os.path.lexists(item["git_dir"])
                     or any(x["path"] == item["identity"] or x.get("git_dir") == item["git_dir"] for x in worktrees)):
@@ -1440,7 +1461,8 @@ def _manual_done(root, record, item, head):
         if event.get("event") == "owner_manual" and event.get("state") == "removed" and event.get("expected_oid") == head:
             amendment = next((x for x in record["cleanup"].get("owner_amendments", []) if x["id"] == event.get("amendment_id")), None)
             if amendment:
-                return _verify_manual(root, record, amendment, event.get("result"))
+                return _required_verification(_verify_manual, root, record, amendment, event.get("result"))
+            raise _RequiredVerification("Recorded owner manual cleanup lacks its original scoped amendment")
     return None
 
 

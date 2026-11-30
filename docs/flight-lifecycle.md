@@ -207,6 +207,12 @@ Missing paths/refs alone cannot establish owner cleanup. A moved/recreated
 artifact, changed source/ref, invalid backup or genuinely unknown native outcome
 blocks reconciliation and retains its relevant reservations.
 
+An approved retention rule can defer ordinary uncertainty. It cannot waive
+required manual or private-preservation evidence, including saved copies bound
+to a known cleanup intent whose native result is unknown. Restore and verify
+that evidence before ownership release. A standalone unknown creation keeps its
+recorded namespace; it does not acquire invented pre-action preservation proof.
+
 A previously approved deferred closeout can later admit verified owner cleanup
 without a native attempt. Its frozen closure must contain the exact retained
 artifact, accepted delivery, accountable handoff and verified external private

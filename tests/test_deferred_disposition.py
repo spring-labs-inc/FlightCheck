@@ -16,6 +16,186 @@ from deferred_disposition_cases import DeferredDispositionCases
 
 
 class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
+    def test_request09_integrity_cannot_be_approved_as_uncertainty(self):
+        retention = DeferredDispositionCases.policy()
+        retention['allowed_reasons']['uncertain'] = {
+            'next_action': 'Owner revalidates ordinary uncertain observation in independent maintenance',
+            'responsible': 'Fixture owner'}
+        self.deferred = retention
+        try:
+            for kind in ('worktree', 'local_branch', 'remote_branch'):
+                for defect in (None, 'observation', 'archive', 'bundle', 'manifest'):
+                    with self.subTest(kind=kind, defect=defect), self.world(kinds=(kind,)):
+                        if kind == 'worktree':
+                            _, result, _ = self.manual_fixture()
+                            self.reconcile(result)
+                        else:
+                            result, _ = self.ref_only_manual_fixture(kind)
+                        saved = self.plan()
+                        self.assertTrue(saved['cleanup_complete'])
+                        original = self.registry.get('fixture')
+                        item = original['cleanup']['inventory'][0]
+                        self.assertEqual(original['cleanup']['registration']['retention_policy'], retention)
+                        if defect:
+                            pointer = result['observation'] if defect == 'observation' else result['recovery'][defect]
+                            path = Path(pointer['reference']); path.write_bytes(path.read_bytes() + b'invalidated-proof')
+                        self.registry = self.associations.Registry(self.registry.directory)
+                        with patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                            with self.subTest(call='status'):
+                                status = self.life.closure_status(self.root, self.registry, 'fixture',
+                                    delivery=self.delivery, policy=self.policy, client_state=self.client_state)
+                                self.assertEqual(status['disposition_complete'], defect is None, status)
+                                self.assertEqual(status['cleanup_complete'], defect is None, status)
+                                row = status['artifacts'][0]
+                                if defect:
+                                    namespace = 'paths' if kind == 'worktree' else 'refs'
+                                    self.assertIn(item['identity'], row['reservations'][namespace])
+                                    self.assertNotEqual(row['disposition'], 'retained_accepted')
+                            with self.subTest(call='apply_saved_plan'):
+                                current = self.apply(saved, native_cleanup=lambda request: self.fail('No native dispatch'))
+                                self.assertEqual(current['disposition_complete'], defect is None, current)
+                            with self.subTest(call='first_release'):
+                                with patch.object(self.guard, '_gh', return_value=self.delivery):
+                                    if defect:
+                                        with self.assertRaises(ValueError):
+                                            self.guard.release(self.registry, 'fixture', 'Required integrity before release',
+                                                policy=self.policy, control_checkout=self.root,
+                                                client_state=self.client_state)
+                                    else:
+                                        closed = self.guard.release(self.registry, 'fixture', 'Required integrity before release',
+                                            policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+                                        self.assertEqual(closed['record']['lifecycle']['state'], 'closed')
+                            self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
+                                or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
+                        current = self.registry.get('fixture')
+                        self.assertEqual(current['cleanup']['operations'], original['cleanup']['operations'])
+                        self.assertFalse(any(x.get('event') == 'native_ack' and x.get('state') == 'removed'
+                                             for x in current['cleanup']['operations']))
+                        for key in ('inventory', 'registration', 'frozen_binding', 'frozen_delivery', 'grant_sha256'):
+                            self.assertEqual(current['cleanup'][key], original['cleanup'][key])
+                        self.assertEqual(current['grants'], original['grants'])
+                        if defect:
+                            self.assertEqual(current, original)
+                            if kind != 'worktree':
+                                self.assertEqual(self.guard.verify(self.source, self.registry, policy=self.policy,
+                                    session={'client': 'codex', 'session': 'session-1'})['flight'], 'fixture')
+
+            # This is a deterministic native adapter fixture, not a live native
+            # qualification or a new archive/probe of an accepted source flight.
+            with self.subTest(completed_native_preservation='invalid'), self.world(kinds=('worktree',)):
+                self.client_state['handoff'] = self.handoff()
+                self.apply(self.plan(), native_cleanup=self.remove_native)
+                saved = self.plan()
+                self.assertTrue(saved['cleanup_complete'])
+                original = self.registry.get('fixture')
+                self.assertTrue(any(x.get('event') == 'native_ack' and x.get('state') == 'removed'
+                                    for x in original['cleanup']['operations']))
+                copy_path = Path(self.saved_assets['files'][0]['copy'])
+                copy_path.write_bytes(copy_path.read_bytes() + b'invalidated-required-private-copy')
+                self.registry = self.associations.Registry(self.registry.directory)
+                with patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                    with self.subTest(call='native_status'):
+                        self.assertFalse(self.plan()['disposition_complete'])
+                    with self.subTest(call='native_apply_saved'):
+                        self.assertFalse(self.apply(saved, native_cleanup=lambda request: self.fail('No repeat native call'))['disposition_complete'])
+                    with self.subTest(call='native_release'):
+                        with patch.object(self.guard, '_gh', return_value=self.delivery), self.assertRaises(ValueError):
+                            self.guard.release(self.registry, 'fixture', 'Invalid required preservation cannot release',
+                                policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+                    self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune') for call in calls.call_args_list))
+                self.assertEqual(self.registry.get('fixture'), original)
+
+            for invalid_copy in (False, True):
+                with self.subTest(known_cleanup_unknown_result=invalid_copy), self.world(kinds=('worktree',)):
+                    self.client_state['handoff'] = self.handoff()
+                    def unknown_after_fixture_removal(request):
+                        self.remove_native(request)
+                        raise OSError('Unit-only adapter result unavailable after disposable fixture removal')
+                    self.apply(self.plan(), native_cleanup=unknown_after_fixture_removal)
+                    saved = self.plan()
+                    self.assertTrue(saved['disposition_complete'])
+                    original = self.registry.get('fixture')
+                    intent = next(x for x in original['cleanup']['operations'] if x.get('event') == 'intent')
+                    self.assertTrue(intent['preservation']['verified'])
+                    self.assertTrue(intent['preservation']['files'])
+                    self.assertFalse(self.source.exists())
+                    if invalid_copy:
+                        copy_path = Path(self.saved_assets['files'][0]['copy'])
+                        copy_path.write_bytes(copy_path.read_bytes() + b'bad-copy-after-unknown-cleanup-result')
+                    self.registry = self.associations.Registry(self.registry.directory)
+                    with patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                        with self.subTest(call='unknown_status'):
+                            status = self.plan()
+                            self.assertEqual(status['disposition_complete'], not invalid_copy, status)
+                            self.assertFalse(status['cleanup_complete'])
+                            self.assertEqual(status['artifacts'][0]['operation_state'], 'unknown')
+                            self.assertIn(str(self.source), status['artifacts'][0]['reservations']['paths'])
+                        with self.subTest(call='unknown_apply_saved'):
+                            self.assertEqual(self.apply(saved, native_cleanup=lambda request: self.fail('No repeated native call'))['disposition_complete'],
+                                             not invalid_copy)
+                        with self.subTest(call='unknown_first_release'):
+                            with patch.object(self.guard, '_gh', return_value=self.delivery):
+                                if invalid_copy:
+                                    with self.assertRaises(ValueError):
+                                        self.guard.release(self.registry, 'fixture', 'Known intent requires intact preservation',
+                                            policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+                                else:
+                                    closed = self.guard.release(self.registry, 'fixture', 'Known intent requires intact preservation',
+                                        policy=self.policy, control_checkout=self.root, client_state=self.client_state)['record']
+                                    self.assertTrue(self.associations.reservation_conflicts(closed, path=str(self.source)))
+                                    self.assertTrue(self.associations.reservation_conflicts(closed, ref='refs/heads/' + self.topic))
+                        self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
+                            or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
+                    current = self.registry.get('fixture')
+                    self.assertEqual(current['cleanup']['operations'], original['cleanup']['operations'])
+                    self.assertFalse(any(x.get('event') == 'native_ack' for x in current['cleanup']['operations']))
+                    if invalid_copy:
+                        self.assertEqual(current, original)
+
+            for kind in ('worktree', 'local_branch', 'remote_branch'):
+                with self.subTest(ordinary_uncertainty=kind), self.world(kinds=(kind,)):
+                    self.client_state['handoff'] = self.handoff()
+                    if kind == 'local_branch':
+                        self.git(self.source, 'switch', '--detach', self.head)
+                        self.guard.reconcile(self.registry, 'fixture', self.source,
+                            'Owner safely detaches before ordinary ref-only observation uncertainty',
+                            client_observation=self.observation, policy=self.policy)
+                    saved = self.plan()
+                    original = self.registry.get('fixture')
+                    target = original['cleanup']['inventory'][0]
+                    if kind == 'worktree':
+                        actual_state = self.life.launch_detection._state
+                        def unavailable_state(path, common):
+                            if Path(path) == self.source:
+                                return {'available': False, 'reason': 'Ordinary independent checkout observation unavailable'}
+                            return actual_state(path, common)
+                        observer = patch.object(self.life.launch_detection, '_state', side_effect=unavailable_state)
+                    else:
+                        name = '_local_ref' if kind == 'local_branch' else '_advertised'
+                        actual = getattr(self.life, name)
+                        def unavailable(*args, **kwargs):
+                            if args[-1] == target['identity']:
+                                raise self.life.LifecycleError('Ordinary independent ref observation unavailable')
+                            return actual(*args, **kwargs)
+                        observer = patch.object(self.life, name, side_effect=unavailable)
+                    with observer, patch.object(self.guard, '_gh', return_value=self.delivery), patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                        status = self.plan()
+                        self.assertFalse(status['cleanup_complete'])
+                        self.assertTrue(status['disposition_complete'], status)
+                        self.assertEqual(status['artifacts'][0]['reason_code'], 'uncertain')
+                        self.assertEqual(status['artifacts'][0]['disposition'], 'retained_accepted')
+                        self.assertTrue(self.apply(saved, native_cleanup=lambda request: self.fail('No uncertain cleanup'))['disposition_complete'])
+                        closed = self.guard.release(self.registry, 'fixture', 'Approved ordinary uncertainty remains supported',
+                            policy=self.policy, control_checkout=self.root, client_state=self.client_state)['record']
+                        self.assertEqual(closed['lifecycle']['state'], 'closed')
+                        self.assertFalse(closed['cleanup']['closure']['cleanup_complete'])
+                        self.assertEqual(closed['cleanup']['operations'], original['cleanup']['operations'])
+                        self.assertTrue(self.associations.reservation_conflicts(closed,
+                            **({'path': target['identity']} if kind == 'worktree' else {'ref': target['identity']})))
+                        self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune') for call in calls.call_args_list))
+        finally:
+            self.deferred = None
+
     def test_request08_ref_only_manual_revalidates_proof(self):
         for kind in ('local_branch', 'remote_branch'):
             for defect in (None, 'observation', 'archive', 'bundle', 'manifest'):
