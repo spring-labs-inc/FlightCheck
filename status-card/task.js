@@ -284,6 +284,7 @@ for (const id of ["candidate", "checkout-name", "branch-name", "execution-path"]
     const button = byId(id), value = button.dataset.copyValue;
     if (!value) return;
     const revision = ++copyNoticeRevision;
+    activeCopyField = id;
     byId("copy-feedback-layer").replaceChildren();
     setText("identity-copy-live", "");
     if (!globalThis.navigator?.clipboard?.writeText) {
@@ -316,7 +317,7 @@ function renderExecution(data, lastKnown = false) {
   }
   const path = identity.path || "";
   const suffix = path.split("/").filter(Boolean).slice(-2).join("/");
-  setText("checkout-label", identity.kind === "worktree" ? "Worktree" : "Checkout name");
+  setText("checkout-label", "Worktree");
   identityValue("checkout-name", suffix, "Worktree name");
   byId("branch-line").hidden = false;
   identityValue("branch-name", identity.branch || identity.commit || "", identity.branch ? "Branch" : "Detached commit", identity.branch || `Detached HEAD · ${identity.commit?.slice(0, 12) || "unknown"}`);
