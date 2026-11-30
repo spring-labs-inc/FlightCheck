@@ -109,6 +109,45 @@ def binding_key(checkout):
     return hashlib.sha256(os.fsencode(Path(checkout).resolve())).hexdigest()
 
 
+def discovery_state(checkout):
+    """The existing clone index, independent of a flight's private state root.
+
+    It contains locators only. A locator never grants ownership or supplies a
+    task/candidate observation; consumers revalidate its task and Registry.
+    """
+    import maintainer
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "flightcheck"
+    common = maintainer.git_path(checkout, "--path-format=absolute", "--git-common-dir")
+    namespace = hashlib.sha256(os.fsencode(common)).hexdigest()[:24]
+    return base / namespace
+
+
+def register_locator(checkout, state, directory, task, binding=None, remote_python=None):
+    import maintainer
+    row = {"task": task_id(task), "directory": str(Path(directory).resolve()),
+           "checkout": str(Path(checkout).resolve()), "state": str(Path(state).resolve()),
+           "card_dir": ".flightcheck/status-card" if (Path(checkout) / ".flightcheck/status-card/reply.py").is_file() else "status-card",
+           "remote_python": remote_python or sys.executable}
+    if binding:
+        row["checkout_binding"] = binding
+    # Reuse active-checkouts, including when a subsequent flight has a distinct
+    # private evidence/Registry root. No evidence archive or filesystem scan.
+    roots = [Path(state)]
+    if binding and discovery_state(checkout) != Path(state):
+        roots.append(discovery_state(checkout))
+    for root in roots:
+        try:
+            bindings = maintainer.private_dir(maintainer.private_dir(root) / "active-checkouts")
+            maintainer.write_json(bindings / (binding_key(checkout) + ".json"), row)
+        except OSError:
+            if root == Path(state):
+                raise
+            # A restricted host may deny its shared private index. The exact
+            # flight remains usable, but cross-flight discovery is unavailable.
+            return False
+    return True
+
+
 def register(checkout, state, directory, task, details_source=None):
     """Remember explicitly prepared sources; never search an evidence archive."""
     import maintainer
@@ -128,15 +167,15 @@ def register(checkout, state, directory, task, details_source=None):
         for key in ("details_source", "source_value"):
             if key in previous:
                 config[key] = previous[key]
+    if isinstance(previous.get("recovery"), dict):
+        config["recovery"] = previous["recovery"]
     # Keep the same monitor for its bounded lifetime; resume after expiry starts
     # a new generation, rather than letting an old process adopt new ownership.
     if time.time() - config["started_at"] >= MAX_MONITOR_SECONDS:
         config.update(token=uuid.uuid4().hex, started_at=time.time())
     config["pid"] = previous.get("pid")
     maintainer.write_json(config_path, config)
-    bindings = maintainer.private_dir(Path(state) / "active-checkouts")
-    maintainer.write_json(bindings / (binding_key(checkout) + ".json"),
-                          {"task": task, "directory": str(directory), "checkout": str(checkout)})
+    register_locator(checkout, state, directory, task)
     return config
 
 

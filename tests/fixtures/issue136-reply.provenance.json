@@ -1,0 +1,6 @@
+{
+  "source": "status-card/reply.py",
+  "commit": "1b28ecdf3decc2181d1a9d78f92b6741fcdf3296",
+  "sha256": "371775e6f372701f148e1a41fc3bf5b7b6af53ab315c5bd27049c502361a1bad",
+  "purpose": "Exact delivered #136 worker parser. identify and existing connection commands remain real; recovery-targets is genuinely unsupported. This immutable test fixture does not qualify actual external SSH."
+}

@@ -29,7 +29,7 @@ STATE = ".flightcheck/installation.json"
 CONFIG = ".flightcheck/project.json"
 SCRIPTS = ("capture_check", "handoff", "proof", "recovery", "behavior", "disposition", "checkout_guard", "flight_lifecycle", "repository_audit")
 FLIGHT_SKILL = "flightcheck"
-EXPLICIT_SKILLS = ("flightcheck-init", "flightcheck-audit")
+EXPLICIT_SKILLS = ("flightcheck-init", "flightcheck-audit", "flightcheck-card")
 # Former skill adapter directories retired by a supported source update. Only
 # files recorded with matching hashes in installation.json are ever removed.
 LEGACY_SKILL_DIRS = {"codex": ".agents/skills/develop-change", "claude": ".claude/skills/develop-change"}  # Former native skill paths.
@@ -241,7 +241,7 @@ def render(data, source_name, destination, config):
                 text = explicit_only(text)
             text += "\n## Installed status card\n\nThe standard card is installed. Read `.flightcheck/docs/status.md`; start or restore it for each selected flight. A terminal session can use the live browser card through its task URL. Record unavailable capabilities instead of silently omitting the card.\n"
         elif skill_name(destination) in EXPLICIT_SKILLS and claude:
-            # Setup and audit never start a flight; always explicit-only.
+            # Operational skills never start a flight; always explicit-only.
             text = explicit_only(text)
     if destination.startswith(".claude/agents/"):
         name = re.search(r'^name = (".*")$', text, re.M)
@@ -266,7 +266,7 @@ def instruction_block(agent, config):
     return (BEGIN + "\n## FlightCheck\n\n" + activation
             + " Ordinary questions and reviews use their normal entry points.\n"
             + "Start with `.flightcheck/project.json` and `.flightcheck/docs/development-workflow.md`; the entry point is `" + prefix + FLIGHT_SKILL + "`.\n"
-            + "Setup, repair and recovery use `" + prefix + "flightcheck-init`; the read-only repository audit uses `" + prefix + "flightcheck-audit`. Neither starts a flight and both run only when explicitly invoked.\n"
+            + "Project setup and installation repair use `" + prefix + "flightcheck-init`; the read-only repository audit uses `" + prefix + "flightcheck-audit`; recover an existing status card with `" + prefix + "flightcheck-card`. These operational skills start no flight and run only when explicitly invoked. Healthy configured cards still open automatically.\n"
             + "Preserve this project's existing policy and execution boundaries. Never infer provider-write authority from a passing verdict.\n"
             + "The standard status card is installed: follow `.flightcheck/docs/status.md` before every controller reply. Put its exact task link last, with any actual verdict above it. Proactively tell TUI users to open it in their regular browser. Ordinary chat and raw reviewer JSON are excluded. Keep private evidence outside the checkout.\n"
             + "FlightCheck-derived material is covered by `.flightcheck/LICENSE`; its pinned source and file hashes are recorded in `.flightcheck/installation.json`.\n"
@@ -294,7 +294,9 @@ def desired_files(source, manifest, agent, config, root=None):
     status = ("# FlightCheck status\n\nStart or resume a selected flight from the project root:\n\n```sh\n"
               + "FLIGHTCHECK_STATE_DIR=" + shlex.quote(str(Path(config["evidence_dir"]) / "status-card")) + " "
               + shlex.quote(config["python"]) + " -B .flightcheck/status-card/reply.py prepare --task TASK_ID --title \"Task title\" --details /private/flight-details.json\n```\n\n"
-              + "The command returns JSON with footer and guidance, publishes outside the checkout and verifies the task page and current candidate. Keep the prepared task URL stable on resume. Auto execution detection uses SSH/container hints; override --execution when needed. Remote mode withholds the clickable footer and returns nonzero until a browser-facing route is supplied. Run the installed .flightcheck/status-card/connect.py on the browser machine with --ssh WORKER_ALIAS --checkout /absolute/remote/project --task TASK_ID --remote-python /configured/remote/python --remote-state-dir /same/remote/private/state. It restores the worker service and verifies the forwarded task/candidate before offering a link. For client-managed forwarding, record its observed route with --user-url. Never bind beyond loopback. TUI users can open this live card in a regular web browser while continuing in the terminal. For remote sessions, arrange approved localhost forwarding; do not claim the browser rendered just because the checkout host returned HTTP 200.\n\n"
+              + "The command returns JSON with footer and guidance, publishes outside the checkout and verifies the task page and current candidate. Keep the prepared task URL stable on resume. Automatic activation/resume and explicit card recovery share the existing recovery routine. Auto execution detection uses SSH/container hints; use the actual client context and override --execution when needed. Remote mode withholds a working footer until the browser-facing task/candidate endpoint is verified. Attempt native opening independently of browser inspection, keeping queued requests distinct from actual rendering.\n\n"
+              + "Use $flightcheck-card in Codex or /flightcheck-card in Claude for on-demand existing-card recovery. The worker helper is flightcheck card recover --json --project . --machine worker; without the CLI use the configured Python with .flightcheck/status-card/recovery.py and the same options. If it requires cooperation from the machine displaying the browser, invoke the skill in an actual local session on that machine; an SSH-backed desktop chat still executes on the worker. Its installed CLI runs flightcheck card recover --json --machine browser without a source checkout or local project installation. Resolve recorded flight/profile values automatically; ask only for genuine ambiguity or initial setup. Healthy configured launch does not require either skill invocation. See .flightcheck/docs/setup.md#card-recovery-on-the-browser-machine for one-time helper/skill setup using an existing authenticated SSH profile and trusted host identity. Never install software or change SSH/client configuration silently.\n\n"
+              + "The existing connector remains the transport implementation; do not construct another forward or ask the owner to shuttle URLs, ports, task IDs or state paths for normal recovery. Distinguish helper presence, machine execution, SSH profile/project binding, connector startup, endpoint verification and actual rendering. A live supervisor can recover owned interrupted transport; a fully stopped connector requires actual local-skill or native startup. Preserve other flights, Settings authorization and loopback-only listeners. TUI users can open the verified card in a regular browser while continuing in the terminal; worker HTTP success alone never proves browser rendering.\n\n"
               + "Fresh flights prototype and check minimal loading/interactions during Plan, then UI Approval precedes full Implement and Cheap Tests. Record explicit non-UI Not applicable, valid approval reuse or scoped waiver distinctly. Follow captured versions on resume; only affected material UI departures need new approval. Initialize --details with all nine stages (one current), check_plan and current pending check rows. Include known issue/PR links, or links_unavailable reasons when they do not exist. An empty check_plan requires checks_unavailable. Missing sections make prepare/check fail with actionable completeness diagnostics; HTTP availability alone does not mean a ready flight. See the installed controller status instructions for the full JSON example. Record only real receipts and actual verdicts for the current candidate. Before every controller reply (start, update, approval, blocker, repair, resume and end), run prepare and then reply.py check with --task, --phase and --reply-file pointing to the exact private draft. Put the returned footer last, with any actual current verdict above it. Proactively tell TUI users to open the card in their regular browser. Native reviewer replies stay raw JSON; never run controller lifecycle commands or hooks in reviewer contexts.\n\n"
               + "Run Python scripts by path with -B, not -I. Verify new client definitions in a fresh session; inspect effective tools, required evidence access and active hooks. File installation does not prove a reviewer boundary.\n")
     status += "\n" + project_model().minor_tracker_instructions(config)
@@ -564,7 +566,7 @@ def runtime_probe(root, config, revision):
 
 def runtime_checks(root, config, revision, scratch):
     python = config["python"]
-    for entry in ("scripts/handoff.py", "scripts/capture_check.py", "status-card/maintainer.py", "status-card/reply.py", "status-card/connect.py"):
+    for entry in ("scripts/handoff.py", "scripts/capture_check.py", "status-card/maintainer.py", "status-card/reply.py", "status-card/connect.py", "status-card/recovery.py"):
         run([python, "-B", str(root / ".flightcheck" / entry), "--help"], root)
     folder = Path(scratch)
     details = folder / "details.json"
