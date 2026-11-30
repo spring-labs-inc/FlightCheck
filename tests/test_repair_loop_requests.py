@@ -87,7 +87,7 @@ class RepairLoopRequestTests(unittest.TestCase):
         # injection observes final-path visibility while a write is incomplete.
         events = self.root / 'copy-events.json'
         code = r"""
-import json, sys
+import json, os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import handoff
@@ -98,6 +98,7 @@ real_claim, real_verify = handoff.claim_checkpoint, handoff.verify_checkout
 real_save = handoff.write_json
 real_write, real_replace = Path.write_bytes, Path.replace
 prepared = False
+recovering = False
 before = destination.read_bytes() if destination.exists() else None
 
 def is_copy(path):
@@ -116,26 +117,30 @@ def verify(*args, **kwargs):
     return real_verify(*args, **kwargs)
 
 def write(path, data):
+    global recovering
     if is_copy(path):
         observed['attempts'].append(str(path))
-        if mode in ('interrupt', 'write-failure'):
+        if mode in ('interrupt', 'write-failure', 'recovery-stop-write'):
             real_write(path, data[:17])
             current = destination.read_bytes() if destination.exists() else None
             observed['during'].append(current == before)
             observed['injected'] = True
+            recovering = True
             if mode == 'interrupt':
                 raise KeyboardInterrupt('Injected during access copy write')
             raise OSError('Injected during access copy write')
     return real_write(path, data)
 
 def replace(path, target):
-    if is_copy(path) and Path(target) == destination and mode == 'publish-failure':
+    global recovering
+    if is_copy(path) and Path(target) == destination and mode in ('publish-failure', 'recovery-stop-publish'):
         # The task reference must precede publication, so an interrupted process
         # cannot leave a final retained report unreferenced by its checkpoint.
         task = json.loads(task_path.read_bytes())
         observed['during'].append(task.get('review_checkpoint', {}).get('access', {}).get('reference')
                                   == 'reviews/' + destination.name and not destination.exists())
         observed['injected'] = True
+        recovering = True
         raise OSError('Injected atomic publication failure')
     return real_replace(path, target)
 
@@ -144,7 +149,15 @@ def save(path, value):
         observed['during'].append(not destination.exists())
         observed['injected'] = True
         raise OSError('Injected checkpoint metadata write failure')
-    return real_save(path, value)
+    result = real_save(path, value)
+    if recovering and path == task_path and mode.startswith('recovery-stop-'):
+        observed['recovery_stopped'] = True
+        observed['recovery_checkpoint_claims'] = value.get('review_checkpoint', {}).get('claims')
+        real_write(events, json.dumps(observed).encode())
+        # Immediate process termination bypasses Python recovery/finally. The
+        # observer reads the next packet in a different process below.
+        os._exit(88)
+    return result
 
 handoff.write_json = save
 handoff.claim_checkpoint, handoff.verify_checkout = claim, verify
@@ -161,7 +174,8 @@ finally:
         result = subprocess.run([sys.executable, '-B', '-c', code, str(SCRIPTS), str(self.manifest),
                                  str(self.evidence), str(review), mode, str(retained), str(events)],
                                 cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 88 if mode.startswith('recovery-stop-') else 0,
+                         result.stdout + result.stderr)
         self.task = json.loads(self.manifest.read_text())
         observed = json.loads(events.read_text())
         observed['output'] = result.stdout + result.stderr
@@ -269,6 +283,39 @@ finally:
                 self.assertIn('regression:replacement-defect-c', later['blockers'])
                 if mode == 'success':
                     self.assertEqual(self.states(later)['a'], 'accepted')
+
+    def test_failed_checkpoint_recovery_interruption(self):
+        for mode in ('recovery-stop-write', 'recovery-stop-publish'):
+            with self.subTest(mode=mode):
+                self.setUp()
+                old_copy, old_raw, old_review = self.copy_fixture()
+                self.handoff('verdict', 1, old_review)
+                packet = self.ready_packet()
+                new_raw = (self.evidence / 'reviewer-access.json').read_bytes()
+                new_copy = old_copy.parent / ('access-' + hashlib.sha256(new_raw).hexdigest() + '.json')
+                self.assertNotEqual(old_copy, new_copy)
+                review = self.review_file(packet, sufficient=('a',), findings=[self.blocker(
+                    'c', kind='functional', ident='interrupted-replacement-defect-c')])
+                review_sha = hashlib.sha256(review.read_bytes()).hexdigest()
+                observed = self.injected_copy_verdict(review, new_copy, mode)
+                self.assertTrue(observed['injected'] and observed['recovery_stopped'], observed)
+                self.assertEqual(old_copy.read_bytes(), old_raw)
+                self.assertFalse(new_copy.exists())
+                self.assertNotIn('review_validation', self.task)
+                self.assertEqual((old_copy.parent / (review_sha + '.json')).read_bytes(), review.read_bytes())
+                ledger = json.loads((self.evidence / 'review-obligations.json').read_text())
+                finding = ledger['findings']['interrupted-replacement-defect-c']
+                self.assertEqual(finding['review_sha256'], review_sha)
+                self.assertEqual(finding['spec']['dependency_ids'], ['criterion-c'])
+                # Do not rewrite/reset the task before the independent reader.
+                result = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'handoff.py'), 'review',
+                    '--task', str(self.manifest), '--evidence-dir', str(self.evidence)],
+                    cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                later = json.loads(result.stdout)
+                self.assertNotEqual(self.states(later)['b'], 'accepted',
+                    'The first durable recovery write must not expose superseded old acceptance')
+                self.assertIn('regression:interrupted-replacement-defect-c', later['blockers'])
 
     def test_checkpoint_retains_own_obligations(self):
         self.handoff('preflight', 0)

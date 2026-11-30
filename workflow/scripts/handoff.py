@@ -49,7 +49,8 @@ def save_checkpoint(task_path, saved_task, root, checkpoint, report):
 
     The caller checks the checkout before any staging. A process interruption
     can leave a missing copy (which blocks reuse), never an unreferenced retained
-    copy. Ordinary failures restore prior metadata and remove the staged file.
+    copy. Never restore older acceptance on failure: the caller atomically
+    retires an incomplete replacement through the existing supersession path.
     """
     raw = evidence_path(root, report).read_bytes()
     if hashlib.sha256(raw).hexdigest() != checkpoint["access"]["sha256"]:
@@ -60,7 +61,6 @@ def save_checkpoint(task_path, saved_task, root, checkpoint, report):
             raise ValueError("Retained checkpoint access report does not match its digest")
         write_json(task_path, saved_task)
         return
-    before = read_json(task_path)
     pending = None
     try:
         # Save the replacement reference before staging. An abrupt interruption
@@ -71,12 +71,6 @@ def save_checkpoint(task_path, saved_task, root, checkpoint, report):
         os.close(descriptor)
         pending.write_bytes(raw)
         pending.replace(retained)
-    except BaseException:
-        # A replace may have succeeded just before interruption. In that case
-        # its saved checkpoint already references the complete retained bytes.
-        if not retained.exists():
-            write_json(task_path, before)
-        raise
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)
@@ -570,6 +564,9 @@ def supersede_acceptance(task_path, task, root, review_path, context, guard_phas
     verify_checkout(Path.cwd(), task, context, guard_phase)
     saved_task = read_json(task_path)
     previous = saved_task.pop("review_checkpoint", None)
+    # A failed copy may have saved an incomplete replacement already. Retain
+    # the earlier native provenance without ever restoring its reusable state.
+    previous = task.get("review_checkpoint") or previous
     saved_task["review_superseded"] = {
         "review_sha256": digest(review_path), "verdict": review.get("verdict"), "reason": reason,
         "checkpoint_native_review": (previous or {}).get("incremental_context", {}).get("native_review"),
@@ -708,9 +705,9 @@ def main():
                                 complete = (read_json(args.task).get("review_checkpoint") == checkpoint
                                             and retained.is_file()
                                             and digest(retained) == checkpoint["access"]["sha256"])
-                                # An interruption after publication leaves a valid
-                                # replacement. Otherwise the newer final judgment
-                                # must retire any older reuse restored on failure.
+                                # A complete replacement survives late interruption.
+                                # Otherwise retire incomplete state in one write,
+                                # retaining the original task's native provenance.
                                 if not complete:
                                     supersede_acceptance(args.task, task, root, args.review, context, guard_phase,
                                         "Checkpoint access report retention failed; replacement not recorded")
