@@ -114,6 +114,23 @@ worktrees are merely eligible for later verified disposition. A merged PR alone
 does not prove required disposition complete. Closed cards can retain historical
 identity without claiming the checkout still exists.
 
+An explicitly approved deferred-primary policy permits an accountable handoff
+from an owning native checkout to stable maintenance control. Verify accepted
+source and integrated delivery, external helper/card runtime, evidence/history
+and private-work preservation before release. Keep exact retained artifact and
+operation reservations visible; disposition complete does not mean physical
+cleanup complete or successful native archival. The owning chat need not remove
+its own primary checkout, and a different chat or attached link does not transfer
+native archive rights.
+
+For a frozen record, use the lifecycle's append-only `amend-owner` and
+`reconcile-owner` operations to admit a separately approved, independently
+verified owner CLI action. Preserve original grants, bindings and native failure
+history. Reuse accepted implementation evidence; do not repeat deletion or
+source reviews/tests merely to record disposition. This reconciliation does not
+turn ordinary Git-managed worker authority into permission to remove a
+client-managed checkout.
+
 ## Costs and shared resources
 
 Branch-only work shares that checkout's files, index and editor selection. A

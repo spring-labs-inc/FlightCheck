@@ -65,6 +65,24 @@ An absent policy keeps existing closeout behavior; it does not invent acceptance
 for legacy records. Retain original decisions and operation history. Silent policy
 widening or changing frozen authority/leases is prohibited.
 
+An owner can approve the same policy persistently through the existing setup
+configuration, under `cleanup_policy.deferred_disposition`. Its value is the
+owner policy object above; `false` explicitly denies it. The default is no
+approved deferred disposition. A confirmed project choice is captured as
+`grants.retention` when a new flight is adopted, so a valid persistent choice
+does not require another per-flight interview. Later configuration changes do
+not rewrite an existing flight's frozen policy or cleanup grant.
+
+For an owning native primary checkout, the `deferred_primary` reason can name a
+separate maintenance context as responsible for later removal. Before accepting
+that handoff, verify accepted source/check/review evidence, authorized integrated
+delivery, preserved private/ignored work, private card history and an independent
+external helper/card runtime. Account for every scoped artifact and its current
+existence, actual outcome, reason, next action and responsible party. Approved
+retention permits execution release and **closed with retained artifacts**; it
+does not claim physical removal or native archival. Never require the owning
+chat to delete its own primary checkout.
+
 The policy is not permission to skip eligible cleanup. Record each artifact's
 identity, observed existence, actual operation outcome, reason, next action,
 responsibility and policy reference. Unknown identity or existence stays unknown.
@@ -147,6 +165,62 @@ execution location. Native capability/archival coverage must be reported
 separately: deterministic outcome tests or accepted retention do not establish
 successful live native archival.
 
+## Explicit owner amendment and manual reconciliation
+
+An existing frozen record can receive a narrowly scoped owner decision through
+`lifecycle amend-owner`. This appends an amendment rather than replacing its
+original grants, inventory, registration, frozen binding or source/ref leases.
+Use the same Registry and flight; historical snapshots are evidence, not a new
+live record. The decision must bind the original binding digest, accepted source
+head and exact artifact IDs, identities, Git administrative identity or remote
+endpoint, plus the accountable external handoff evidence. Supported kinds are
+`deferred-disposition` with an explicit `retention` policy, and `manual-removal`
+for an expressly approved owner action. An amendment grants no new deletion.
+
+From stable control in the same clone, the manual route is:
+
+```sh
+python3 -B setup/install.py lifecycle amend-owner --checkout /path/to/control --registry /private/registry --flight FLIGHT --decision /private/owner-decision.json
+python3 -B setup/install.py lifecycle reconcile-owner --checkout /path/to/control --registry /private/registry --flight FLIGHT --amendment OWNER_AMENDMENT_ID --result /private/owner-result.json
+```
+
+The first command returns the content-bound amendment ID. Both inputs are
+private JSON. The decision includes `schema: 1`, `authority: "owner"`, `flight`,
+`reference`, `kind`, `original_binding_sha256`, `source_head`, exact `artifacts`
+and `handoff`. Each artifact binds `id`, `identity`, `expected_oid` and, where
+applicable, `git_dir` or `endpoint`. Handoff binds this flight/source to
+`source_acceptance`, `helper_runtime`, `card_history` and `private_preservation`
+receipts. Evidence pointers have an absolute `reference` and SHA-256 digest;
+they must resolve to verified private files outside disposable worktrees.
+
+For manual removal, the result names `schema: 1`, `flight`, the returned
+`amendment`, `method: "owner_cli"`, `native_archive_performed: false`, an
+independent `observation` pointer and `recovery` pointers for `bundle`, `archive`
+and `manifest`. The source-bound observation must match the exact decision's
+artifacts, identify the owner action, and establish removal and preservation.
+The recovery bundle must retain the accepted source OID; the archive's baseline
+files, modes and symlink targets must match the independent manifest. Current
+filesystem/Git/provider observations must establish the exact disposition.
+Missing paths/refs alone cannot establish owner cleanup. A moved/recreated
+artifact, changed source/ref, invalid backup or genuinely unknown native outcome
+blocks reconciliation and retains its relevant reservations.
+
+`reconcile-owner` observes an already completed owner action; it contains no
+deletion path. It records the manual method separately and preserves original
+native refusals and failed/unknown operation history. It never fabricates a
+successful `native_ack`, transfers native task ownership by attaching a link,
+or claims manual removal as native archive success. Repeated matching inputs
+are idempotent; conflicting replays fail. Use the normal disposition/status and
+execution-release path afterward, then verify accepted issue completion before
+archiving its board item.
+
+This is operational maintenance of accepted work, not another implementation
+flight or routine CODE/EVIDENCE campaign. Reuse accepted source/check/review and
+integration evidence at its actual scope; refresh the current authorization,
+identity, protection, activity, preservation and old-OID checks needed for the
+selected action. A real new implementation change still uses the normal nine
+stages. No new cleanup skill, Registry or worktree manager is introduced.
+
 ## Optional on-demand audit
 
 The full audit is an explicit user/agent trigger, separate from lightweight launch.
@@ -193,7 +267,9 @@ and native coverage limits explicit; recommendations remain read-only.
 
 Audit is strictly read-only: no fetch, even without prune; no prune, delete,
 archive, checkout switch, commit, stash, configured-check execution or client-state
-write. Use bounded read commands with optional locks and filesystem monitoring
+write, owner amendment, manual reconciliation, execution release or Registry
+mutation. It cannot silently transition into maintenance execution. Use bounded
+read commands with optional locks and filesystem monitoring
 disabled. Unsafe/custom remote helpers, unavailable authorization or policy,
 unknown client activity, remote-only OIDs absent locally and truncated observations
 remain explicit coverage limits. Distinguish fetch and push endpoints and cached
@@ -206,6 +282,13 @@ investigate and why; they provide neither cleanup authority nor a reusable promi
 of future safety. A later separately authorized action must revalidate its exact
 current state. This feature adds no worktree-count manager, snapshot system,
 retention scheduler, Settings UI or provider-status synchronization.
+
+Deferred dispositions and owner/manual reconciliations remain reportable with
+their actual method/outcome, evidence, reason, responsibility, prerequisites and
+next action. Physical cleanup, disposition completion and native archival
+coverage are separate facts. A stable maintenance chat may first request this
+report and later execute separately approved selected lifecycle actions; the
+report itself grants no authority and performs none of them.
 
 These are merged-source capabilities. Existing copied projects and immutable
 published packages keep their pinned code until a separately authorized update.

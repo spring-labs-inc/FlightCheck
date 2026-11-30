@@ -109,12 +109,25 @@ def _resolved_artifact(cleanup, row):
             return False
         boundary = matches[-1]
     for event in reversed(events[boundary + 1:]):
-        if (event.get("artifact_id") != row.get("id") or event.get("event") not in ("outcome", "native_ack")
+        if (event.get("artifact_id") != row.get("id") or event.get("event") not in ("outcome", "native_ack", "owner_manual")
                 or event.get("state") not in ("removed", "already_absent") or not event.get("operation_id")):
             continue
         intent = next((item for item in events if item.get("event") == "intent"
                        and item.get("artifact_id") == row.get("id")
                        and item.get("operation_id") == event["operation_id"]), None)
+        if event.get("event") == "owner_manual":
+            amendment = next((x for x in cleanup.get("owner_amendments", []) if x.get("id") == event.get("amendment_id")), None)
+            decision = amendment.get("decision", {}) if amendment else {}
+            binding = cleanup.get("frozen_binding", {})
+            scoped = next((x for x in decision.get("artifacts", []) if x.get("id") == row.get("id")), None)
+            later = events[events.index(event) + 1:]
+            if (scoped and scoped.get("identity") == row.get("identity")
+                    and scoped.get("expected_oid") == row.get("expected_oid") == binding.get("source_head")
+                    and decision.get("source_head") == binding.get("source_head")
+                    and decision.get("original_binding_sha256") == digest(encoded(binding))
+                    and not any(x.get("artifact_id") == row.get("id") for x in later)):
+                return True
+            return False
         if intent is not None and intent.get("expected_oid") == row.get("expected_oid"):
             return True
     return False
@@ -463,6 +476,11 @@ class Registry:
                     raise AssociationError("Required cleanup protocol cannot be removed or downgraded")
                 if not isinstance(current.get("operations"), list) or current["operations"][:len(prior.get("operations", []))] != prior.get("operations", []):
                     raise AssociationError("Preserve original cleanup intents and outcomes")
+                amendments = current.get("owner_amendments", [])
+                original_amendments = prior.get("owner_amendments", [])
+                if (not isinstance(amendments, list) or amendments[:len(original_amendments)] != original_amendments
+                        or len({x.get("id") for x in amendments}) != len(amendments)):
+                    raise AssociationError("Owner amendments must remain append-only with unique identities")
                 for key in ("inventory", "reference", "grant_sha256", "registration"):
                     if prior.get("registration") and current.get(key) != prior.get(key):
                         raise AssociationError("Registered cleanup scope cannot silently change: " + key)

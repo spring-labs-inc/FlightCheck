@@ -12,6 +12,9 @@ import stat
 import subprocess
 from urllib.parse import urlsplit
 
+DISPOSITION_REASONS = {"deferred_primary", "client_protection", "native_unavailable", "native_failed", "native_unknown",
+                       "checked_out", "protected", "unfinished_work", "active", "locked",
+                       "private_preservation", "uncertain", "cleanup_failed", "operation_unknown"}
 CONFIG = ".flightcheck/project.json"
 SETTINGS_SCHEMA = 1
 PRIVATE_FILES = (CONFIG, ".flightcheck/docs/status.md")
@@ -80,10 +83,10 @@ def text(value, name):
 def cleanup_policy(value):
     """Automatic proposal preferences; concrete grants/disposition stay separate."""
     value = copy.deepcopy({} if value is None else value)
-    allowed = {"local_branches", "remote_branches", "temporary_worktrees", "retained_artifacts"}
+    allowed = {"local_branches", "remote_branches", "temporary_worktrees", "retained_artifacts", "deferred_disposition"}
     if not isinstance(value, dict) or value.keys() - allowed:
         raise ValueError("Unsupported cleanup policy; mandatory preservation cannot be disabled")
-    for name in allowed - {"retained_artifacts"}:
+    for name in allowed - {"retained_artifacts", "deferred_disposition"}:
         value.setdefault(name, False)
         if type(value[name]) is not bool:
             raise ValueError("Cleanup scopes require separate boolean preferences")
@@ -94,6 +97,21 @@ def cleanup_policy(value):
         if not isinstance(row, dict) or set(row) != {"identity", "reason"}:
             raise ValueError("Retention preference needs identity and reason")
         text(row["identity"], "retained identity"); text(row["reason"], "retained reason")
+    if "deferred_disposition" in value:
+        policy = value["deferred_disposition"]
+        if policy is not False:
+            if (not isinstance(policy, dict) or policy.get("schema") != 1 or policy.get("authority") != "owner"
+                    or not isinstance(policy.get("allowed_reasons"), dict) or not policy["allowed_reasons"]):
+                raise ValueError("Deferred disposition requires explicit owner policy, or false to deny")
+            text(policy.get("reference"), "deferred disposition owner decision")
+            for reason, rule in policy["allowed_reasons"].items():
+                text(reason, "deferred disposition reason")
+                if reason not in DISPOSITION_REASONS:
+                    raise ValueError("Unsupported deferred disposition reason: " + reason)
+                if not isinstance(rule, dict):
+                    raise ValueError("Deferred disposition requires next action and responsibility")
+                text(rule.get("next_action"), "deferred next action")
+                text(rule.get("responsible"), "deferred responsible party")
     return value
 
 

@@ -217,6 +217,26 @@ Release execution ownership only after the current verified-disposition gate
 passes; use a same-clone retained control root and verified external helpers when
 the main temporary checkout has been removed.
 
+Reuse a confirmed persistent `cleanup_policy.deferred_disposition` policy at
+new adoption; missing or explicitly denied approval never creates retention
+acceptance. A scoped `deferred_primary` handoff may release the owning execution
+session while retaining its native primary checkout for separate maintenance.
+Before release, verify accepted source/check/review evidence, authorized
+integration, complete artifact accounting, private-work/history preservation and
+an independent external helper/card runtime. Never require a chat to remove its
+own primary checkout. Attaching the checkout elsewhere grants no native rights.
+
+For an existing frozen record, append the explicit owner decision through the
+lifecycle's `amend-owner`; admit an already completed owner CLI action through
+`reconcile-owner` with exact source/artifact identities and verified recovery,
+preservation and independent observations. Keep original grants, frozen binding,
+failed native operations and genuine unresolved reservations. Manual removal is
+its own method, not native archive success. Do not repeat deletion or replay
+accepted implementation tests/reviews solely to finish operational disposition.
+Reuse unaffected accepted evidence, refreshing current execution eligibility and
+authority; a real implementation change still follows the nine stages. This
+adds no cleanup skill, replacement Registry or outer review campaign.
+
 After full issue acceptance, authorized delivery and complete disposition,
 perform separately authorized accepted issue closure and invoke
 `status-sync` with `accepted_completion`. It verifies actual completed closure
@@ -230,6 +250,10 @@ reports all discoverable branches/worktrees, including manual artifacts, with
 recommendations and honest remote/client/protection/integration limits. Never
 fetch/prune or run mutation/client-cleanup commands during audit. Recommendations
 require a separate scoped authorization and fresh revalidation before action.
+Audit also performs no owner amendment, manual reconciliation, execution release
+or Registry/configuration write, and never silently transitions into execution.
+Report deferred/manual/unknown outcomes with their reason, responsibility,
+reservations and next action; keep native archival coverage explicit.
 
 ## Independent review
 

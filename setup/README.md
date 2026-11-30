@@ -169,6 +169,34 @@ Start a fresh client after setup, verify instructions/skill/reviewer discovery, 
 
 Fresh flights follow Plan → UI Approval → Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review → Final Verdict → PR & Merge. Make a lightweight interactive prototype and check its loading/interactions during Plan, then approve UI before full implementation. Non-UI work records explicit Not applicable; valid reuse and scoped owner waiver stay distinct. Keep historical flights on their captured order and renew approval only for affected material UI departures.
 
+### Deferred disposition and maintenance
+
+Setup can retain an explicit owner policy in
+`cleanup_policy.deferred_disposition`, using the existing shared configuration.
+It is unapproved by default; `false` explicitly denies deferred disposition.
+An approved value has `schema: 1`, `authority: "owner"`, an owner `reference`
+and `allowed_reasons`, each with a `next_action` and `responsible` party. For
+example, `deferred_primary` can assign later physical removal of an owning native
+checkout to separate maintenance control. Confirm this project choice through
+the existing setup mechanism; new flights capture it without another per-flight
+interview. It never grants deletion or changes an existing frozen flight.
+
+Before releasing ownership under that policy, verify accepted source and
+integrated delivery, all artifact accounting, private/ignored preservation and
+external evidence, helper/card runtime and history. Retention is disposition
+completion, not physical cleanup or native archival. A chat need not remove its
+own primary checkout, and attaching it in another chat does not transfer archive
+rights. Independently eligible disposable workers/refs still receive their
+authorized cleanup checks.
+
+Existing frozen records use the lifecycle's append-only `amend-owner` and
+`reconcile-owner` routes for a narrowly approved deferred decision or verified
+completed owner CLI cleanup. Preserve original grants, bindings and native
+refusals; reuse accepted implementation evidence without repeating deletion or
+a development review campaign. See the [lifecycle input and evidence contract](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/flight-lifecycle.md#explicit-owner-amendment-and-manual-reconciliation).
+The audit only reports recommendations and limits; it never performs amendment,
+reconciliation, release or cleanup. No new cleanup skill or manager is installed.
+
 ## Choose your coding surface
 
 Use the same installation and configuration flow for all four surfaces. Select the `codex` adapter for Codex CLI or Codex Desktop, the `claude` adapter for Claude Desktop or Claude Code, or `both` when the project uses both families. The [skills and reviewers guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/skills-and-reviewers.md) describes the installed components.
