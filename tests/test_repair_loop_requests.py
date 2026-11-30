@@ -317,6 +317,88 @@ finally:
                     'The first durable recovery write must not expose superseded old acceptance')
                 self.assertIn('regression:interrupted-replacement-defect-c', later['blockers'])
 
+    def test_stop_after_native_review_recording(self):
+        for writer in ('verdict', 'requests'):
+            with self.subTest(writer=writer):
+                self.setUp()
+                old_copy, old_raw, old_review = self.copy_fixture()
+                self.handoff('verdict', 1, old_review)
+                packet = self.ready_packet()
+                new_raw = (self.evidence / 'reviewer-access.json').read_bytes()
+                new_copy = old_copy.parent / ('access-' + hashlib.sha256(new_raw).hexdigest() + '.json')
+                self.assertNotEqual(old_copy, new_copy)
+                review = self.review_file(packet, sufficient=('a',), findings=[self.blocker(
+                    'c', kind='functional', ident='recorded-revise-defect-c')])
+                review_sha = hashlib.sha256(review.read_bytes()).hexdigest()
+                events = self.root / 'record-review-events.json'
+                code = r"""
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import handoff
+real_record = handoff.record_review
+events = Path(sys.argv[5])
+def record(*args, **kwargs):
+    result = real_record(*args, **kwargs)
+    events.write_text(json.dumps({'record_review_returned': True}))
+    # Terminate at the earliest durable native/ledger boundary, before the
+    # public caller can process a replacement or run exception recovery.
+    os._exit(89)
+handoff.record_review = record
+sys.argv = ['handoff.py', sys.argv[6], '--task', sys.argv[2],
+            '--evidence-dir', sys.argv[3], '--review', sys.argv[4]]
+handoff.main()
+"""
+                self.manifest.write_text(json.dumps(self.task))
+                result = subprocess.run([sys.executable, '-B', '-c', code, str(SCRIPTS),
+                    str(self.manifest), str(self.evidence), str(review), str(events), writer],
+                    cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 89, result.stdout + result.stderr)
+                self.assertTrue(json.loads(events.read_text())['record_review_returned'])
+                self.assertEqual((old_copy.parent / (review_sha + '.json')).read_bytes(), review.read_bytes())
+                ledger = json.loads((self.evidence / 'review-obligations.json').read_text())
+                finding = ledger['findings']['recorded-revise-defect-c']
+                self.assertEqual(finding['review_sha256'], review_sha)
+                self.assertEqual(finding['spec']['dependency_ids'], ['criterion-c'])
+                self.assertEqual(old_copy.read_bytes(), old_raw)
+                self.assertFalse(new_copy.exists())
+                self.assertNotIn('review_validation', json.loads(self.manifest.read_text()))
+                # Read the interrupted process's exact persisted state without
+                # the fixture helper writing its in-memory task back first.
+                reader = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'handoff.py'),
+                    'review', '--task', str(self.manifest), '--evidence-dir', str(self.evidence)],
+                    cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(reader.returncode, 1, reader.stdout + reader.stderr)
+                later = json.loads(reader.stdout)
+                self.assertNotEqual(self.states(later)['b'], 'accepted',
+                    'A durably recorded newer REVISE must immediately retire older acceptance')
+                self.assertIn('regression:recorded-revise-defect-c', later['blockers'])
+
+    def test_approving_requests_then_verdict_preserves_basis(self):
+        for verdict in ('APPROVE', 'APPROVE_WITH_NITS', 'APPROVE_WITH_OBSERVATIONS'):
+            with self.subTest(verdict=verdict):
+                self.setUp()
+                self.handoff('preflight', 0)
+                self.pass_all()
+                findings = [] if verdict == 'APPROVE' else [self.blocker('c', kind='process',
+                    severity='NIT' if verdict == 'APPROVE_WITH_NITS' else 'CONCERN', ident='approved-note')]
+                if verdict == 'APPROVE_WITH_OBSERVATIONS':
+                    observations = {'findings': findings, 'regression_exceptions': []}
+                    self.task['observation_approval'] = 'observations.json'
+                    (self.evidence / 'observations.json').write_text(json.dumps({
+                        'candidate': self.task['candidate'], 'authority': 'owner', 'accepted': True,
+                        'observations_sha256': hashlib.sha256(json.dumps(observations, sort_keys=True).encode()).hexdigest(),
+                        'source': 'Synthetic owner instruction', 'reason': 'Accept this fixture observation'}))
+                packet = self.ready_packet()
+                review = self.review_file(packet, findings=findings, verdict=verdict)
+                self.handoff('requests', 0, review)
+                self.assertNotIn('review_superseded', self.task)
+                self.assertEqual(self.handoff('review', 0)['incremental_evidence']['decision_basis_sha256'],
+                                 packet['incremental_evidence']['decision_basis_sha256'])
+                result = self.handoff('verdict', 0, review)
+                self.assertTrue(result['ready_for_approval'])
+                self.assertEqual(self.task['review_validation']['verdict'], verdict)
+
     def test_checkpoint_retains_own_obligations(self):
         self.handoff('preflight', 0)
         self.pass_all()
