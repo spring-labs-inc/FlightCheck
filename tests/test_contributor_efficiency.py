@@ -59,6 +59,8 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                 a = case.repo(case.area / 'a')
                 b = case.repo(case.area / 'b')
                 self.assertEqual(sum('init' in args for args in calls), 0)
+                # B was constructed before A's mutation; C is constructed
+                # afterward. Both creation orders must retain initial state.
                 (a / 'existing.txt').write_text('A unfinished private mutation\n')
                 case.git(a, 'config', 'fixture.private', 'A')
                 c = case.repo(case.area / 'c')
@@ -247,6 +249,23 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                 with self.subTest(defect=defect), invalidated_proof(pointer):
                     with self.assertRaises(self.life._RequiredVerification):
                         self.life._manual_done(self.root, original, item, self.head)
+            # A real ref reappearing is not affirmative manual-removal proof.
+            self.git(self.root, 'update-ref', item['identity'], self.head)
+            with self.assertRaises(self.life._RequiredVerification):
+                self.life._manual_done(self.root, original, item, self.head)
+            self.assertEqual(self.life._local_ref(self.root, item['identity']), self.head)
+            # Cheap direct private-preservation combinations use the actual
+            # saved-copy verifier, not another whole native fixture. This unit
+            # record is not published or treated as cleanup authority.
+            worktree = {'id': 'private-unit', 'kind': 'worktree', 'identity': str(self.source)}
+            proof = dict(self.saved_assets, verified=True)
+            unit = {'cleanup': {'inventory': [worktree], 'operations': [
+                {'event': 'intent', 'artifact_id': worktree['id'], 'preservation': proof}]}}
+            self.assertTrue(self.life._required_verification(self.life._saved_preservation, unit, worktree)['verified'])
+            for pointer in (proof['producer'], {'reference': proof['files'][0]['copy']}):
+                with self.subTest(private_proof=pointer['reference']), invalidated_proof(pointer):
+                    with self.assertRaises(self.life._RequiredVerification):
+                        self.life._required_verification(self.life._saved_preservation, unit, worktree)
             self.assertEqual(self.registry.get('fixture'), original)
 
     def test_authorized_retention_and_unknown_results(self):
@@ -309,11 +328,22 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                 self.guard.release(self.registry, 'fixture', 'CAS failure preserves owner', policy=self.policy,
                     control_checkout=self.root, client_state=self.client_state)
             self.assertEqual(self.registry.get('fixture')['lifecycle']['state'], 'active')
+        # Independent uncontended world; never restore the raced ref/history.
+        with self.world():
+            completed = self.apply(self.plan(), native_cleanup=self.remove_native)
+            self.assertTrue(completed['cleanup_complete'], completed)
+            self.assertIsNone(self.remote_tip())
+            with patch.object(self.guard, '_gh', return_value=self.delivery):
+                closed = self.guard.release(self.registry, 'fixture', 'Uncontended cleanup permits release',
+                    policy=self.policy, control_checkout=self.root, client_state=self.client_state,
+                    preservation=self.saved_assets)['record']
+            self.assertEqual(closed['lifecycle']['state'], 'closed')
+            self.assertTrue(closed['cleanup']['closure']['cleanup_complete'])
 
     def test_readonly_and_release_boundaries(self):
         # The real stateful public-audit trace remains in the affected sample;
         # this fast boundary checks lifecycle reporting does not mutate records.
-        with self.world(kinds=('local_branch',)):
+        with self.world(grant=False, kinds=('local_branch',)):
             before = self.snapshot([self.registry.directory, self.source, self.remote])
             self.plan()
             after = self.snapshot([self.registry.directory, self.source, self.remote])

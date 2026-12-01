@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import tempfile
 import unittest
 import yaml
 from contributor_driver import editorial_docs
@@ -13,6 +15,19 @@ ROOT = Path(os.environ.get('FLIGHTCHECK_PRODUCT_ROOT', Path(__file__).resolve().
 class ContributorDocsTests(unittest.TestCase):
     def test_editorial_docs_and_publication_guard(self):
         editorial_docs(self, ROOT)
+        with tempfile.TemporaryDirectory(prefix='flightcheck-cheap-docs-') as area:
+            fixture = Path(area)
+            for name in ('README.md', 'setup/README.md', 'docs/maintainers/releasing.md',
+                         'docs/status-card.md', 'workflow/docs/development-workflow.md',
+                         'docs/flight-lifecycle.md', 'docs/benchmark.md', 'CONTRIBUTING.md'):
+                target = fixture / name; target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, target)
+            readme = fixture / 'README.md'
+            readme.write_text(readme.read_text() + '\nAn incidental editorial sentence.\n')
+            editorial_docs(self, fixture)
+            readme.write_text('\n'.join(line for line in readme.read_text().splitlines()
+                                        if not line.startswith('| [Lifecycle]')) + '\n')
+            with self.assertRaises(AssertionError): editorial_docs(self, fixture)
         workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
         self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['mode']['default'], 'prepare')
