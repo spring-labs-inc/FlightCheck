@@ -44,30 +44,23 @@ nav svg { width: 18px; height: 18px; }
 .button { display: inline-flex; align-items: center; justify-content: center; min-height: 52px; padding: 12px 25px; background: var(--midnight); color: #fff; border: 1px solid var(--midnight); border-radius: 10px; font-weight: 650; font-size: .9375rem; transition: background .15s; }
 .button:hover { color: #fff; background: var(--steel); border-color: var(--steel); }
 .button.small { min-height: 42px; padding: 8px 20px; font-size: .875rem; }
-.hero { display: grid; grid-template-columns: 1.1fr 1fr; gap: 55px; padding-block: 80px 72px; align-items: center; }
+.hero { display: grid; grid-template-columns: .82fr 1.18fr; grid-template-areas: "copy card"; gap: 48px; padding-block: 44px 56px; align-items: center; }
+.hero-copy { grid-area: copy; min-width: 0; }
+.hero-summary { font-size: 1rem; line-height: 1.65; }
+.hero-status-card { grid-area: card; min-width: 0; margin: 0; }
+.hero-status-card > a { display: block; border: 1px solid #31475b; border-radius: 10px; overflow: hidden; box-shadow: 0 14px 36px #0f1c2e1c; background: #050d11; }
+.hero-status-card img { display: block; width: 100%; height: auto; }
+.hero-status-card figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 16px; margin-top: 12px; font-size: .8125rem; color: var(--muted); }
+.hero-status-card figcaption a { text-decoration: underline; text-underline-offset: 3px; }
 .eyebrow { text-transform: uppercase; font-size: .875rem; font-weight: 650; letter-spacing: .08em; color: var(--steel); margin-bottom: 24px; }
-h1 { font-size: clamp(3.3rem, 5.6vw, 4.8rem); line-height: 1.04; letter-spacing: -.055em; }
+h1 { font-size: clamp(3rem, 4.8vw, 4.1rem); line-height: 1.04; letter-spacing: -.055em; }
 h1 span { box-shadow: inset 0 -.1em 0 var(--orange); }
 .lead { font-size: 1.125rem; line-height: 1.7; max-width: 530px; margin-top: 28px; }
 .actions { display: flex; flex-wrap: wrap; gap: 26px; align-items: center; margin-top: 32px; }
 .text-link { font-size: .9375rem; font-weight: 650; text-decoration: underline; text-decoration-color: #99a9b7; text-underline-offset: 6px; }
 .compatibility { font-size: .875rem; margin-top: 26px; margin-bottom: 0; }
 .compatibility span { color: var(--muted); margin: 0 10px; }
-.flight-panel { border: 1px solid var(--line); border-radius: 14px; background: #fff; box-shadow: 0 8px 20px #0f1c2e0f; overflow: hidden; }
-.panel-top { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; align-items: center; padding: 20px 24px; background: var(--surface-soft); border-bottom: 1px solid var(--line); font-size: .8125rem; letter-spacing: .08em; color: var(--steel); }
 .mono { font-family: var(--mono); }
-.panel-tag { font-size: .75rem; padding: 2px 7px; border: 1px solid #b9c7d3; border-radius: 4px; color: var(--steel); letter-spacing: .03em; }
-.flight-route { list-style: none; margin: 0; padding: 12px 24px; }
-.flight-route li { display: flex; align-items: center; gap: 14px; padding: 23px 0; }
-.flight-route li + li { border-top: 1px solid #e1e4e8; }
-.route-marker { width: 30px; height: 30px; flex-shrink: 0; display: grid; place-items: center; color: var(--midnight); border-radius: 50%; font-size: 1rem; background: #eaf0f5; border: 1px solid #bac9d6; }
-.flight-route h2 { font-size: 1rem; letter-spacing: -.02em; }
-.flight-route p { font-size: .875rem; margin: 7px 0 0; }
-.route-label { font-family: var(--mono); font-size: .75rem; margin-left: auto; letter-spacing: .04em; color: var(--steel); }
-.landing-strip { display: flex; gap: 14px; align-items: center; background: var(--midnight); border-top: 3px solid var(--orange); padding: 23px 24px; }
-.landing-strip svg { width: 30px; height: 30px; color: var(--orange); flex-shrink: 0; }
-.landing-strip strong { display: block; font-size: 1.125rem; letter-spacing: -.02em; font-weight: 600; color: #fff; }
-.landing-strip span { display: block; color: #c3ced9; font-size: .875rem; margin-top: 3px; }
 .benefits { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding-block: 32px 36px; }
 .benefits h2 { font-size: 1.125rem; letter-spacing: -.025em; margin-bottom: 12px; }
 .benefits p { font-size: .9375rem; line-height: 1.65; margin: 0; }
@@ -81,18 +74,10 @@ section h2 { font-size: clamp(2rem, 3.1vw, 2.8rem); line-height: 1.15; }
 .step-icon { font-size: 1.5rem; color: var(--steel); line-height: 1.4; min-width: 26px; }
 .workflow-steps h3 { font-size: 1.25rem; letter-spacing: -.03em; margin-bottom: 10px; }
 .workflow-steps p { font-size: .9375rem; margin: 0; }
-.visibility { background: var(--surface-soft); border-block: 1px solid var(--line); }
-.visibility-grid { display: grid; grid-template-columns: .8fr 1fr; gap: 90px; align-items: center; }
-.visibility-copy > p:not(.eyebrow) { max-width: 370px; }
-.visibility-copy h2 { margin-bottom: 26px; }
-.card-example { margin: 0; min-width: 0; }
-.card-example a { display: block; max-height: 510px; overflow: hidden; border-radius: 10px; border: 1px solid #31475b; position: relative; box-shadow: 0 8px 20px #0f1c2e12; }
-.card-example a::after { content: ''; position: absolute; inset: auto 0 0; height: 50px; background: linear-gradient(transparent, #071116); }
-.card-example img { width: 100%; height: auto; display: block; }
-.card-example figcaption { font-size: .875rem; color: var(--muted); margin-top: 14px; }
 .start { display: grid; grid-template-columns: 1fr 1fr; gap: 80px; }
 .start h2 { margin-bottom: 24px; }
 .start > div > p:not(.eyebrow) { max-width: 420px; }
+.start-steps { display: grid; gap: 24px; min-width: 0; }
 .setup-note { font-size: .875rem; margin-top: 18px; }
 .terminal { align-self: center; min-width: 0; border: 1px solid #3e5c76; background: var(--midnight); border-radius: 14px; overflow: hidden; }
 .terminal-header { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid #3e5c76; padding: 16px 24px; font-size: .875rem; color: #c3ced9; }
@@ -116,11 +101,7 @@ footer nav { gap: 22px; font-size: .875rem; }
   .brand { gap: 12px; font-size: 1.2rem; }
   .spring-logo { width: 126px; }
   nav { gap: 20px; }
-  .flight-route { padding-inline: 18px; }
-  .route-label { display: none; }
-  .flight-route li { gap: 12px; }
   .workflow, .start { gap: 44px; }
-  .visibility-grid { gap: 48px; }
   .benefits { gap: 26px; }
   footer.wrap { padding-inline: 36px; }
   footer p { display: none; }
@@ -132,22 +113,17 @@ footer nav { gap: 22px; font-size: .875rem; }
   .site-header nav { margin-left: auto; }
   .nav-how { display: none; }
   .wrap { width: calc(100% - 56px); }
-  .hero { grid-template-columns: 1fr; gap: 40px; padding-block: 48px; }
+  .hero { grid-template-columns: 1fr; grid-template-areas: "card" "copy"; gap: 32px; padding-block: 28px 44px; }
   .hero-copy { max-width: 600px; }
+  .hero-status-card { width: 100%; max-width: 680px; }
   .eyebrow { margin-bottom: 20px; }
   h1 { font-size: clamp(3rem, 8vw, 4.5rem); }
   .lead { font-size: 1.0625rem; }
-  .flight-panel { max-width: 600px; }
-  .flight-route { padding-inline: 22px; }
-  .route-label { display: block; }
   .benefits { grid-template-columns: 1fr; gap: 26px; padding-block: 30px; }
   .benefits h2 { margin-bottom: 9px; }
   .section { padding-block: 56px; }
-  .workflow, .visibility-grid, .start { grid-template-columns: 1fr; gap: 32px; }
+  .workflow, .start { grid-template-columns: 1fr; gap: 32px; }
   .section-intro > p:last-child { margin-bottom: 0; }
-  .visibility-copy > p:not(.eyebrow) { max-width: 100%; }
-  .card-example { max-width: 600px; }
-  .card-example a { max-height: 460px; }
   .start h2 br, .section-intro h2 br { display: none; }
   .start > div > p:not(.eyebrow) { max-width: 100%; }
   .setup-note { margin-bottom: 0; }
@@ -164,11 +140,7 @@ footer nav { gap: 22px; font-size: .875rem; }
   .nav-how { display: inline-flex; }
   .button.small { padding: 8px 14px; }
   h1 { font-size: 3rem; }
-  .hero { padding-block: 38px; }
-  .flight-route { padding-inline: 16px; }
-  .flight-route h2 { font-size: 1rem; }
-  .route-label { display: none; }
-  .panel-top, .landing-strip { padding-inline: 16px; }
+  .hero { padding-block: 24px 38px; }
   .actions { gap: 20px; }
   .compatibility span { margin-inline: 5px; }
   .compatibility { font-size: .8125rem; }
