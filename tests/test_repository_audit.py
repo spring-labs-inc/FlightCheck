@@ -575,6 +575,44 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
             self.assertNotEqual(self.details(missing)['category'], 'delivered_retirement_candidate')
             self.assertFalse(missing['cleanup_authorized'])
 
+            # CODE-146-02: available provider metadata and local main do not
+            # establish the actual target when Git advertisement is denied.
+            self.assertEqual(self.policy['default_branch'], 'trunk')
+            self.assertEqual(self.git(self.root, 'rev-parse', 'refs/heads/trunk'), self.merge)
+            with patch.dict(os.environ, FC_REMOTE_UNAVAILABLE='1'), self.provider(audit, [pull]):
+                unavailable = self.report(audit, registry=empty)
+            unobserved = self.item(unavailable, 'local_branch', ref=ref)
+            source = self.item(unavailable, 'local_branch', ref='refs/heads/' + self.topic)
+            self.assertTrue(any(x['basis'] == 'merge_identity' for x in unobserved['associations']))
+            self.assertTrue(any(x['basis'] == 'exact_source_identity' for x in source['associations']))
+            self.assertEqual(unobserved['identity']['oid'], self.merge)
+            self.assertEqual(source['identity']['oid'], self.head)
+            self.assertEqual(unobserved['local_comparison']['oid'], self.merge)
+            self.assertEqual(unobserved['local_comparison']['freshness'], 'local-current')
+            self.assertEqual(unavailable['coverage']['provider']['status'], 'complete')
+            remotes = unavailable['coverage']['remotes']
+            self.assertTrue(remotes)
+            self.assertTrue(all(not x['available'] and x.get('reason') for x in remotes))
+            # The before-control must fail on false delivery, after proving
+            # association/local comparison/coverage, rather than report shape.
+            self.assertFalse(unobserved['integration']['verified'], unobserved['integration'])
+            for row in (unobserved, source):
+                self.assertIsNone(row['target']['oid'])
+                self.assertEqual(row['target']['freshness'], 'unavailable')
+                self.assertTrue(row['target']['reason'])
+                self.assertFalse(row['integration']['verified'], row['integration'])
+                self.assertTrue(row['integration']['blockers'])
+                self.assertNotEqual(self.details(row)['category'], 'delivered_retirement_candidate')
+                self.assertFalse(row['cleanup_authorized'])
+            # Both audit callers rely on the same adapter. Local and cached
+            # comparisons must never be sent as available remote observations.
+            for freshness in ('local-current', 'cached'):
+                result = audit._integration(audit._Reader(), self.root, self.head,
+                    {'flight': 'fixture'}, {'ref': 'refs/heads/trunk', 'oid': self.merge,
+                                           'freshness': freshness}, self.delivery)
+                self.assertFalse(result['verified'], (freshness, result))
+                self.assertTrue(result['blockers'])
+
     def test_integration_evidence(self):
         # Compatibility attaches to delivered integration_status, not new audit fields.
         for mode in ('merge', 'squash', 'rebase'):

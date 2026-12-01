@@ -495,8 +495,8 @@ def _integration(reader, root, oid, record, target, delivery):
         return _unknown("Source object is absent locally; audit does not fetch")
     if not record or not delivery:
         return _unknown("No uniquely associated, fresh verified delivery metadata")
-    if not target.get("oid") or target.get("freshness") == "cached":
-        return _unknown(target.get("reason") or "Actual target object unavailable")
+    if not target.get("oid") or target.get("freshness") != "actual-remote":
+        return _unknown(target.get("reason") or "Actual remote target observation unavailable; local/cached comparison is not current remote proof")
     try:
         # Isolate inherited Git configuration/environment without changing the
         # caller's process state. The shared function is a read-only assessor.
@@ -681,10 +681,14 @@ def _actual_target(reader, root, branch, remotes, repository, fallback):
         return {'ref': 'refs/remotes/' + endpoint['remote'] + '/' + branch, 'oid': oid,
                 'freshness': 'actual-remote', 'remote': endpoint['remote'], 'endpoint': endpoint['endpoint'],
                 'reason': None if oid else 'Actual advertised target is absent'}
-    value = dict(fallback)
-    if not value.get('reason'):
-        value['reason'] = 'Live target unavailable; local/cached comparison is not fresh provider proof'
-    return value
+    if not endpoints:
+        reason = 'No matching repository fetch endpoint establishes the actual target'
+    elif len(endpoints) != 1:
+        reason = 'Multiple matching fetch endpoints require exact actual-target reconciliation'
+    else:
+        reason = 'Actual target advertisement unavailable: ' + (endpoints[0].get('reason') or 'No live observation')
+    return {'ref': 'refs/heads/' + branch if branch else None, 'oid': None,
+            'freshness': 'unavailable', 'reason': reason}
 
 
 def _associated_delivery(reader, root, oid, pull, records):
@@ -1189,11 +1193,14 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
             target = {"ref": target_ref, "oid": None, "freshness": "unavailable", "reason": str(error)}
         owner = matching[0] if len(matching) == 1 else None
         delivered = deliveries.get(owner["flight"]) if owner else None
+        proof_target = (_actual_target(reader, root, delivered.get("target") or target_ref,
+                                      remotes, repository_id, target) if delivered else target)
         oid = identity.get("oid")
-        key = (oid, owner["flight"] if owner else None, target.get("oid"), target.get("freshness"))
+        key = (oid, owner["flight"] if owner else None, proof_target.get("ref"), proof_target.get("oid"),
+               proof_target.get("endpoint"), proof_target.get("freshness"))
         if key not in integration_cache:
             try:
-                integration_cache[key] = _integration(reader, root, oid, owner, target, delivered)
+                integration_cache[key] = _integration(reader, root, oid, owner, proof_target, delivered)
             except AuditUnavailable as error:
                 integration_cache[key] = _unknown(str(error))
         indicator = {"unmerged": {"available": False, "reason": "No usable local target/source"},
