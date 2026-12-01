@@ -24,6 +24,12 @@ A partial binding, missing bound record or binding for another clone returns a l
 
 The audit is strictly read-only: no fetch, prune, branch or worktree deletion, native archive, checkout switch, commit, stash, provider write or cleanup grant. `--offline` uses cached remote observations only. Unavailable remote, client or protection coverage is a stated limit, not permission to widen access or add credentials.
 
+Do not invoke lifecycle amendment, manual reconciliation, execution release or
+Registry/configuration mutation from this skill. A maintenance chat can later
+perform separately approved selected lifecycle actions, but the audit must never
+silently transition into their execution. Attaching a worktree in another chat
+does not transfer native archival rights; report the actual capability limit.
+
 ## Report
 
 Summarize from the JSON report:
@@ -32,6 +38,9 @@ Summarize from the JSON report:
 - cleanup candidates, each with its reason and prerequisites;
 - unfinished work to preserve or resume: dirty, untracked or unintegrated work and active flights;
 - retained artifacts, unknown operations and unresolved ownership;
+- deferred handoffs and owner manual outcomes, with actual method, reason,
+  responsibility, reservations, prerequisites and next action; distinguish
+  disposition completion, physical cleanup and native archival coverage;
 - coverage limits from `coverage.limits`, including cached or truncated observations.
 
 Keep every recommendation's reason and next action visible. Offer to save the complete report privately, outside the repository. Cached or unknown observations are not current verification or deletion authority. Cleanup is a separate action the user must authorize, with fresh eligibility checks; never move from this audit into cleanup or a flight.

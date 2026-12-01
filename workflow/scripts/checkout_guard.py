@@ -861,8 +861,19 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
     _text(reference, "closeout/handoff reference")
     previous = registry.read()
     record = next((item for item in previous["records"] if item["flight"] == flight), None)
-    if record is None or record["lifecycle"]["state"] == "closed":
-        raise CheckoutError("Flight is missing or already closed")
+    if record is None:
+        raise CheckoutError("Flight is missing")
+    if record["lifecycle"]["state"] == "closed":
+        releases = [x for x in record.get("checkout_guard", {}).get("history", []) if x.get("action") == "release"]
+        if not releases or releases[-1].get("reference") != reference:
+            raise CheckoutError("Flight already closed under a different release decision")
+        from flight_lifecycle import closure_status
+        current = closure_status(control_checkout or record["checkout"]["path"], registry, flight,
+                                 policy=policy, client_state=client_state, preservation=preservation)
+        if not current.get("complete"):
+            raise CheckoutError("Released disposition changed; preserve reservations and reconcile current state")
+        return {"schema": 1, "status": "released", "flight": flight, "registry": str(registry.directory),
+                "registry_revision": previous["revision"], "record": record, "idempotent": True}
     record = copy.deepcopy(record)
     guard = record.get("checkout_guard")
     if not isinstance(guard, dict):
@@ -876,6 +887,11 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
                                      client_state=client_state, preservation=preservation)
         if not disposition.get("disposition_complete", disposition.get("complete")):
             raise CheckoutError("PR & Merge cleanup/disposition pending: " + "; ".join(disposition.get("blockers", [])))
+        # A complete approved handoff may have no independently eligible
+        # mutation. Freeze its verified delivery here rather than requiring the
+        # owning chat to manufacture a removal merely to obtain a lease.
+        record["cleanup"].setdefault("frozen_binding", copy.deepcopy(disposition.get("binding")))
+        record["cleanup"].setdefault("frozen_delivery", copy.deepcopy(disposition.get("delivery")))
         record["cleanup"]["state"] = ("complete" if disposition.get("cleanup_complete", True)
                                          else "closed_with_retained_artifacts")
         record["cleanup"]["closure"] = copy.deepcopy(disposition)

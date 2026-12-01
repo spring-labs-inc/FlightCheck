@@ -388,6 +388,18 @@ def _minimal_owner(record, identity_match=None):
     result = {"flight": record["flight"], "issues": record["issues"], "pull_requests": record["pull_requests"],
             "client": record["client"], "lifecycle": record["lifecycle"]["state"],
             "identity_match": identity_match, "source": "explicit repository-qualified Registry association"}
+    cleanup = record.get("cleanup", {})
+    result["disposition"] = {
+        "state": cleanup.get("state"),
+        "cleanup_complete": cleanup.get("closure", {}).get("cleanup_complete"),
+        "disposition_complete": cleanup.get("closure", {}).get("disposition_complete"),
+        "owner_amendments": [{"id": x.get("id"), "kind": x.get("decision", {}).get("kind"),
+                              "reference": x.get("decision", {}).get("reference"),
+                              "artifacts": [a.get("id") for a in x.get("decision", {}).get("artifacts", [])]}
+                             for x in cleanup.get("owner_amendments", [])],
+        "actual_operations": [{key: x.get(key) for key in ("event", "artifact_id", "state", "operation_state", "method", "native_archive_success")}
+                              for x in cleanup.get("operations", []) if x.get("event") in ("native_ack", "outcome", "owner_manual")],
+        "native_archive_coverage": "Manual owner removal and retained disposition do not establish native archival success"}
     exception = record.get("cleanup", {}).get("owner_accepted_disposition")
     if isinstance(exception, dict):
         result["owner_accepted_disposition"] = {key: exception.get(key) for key in

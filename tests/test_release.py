@@ -540,7 +540,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('flightcheck doctor .', quickstart)
         self.assertNotIn('pipx install "git+https://github.com/spring-labs-inc/FlightCheck.git"', quickstart)
         rows = [line.split(']')[0].split('[')[-1] for line in readme.splitlines() if line.startswith('| [')]
-        self.assertEqual(rows, ['Status Card', 'Workflow', 'Verdict', 'Setup', 'Benchmarks', 'Contributing'])
+        self.assertEqual(rows, ['Status Card', 'Workflow', 'Verdict', 'Lifecycle', 'Setup', 'Benchmarks', 'Contributing'])
         guide = (ROOT / 'docs/maintainers/releasing.md').read_text()
         for phrase in ('Retained published a2 checkpoint', 'required human reviewers', 'same bytes', 'actual PyPI', 'simulated_registry_match', '#14'):
             self.assertIn(phrase, guide)

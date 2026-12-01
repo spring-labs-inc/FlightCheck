@@ -40,6 +40,29 @@ optional on-demand audit remains strictly read-only, including no fetch/prune;
 report actionable recommendations and unavailable coverage without executing them.
 This adds no outer review cycle or worktree/retention manager.
 
+Reuse a confirmed persistent `cleanup_policy.deferred_disposition` choice at new
+adoption; absent/denied policy grants no deferred closure. An explicitly approved
+`deferred_primary` handoff lets an owning native checkout remain for later
+maintenance without requiring its chat to remove itself. Before release, verify
+accepted source/check/review evidence and authorized integration, all artifact
+accounting, preserved private work/history, and an independent external
+helper/card runtime. Keep disposition completion, physical cleanup and native
+archival coverage distinct, with exact reservations and responsible next actions.
+
+For an existing frozen record, use the supported append-only `lifecycle
+amend-owner` and `reconcile-owner` path with exact owner scope and verified
+recovery/provenance evidence. Preserve original grants, inventory, frozen binding,
+failed native operations and old-OID conditions. An already completed owner CLI
+action is a separate manual outcome, never successful native archival; do not
+repeat deletion or fabricate `native_ack`. A different chat or attached worktree
+link does not transfer native task ownership. Unknown operations retain their
+reservations until independently reconciled. Operational disposition reuses
+accepted implementation evidence without a new development flight or routine
+CODE/EVIDENCE cycle, while refreshing current execution eligibility and authority.
+Audit never performs amendments, reconciliation, release or cleanup, and its
+recommendations grant none of that authority. See the lifecycle contract for the
+private decision/result inputs and supported stable-control sequence.
+
 Invoke the existing `status-sync` lifecycle operation once after actual scoped
 work starts/resumes, when the scoped full work is ready for its applicable review,
 on a real return to repair, and after accepted full-issue completion. Use the
