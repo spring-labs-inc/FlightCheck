@@ -1,0 +1,24 @@
+# flight-check.io
+
+The FlightCheck landing page. Plain HTML and CSS, with no build step or JavaScript runtime.
+
+## Edit and preview
+
+- Edit `index.html` for content and `styles.css` for the responsive design.
+- Keep images and the favicon in `assets/`.
+- Preview with `python3 -m http.server 4318 --bind 127.0.0.1` and open <http://127.0.0.1:4318/>.
+- Check desktop and mobile layouts, keyboard focus, navigation links, and `git diff --check` before submitting changes.
+
+The status-card screenshot is the approved synthetic example from the FlightCheck repository; it represents illustrative task data, not a live task or review approval. The visual theme follows https://www.springfinance.io/: midnight and steel blue, white surfaces, orange accents, and system typography. `assets/spring-logo.png` and `assets/favicon.svg` are the unmodified public Spring brand assets from that site; preserve the wordmark proportions and trademark symbol. The page loads all assets locally and uses no third-party fonts.
+
+## Delivery
+
+This is an orphan, website-only history in `spring-labs-inc/FlightCheck`. Website pull requests must target **`gh-pages`**, never `main`.
+
+GitHub Pages publishes `gh-pages` at `/` (root), using branch-based deployment. The `Protect website gh-pages` ruleset requires pull requests and rejects force pushes and deletion for exactly `refs/heads/gh-pages`, with no bypass actors.
+
+`CNAME` declares `flight-check.io`. Domain verification, DNS propagation, and GitHub certificate issuance must complete before custom-domain HTTPS is considered live. Preserve `CNAME` when editing the site. See [DNS setup](DNS.md) for the provider records and verification steps.
+
+This website task explicitly bypasses FlightCheck. Use command-scoped `git -c core.hooksPath=/dev/null` where necessary for authorized website commands; do not change shared Git configuration, main-branch policies, PM resources, or package-release holds. This bypass grants no package-release authority.
+
+Copyright 2026 Jeff Maddocks. See `LICENSE` for the FlightCheck license.
