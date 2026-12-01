@@ -332,6 +332,13 @@ def _push_endpoint(root, remote, repository):
     return urls[0]
 
 
+def _required_remote_endpoint(root, record, item):
+    endpoint = _required_verification(_push_endpoint, root, item["remote"], record["repository"]["id"])
+    if endpoint != item["endpoint"]:
+        raise _RequiredVerification("Current push endpoint differs from the registered remote binding")
+    return endpoint
+
+
 def _advertised(root, endpoint, ref):
     result = _git(root, "ls-remote", "--refs", endpoint, ref)
     rows = [row.split("\t") for row in os.fsdecode(result.stdout).splitlines()]
@@ -870,6 +877,17 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             manual = _manual_done(root, record, item, head)
             if manual is None and any(event.get("event") == "owner_manual" for event in previous_outcomes):
                 raise _RequiredVerification("Recorded owner manual cleanup requires its exact current verification evidence")
+            # The manual verifier includes fresh named endpoint identity. Keep
+            # its result internal and reuse it instead of observing it again
+            # through a later, retainable uncertainty path.
+            manual_endpoints = manual.pop("_remote_endpoints", {}) if manual else {}
+            if item["kind"] == "remote_branch":
+                if manual:
+                    if item["id"] not in manual_endpoints:
+                        raise _RequiredVerification("Manual cleanup lacks its verified current remote binding")
+                    row["endpoint"] = manual_endpoints[item["id"]]
+                else:
+                    row["endpoint"] = _required_remote_endpoint(root, record, item)
             saved_preservation = None
             if (item["kind"] == "worktree" and manual is None
                     and any(event.get("event") == "intent" for event in _events(record, item["id"]))):
@@ -1001,10 +1019,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     if retention is not None and users:
                         raise _Preserve("checked_out", "Branch remains checked out; retain it until that worktree is safely removed")
                 else:
-                    endpoint = _push_endpoint(root, item["remote"], record["repository"]["id"])
-                    if endpoint != item["endpoint"]:
-                        raise LifecycleError("Actual push endpoint drifted after registration")
-                    row["endpoint"] = endpoint
+                    endpoint = row["endpoint"]
                     observed = None if manual else _advertised(root, endpoint, item["identity"])
                 row["observed_oid"] = observed
                 if observed is None:
@@ -1440,6 +1455,7 @@ def _verify_manual(root, record, amendment, result):
             if digest.hexdigest() != oid:
                 raise LifecycleError("Archived bytes differ from accepted source: " + name)
     worktrees = launch_detection._worktrees(root)
+    remote_endpoints = {}
     for scoped in decision["artifacts"]:
         item = next(x for x in record["cleanup"]["inventory"] if x["id"] == scoped["id"])
         events = _events(record, item["id"])
@@ -1469,10 +1485,14 @@ def _verify_manual(root, record, amendment, result):
         elif item["kind"] == "local_branch":
             if _local_ref(root, item["identity"]) is not None:
                 raise _RequiredVerification("Local ref exists or changed; manual removal is not established", reason_code="reappeared")
-        elif _advertised(root, item["endpoint"], item["identity"]) is not None:
-            raise _RequiredVerification("Actual remote ref exists or changed; manual removal is not established", reason_code="reappeared")
+        else:
+            endpoint = _required_remote_endpoint(root, record, item)
+            remote_endpoints[item["id"]] = endpoint
+            if _advertised(root, endpoint, item["identity"]) is not None:
+                raise _RequiredVerification("Actual remote ref exists or changed; manual removal is not established", reason_code="reappeared")
     return {"preservation": {"verified": True, "method": "owner_manual", "recovery": copy.deepcopy(recovery)},
-            "result": copy.deepcopy(result), "source_head": binding["source_head"]}
+            "result": copy.deepcopy(result), "source_head": binding["source_head"],
+            "_remote_endpoints": remote_endpoints}
 
 
 def _manual_done(root, record, item, head):
