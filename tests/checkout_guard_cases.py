@@ -54,6 +54,20 @@ class CheckoutCases:
         if (getattr(self.git, "__func__", None) is not _SEED_GIT_DRIVER
                 or getattr(self._fresh_repo, "__func__", None) is not _SEED_REPO_PRODUCER):
             return self._fresh_repo(path)
+        seed_date = "2001-01-01T00:00:00Z"
+        forced = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                  "GIT_TERMINAL_PROMPT": "0"}
+        # Git configuration injection and other unknown Git inputs can reach
+        # files through unchanged strings. Preserve fresh semantics instead of
+        # guessing an include/parameters dependency graph. The captured producer
+        # never invokes a pager; only the runtime's literal cat is recognized.
+        optional = {"GIT_PAGER": "cat", "GIT_AUTHOR_DATE": seed_date, "GIT_COMMITTER_DATE": seed_date}
+        git_environment = {key: value for key, value in self.env.items() if key.startswith("GIT_")}
+        if (any(git_environment.get(key) != value for key, value in forced.items())
+                or set(git_environment) - set(forced) - set(optional)
+                or any(key in git_environment and git_environment[key] != value
+                       for key, value in optional.items())):
+            return self._fresh_repo(path)
         seed_path = PRODUCT / "tests/fixture_seed.py"
         if not seed_path.is_file():
             return self._fresh_repo(path)
@@ -73,7 +87,7 @@ class CheckoutCases:
                                   if key.startswith("GIT_") or key in ("LANG", "LC_ALL", "LC_CTYPE", "TZ")}}
         # Freeze the seed's implicit commit clock; descendant commits and every
         # mutable repository/worktree/configuration remain case-local.
-        inputs["seed_date"] = "2001-01-01T00:00:00Z"
+        inputs["seed_date"] = seed_date
         def produce(seed):
             original = self.env
             self.env = dict(original, GIT_AUTHOR_DATE=inputs["seed_date"], GIT_COMMITTER_DATE=inputs["seed_date"])
