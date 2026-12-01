@@ -326,6 +326,77 @@ class Fixture(unittest.TestCase):
 
 
 class RenameAndRenderTests(Fixture):
+    def assert_proportional_guidance(self, project, clients):
+        guide = project / ".flightcheck/docs/development-workflow.md"
+        guide_text = guide.read_text()
+        section = re.search(r"^## Select proportional checks\n(.*?)(?=^## |\Z)", guide_text, re.M | re.S)
+        with self.subTest(guidance="selection section"):
+            self.assertIsNotNone(section, "fresh adopters receive the default Plan selection rule")
+        # Keep checking each obligation when the original lacks the new section.
+        # Existing overlapping instructions remain genuine positive controls.
+        selection = section.group(1) if section else guide_text
+        clauses = {
+            "Plan discovers native commands": r"during Plan.{0,180}(?:discover|identify).{0,100}native.{0,40}commands",
+            "Plan traces callers and dependencies": r"callers.{0,100}dependencies",
+            "Plan discovers mandatory policy": r"mandatory.{0,60}(?:policy|checks)",
+            "isolated fast coverage": r"fast.{0,100}isolated",
+            "known callers get affected integration": r"affected integration.{0,180}(?:callers|integrations)",
+            "record command scope and reason": r"commands?.{0,80}scope.{0,80}(?:reason|rationale)",
+            "use existing gate definitions": r"existing gate definitions",
+            "ordinary owner need not name a tier": r"owner.{0,100}(?:not|without).{0,60}name.{0,60}(?:tier|vocabulary)",
+            "comprehensive broad shared transitive uncertainty": r"require comprehensive.{0,180}broad.{0,80}shared.{0,80}transitive.{0,80}uncertain",
+            "comprehensive release or explicit requirement": r"require comprehensive.{0,300}release.{0,120}(?:explicit|project requirement)",
+            "mandatory and frozen checks survive selection": r"(?:honor|preserve|keep).{0,60}mandatory.{0,100}frozen",
+            "subset is not a full pass": r"(?:subset|selected checks).{0,100}not.{0,80}(?:full|comprehensive)",
+            "repair uses existing planner and recorder": r"repair.{0,180}planner.{0,80}recorder",
+            "reuse binds effective inputs": r"unchanged.{0,100}effective inputs",
+            "renew affected evidence": r"(?:renew|refresh).{0,80}affected.{0,60}(?:proof|evidence)",
+            "preserve failures": r"(?:preserve|retain).{0,100}(?:material )?failures",
+            "current candidate and independent final review": r"current[ -]candidate.{0,180}independent final review",
+            "never narrow inputs for reuse": r"(?:do not|never).{0,60}narrow.{0,100}(?:effective inputs|fingerprints)",
+            "fresh updated instructions are default": r"fresh.{0,100}(?:updated|new).{0,120}default",
+            "pinned instructions await supported update": r"pinned.{0,100}retain.{0,100}instructions.{0,140}supported update",
+            "commands belong to adopting project": r"(?:adopting|own|this) project.{0,100}(?:native )?(?:check )?commands",
+        }
+        for requirement, pattern in clauses.items():
+            with self.subTest(guidance=requirement):
+                self.assertRegex(selection, re.compile(pattern, re.I | re.S))
+        with self.subTest(guidance="no contributor commands imposed"):
+            self.assertNotRegex(selection, r"(?:pytest|python[^\n]*)[^\n]*tests/test_")
+
+        def resolve_guidance(origin, target):
+            relative, _, anchor = target.partition("#")
+            resolved = (origin.parent / relative).resolve() if relative else origin.resolve()
+            self.assertTrue(resolved.is_relative_to(project.resolve()), target)
+            self.assertTrue(resolved.is_file(), target)
+            if anchor:
+                headings = re.findall(r"^#{1,6}\s+(.+?)\s*#*\s*$", resolved.read_text(), re.M)
+                anchors = {re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-") for title in headings}
+                self.assertIn(anchor, anchors, target)
+            return resolved
+
+        for client in clients:
+            skill = project / CLIENT_ROOTS[client] / "flightcheck/SKILL.md"
+            targets = [target for target in re.findall(r"\]\(([^)\s]+)\)", skill.read_text())
+                       if "development-workflow.md" in target]
+            with self.subTest(client=client, guidance="Plan links to governing selection section"):
+                self.assertTrue(any(target.endswith("#select-proportional-checks") for target in targets))
+            for target in targets:
+                with self.subTest(client=client, guidance="installed workflow link", target=target):
+                    self.assertEqual(resolve_guidance(skill, target), guide.resolve())
+            instructions, _ = INSTRUCTIONS[client]
+            block = managed_block(project / instructions)
+            with self.subTest(client=client, guidance="root entry reaches same guide"):
+                self.assertIn(".flightcheck/docs/development-workflow.md", block)
+                self.assertEqual(resolve_guidance(project / instructions, ".flightcheck/docs/development-workflow.md"), guide.resolve())
+                owner = OWNER_AGENTS if client == "codex" else OWNER_CLAUDE
+                self.assertTrue((project / instructions).read_bytes().startswith(owner))
+        if section:
+            for target in re.findall(r"\]\(([^)\s]+)\)", selection):
+                if not re.match(r"[a-z]+:", target):
+                    with self.subTest(guidance="selection section link", target=target):
+                        resolve_guidance(guide, target)
+
     def assert_fresh(self, agent):
         project = self.project()
         self.install(self.source(PRODUCT, "current-source"), project, agent)
@@ -347,6 +418,7 @@ class RenameAndRenderTests(Fixture):
             self.assertRegex(block, re.escape(entry) + r"(?![\w-])")
             self.assertNotIn(LEGACY, block)
         self.assertEqual([name for name in self.state(project)["files"] if LEGACY in name], [])
+        self.assert_proportional_guidance(project, clients)
 
     def test_a1_fresh_install_codex(self):
         self.assert_fresh("codex")
@@ -375,6 +447,15 @@ class RenameAndRenderTests(Fixture):
         self.assertEqual(before - current, set(), "the renamed skill must delegate to the same authoritative workflow")
         for target in current:
             self.assertTrue((PRODUCT / target).exists(), target)
+        instructions = (PRODUCT / "workflow/skills/flightcheck/SKILL.md").read_text()
+        guide = (PRODUCT / "workflow/docs/development-workflow.md").read_text()
+        for requirement, text, pattern in (
+            ("mandatory gates", instructions, r"(?:keep|preserve|honor).{0,80}mandatory gates"),
+            ("frozen requirements", instructions, r"frozen (?:acceptance )?contract"),
+            ("existing required checks remain in force", guide, r"keep.{0,160}requirements.{0,60}in force"),
+        ):
+            with self.subTest(preserved=requirement):
+                self.assertRegex(text, re.compile(pattern, re.I | re.S))
 
     def assert_flight_skill_codex_policy(self, project):
         policy = project / ".agents/skills/flightcheck/agents/openai.yaml"
