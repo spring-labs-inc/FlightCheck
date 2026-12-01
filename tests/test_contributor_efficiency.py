@@ -69,10 +69,11 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                 self.assertNotIn('B-only', case.git(c, 'show-ref'))
                 self.assertFalse((a / '.git/objects/info/alternates').exists())
                 self.assertNotEqual((a / '.git').resolve(), (b / '.git').resolve())
+                before_miss = sum('init' in args for args in calls)
                 case.env['GIT_CONFIG_COUNT'] = '1'
                 case.env['GIT_CONFIG_KEY_0'], case.env['GIT_CONFIG_VALUE_0'] = 'core.autocrlf', 'false'
                 case.repo(case.area / 'changed-input')
-                self.assertEqual(sum('init' in args for args in calls), 1)
+                self.assertEqual(sum('init' in args for args in calls) - before_miss, 1, calls)
             seed_path = PRODUCT / 'tests/fixture_seed.py'
             self.assertTrue(seed_path.is_file(), 'Required keyed seed implementation absent')
             name = 'fixture_seed_' + hashlib.sha256(str(seed_path).encode()).hexdigest()

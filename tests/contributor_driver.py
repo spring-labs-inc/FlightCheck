@@ -49,6 +49,7 @@ def editorial_docs(case, root):
     for label, target in required.items():
         matches = [link for name, link in rows if name == label]
         case.assertEqual(len(matches), 1, 'Required guide must be linked exactly once: ' + label)
+        case.assertTrue(matches[0].startswith('https://github.com/spring-labs-inc/FlightCheck/blob/main/'))
         case.assertEqual(matches[0].split('/blob/main/', 1)[-1], target)
         case.assertTrue((root / target.split('#', 1)[0]).is_file())
     guide = (root / 'docs/maintainers/releasing.md').read_text()
