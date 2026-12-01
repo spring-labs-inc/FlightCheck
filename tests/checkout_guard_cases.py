@@ -37,7 +37,8 @@ class CheckoutCases:
         path.mkdir()
         self.git(path, "init", "-q", "--template=", "-b", "trunk")
         for key, value in (("user.name", "Checkout fixture"), ("user.email", "fixture@example.invalid"),
-                           ("core.hooksPath", os.devnull), ("commit.gpgsign", "false")):
+                           ("core.hooksPath", os.devnull), ("commit.gpgsign", "false"),
+                           ("core.excludesFile", os.devnull), ("core.attributesFile", os.devnull)):
             self.git(path, "config", key, value)
         (path / "existing.txt").write_text("owner file\n")
         (path / ".gitignore").write_text(".flightcheck/\n")
@@ -56,7 +57,7 @@ class CheckoutCases:
             return self._fresh_repo(path)
         seed_date = "2001-01-01T00:00:00Z"
         forced = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                  "GIT_TERMINAL_PROMPT": "0"}
+                  "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1"}
         # Git configuration injection and other unknown Git inputs can reach
         # files through unchanged strings. Preserve fresh semantics instead of
         # guessing an include/parameters dependency graph. The captured producer
@@ -122,7 +123,7 @@ class CheckoutCases:
         with tempfile.TemporaryDirectory(prefix="checkout-guard-") as directory:
             self.area = Path(directory).resolve()
             self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                            GIT_TERMINAL_PROMPT="0", PYTHONDONTWRITEBYTECODE="1")
+                            GIT_TERMINAL_PROMPT="0", GIT_ATTR_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
             for name in ("FLIGHTCHECK_CHECKOUT_REGISTRY", "FLIGHTCHECK_REGISTRY", "FLIGHTCHECK_FLIGHT",
                          "FLIGHTCHECK_CLIENT", "FLIGHTCHECK_SESSION", "CODEX_THREAD_ID", "CLAUDE_SESSION_ID"):
                 self.env.pop(name, None)

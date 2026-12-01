@@ -48,7 +48,9 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
         class SeedCase(product.CheckoutCases, unittest.TestCase):
             pass
         case = SeedCase(); self.addCleanup(case.doCleanups)
-        with case.fixture():
+        with tempfile.TemporaryDirectory(prefix='flightcheck-seed-private-xdg-') as private_xdg, \
+                patch.dict(os.environ, XDG_CONFIG_HOME=private_xdg, GIT_ATTR_NOSYSTEM='1'), \
+                case.fixture():
             original_run = product.subprocess.run
             calls = []
             def counted(argv, *args, **kwargs):
@@ -114,6 +116,32 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                                 self.assertEqual(case.git(returned, 'log', '-1', '--format=%an'), author)
                                 self.assertEqual(case.git(returned, 'rev-parse', 'HEAD'),
                                                  case.git(fresh, 'rev-parse', 'HEAD'))
+            finally:
+                case.env = saved_environment
+            # Default ignore/attributes are also file-backed Git inputs, even
+            # with the global config file disabled. Use only our private XDG;
+            # no real HOME or system file is changed or consulted by this case.
+            ambient = {key: value for key, value in saved_environment.items() if not key.startswith('GIT_')}
+            ambient.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                           GIT_TERMINAL_PROMPT='0', GIT_ATTR_NOSYSTEM='1', GIT_PAGER='cat',
+                           GIT_AUTHOR_DATE='2001-01-01T00:00:00Z', GIT_COMMITTER_DATE='2001-01-01T00:00:00Z',
+                           XDG_CONFIG_HOME=private_xdg)
+            try:
+                case.env = ambient
+                clean = case._fresh_repo(case.area / 'ambient-clean-fresh')
+                clean_head = case.git(clean, 'rev-parse', 'HEAD')
+                baseline = case.repo(case.area / 'ambient-clean-returned')
+                self.assertEqual(case.git(baseline, 'rev-parse', 'HEAD'), clean_head)
+                data = Path(private_xdg) / 'git'; data.mkdir()
+                (data / 'ignore').write_text('existing.txt\n')
+                (data / 'attributes').write_text('* fixture_ambient=ambient\n')
+                for kind, produce in (('fresh', case._fresh_repo), ('returned', case.repo)):
+                    with self.subTest(private_xdg_input=kind):
+                        repository = produce(case.area / ('ambient-' + kind))
+                        self.assertEqual(set(case.git(repository, 'ls-files').splitlines()), {'.gitignore', 'existing.txt'})
+                        self.assertEqual(case.git(repository, 'check-attr', 'fixture_ambient', '--', 'existing.txt'),
+                                         'existing.txt: fixture_ambient: unspecified')
+                        self.assertEqual(case.git(repository, 'rev-parse', 'HEAD'), clean_head)
             finally:
                 case.env = saved_environment
             def producer(path):
