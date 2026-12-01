@@ -691,10 +691,11 @@ def _associated_delivery(reader, root, oid, pull, records):
     if not (pull.get('merged') is True or pull.get('merged_at')):
         return None
     merge, head = pull.get('merge_commit_sha'), (pull.get('head') or {}).get('sha')
-    if head != oid or not _OID.fullmatch(merge or ''):
+    if (oid not in (head, merge) or not _OID.fullmatch(head or '')
+            or not _OID.fullmatch(merge or '')):
         return None
     base = next((x.get('checkout_guard', {}).get('base', {}).get('commit') for x in records
-                 if x.get('delivery', {}).get('head') == oid), None)
+                 if x.get('delivery', {}).get('head') == head), None)
     if not base:
         # The integration's first parent identifies the pre-integration target;
         # use its common ancestor with the exact original source, never current main.
@@ -702,7 +703,7 @@ def _associated_delivery(reader, root, oid, pull, records):
         if parent.returncode:
             return None
         prior = os.fsdecode(parent.stdout).strip()
-        answer = reader.git(root, 'merge-base', oid, prior, allow_failure=True)
+        answer = reader.git(root, 'merge-base', head, prior, allow_failure=True)
         base = os.fsdecode(answer.stdout).strip() if not answer.returncode else None
     if not _OID.fullmatch(base or ''):
         return None
@@ -1026,7 +1027,7 @@ def _enrich_report(report, reader, root, records, refs, worktrees, remotes, poli
                 # launches cannot improve the same exact preservation proof.
                 head, base = pull.get('head') or {}, pull.get('base') or {}
                 declared_bases = tuple(sorted({x.get('checkout_guard', {}).get('base', {}).get('commit') or ''
-                                              for x in integration_records if x.get('delivery', {}).get('head') == oid}))
+                                              for x in integration_records if x.get('delivery', {}).get('head') == head.get('sha')}))
                 source_key = (common, repository, oid, (head.get('repo') or {}).get('full_name'),
                               head.get('ref'), head.get('sha'), (base.get('repo') or {}).get('full_name'),
                               base.get('ref'), pull.get('merge_commit_sha'), declared_bases,
@@ -1043,8 +1044,11 @@ def _enrich_report(report, reader, root, records, refs, worktrees, remotes, poli
                                delivery['merge_commit'], delivery['target'], delivery['method'],
                                target.get('ref'), target.get('oid'), target.get('endpoint'), target.get('freshness'))
                         if key not in integration_observations:
-                            integration_observations[key] = _integration(reader, root, oid, {'flight': 'provider-associated'}, target, delivery)
+                            integration_observations[key] = _integration(reader, root, delivery['head'], {'flight': 'provider-associated'}, target, delivery)
                         value = dict(integration_observations[key])
+                        # Preserve the original PR head in its shared proof;
+                        # the audited ref may instead name the exact merge.
+                        value['audited_tip'] = oid
                         if 'delivery' in value:
                             value['delivery'] = dict(value['delivery'], pull_request=pull['number'])
                         outcomes.append(value)

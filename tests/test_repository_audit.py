@@ -528,6 +528,53 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
             self.assertFalse(hinted['cleanup_authorized'])
             self.assertFalse(report['cleanup_authorized'])
 
+        # CODE-146-01: merge identity is a distinct delivery basis from
+        # source-head identity. No owner, issue link or checkout supplies it.
+        with self.world(mode='squash'):
+            audit = self.feature('repository_audit')
+            name = 'unlinked-merge-tip'
+            ref = 'refs/heads/' + name
+            self.git(self.root, 'branch', name, self.merge)
+            self.assertNotEqual(self.merge, self.head)
+            for oid in (self.base, self.head, self.merge):
+                self.assertTrue(self.object_exists(oid))
+            pull = self.pr()
+            pull['body'] = ''
+            empty = self.associations.Registry(self.area / 'merge-tip-no-owner')
+            with self.provider(audit, [pull]):
+                positive = self.report(audit, registry=empty)
+            merged = self.item(positive, 'local_branch', ref=ref)
+            self.assertEqual(merged['owners'], [])
+            self.assertEqual(merged['checked_out_in'], [])
+            self.assertEqual(merged['protected']['status'], 'unprotected')
+            self.assertTrue(merged['state']['available'])
+            self.assertFalse(any(x['kind'] == 'issue' for x in merged['associations']))
+            associations = [x for x in merged['associations'] if x['kind'] == 'pull_request']
+            self.assertEqual([x['basis'] for x in associations], ['merge_identity'])
+            self.assertEqual(associations[0]['head_oid'], self.head)
+            self.assertEqual(merged['identity']['oid'], self.merge)
+            self.assertEqual(merged['target']['oid'], self.merge)
+            self.assertTrue(merged['integration']['verified'], merged['integration'])
+            self.assertEqual(merged['integration']['audited_tip'], self.merge)
+            self.assertEqual(merged['integration']['source_head'], self.head)
+            self.assertEqual(merged['integration']['merge_commit'], self.merge)
+            self.assertEqual(merged['integration']['target_tip'], self.merge)
+            self.assertEqual(self.details(merged)['category'], 'delivered_retirement_candidate')
+            self.assertFalse(merged['cleanup_authorized'])
+
+            # Keep provider association and every object intact; only the
+            # independently advertised actual target loses the integration.
+            self.git(self.remote, 'update-ref', 'refs/heads/trunk', self.base)
+            with self.provider(audit, [pull]):
+                negative = self.report(audit, registry=empty)
+            missing = self.item(negative, 'local_branch', ref=ref)
+            self.assertTrue(any(x['basis'] == 'merge_identity' for x in missing['associations']))
+            self.assertEqual(missing['target']['oid'], self.base)
+            self.assertFalse(missing['integration']['verified'], missing['integration'])
+            self.assertTrue(missing['integration']['blockers'])
+            self.assertNotEqual(self.details(missing)['category'], 'delivered_retirement_candidate')
+            self.assertFalse(missing['cleanup_authorized'])
+
     def test_integration_evidence(self):
         # Compatibility attaches to delivered integration_status, not new audit fields.
         for mode in ('merge', 'squash', 'rebase'):
