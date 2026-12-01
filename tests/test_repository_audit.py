@@ -697,8 +697,51 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
                 self.assertEqual(dependency['git_common_dir'], known['repository']['git_common_dir'])
                 self.assertTrue(dependency['responsible']); self.assertTrue(dependency['next_action'])
             self.assertEqual(self.details(row)['category'], 'retain_explicit_purpose')
+            # Consume the existing owner-decision shape directly; a new typed
+            # wrapper is optional, never a prerequisite for known context.
+            print('Typed context positive assertions completed before existing-owner-record variant')
+            existing = self.area / 'existing-owner-retention.json'
+            owner_record = {'schema': 1, 'authority': 'owner', 'flight': 'fixture',
+                'kind': 'explicit-post-setup-owner-retention', 'source': 'Actual fixture owner decision',
+                'reason': 'Retain audit-testing source and installed skills', 'responsible': 'Flight owner',
+                'next_action': 'Retain exact source; owner later authorizes any relocation or cleanup',
+                'retained_artifacts': [
+                    {'id': 'held-source', 'kind': 'worktree', 'identity': str(self.source),
+                     'management': 'native', 'expected_source_head': self.head},
+                    {'id': 'held-ref', 'kind': 'local_branch', 'identity': 'refs/heads/' + self.topic,
+                     'expected_oid': self.head}],
+                'installation_dependency': {'user_skill_paths': [str(self.area / 'installed-skill')],
+                    'instruction': 'Owner verifies retained runtime and links before any source relocation'},
+                'native_operation': {'operation_id': 'existing-native-unknown', 'outcome': 'unknown, unchanged',
+                    'instruction': 'Do not retry or acknowledge native success'},
+                'deletion_authority': 'Withdraw all remaining future cleanup authority',
+                'represents_setup_retention_approval': False,
+                'automatic_protocol_closed_status_claimed': False}
+            existing.write_text(json.dumps(owner_record))
+            enriched = self.report(audit, remote=False, known_context=[existing])
+            retained = self.item(enriched, 'worktree', path=self.source)
+            self.assertEqual({x['kind'] for x in retained['dependencies']}, {'owner_retention', 'installed_skill'})
+            source = enriched['coverage']['explicit_context'][0]
+            self.assertEqual(source['qualification'], 'qualified')
+            self.assertEqual(source['repository_binding']['git_common_dir'], known['repository']['git_common_dir'])
+            semantics = source['recorded_semantics']
+            self.assertIs(semantics['represents_setup_retention_approval'], False)
+            self.assertIs(semantics['automatic_protocol_closed_status_claimed'], False)
+            self.assertEqual(semantics['native_operation']['outcome'], 'unknown, unchanged')
+            self.assertEqual(semantics['deletion_authority'], owner_record['deletion_authority'])
+            local = self.item(enriched, 'local_branch', ref='refs/heads/' + self.topic)
+            self.assertEqual(self.details(local)['category'], 'retain_explicit_purpose')
+            public_path = self.area / 'existing-public-record.json'
+            public_record = self.registry.get('fixture')
+            public_path.write_text(json.dumps(public_record))
+            public_report = self.report(audit, remote=False, known_context=[public_path])
+            public_source = public_report['coverage']['explicit_context'][0]
+            self.assertEqual(public_source['qualification'], 'qualified')
+            self.assertEqual(public_source['public_owner']['flight'], public_record['flight'])
+            self.assertEqual(public_source['public_owner']['disposition']['state'], public_record['cleanup']['state'])
+            self.assertIn('selected Registry binding', public_source['binding_limit'])
             second = audit.audit(other, self.associations.Registry(self.area / 'other-registry'), 'fixture/repo',
-                                 remote=False, policy=self.policy, known_context=[context])
+                                 remote=False, policy=self.policy, known_context=[context, existing])
             self.assertFalse(any(x.get('dependencies') for x in second['artifacts']))
             self.assertTrue(any('clone' in x.lower() for x in second['coverage']['limits']))
             self.assertNotIn('PRIVATE_DEPENDENCY_SENTINEL', json.dumps(report))

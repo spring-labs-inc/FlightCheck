@@ -280,8 +280,16 @@ provider queries. Denied, unavailable and partial sources preserve useful indepe
 facts and report pagination, omitted coverage and concrete missing evidence.
 
 An optional repeated `--known-context /exact/authorized/metadata.json` names
-explicit owner-authorized retention/runtime metadata. Each bounded JSON input
-contains `schema: 1`, the exact `repository` identity (`id` and `git_common_dir`),
+explicit owner-authorized retention/runtime metadata. Existing public flight records
+and owner-retention decisions can be read directly, without creating a wrapper or
+another store. If an owner decision omits repository fields, uniquely match its
+flight and exact paths/refs/commit identities to the selected Registry's clone.
+Unqualified, ambiguous and foreign decisions remain source-qualified limitations;
+never attach them by branch name alone. Keep post-setup retention, withdrawn
+deletion authority, unknown native results and installation dependencies distinct
+from setup retention approval, automatic closure or native archive success.
+
+An optional typed bounded JSON input contains `schema: 1`, the exact `repository` identity (`id` and `git_common_dir`),
 `authority: "owner"`, a provenance `reference`, and `dependencies`. Each dependency
 names an absolute `target`, `kind`, `responsible` party and `next_action`; an optional
 absolute `path` identifies a known installed-link/runtime location for metadata
