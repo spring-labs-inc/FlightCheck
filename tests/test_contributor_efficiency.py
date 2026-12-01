@@ -144,6 +144,82 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                         self.assertEqual(case.git(repository, 'rev-parse', 'HEAD'), clean_head)
             finally:
                 case.env = saved_environment
+            # Each order has a separate process/store. Changing its creation
+            # mask never changes the test runner or a concurrent fixture.
+            mode_driver = r'''
+import importlib.util, json, os, stat, sys, unittest
+from pathlib import Path
+from unittest.mock import patch
+root = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location('creation_mode_product', root / 'tests/checkout_guard_cases.py')
+product = importlib.util.module_from_spec(spec); spec.loader.exec_module(product)
+class Case(product.CheckoutCases, unittest.TestCase):
+    pass
+case = Case()
+order = [int(value, 8) for value in sys.argv[2].split(',')]
+previous = os.umask(order[0])
+rows = []
+try:
+    with case.fixture():
+        actual_run = product.subprocess.run
+        calls = []
+        def observe(argv, *args, **kwargs):
+            calls.append(argv)
+            return actual_run(argv, *args, **kwargs)
+        def modes(path):
+            return [stat.S_IMODE(path.stat().st_mode), stat.S_IMODE((path / 'existing.txt').stat().st_mode)]
+        with patch.object(product.subprocess, 'run', side_effect=observe):
+            for index, mask in enumerate(order):
+                os.umask(mask)
+                fresh = case._fresh_repo(case.area / ('mode-fresh-' + str(index)))
+                returned = case.repo(case.area / ('mode-returned-' + str(index)))
+                before = sum(argv[0] == 'git' and 'init' in argv for argv in calls)
+                warm = case.repo(case.area / ('mode-warm-' + str(index)))
+                rows.append({'mask': mask, 'fresh': modes(fresh), 'returned': modes(returned),
+                             'warm': modes(warm), 'warm_git_inits': sum(argv[0] == 'git' and 'init' in argv for argv in calls) - before})
+finally:
+    case.doCleanups()
+    os.umask(previous)
+print(json.dumps(rows))
+'''
+            child_environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+            child_environment.update(FLIGHTCHECK_PRODUCT_ROOT=str(PRODUCT), GIT_PAGER='cat',
+                                     GIT_AUTHOR_DATE='2001-01-01T00:00:00Z', GIT_COMMITTER_DATE='2001-01-01T00:00:00Z')
+            for order in ('022,077', '077,022'):
+                child = subprocess.run([sys.executable, '-B', '-I', '-c', mode_driver, str(PRODUCT), order],
+                                       env=child_environment, capture_output=True, text=True, timeout=30)
+                self.assertEqual(child.returncode, 0, child.stderr + child.stdout)
+                rows = json.loads(child.stdout)
+                self.assertEqual(len(rows), 2, rows)
+                for row in rows:
+                    with self.subTest(creation_mask=row['mask'], order=order):
+                        self.assertEqual(row['fresh'], [0o777 & ~row['mask'], 0o666 & ~row['mask']], rows)
+                        self.assertEqual(row['warm_git_inits'], 0, rows)
+                        self.assertEqual(row['warm'], row['returned'], rows)
+                        self.assertEqual(row['returned'], row['fresh'], rows)
+            try:
+                case.env = dict(child_environment, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                                GIT_TERMINAL_PROMPT='0', GIT_ATTR_NOSYSTEM='1')
+                case.repo(case.area / 'unreadable-mask-prime')
+                fresh = case._fresh_repo(case.area / 'unreadable-mask-fresh')
+                actual_run = product.subprocess.run
+                probes, initializations = [], []
+                def unreadable_mask(argv, *args, **kwargs):
+                    if argv[:5] == [sys.executable, '-B', '-I', '-S', '-c']:
+                        probes.append(argv)
+                        return SimpleNamespace(returncode=1, stdout='', stderr='Controlled unavailable creation mask')
+                    if argv[0] == 'git' and 'init' in argv:
+                        initializations.append(argv)
+                    return actual_run(argv, *args, **kwargs)
+                with patch.object(product.subprocess, 'run', side_effect=unreadable_mask):
+                    returned = case.repo(case.area / 'unreadable-mask-returned')
+                with self.subTest(creation_mask_unreadable=True):
+                    self.assertTrue(probes, 'Exercise the new mask observation, not an unrelated fallback')
+                    self.assertEqual(len(initializations), 1, 'Unreadable input must use fresh production')
+                    self.assertEqual([returned.stat().st_mode & 0o7777, (returned / 'existing.txt').stat().st_mode & 0o7777],
+                                     [fresh.stat().st_mode & 0o7777, (fresh / 'existing.txt').stat().st_mode & 0o7777])
+            finally:
+                case.env = saved_environment
             def producer(path):
                 path.mkdir(); (path / '.git').mkdir(); (path / 'payload').write_text('immutable')
             inputs = {'source': 'exact fixture corruption control', 'mode': 0o644}
@@ -157,6 +233,27 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                     seed.copy_repo(case.area / 'must-not-copy', lambda p: self.fail('No hidden rebuild'), inputs)
             finally:
                 file.write_bytes(raw)
+            self.assertEqual(seed.manifest(original), expected)
+            for label, directory in (('root', original), ('git', original / '.git')):
+                mode = directory.stat().st_mode & 0o7777
+                with self.subTest(seed_directory_mode=label):
+                    try:
+                        directory.chmod(mode ^ 0o010)
+                        self.assertNotEqual(directory.stat().st_mode & 0o7777, mode)
+                        with self.assertRaisesRegex(ValueError, 'seed changed'):
+                            seed.copy_repo(case.area / ('must-not-copy-' + label), lambda p: self.fail('No hidden rebuild'), inputs)
+                    finally:
+                        directory.chmod(mode)
+                self.assertEqual(seed.manifest(original), expected)
+            mode = file.stat().st_mode & 0o7777
+            with self.subTest(seed_file_special_mode=True):
+                try:
+                    file.chmod(mode ^ 0o1000)
+                    self.assertEqual(file.stat().st_mode & 0o7777, mode ^ 0o1000)
+                    with self.assertRaisesRegex(ValueError, 'seed changed'):
+                        seed.copy_repo(case.area / 'must-not-copy-special', lambda p: self.fail('No hidden rebuild'), inputs)
+                finally:
+                    file.chmod(mode)
             self.assertEqual(seed.manifest(original), expected)
 
     def test_native_timing_and_identity_reporting(self):
