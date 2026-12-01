@@ -44,8 +44,8 @@ class _Preserve(LifecycleError):
 
 
 class _RequiredVerification(_Preserve):
-    def __init__(self, message, operation_state="blocked"):
-        super().__init__("required_verification", message, operation_state)
+    def __init__(self, message, operation_state="blocked", reason_code="required_verification"):
+        super().__init__(reason_code, message, operation_state)
 
 
 def _required_verification(verify, *args, operation_state="blocked", **kwargs):
@@ -57,6 +57,15 @@ def _required_verification(verify, *args, operation_state="blocked", **kwargs):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as error:
         raise _RequiredVerification("Required disposition evidence could not be verified: " + str(error),
                                     operation_state) from error
+
+
+def _lexists(path):
+    """Only an actual missing entry establishes absence; unreadable is unknown."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _text(value, name):
@@ -855,6 +864,18 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
         if item["kind"] == "worktree":
             row.update({key: copy.deepcopy(item.get(key)) for key in ("management", "git_dir", "client", "branch")})
         try:
+            # Finish required recorded proof before any per-artifact observer or
+            # retention route. Reuse the verified manual absence below instead
+            # of introducing a second target lookup that could bypass it.
+            manual = _manual_done(root, record, item, head)
+            if manual is None and any(event.get("event") == "owner_manual" for event in previous_outcomes):
+                raise _RequiredVerification("Recorded owner manual cleanup requires its exact current verification evidence")
+            saved_preservation = None
+            if (item["kind"] == "worktree" and manual is None
+                    and any(event.get("event") == "intent" for event in _events(record, item["id"]))):
+                unknown = previous_outcomes and previous_outcomes[-1].get("operation_state", previous_outcomes[-1].get("state")) == "unknown"
+                saved_preservation = _required_verification(_saved_preservation, record, item,
+                    operation_state="unknown" if unknown else "blocked")
             if item["kind"] == "native_operation":
                 row.update(reservations=copy.deepcopy(item["reservations"]), existence="unknown",
                            observation_reference=item["observation_reference"], client=item["client"],
@@ -883,20 +904,19 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             if item["kind"] == "worktree":
                 path = Path(item["identity"])
                 admin = worktree_by_path.get(item["identity"])
-                if not path.exists() and not admin and not Path(item["git_dir"]).exists():
+                if manual or (not _lexists(path) and not admin and not _lexists(item["git_dir"])):
                     row["existence"] = "absent"
-                    manual = _manual_done(root, record, item, head)
                     if item["management"] == "native" and not _native_done(record, item) and not manual:
-                        if any(event.get("event") == "intent" for event in _events(record, item["id"])):
-                            row["preservation"] = _required_verification(_saved_preservation, record, item,
-                                                                        operation_state="unknown")
+                        if saved_preservation is not None:
+                            row["preservation"] = saved_preservation
                         raise _Preserve("native_unknown", "Missing native worktree needs observed native request/ack reconciliation", "unknown")
-                    row["preservation"] = manual["preservation"] if manual else _required_verification(_saved_preservation, record, item)
+                    row["preservation"] = (manual["preservation"] if manual else saved_preservation
+                                           if saved_preservation is not None else _required_verification(_saved_preservation, record, item))
                     if manual:
                         row.update(method="owner_cli", manual_reconciliation=manual, native_archive_coverage="Not established by owner manual removal")
                     row["state"] = "already_absent"
                 else:
-                    row["existence"] = "present" if path.exists() else "unknown"
+                    row["existence"] = "present" if _lexists(path) else "unknown"
                     if completed:
                         raise _Preserve("reappeared", "Worktree reappeared after completed cleanup; a separate decision is required")
                     if not path.is_dir() or not admin:
@@ -970,7 +990,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                 if name in protected or name == _target_branch(record["delivery"].get("target") or current_policy["default_branch"]):
                     raise _Preserve("protected", "Protected/default/shared integration branch must be preserved")
                 if item["kind"] == "local_branch":
-                    observed = _local_ref(root, item["identity"])
+                    observed = None if manual else _local_ref(root, item["identity"])
                     row["observed_oid"] = observed
                     if completed and observed is not None:
                         raise _Preserve("reappeared", "Branch reappeared after completed cleanup; a separate decision is required")
@@ -985,10 +1005,9 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     if endpoint != item["endpoint"]:
                         raise LifecycleError("Actual push endpoint drifted after registration")
                     row["endpoint"] = endpoint
-                    observed = _advertised(root, endpoint, item["identity"])
+                    observed = None if manual else _advertised(root, endpoint, item["identity"])
                 row["observed_oid"] = observed
                 if observed is None:
-                    manual = _manual_done(root, record, item, head)
                     if manual:
                         row.update(method="owner_cli", manual_reconciliation=manual,
                                    native_archive_success=False,
@@ -1172,7 +1191,7 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
         try:
             if row["kind"] == "worktree":
                 after = any(x["path"] == row["identity"] for x in launch_detection._worktrees(root))
-                absent = not after and not Path(row["identity"]).exists() and not Path(item["git_dir"]).exists()
+                absent = not after and not _lexists(row["identity"]) and not _lexists(item["git_dir"])
             else:
                 after = (_local_ref(root, row["identity"]) if row["kind"] == "local_branch" else
                          _advertised(root, row["endpoint"], row["identity"]))
@@ -1213,7 +1232,7 @@ def acknowledge_native(control_checkout, registry, flight, plan, artifact_id, re
     elif (result.get("client") != item["client"] or result.get("path") != item["identity"]
           or result.get("operation_id") != intent["operation_id"] or result.get("success") is not True):
         blockers.append("Native result does not match the observed client, path and operation")
-    if Path(item["identity"]).exists() or Path(item["git_dir"]).exists() or any(
+    if _lexists(item["identity"]) or _lexists(item["git_dir"]) or any(
             row["path"] == item["identity"] for row in launch_detection._worktrees(root)):
         blockers.append("Native success cannot substitute for actual worktree path/admin removal")
     if not blockers:
@@ -1432,9 +1451,9 @@ def _verify_manual(root, record, amendment, result):
         if pending or outcomes and outcomes[-1].get("operation_state", outcomes[-1].get("state")) == "unknown":
             raise _RequiredVerification("Unknown native operation remains reserved; independently reconcile its exact result first", "unknown")
         if item["kind"] == "worktree":
-            if (os.path.lexists(item["identity"]) or os.path.lexists(item["git_dir"])
+            if (_lexists(item["identity"]) or _lexists(item["git_dir"])
                     or any(x["path"] == item["identity"] or x.get("git_dir") == item["git_dir"] for x in worktrees)):
-                raise LifecycleError("Worktree path or Git administration still exists, moved or reappeared")
+                raise _RequiredVerification("Worktree path or Git administration still exists, moved or reappeared", reason_code="reappeared")
             if item.get("branch") and any(x.get("branch") == item["branch"] for x in worktrees):
                 raise LifecycleError("Original branch is checked out at another path; moved identity is unresolved")
             if item.get("branch"):
@@ -1449,9 +1468,9 @@ def _verify_manual(root, record, amendment, result):
                 raise LifecycleError("Archived Git pointer does not bind the original worktree administrative identity")
         elif item["kind"] == "local_branch":
             if _local_ref(root, item["identity"]) is not None:
-                raise LifecycleError("Local ref exists or changed; manual removal is not established")
+                raise _RequiredVerification("Local ref exists or changed; manual removal is not established", reason_code="reappeared")
         elif _advertised(root, item["endpoint"], item["identity"]) is not None:
-            raise LifecycleError("Actual remote ref exists or changed; manual removal is not established")
+            raise _RequiredVerification("Actual remote ref exists or changed; manual removal is not established", reason_code="reappeared")
     return {"preservation": {"verified": True, "method": "owner_manual", "recovery": copy.deepcopy(recovery)},
             "result": copy.deepcopy(result), "source_head": binding["source_head"]}
 
