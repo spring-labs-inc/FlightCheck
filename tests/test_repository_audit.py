@@ -390,7 +390,7 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
                 'base': {'ref': 'trunk', 'sha': self.merge, 'repo': {'full_name': 'fixture/repo'}}}
 
     @contextlib.contextmanager
-    def provider(self, audit, pulls=None, *, denied=False, full_page=False):
+    def provider(self, audit, pulls=None, *, denied=False, full_page=False, direct_pulls=None):
         """Inject only provider transport, preserving actual bounded Git reads."""
         pulls = [self.pr()] if pulls is None else pulls
         calls = []
@@ -414,7 +414,7 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
                     value = [dict(pulls[0], number=181 + n) for n in range(100)]
             elif '/pulls/' in endpoint:
                 number = int(endpoint.rsplit('/', 1)[1].partition('?')[0])
-                value = next((x for x in pulls if x['number'] == number), {})
+                value = next((x for x in (pulls if direct_pulls is None else direct_pulls) if x['number'] == number), {})
             elif '/commits/' in endpoint and '/pulls' in endpoint:
                 value = pulls
             elif '/issues/' in endpoint:
@@ -612,6 +612,101 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
                                            'freshness': freshness}, self.delivery)
                 self.assertFalse(result['verified'], (freshness, result))
                 self.assertTrue(result['blockers'])
+
+        # CODE-146-03: keep independently verified Registry delivery even
+        # when bulk metadata is absent or cannot establish another delivery.
+        with self.world(mode='squash', grant=False):
+            audit = self.feature('repository_audit')
+            self.git(self.source, 'checkout', '--detach', self.merge)
+            self.git(self.root, 'checkout', '--detach', self.merge)
+            self.git(self.root, 'update-ref', 'refs/heads/trunk', self.base)
+            record = self.registry.get('fixture')
+            record.pop('cleanup', None)
+            record['grants']['cleanup'] = []
+            record['issues'], record['pull_requests'] = [], [181]
+            record['checkout']['commit'] = self.head
+            record['checkout_guard']['base']['commit'] = self.base
+            record['delivery'] = {'head': self.head, 'target': 'refs/heads/trunk'}
+            record['lifecycle'] = {'state': 'closed', 'disposition': 'Closed fixture owner; no deletion authority'}
+            # Model a historical consumer independently. The active fixture's
+            # required cleanup protocol remains intact in its own Registry.
+            closed = self.associations.Registry(self.area / 'closed-direct-registry')
+            closed.save(record, expected_revision=closed.read()['revision'])
+            direct = self.pr()
+            direct['body'] = ''
+            observed = []
+            original = audit._integration
+            def assess(reader, root, oid, owner, target, delivery):
+                result = original(reader, root, oid, owner, target, delivery)
+                if owner and owner.get('flight') == 'fixture' and delivery:
+                    observed.append(copy.deepcopy({'oid': oid, 'target': target, 'delivery': delivery, 'result': result}))
+                return result
+            with self.provider(audit, [], direct_pulls=[direct]) as calls, patch.object(audit, '_integration', assess):
+                report = self.report(audit, registry=closed)
+            source = self.item(report, 'local_branch', ref='refs/heads/' + self.topic)
+            self.assertEqual([x['lifecycle'] for x in source['owners']], ['closed'])
+            self.assertEqual(source['checked_out_in'], [])
+            self.assertEqual(source['protected']['status'], 'unprotected')
+            self.assertTrue(source['state']['available'])
+            self.assertEqual(self.git(self.source, 'status', '--porcelain'), '')
+            self.assertTrue(any(x['kind'] == 'pull_request' and x['number'] == 181 and x['basis'] == 'registry'
+                                for x in source['associations']))
+            self.assertTrue(any('/pulls/181' in x[2] for x in calls))
+            verified = [x for x in observed if x['oid'] == self.head and x['result']['verified']]
+            self.assertTrue(verified, observed)
+            self.assertEqual(verified[0]['delivery']['source_base'], self.base)
+            self.assertEqual(verified[0]['delivery']['pull_request'], 181)
+            self.assertEqual(verified[0]['target']['freshness'], 'actual-remote')
+            self.assertEqual(verified[0]['target']['oid'], self.merge)
+            self.assertEqual(source['local_comparison']['oid'], self.base)
+            self.assertEqual(report['coverage']['provider']['status'], 'complete')
+            # Before fails here only after the actual direct assessor has
+            # verified the source against the independently advertised target.
+            self.assertTrue(source['integration']['verified'], source['integration'])
+            self.assertEqual(source['integration']['delivery']['pull_request'], 181)
+            self.assertEqual(source['target']['oid'], self.merge)
+            self.assertEqual(self.details(source)['category'], 'delivered_retirement_candidate')
+            self.assertFalse(source['cleanup_authorized'])
+
+            # A valid nondefault direct target survives a matching bulk PR
+            # whose different target/integration cannot establish delivery.
+            self.git(self.root, 'branch', 'release', self.base)
+            self.git(self.remote, 'update-ref', 'refs/heads/release', self.merge)
+            self.git(self.remote, 'update-ref', 'refs/heads/trunk', self.base)
+            record['delivery']['target'] = 'refs/heads/release'
+            closed.save(record, expected_revision=closed.read()['revision'])
+            direct['base']['ref'] = 'release'
+            unknown = self.pr(182)
+            unknown['merge_commit_sha'] = 'f' * 40
+            with self.provider(audit, [unknown], direct_pulls=[direct]):
+                alternate = self.report(audit, registry=closed)
+            kept = self.item(alternate, 'local_branch', ref='refs/heads/' + self.topic)
+            self.assertTrue(kept['integration']['verified'], kept['integration'])
+            self.assertEqual(kept['integration']['delivery']['pull_request'], 181)
+            self.assertEqual(kept['integration']['delivery']['target'], 'release')
+            self.assertEqual(kept['target']['ref'], 'refs/remotes/origin/release')
+            self.assertEqual(kept['target']['oid'], kept['integration']['target_tip'])
+            self.assertEqual(kept['local_comparison']['ref'], 'refs/heads/release')
+            self.assertEqual(kept['local_comparison']['oid'], self.base)
+            self.assertEqual(self.details(kept)['category'], 'delivered_retirement_candidate')
+            self.assertFalse(kept['cleanup_authorized'])
+
+            # With no direct proof, select a valid bulk outcome together with
+            # its own target, rather than borrowing the first PR's target.
+            good = self.pr(183)
+            good['base']['ref'] = 'release'
+            with self.provider(audit, [unknown, good]):
+                bulk = self.report(audit, registry=self.associations.Registry(self.area / 'bulk-only-no-owner'))
+            selected = self.item(bulk, 'local_branch', ref='refs/heads/' + self.topic)
+            self.assertTrue(selected['integration']['verified'], selected['integration'])
+            self.assertEqual(selected['integration']['delivery']['pull_request'], 183)
+            self.assertEqual(selected['integration']['delivery']['target'], 'release')
+            self.assertEqual(selected['target']['ref'], 'refs/remotes/origin/release')
+            self.assertEqual(selected['target']['oid'], selected['integration']['target_tip'])
+            self.assertEqual(selected['local_comparison']['ref'], 'refs/heads/trunk')
+            self.assertEqual(selected['local_comparison']['oid'], self.base)
+            self.assertEqual(self.details(selected)['category'], 'delivered_retirement_candidate')
+            self.assertFalse(selected['cleanup_authorized'])
 
     def test_integration_evidence(self):
         # Compatibility attaches to delivered integration_status, not new audit fields.

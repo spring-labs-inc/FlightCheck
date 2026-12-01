@@ -1018,18 +1018,18 @@ def _enrich_report(report, reader, root, records, refs, worktrees, remotes, poli
             row['filesystem'] = _remnant(path, reader.deadline)
         else:
             row['filesystem'] = {'status': 'git_checkout' if path else 'not_applicable', 'metadata_only': True, 'followed_symlinks': False}
-        target_name = next(((x.get('base') or {}).get('ref') for x in matched), None) or policy.get('default_branch')
-        target = _actual_target(reader, root, target_name, remotes, repository, row['target'])
-        row['local_comparison'] = row['target']; row['target'] = target
+        # Direct Registry delivery and bulk associations are independent
+        # observations. Keep each proof paired with the target it assessed.
+        outcomes = [(row['integration'], row['target'])] if row['integration'].get('verified') else []
         oid = row['identity'].get('oid')
         if matched and oid:
-            outcomes = []
             for pull in matched:
                 # A source/merge/target observation is shared by local, live,
                 # cached and checkout rows, and by duplicate provider entries.
                 # Association provenance remains on each row; repeated process
                 # launches cannot improve the same exact preservation proof.
                 head, base = pull.get('head') or {}, pull.get('base') or {}
+                target = _actual_target(reader, root, base.get('ref'), remotes, repository, row['local_comparison'])
                 declared_bases = tuple(sorted({x.get('checkout_guard', {}).get('base', {}).get('commit') or ''
                                               for x in integration_records if x.get('delivery', {}).get('head') == head.get('sha')}))
                 source_key = (common, repository, oid, (head.get('repo') or {}).get('full_name'),
@@ -1055,15 +1055,13 @@ def _enrich_report(report, reader, root, records, refs, worktrees, remotes, poli
                         value['audited_tip'] = oid
                         if 'delivery' in value:
                             value['delivery'] = dict(value['delivery'], pull_request=pull['number'])
-                        outcomes.append(value)
+                        outcomes.append((value, target))
                     elif pull.get('merged') is True or pull.get('merged_at'):
-                        outcomes.append(_unknown('Exact merged integration/source-base objects or identity unavailable locally; no fetch'))
+                        outcomes.append((_unknown('Exact merged integration/source-base objects or identity unavailable locally; no fetch'), target))
                 except AuditUnavailable as error:
-                    outcomes.append(_unknown(str(error)))
-            if outcomes:
-                row['integration'] = next((x for x in outcomes if x.get('verified')), outcomes[0])
-        if row['target'].get('oid') != row['local_comparison'].get('oid') and not matched:
-            row['integration'] = _unknown('Observed live target differs from prior comparison; exact delivery must be reverified')
+                    outcomes.append((_unknown(str(error)), target))
+        if outcomes:
+            row['integration'], row['target'] = next((x for x in outcomes if x[0].get('verified')), outcomes[0])
         row['association_limit'] = None if row['associations'] else 'No supported issue/PR association observed; naming never supplies authority'
         row['recommendation_details'] = _detail(row)
     branches = {}
@@ -1193,8 +1191,8 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
             target = {"ref": target_ref, "oid": None, "freshness": "unavailable", "reason": str(error)}
         owner = matching[0] if len(matching) == 1 else None
         delivered = deliveries.get(owner["flight"]) if owner else None
-        proof_target = (_actual_target(reader, root, delivered.get("target") or target_ref,
-                                      remotes, repository_id, target) if delivered else target)
+        proof_target = _actual_target(reader, root, (delivered or {}).get("target") or target_ref,
+                                      remotes, repository_id, target)
         oid = identity.get("oid")
         key = (oid, owner["flight"] if owner else None, proof_target.get("ref"), proof_target.get("oid"),
                proof_target.get("endpoint"), proof_target.get("freshness"))
@@ -1228,7 +1226,8 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
                "state": state, "checked_out_in": checked_paths or [], "repository_main": primary,
                "active": _activity(matching, client_observations, identity.get("path")),
                "protected": _protection(branch, protection if origin_policy else {}, configured if origin_policy else set()),
-               "target": target, "integration": integration_cache[key], "branch_indicators": indicator,
+               "target": proof_target, "local_comparison": target,
+               "integration": integration_cache[key], "branch_indicators": indicator,
                "cleanup_authorized": False}
         obligations = list(retained_rows) if retained_rows is not None else []
         if retained_rows is None:
