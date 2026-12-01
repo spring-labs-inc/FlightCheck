@@ -80,6 +80,42 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
             self.assertTrue(seed_path.is_file(), 'Required keyed seed implementation absent')
             name = 'fixture_seed_' + hashlib.sha256(str(seed_path).encode()).hexdigest()
             seed = sys.modules[name]
+            # A fixed include pathname and unchanged Git environment must not
+            # hide changed bytes. Isolate the store for each order, exactly as
+            # separate test processes do; exercise the actual repo entry point.
+            included = case.area / 'producer-include.gitconfig'
+            saved_environment = case.env
+            fixed = dict(saved_environment, GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='include.path',
+                         GIT_CONFIG_VALUE_0=str(included), GIT_AUTHOR_DATE='2001-01-01T00:00:00Z',
+                         GIT_COMMITTER_DATE='2001-01-01T00:00:00Z')
+            for identity in ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'):
+                fixed.pop(identity, None)
+            injection = tuple(fixed[key] for key in ('GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'))
+            try:
+                case.env = fixed
+                for order_index, order in enumerate((('A', 'B'), ('B', 'A'))):
+                    isolated_spec = importlib.util.spec_from_file_location('isolated_seed_store', seed_path)
+                    isolated_seed = importlib.util.module_from_spec(isolated_spec)
+                    isolated_spec.loader.exec_module(isolated_seed)
+                    with patch.dict(sys.modules, {name: isolated_seed}):
+                        for state_index, value in enumerate(order):
+                            with self.subTest(config_order=order, config_value=value):
+                                author = 'Included fixture author ' + value
+                                included.write_text('[user]\n    name = ' + author + '\n')
+                                included.chmod(0o600)
+                                self.assertEqual(tuple(case.env[key] for key in (
+                                    'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0')), injection)
+                                fresh = case._fresh_repo(case.area / ('fresh-%s-%s' % (order_index, state_index)))
+                                # Establish the fixture's real observable before
+                                # judging seed equivalence; never accept a failed
+                                # fresh producer as the expected stale-hit proof.
+                                self.assertEqual(case.git(fresh, 'log', '-1', '--format=%an'), author)
+                                returned = case.repo(case.area / ('returned-%s-%s' % (order_index, state_index)))
+                                self.assertEqual(case.git(returned, 'log', '-1', '--format=%an'), author)
+                                self.assertEqual(case.git(returned, 'rev-parse', 'HEAD'),
+                                                 case.git(fresh, 'rev-parse', 'HEAD'))
+            finally:
+                case.env = saved_environment
             def producer(path):
                 path.mkdir(); (path / '.git').mkdir(); (path / 'payload').write_text('immutable')
             inputs = {'source': 'exact fixture corruption control', 'mode': 0o644}
