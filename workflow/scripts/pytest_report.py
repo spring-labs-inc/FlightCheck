@@ -27,7 +27,7 @@ class Reports:
         # suffixes or count subtest messages as separately collected tests.
         subtest = hasattr(report, "context") or "subtest" in type(report).__name__.lower()
         self.events.setdefault(report.nodeid, []).append({
-            "when": report.when, "outcome": report.outcome, "xfail": hasattr(report, "wasxfail"),
+            "when": report.when, "duration_seconds": report.duration, "outcome": report.outcome, "xfail": hasattr(report, "wasxfail"),
             "subtest": subtest, "context": repr(getattr(report, "context", None)) if subtest else None})
 
     def result(self):

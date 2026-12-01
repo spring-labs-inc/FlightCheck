@@ -91,101 +91,101 @@ class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
         try:
             phases = ('initial_active', 'initial_retained', 'manual_active', 'manual_closed')
             for phase in phases:
-                for defect in ('valid', 'drift', 'unavailable'):
-                    with self.subTest(phase=phase, defect=defect), self.world(kinds=('remote_branch',)):
-                        first, second, result = self._endpoint_manual_fixture(retained=phase == 'initial_retained')
-                        manual_before = phase.startswith('manual_')
-                        if manual_before:
-                            self.reconcile(result)
-                        if phase == 'manual_closed':
-                            self.apply(self.plan(), artifact_id=first['id'])
-                            with patch.object(self.guard, '_gh', return_value=self.delivery):
-                                self.guard.release(self.registry, 'fixture', 'T11 valid manual closure',
-                                    policy=self.policy, control_checkout=self.root, client_state=self.client_state)
-                        saved = self.plan()
-                        original = self.registry.get('fixture')
-                        old_binding = copy.deepcopy(original['cleanup']['frozen_binding'])
-                        if defect == 'drift':
-                            self.git(self.root, 'config', 'remote.secondary.pushurl', 'https://github.com/other/repo.git')
-                        observer = contextlib.nullcontext()
-                        if defect == 'unavailable':
-                            actual = self.life._push_endpoint
-                            def unavailable(root, remote, repository):
-                                if remote == 'secondary':
-                                    raise self.life.LifecycleError('Only secondary named endpoint lookup is unavailable')
-                                return actual(root, remote, repository)
-                            observer = patch.object(self.life, '_push_endpoint', side_effect=unavailable)
-                        invalid = defect != 'valid'
-                        with observer, patch.object(self.life, '_git', wraps=self.life._git) as calls:
-                            if not manual_before:
-                                with self.subTest(call='initial_reconcile'):
-                                    if invalid:
-                                        with self.assertRaises(ValueError): self.reconcile(result)
-                                    else:
-                                        self.reconcile(result)
-                                        self.assertTrue(self.reconcile(result)['idempotent'])
-                                with self.subTest(call='initial_publication_and_retained_lease'):
-                                    current = self.registry.get('fixture')
-                                    if invalid:
-                                        self.assertEqual(current, original)
-                                        if phase == 'initial_retained':
-                                            self.assertTrue(self.associations.reservation_conflicts(current, ref=second['identity']))
-                                    else:
-                                        manual = [x for x in current['cleanup']['operations']
-                                                  if x.get('artifact_id') == second['id'] and x.get('event') == 'owner_manual']
-                                        self.assertEqual(len(manual), 1)
-                                        self.assertFalse(manual[0]['native_archive_success'])
-                            with self.subTest(call='fresh_status'):
-                                report = self.plan()
-                                self.assertTrue(report['integration']['verified'])
-                                self.assertFalse(report['global_blockers'])
-                                row = next(x for x in report['artifacts'] if x['id'] == second['id'])
-                                if invalid:
-                                    self.assertTrue(row.get('verification_blocked'), row)
-                                    self.assertEqual(row['disposition'], 'pending')
-                                else:
-                                    self.assertEqual(row['disposition'], 'cleanup_complete')
-                            before_apply = self.registry.get('fixture')
-                            with self.subTest(call='saved_apply_secondary'):
-                                applied = self.apply(saved, artifact_id=second['id'],
-                                    native_cleanup=lambda request: self.fail('No native cleanup for remote proof'))
-                                row = next(x for x in applied['artifacts'] if x['id'] == second['id'])
-                                self.assertEqual(row['disposition'], 'pending' if invalid else 'cleanup_complete')
-                                self.assertEqual(self.registry.get('fixture')['cleanup']['operations'],
-                                                 before_apply['cleanup']['operations'])
-                            if phase in ('initial_active', 'manual_active'):
-                                with self.subTest(call='independent_first_alias_apply'):
+                with self.world(kinds=('remote_branch',)):
+                    first, second, result = self._endpoint_manual_fixture(retained=phase == 'initial_retained')
+                    manual_before = phase.startswith('manual_')
+                    if manual_before:
+                        self.reconcile(result)
+                    if phase == 'manual_closed':
+                        self.apply(self.plan(), artifact_id=first['id'])
+                        with patch.object(self.guard, '_gh', return_value=self.delivery):
+                            self.guard.release(self.registry, 'fixture', 'T11 valid manual closure',
+                                policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+                    saved = self.plan()
+                    for defect in ('drift', 'unavailable', 'valid'):
+                        with self.subTest(phase=phase, defect=defect):
+                            original = self.registry.get('fixture')
+                            old_binding = copy.deepcopy(original['cleanup']['frozen_binding'])
+                            observer = contextlib.nullcontext()
+                            if defect == 'unavailable':
+                                actual = self.life._push_endpoint
+                                def unavailable(root, remote, repository):
+                                    if remote == 'secondary':
+                                        raise self.life.LifecycleError('Only secondary named endpoint lookup is unavailable')
+                                    return actual(root, remote, repository)
+                                observer = patch.object(self.life, '_push_endpoint', side_effect=unavailable)
+                            invalid = defect != 'valid'
+                            from contributor_driver import endpoint_drift
+                            with endpoint_drift(self, defect == 'drift'), observer, patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                                if not manual_before:
+                                    with self.subTest(call='initial_reconcile'):
+                                        if invalid:
+                                            with self.assertRaises(ValueError): self.reconcile(result)
+                                        else:
+                                            self.reconcile(result)
+                                            self.assertTrue(self.reconcile(result)['idempotent'])
+                                    with self.subTest(call='initial_publication_and_retained_lease'):
+                                        current = self.registry.get('fixture')
+                                        if invalid:
+                                            self.assertEqual(current, original)
+                                            if phase == 'initial_retained':
+                                                self.assertTrue(self.associations.reservation_conflicts(current, ref=second['identity']))
+                                        else:
+                                            manual = [x for x in current['cleanup']['operations']
+                                                      if x.get('artifact_id') == second['id'] and x.get('event') == 'owner_manual']
+                                            self.assertEqual(len(manual), 1)
+                                            self.assertFalse(manual[0]['native_archive_success'])
+                                with self.subTest(call='fresh_status'):
                                     report = self.plan()
-                                    self.assertEqual(next(x for x in report['artifacts'] if x['id'] == first['id'])['state'], 'eligible')
-                                    self.apply(report, artifact_id=first['id'],
-                                        native_cleanup=lambda request: self.fail('No native cleanup'))
-                                    self.assertIsNone(self.remote_tip(first['identity']))
-                            before_release = self.registry.get('fixture')
-                            reference = ('T11 supported retained closure' if phase == 'initial_retained' else
-                                         'T11 valid manual closure' if phase == 'manual_closed' else 'T11 first release')
-                            with self.subTest(call='first_or_closed_release'):
-                                with patch.object(self.guard, '_gh', return_value=self.delivery):
+                                    self.assertTrue(report['integration']['verified'])
+                                    self.assertFalse(report['global_blockers'])
+                                    row = next(x for x in report['artifacts'] if x['id'] == second['id'])
                                     if invalid:
-                                        with self.assertRaises(ValueError):
-                                            self.guard.release(self.registry, 'fixture', reference,
-                                                policy=self.policy, control_checkout=self.root, client_state=self.client_state)
-                                        self.assertEqual(self.registry.get('fixture'), before_release)
+                                        self.assertTrue(row.get('verification_blocked'), row)
+                                        self.assertEqual(row['disposition'], 'pending')
                                     else:
-                                        closed = self.guard.release(self.registry, 'fixture', reference,
-                                            policy=self.policy, control_checkout=self.root, client_state=self.client_state)['record']
-                                        self.assertEqual(closed['lifecycle']['state'], 'closed')
-                            self.assertFalse(any(c.args[1] == 'push' and c.args[-1] == ':' + second['identity']
-                                                 or c.args[1] in ('update-ref', 'fetch', 'prune')
-                                                 for c in calls.call_args_list))
-                        current = self.registry.get('fixture')
-                        self.assertEqual(current['cleanup']['frozen_binding'], old_binding)
-                        self.assertEqual(current['grants'], original['grants'])
-                        for key in ('inventory', 'registration', 'frozen_delivery', 'grant_sha256'):
-                            self.assertEqual(current['cleanup'][key], original['cleanup'][key])
-                        if manual_before:
-                            self.assertEqual([x for x in current['cleanup']['operations'] if x.get('artifact_id') == second['id']],
-                                             [x for x in original['cleanup']['operations'] if x.get('artifact_id') == second['id']])
-                        self.assertFalse(any(x.get('event') == 'native_ack' for x in current['cleanup']['operations']))
+                                        self.assertEqual(row['disposition'], 'cleanup_complete')
+                                before_apply = self.registry.get('fixture')
+                                with self.subTest(call='saved_apply_secondary'):
+                                    applied = self.apply(saved, artifact_id=second['id'],
+                                        native_cleanup=lambda request: self.fail('No native cleanup for remote proof'))
+                                    row = next(x for x in applied['artifacts'] if x['id'] == second['id'])
+                                    self.assertEqual(row['disposition'], 'pending' if invalid else 'cleanup_complete')
+                                    self.assertEqual(self.registry.get('fixture')['cleanup']['operations'],
+                                                     before_apply['cleanup']['operations'])
+                                if defect == 'drift' and phase in ('initial_active', 'manual_active'):
+                                    with self.subTest(call='independent_first_alias_apply'):
+                                        report = self.plan()
+                                        self.assertEqual(next(x for x in report['artifacts'] if x['id'] == first['id'])['state'], 'eligible')
+                                        self.apply(report, artifact_id=first['id'],
+                                            native_cleanup=lambda request: self.fail('No native cleanup'))
+                                        self.assertIsNone(self.remote_tip(first['identity']))
+                                before_release = self.registry.get('fixture')
+                                reference = ('T11 supported retained closure' if phase == 'initial_retained' else
+                                             'T11 valid manual closure' if phase == 'manual_closed' else 'T11 first release')
+                                with self.subTest(call='first_or_closed_release'):
+                                    with patch.object(self.guard, '_gh', return_value=self.delivery):
+                                        if invalid:
+                                            with self.assertRaises(ValueError):
+                                                self.guard.release(self.registry, 'fixture', reference,
+                                                    policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+                                            self.assertEqual(self.registry.get('fixture'), before_release)
+                                        else:
+                                            closed = self.guard.release(self.registry, 'fixture', reference,
+                                                policy=self.policy, control_checkout=self.root, client_state=self.client_state)['record']
+                                            self.assertEqual(closed['lifecycle']['state'], 'closed')
+                                self.assertFalse(any(c.args[1] == 'push' and c.args[-1] == ':' + second['identity']
+                                                     or c.args[1] in ('update-ref', 'fetch', 'prune')
+                                                     for c in calls.call_args_list))
+                            current = self.registry.get('fixture')
+                            self.assertEqual(current['cleanup']['frozen_binding'], old_binding)
+                            self.assertEqual(current['grants'], original['grants'])
+                            for key in ('inventory', 'registration', 'frozen_delivery', 'grant_sha256'):
+                                self.assertEqual(current['cleanup'][key], original['cleanup'][key])
+                            if manual_before:
+                                self.assertEqual([x for x in current['cleanup']['operations'] if x.get('artifact_id') == second['id']],
+                                                 [x for x in original['cleanup']['operations'] if x.get('artifact_id') == second['id']])
+                            self.assertFalse(any(x.get('event') == 'native_ack' for x in current['cleanup']['operations']))
         finally:
             self.deferred, self.endpoint_alias_matrix = None, False
 
@@ -292,61 +292,63 @@ class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
         self.deferred = retention
         try:
             for kind in ('worktree', 'local_branch', 'remote_branch'):
-                for defect in (None, 'observation', 'archive', 'bundle', 'manifest'):
-                    with self.subTest(kind=kind, defect=defect), self.world(kinds=(kind,)):
-                        if kind == 'worktree':
-                            _, result, _ = self.manual_fixture()
-                            self.reconcile(result)
-                        else:
-                            result, _ = self.ref_only_manual_fixture(kind)
-                        saved = self.plan()
-                        self.assertTrue(saved['cleanup_complete'])
-                        original = self.registry.get('fixture')
-                        item = original['cleanup']['inventory'][0]
-                        self.assertEqual(original['cleanup']['registration']['retention_policy'], retention)
-                        if defect:
-                            pointer = result['observation'] if defect == 'observation' else result['recovery'][defect]
-                            path = Path(pointer['reference']); path.write_bytes(path.read_bytes() + b'invalidated-proof')
-                        self.registry = self.associations.Registry(self.registry.directory)
-                        with patch.object(self.life, '_git', wraps=self.life._git) as calls:
-                            with self.subTest(call='status'):
-                                status = self.life.closure_status(self.root, self.registry, 'fixture',
-                                    delivery=self.delivery, policy=self.policy, client_state=self.client_state)
-                                self.assertEqual(status['disposition_complete'], defect is None, status)
-                                self.assertEqual(status['cleanup_complete'], defect is None, status)
-                                row = status['artifacts'][0]
+                with self.world(kinds=(kind,)):
+                    if kind == 'worktree':
+                        _, result, _ = self.manual_fixture()
+                        self.reconcile(result)
+                    else:
+                        result, _ = self.ref_only_manual_fixture(kind)
+                    saved = self.plan()
+                    self.assertTrue(saved['cleanup_complete'])
+                    original = self.registry.get('fixture')
+                    item = original['cleanup']['inventory'][0]
+                    self.assertEqual(original['cleanup']['registration']['retention_policy'], retention)
+                    for defect in ('observation', 'archive', 'bundle', 'manifest', None):
+                        with self.subTest(kind=kind, defect=defect):
+                            from contributor_driver import invalidated_proof
+                            pointer = (result['observation'] if defect == 'observation'
+                                       else result['recovery'][defect] if defect else None)
+                            with invalidated_proof(pointer):
+                                self.registry = self.associations.Registry(self.registry.directory)
+                                with patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                                    with self.subTest(call='status'):
+                                        status = self.life.closure_status(self.root, self.registry, 'fixture',
+                                            delivery=self.delivery, policy=self.policy, client_state=self.client_state)
+                                        self.assertEqual(status['disposition_complete'], defect is None, status)
+                                        self.assertEqual(status['cleanup_complete'], defect is None, status)
+                                        row = status['artifacts'][0]
+                                        if defect:
+                                            namespace = 'paths' if kind == 'worktree' else 'refs'
+                                            self.assertIn(item['identity'], row['reservations'][namespace])
+                                            self.assertNotEqual(row['disposition'], 'retained_accepted')
+                                    with self.subTest(call='apply_saved_plan'):
+                                        current = self.apply(saved, native_cleanup=lambda request: self.fail('No native dispatch'))
+                                        self.assertEqual(current['disposition_complete'], defect is None, current)
+                                    with self.subTest(call='first_release'):
+                                        with patch.object(self.guard, '_gh', return_value=self.delivery):
+                                            if defect:
+                                                with self.assertRaises(ValueError):
+                                                    self.guard.release(self.registry, 'fixture', 'Required integrity before release',
+                                                        policy=self.policy, control_checkout=self.root,
+                                                        client_state=self.client_state)
+                                            else:
+                                                closed = self.guard.release(self.registry, 'fixture', 'Required integrity before release',
+                                                    policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+                                                self.assertEqual(closed['record']['lifecycle']['state'], 'closed')
+                                    self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
+                                        or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
+                                current = self.registry.get('fixture')
+                                self.assertEqual(current['cleanup']['operations'], original['cleanup']['operations'])
+                                self.assertFalse(any(x.get('event') == 'native_ack' and x.get('state') == 'removed'
+                                                     for x in current['cleanup']['operations']))
+                                for key in ('inventory', 'registration', 'frozen_binding', 'frozen_delivery', 'grant_sha256'):
+                                    self.assertEqual(current['cleanup'][key], original['cleanup'][key])
+                                self.assertEqual(current['grants'], original['grants'])
                                 if defect:
-                                    namespace = 'paths' if kind == 'worktree' else 'refs'
-                                    self.assertIn(item['identity'], row['reservations'][namespace])
-                                    self.assertNotEqual(row['disposition'], 'retained_accepted')
-                            with self.subTest(call='apply_saved_plan'):
-                                current = self.apply(saved, native_cleanup=lambda request: self.fail('No native dispatch'))
-                                self.assertEqual(current['disposition_complete'], defect is None, current)
-                            with self.subTest(call='first_release'):
-                                with patch.object(self.guard, '_gh', return_value=self.delivery):
-                                    if defect:
-                                        with self.assertRaises(ValueError):
-                                            self.guard.release(self.registry, 'fixture', 'Required integrity before release',
-                                                policy=self.policy, control_checkout=self.root,
-                                                client_state=self.client_state)
-                                    else:
-                                        closed = self.guard.release(self.registry, 'fixture', 'Required integrity before release',
-                                            policy=self.policy, control_checkout=self.root, client_state=self.client_state)
-                                        self.assertEqual(closed['record']['lifecycle']['state'], 'closed')
-                            self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
-                                or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
-                        current = self.registry.get('fixture')
-                        self.assertEqual(current['cleanup']['operations'], original['cleanup']['operations'])
-                        self.assertFalse(any(x.get('event') == 'native_ack' and x.get('state') == 'removed'
-                                             for x in current['cleanup']['operations']))
-                        for key in ('inventory', 'registration', 'frozen_binding', 'frozen_delivery', 'grant_sha256'):
-                            self.assertEqual(current['cleanup'][key], original['cleanup'][key])
-                        self.assertEqual(current['grants'], original['grants'])
-                        if defect:
-                            self.assertEqual(current, original)
-                            if kind != 'worktree':
-                                self.assertEqual(self.guard.verify(self.source, self.registry, policy=self.policy,
-                                    session={'client': 'codex', 'session': 'session-1'})['flight'], 'fixture')
+                                    self.assertEqual(current, original)
+                                    if kind != 'worktree':
+                                        self.assertEqual(self.guard.verify(self.source, self.registry, policy=self.policy,
+                                            session={'client': 'codex', 'session': 'session-1'})['flight'], 'fixture')
 
             # This is a deterministic native adapter fixture, not a live native
             # qualification or a new archive/probe of an accepted source flight.

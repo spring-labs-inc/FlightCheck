@@ -532,27 +532,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(download['with']['artifact-ids'], '${{ needs.verify-publication.outputs.artifact_id }}')
         self.assertIn("hashlib.sha256(raw).hexdigest()==os.environ['MANIFEST_SHA']", publish['steps'][1]['run'])
         self.assertIn('pypa/gh-action-pypi-publish@', publish['steps'][-1]['uses'])
-        readme = (ROOT / 'README.md').read_text()
-        quickstart = readme.split('## Get started', 1)[1].split('## Guides', 1)[0]
-        self.assertIn('pip install flightcheck', quickstart)
-        self.assertIn('python3 -m venv', (ROOT / 'setup/README.md').read_text())
-        self.assertIn('flightcheck init . --agent claude', quickstart)
-        self.assertIn('flightcheck doctor .', quickstart)
-        self.assertNotIn('pipx install "git+https://github.com/spring-labs-inc/FlightCheck.git"', quickstart)
-        rows = [line.split(']')[0].split('[')[-1] for line in readme.splitlines() if line.startswith('| [')]
-        self.assertEqual(rows, ['Status Card', 'Workflow', 'Verdict', 'Lifecycle', 'Setup', 'Benchmarks', 'Contributing'])
-        guide = (ROOT / 'docs/maintainers/releasing.md').read_text()
-        for phrase in ('Retained published a2 checkpoint', 'required human reviewers', 'same bytes', 'actual PyPI', 'simulated_registry_match', '#14'):
-            self.assertIn(phrase, guide)
-        shared = (ROOT / 'setup/README.md').read_text()
-        self.assertIn('pipx uninstall flightcheck-cli', shared)
-        self.assertIn('Retained published PyPI checkpoint: `flightcheck`, version `0.1.0a2`', shared)
-        self.assertIn('pipx install "git+https://github.com/spring-labs-inc/FlightCheck.git"', shared)
-        self.assertNotIn('not yet a verified public release', shared)
-        uv_blocks = [block.split('```', 1)[0] for block in shared.split('```sh\n')[1:] if block.lstrip().startswith('uv tool install ')]
-        self.assertEqual(len(uv_blocks), 1, 'Expected one persistent uv installation alternative')
-        uv_command = ' '.join(uv_blocks[0].replace('\\\n', ' ').split())
-        self.assertEqual(uv_command, 'uv tool install --python /absolute/path/to/python3 --no-python-downloads --no-config --default-index https://pypi.org/simple flightcheck==0.1.0')
+        from contributor_driver import editorial_docs
+        editorial_docs(self, ROOT)
 
     def workflow(self):
         workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)

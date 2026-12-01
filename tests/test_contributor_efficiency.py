@@ -1,0 +1,313 @@
+"""Native guard, recorder and isolated-fixture witnesses for contributor cost."""
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from checkout_guard_cases import PRODUCT
+from deferred_disposition_cases import DeferredDispositionCases
+from contributor_driver import invalidated_proof
+
+
+class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
+    def setUp(self):
+        scripts = str(PRODUCT / "workflow/scripts")
+        sys.path.insert(0, scripts)
+        self.addCleanup(lambda: sys.path.remove(scripts))
+
+    def _record(self, path, gate, inputs, candidate=None, code=None, dependencies=()):
+        directory = self.area / 'recorded-checks'
+        probe = [sys.executable, '-B', '-c',
+                 "import hashlib,json,sys;from pathlib import Path;print(json.dumps({p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sys.argv[1:]},sort_keys=True))",
+                 *map(str, inputs)]
+        argv = [sys.executable, '-B', str(PRODUCT / 'workflow/scripts/capture_check.py'),
+                '--evidence-dir', str(directory), '--create-evidence-dir', '--candidate',
+                candidate or self.git(path, 'rev-parse', 'HEAD'), '--scope', gate,
+                '--checkout-binding', json.dumps({'registry': str(self.registry.directory), 'flight': 'fixture'}),
+                '--gate', gate, '--owner', 'controller', '--fingerprint-command', json.dumps(probe)]
+        if dependencies is not None:
+            argv += ['--configuration-dependencies', json.dumps(list(dependencies))]
+        argv += ['--', sys.executable, '-B', '-c', code or "print('Native selected check passed')"]
+        result = subprocess.run(argv, cwd=path, env=self.env, text=True, capture_output=True, timeout=45)
+        return result, directory
+
+    def test_seed_keys_and_mutable_isolation(self):
+        # This loads the fixture SUT from the explicit product, not the current
+        # overlay on both sides of an original/current comparison.
+        path = PRODUCT / 'tests/checkout_guard_cases.py'
+        spec = importlib.util.spec_from_file_location('seed_product_cases', path)
+        product = importlib.util.module_from_spec(spec); spec.loader.exec_module(product)
+        class SeedCase(product.CheckoutCases, unittest.TestCase):
+            pass
+        case = SeedCase(); self.addCleanup(case.doCleanups)
+        with case.fixture():
+            original_run = product.subprocess.run
+            calls = []
+            def counted(argv, *args, **kwargs):
+                calls.append(argv)
+                return original_run(argv, *args, **kwargs)
+            # Observe native Git without changing the qualified producer.
+            with patch.object(product.subprocess, 'run', side_effect=counted):
+                a = case.repo(case.area / 'a')
+                b = case.repo(case.area / 'b')
+                self.assertEqual(sum('init' in args for args in calls), 1)
+                (a / 'existing.txt').write_text('A unfinished private mutation\n')
+                case.git(a, 'config', 'fixture.private', 'A')
+                c = case.repo(case.area / 'c')
+                self.assertEqual((b / 'existing.txt').read_text(), 'owner file\n')
+                self.assertEqual((c / 'existing.txt').read_bytes(), (b / 'existing.txt').read_bytes())
+                self.assertNotIn('fixture.private', case.git(c, 'config', '--list'))
+                case.git(b, 'update-ref', 'refs/heads/B-only', 'HEAD')
+                self.assertNotIn('B-only', case.git(c, 'show-ref'))
+                self.assertFalse((a / '.git/objects/info/alternates').exists())
+                self.assertNotEqual((a / '.git').resolve(), (b / '.git').resolve())
+                case.env['GIT_CONFIG_COUNT'] = '1'
+                case.env['GIT_CONFIG_KEY_0'], case.env['GIT_CONFIG_VALUE_0'] = 'core.autocrlf', 'false'
+                case.repo(case.area / 'changed-input')
+                self.assertEqual(sum('init' in args for args in calls), 2)
+            seed_path = PRODUCT / 'tests/fixture_seed.py'
+            self.assertTrue(seed_path.is_file(), 'Required keyed seed implementation absent')
+            name = 'fixture_seed_' + hashlib.sha256(str(seed_path).encode()).hexdigest()
+            seed = sys.modules[name]
+            def producer(path):
+                path.mkdir(); (path / '.git').mkdir(); (path / 'payload').write_text('immutable')
+            inputs = {'source': 'exact fixture corruption control', 'mode': 0o644}
+            seed.copy_repo(case.area / 'clean-copy', producer, inputs)
+            key = hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            original, expected = seed._SEEDS[key]
+            file = original / 'payload'; raw = file.read_bytes()
+            try:
+                file.write_text('contaminated seed')
+                with self.assertRaisesRegex(ValueError, 'seed changed'):
+                    seed.copy_repo(case.area / 'must-not-copy', lambda p: self.fail('No hidden rebuild'), inputs)
+            finally:
+                file.write_bytes(raw)
+            self.assertEqual(seed.manifest(original), expected)
+
+    def test_native_timing_and_identity_reporting(self):
+        report = self.module('pytest_report').Reports()
+        report.collected = {'native::parent'}
+        for phase, duration in [('setup', 0.2), ('call', 0.7), ('teardown', 0.1)]:
+            report.pytest_runtest_logreport(SimpleNamespace(nodeid='native::parent', when=phase,
+                outcome='passed', duration=duration))
+        outcomes, incomplete = report.result()
+        self.assertEqual(outcomes['passed'], ['native::parent'])
+        self.assertFalse(incomplete)
+        self.assertEqual([x['duration_seconds'] for x in report.events['native::parent']], [0.2, 0.7, 0.1])
+        report.pytest_runtest_logreport(SimpleNamespace(nodeid='native::parent', when='call',
+            outcome='failed', duration=0.3, context='actual subtest'))
+        self.assertEqual(report.result()[0]['failed'], ['native::parent'])
+        self.assertEqual(len(report.collected), 1)
+
+    def test_repair_selection_effective_inputs(self):
+        with self.fixture():
+            path = self.worktree(self.area / 'selected', 'topic'); self.adopt(path)
+            editorial, behavior, shared = [path / name for name in ('editorial.txt', 'behavior.txt', 'shared.txt')]
+            for file in (editorial, behavior, shared): file.write_text('original\n')
+            self.git(path, 'add', '.'); self.git(path, 'commit', '-qm', 'Frozen native gate dependencies')
+            selections = {'docs': [editorial, shared], 'behavior': [behavior, shared],
+                          'unknown': [editorial, behavior, shared]}
+            originals = {}
+            for gate, inputs in selections.items():
+                result, evidence = self._record(path, gate, inputs, dependencies=None if gate == 'unknown' else ())
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                originals[gate] = json.loads((evidence / ('gate-' + gate + '.json')).read_text())
+            editorial.write_text('bounded editorial repair\n')
+            self.git(path, 'add', '.'); self.git(path, 'commit', '-qm', 'Editorial-only repair')
+            for gate in selections:
+                result, evidence = self._record(path, gate, selections[gate], dependencies=None if gate == 'unknown' else ())
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                latest = json.loads((evidence / ('gate-' + gate + '.json')).read_text())
+                self.assertEqual(latest == originals[gate], gate == 'behavior', result.stdout)
+                if gate == 'behavior':
+                    self.assertIn('Check reused:', result.stdout)
+                    receipt = json.loads((evidence / latest / 'run.json').read_text())
+                    self.assertEqual(self.handoff_gate_status_for(path, evidence, gate, receipt)['status'], 'reusable')
+            shared.write_text('shared contract repair\n')
+            self.git(path, 'add', '.'); self.git(path, 'commit', '-qm', 'Shared impact')
+            for gate, inputs in selections.items():
+                before = (evidence / ('gate-' + gate + '.json')).read_bytes()
+                result, evidence = self._record(path, gate, inputs, dependencies=None if gate == 'unknown' else ())
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn('Check reused:', result.stdout)
+                self.assertNotEqual((evidence / ('gate-' + gate + '.json')).read_bytes(), before)
+
+    def handoff_gate_status_for(self, path, evidence, gate, receipt):
+        descriptor = self.area / (gate + '-task.json')
+        descriptor.write_text(json.dumps({'candidate': self.git(path, 'rev-parse', 'HEAD'),
+            'gates': [{'id': gate, 'request': receipt['request']}],
+            'checkout_binding': {'registry': str(self.registry.directory), 'flight': 'fixture'}}))
+        result = self.handoff_checks(path, evidence, json.loads(descriptor.read_text()))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)['checks'][0]
+
+    def test_subset_cannot_clear_failed_full(self):
+        with self.fixture():
+            path = self.worktree(self.area / 'selected', 'topic'); self.adopt(path)
+            original = path / 'existing.txt'
+            failed, evidence = self._record(path, 'full', [original], code="print('real required failure');raise SystemExit(1)")
+            self.assertNotEqual(failed.returncode, 0)
+            full_id = json.loads((evidence / 'gate-full.json').read_text())
+            receipt = json.loads((evidence / full_id / 'run.json').read_text())
+            passed, _ = self._record(path, 'subset', [original])
+            self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+            self.assertEqual(self.handoff_gate_status_for(path, evidence, 'full', receipt)['status'], 'failed')
+            self.assertEqual(json.loads((evidence / full_id / 'run.json').read_text())['exit_code'], 1)
+
+    def test_unrelated_policy_preserves_midrun_and_reuse(self):
+        with self.fixture():
+            path = self.worktree(self.area / 'selected', 'topic'); self.adopt(path)
+            def fresh():
+                return self.guard.verify(path, self.registry, 'fixture', session='session-1')
+            before = fresh()
+            branches = [{'name': 'trunk', 'protected': True}, {'name': 'release', 'protected': True},
+                        {'name': 'gh-pages', 'protected': True}]
+            # The actual recorder observes this change while the native check
+            # runs, then verifies fresh provider state before publishing a pass.
+            code = "import json;from pathlib import Path;p=Path(" + repr(str(self.provider_control)) + ");v=json.loads(p.read_text());v['branches']=" + repr(branches) + ";p.write_text(json.dumps(v))"
+            result, evidence = self._record(path, 'policy', [path / 'existing.txt'], code=code)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            after = fresh()
+            self.assertIn('gh-pages', after['policy']['protected_branches'])
+            self.assertNotEqual(before['binding_digest'], after['binding_digest'])
+            helper = self.module('capture_check')
+            self.assertTrue(helper.same_checkout(before, after))
+            result, _ = self._record(path, 'policy', [path / 'existing.txt'], code=code)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('Check reused:', result.stdout)
+            latest = json.loads((evidence / 'gate-policy.json').read_text())
+            receipt = json.loads((evidence / latest / 'run.json').read_text())
+            self.assertEqual(self.handoff_gate_status_for(path, evidence, 'policy', receipt)['status'], 'reusable')
+            for change in ('target_protection', 'classic_target', 'unknown_scope'):
+                policy = copy.deepcopy(after['policy'])
+                if change == 'target_protection':
+                    policy['observed_protected_branches'].remove('trunk')
+                elif change == 'classic_target':
+                    policy['classic_patterns'] = ['tr*']
+                else:
+                    policy['future_policy_dimension'] = {'unknown': True}
+                changed = self.guard.verify(path, self.registry, 'fixture', policy=policy, session='session-1')
+                self.assertFalse(helper.same_checkout(after, changed), change)
+                self.assertFalse(helper.same_pass_checkout(after, changed, []), change)
+            # Relevant working branch protection still blocks actual execution,
+            # rather than being hidden by the projected comparison identity.
+            control = json.loads(self.provider_control.read_text())
+            control['branches'] = branches + [{'name': 'topic', 'protected': True}]
+            self.provider_control.write_text(json.dumps(control))
+            with self.assertRaisesRegex(ValueError, 'protected'):
+                fresh()
+            control['branches'] = branches; control['malformed'] = True
+            self.provider_control.write_text(json.dumps(control))
+            with self.assertRaises(ValueError): fresh()
+            # Recognized scope is required even when a legitimate settings
+            # adoption would otherwise select a matching scoped digest.
+            legacy_before = copy.deepcopy(after)
+            legacy_after = copy.deepcopy(after)
+            for context in (legacy_before, legacy_after): context['execution_policy']['version'] = 99
+            for context in (legacy_before, legacy_after):
+                context['configuration_dependency_paths'] = ['resources.used']
+            legacy_before['configuration_revision'] = 'cfg-before'
+            legacy_after['configuration_revision'] = 'cfg-after'
+            legacy_after['binding_digest'] = legacy_after['head_binding'] = legacy_after['execution_digest'] = 'different'
+            legacy_after['settings_adoptions'] = [{'from_revision': 'cfg-before', 'to_revision': 'cfg-after',
+                'changed_fields': ['resources'], 'changed_segments': [['resources', 'unused']]}]
+            self.assertFalse(helper.same_pass_checkout(legacy_before, legacy_after, ['resources.used']))
+            self.assertFalse(helper.same_pass_checkout(legacy_before, legacy_after, None))
+            legacy_after['execution_policy'] = None
+            self.assertFalse(helper.same_pass_checkout(legacy_before, legacy_after, []))
+
+    def test_absent_ref_and_required_proofs(self):
+        self.deferred = self.policy(); self.addCleanup(setattr, self, 'deferred', None)
+        with self.world(kinds=('local_branch',)):
+            result, _ = self.ref_only_manual_fixture('local_branch')
+            original = self.registry.get('fixture'); item = original['cleanup']['inventory'][0]
+            self.assertIsNone(self.life._local_ref(self.root, item['identity']))
+            self.assertTrue(self.life._manual_done(self.root, original, item, self.head))
+            for defect in ('observation', 'archive', 'bundle', 'manifest'):
+                pointer = result['observation'] if defect == 'observation' else result['recovery'][defect]
+                with self.subTest(defect=defect), invalidated_proof(pointer):
+                    with self.assertRaises(self.life._RequiredVerification):
+                        self.life._manual_done(self.root, original, item, self.head)
+            self.assertEqual(self.registry.get('fixture'), original)
+
+    def test_authorized_retention_and_unknown_results(self):
+        self.deferred, self.extra_unknown = self.policy(), True
+        self.addCleanup(setattr, self, 'deferred', None); self.addCleanup(setattr, self, 'extra_unknown', False)
+        with self.world(kinds=('worktree',)):
+            self.client_state['handoff'] = self.handoff()
+            self.client_state.update(safely_left=False, primary_checkout=str(self.source),
+                                     reference='Fixture owner approved primary retention')
+            report = self.plan()
+            self.assertTrue(report['disposition_complete'], report)
+            unknown = next(x for x in report['artifacts'] if x['id'] == 'unknown-B')
+            self.assertEqual(unknown['operation_state'], 'unknown')
+            self.assertIn('refs/heads/unresolved-B', unknown['reservations']['refs'])
+            with patch.object(self.guard, '_gh', return_value=self.delivery):
+                closed = self.guard.release(self.registry, 'fixture', 'Supported retained handoff',
+                    policy=self.policy, control_checkout=self.root, client_state=self.client_state)['record']
+            self.assertTrue(self.source.exists())
+            self.assertTrue(self.associations.reservation_conflicts(closed, ref='refs/heads/unresolved-B'))
+            self.assertFalse(any(x.get('event') == 'native_ack' for x in closed['cleanup'].get('operations', [])))
+
+    def test_verification_precedes_observation_errors(self):
+        self.deferred = self.policy(); self.deferred['allowed_reasons']['uncertain'] = {
+            'next_action': 'Owner verifies ordinary observation', 'responsible': 'Fixture owner'}
+        self.addCleanup(setattr, self, 'deferred', None)
+        with self.world(kinds=('local_branch',)):
+            result, saved = self.ref_only_manual_fixture('local_branch')
+            original = self.registry.get('fixture'); item = original['cleanup']['inventory'][0]
+            real = self.life._local_ref
+            def unavailable(root, ref):
+                if ref == item['identity']: raise OSError('Target-only observation failure')
+                return real(root, ref)
+            with invalidated_proof(result['observation']), patch.object(self.life, '_local_ref', side_effect=unavailable):
+                report = self.plan(); self.assertFalse(report['disposition_complete'], report)
+                self.assertTrue(report['artifacts'][0]['verification_blocked'])
+                with patch.object(self.guard, '_gh', return_value=self.delivery), self.assertRaises(ValueError):
+                    self.guard.release(self.registry, 'fixture', 'Must preserve active owner', policy=self.policy,
+                        control_checkout=self.root, client_state=self.client_state)
+            self.assertEqual(self.registry.get('fixture'), original)
+            self.assertEqual(self.guard.verify(self.source, self.registry, policy=self.policy,
+                session={'client': 'codex', 'session': 'session-1'})['flight'], 'fixture')
+
+    def test_cleanup_cas_then_release_without_retention(self):
+        # Actual Git CAS race after planning/advertisement, no retention policy
+        # covering the changed ref, followed by the actual release boundary.
+        with self.world(kinds=('remote_branch',)):
+            saved = self.plan(); actual = self.life.subprocess.run; changed = []
+            def race(argv, *args, **kwargs):
+                if 'push' in argv and not changed:
+                    with patch.object(self.life.subprocess, 'run', actual):
+                        changed.append(self.advance_remote())
+                return actual(argv, *args, **kwargs)
+            with patch.object(self.life.subprocess, 'run', side_effect=race):
+                report = self.apply(saved)
+            self.assertEqual(len(changed), 1)
+            self.assertFalse(report['disposition_complete'])
+            self.assertEqual(self.remote_tip(), changed[0])
+            with patch.object(self.guard, '_gh', return_value=self.delivery), self.assertRaises(ValueError):
+                self.guard.release(self.registry, 'fixture', 'CAS failure preserves owner', policy=self.policy,
+                    control_checkout=self.root, client_state=self.client_state)
+            self.assertEqual(self.registry.get('fixture')['lifecycle']['state'], 'active')
+
+    def test_readonly_and_release_boundaries(self):
+        # The real stateful public-audit trace remains in the affected sample;
+        # this fast boundary checks lifecycle reporting does not mutate records.
+        with self.world(kinds=('local_branch',)):
+            before = self.snapshot([self.registry.directory, self.source, self.remote])
+            self.plan()
+            after = self.snapshot([self.registry.directory, self.source, self.remote])
+            self.assertEqual(before, after)
+            original = self.registry.get('fixture')
+            with patch.object(self.guard, '_gh', return_value=self.delivery), self.assertRaises(ValueError):
+                self.guard.release(self.registry, 'fixture', 'Unfinished source cannot release',
+                    policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+            self.assertEqual(self.registry.get('fixture'), original)

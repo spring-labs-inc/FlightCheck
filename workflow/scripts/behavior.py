@@ -81,7 +81,10 @@ def challenge_brief(task):
     raw = json.dumps(brief, sort_keys=True, separators=(",", ":")).encode()
     return dict(brief, scope_sha256=hashlib.sha256(raw).hexdigest(), **brief_fields(),
                 proposal_status="proposed counterexamples; not established product requirements",
-                grounding="Judge expectations against owner scope before registering; use challenge-review for early grounding review.")
+                grounding="Judge expectations against owner scope before registering; use challenge-review for early grounding review. "
+                          "Compatibility preserves a passing original; regression requires a failing original; "
+                          "specification needs a justified failing original or contract-violating mutation. "
+                          "Registered claims remain obligations until audited disposition; do not relabel to fit results.")
 
 
 def challenge_ledger(root):

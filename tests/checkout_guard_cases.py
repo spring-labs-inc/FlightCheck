@@ -2,12 +2,15 @@
 import contextlib
 import copy
 import importlib.util
+import hashlib
 import json
+import marshal
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import shutil
 from unittest.mock import patch
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1])).resolve()
@@ -30,7 +33,7 @@ class CheckoutCases:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
 
-    def repo(self, path):
+    def _fresh_repo(self, path):
         path.mkdir()
         self.git(path, "init", "-q", "--template=", "-b", "trunk")
         for key, value in (("user.name", "Checkout fixture"), ("user.email", "fixture@example.invalid"),
@@ -44,6 +47,41 @@ class CheckoutCases:
         self.git(path, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
         self.git(path, "remote", "add", "origin", "https://github.com/fixture/repo.git")
         return path
+
+    def repo(self, path):
+        # Only the known producer uses this seed. Custom/mocked producers keep
+        # their existing independent path rather than guessing dependencies.
+        if (getattr(self.git, "__func__", None) is not _SEED_GIT_DRIVER
+                or getattr(self._fresh_repo, "__func__", None) is not _SEED_REPO_PRODUCER):
+            return self._fresh_repo(path)
+        seed_path = PRODUCT / "tests/fixture_seed.py"
+        if not seed_path.is_file():
+            return self._fresh_repo(path)
+        module_name = "fixture_seed_" + hashlib.sha256(str(seed_path).encode()).hexdigest()
+        seed_module = sys.modules.get(module_name)
+        if seed_module is None:
+            spec = importlib.util.spec_from_file_location(module_name, seed_path)
+            seed_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(seed_module)
+            sys.modules[module_name] = seed_module
+        copy_repo = seed_module.copy_repo
+        executable = Path(shutil.which("git", path=self.env["PATH"])).resolve()
+        inputs = {"git": str(executable), "git_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+                  "producer": hashlib.sha256(marshal.dumps(self._fresh_repo.__func__.__code__)).hexdigest(),
+                  "git_driver": hashlib.sha256(marshal.dumps(self.git.__func__.__code__)).hexdigest(),
+                  "environment": {key: value for key, value in self.env.items()
+                                  if key.startswith("GIT_") or key in ("LANG", "LC_ALL", "LC_CTYPE", "TZ")}}
+        # Freeze the seed's implicit commit clock; descendant commits and every
+        # mutable repository/worktree/configuration remain case-local.
+        inputs["seed_date"] = "2001-01-01T00:00:00Z"
+        def produce(seed):
+            original = self.env
+            self.env = dict(original, GIT_AUTHOR_DATE=inputs["seed_date"], GIT_COMMITTER_DATE=inputs["seed_date"])
+            try:
+                return self._fresh_repo(seed)
+            finally:
+                self.env = original
+        return copy_repo(path, produce, inputs)
 
     def worktree(self, path, branch=None):
         args = ["worktree", "add", "-q"] + (["-b", branch] if branch else ["--detach"])
@@ -98,7 +136,7 @@ class CheckoutCases:
                             " assert a[a.index('--header')+1]=='Accept: application/vnd.github+json',a\n"
                             " e=a[1] if not a[1].startswith('--') else a[-1]\n"
                             " if e=='repos/fixture/repo':v={'full_name':'fixture/repo','default_branch':'trunk'}\n"
-                            " elif e=='repos/fixture/repo/branches?per_page=100&page=1':v=[{'name':'trunk','protected':True},{'name':'release','protected':True}]\n"
+                            " elif e=='repos/fixture/repo/branches?per_page=100&page=1':v=c.get('branches',[{'name':'trunk','protected':True},{'name':'release','protected':True}])\n"
                             " elif e=='repos/fixture/repo/rulesets?includes_parents=true&per_page=100&page=1':v=[]\n"
                             " else:raise SystemExit('Unexpected provider request: '+e)\n"
                             "print(json.dumps(v))\n")
@@ -241,3 +279,9 @@ class CheckoutCases:
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result, list(evidence.glob("check-*/run.json"))
+
+
+# Freeze the qualified producer identities; class-level instrumentation or
+# overrides must not accidentally become the recognized shared producer.
+_SEED_GIT_DRIVER = CheckoutCases.git
+_SEED_REPO_PRODUCER = CheckoutCases._fresh_repo

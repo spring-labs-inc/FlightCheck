@@ -1,0 +1,44 @@
+"""Cheap editorial and contributor-contract checks without artifact setup."""
+import os
+from pathlib import Path
+import unittest
+import yaml
+from contributor_driver import editorial_docs
+
+ROOT = Path(os.environ.get('FLIGHTCHECK_PRODUCT_ROOT', Path(__file__).resolve().parents[1])).resolve()
+
+
+class ContributorDocsTests(unittest.TestCase):
+    def test_editorial_docs_and_publication_guard(self):
+        editorial_docs(self, ROOT)
+        workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
+        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['mode']['default'], 'prepare')
+        publish = workflow['jobs']['publish']
+        for requirement in ("inputs.mode == 'publish'", "vars.FLIGHTCHECK_PYPI_PUBLISH_ENABLED == 'true'",
+                            "needs.verify-publication.result == 'success'"):
+            self.assertIn(requirement, publish['if'])
+        self.assertEqual(publish['environment']['name'], 'pypi')
+        self.assertEqual(publish['permissions']['id-token'], 'write')
+        self.assertFalse(any('checkout' in step.get('uses', '') for step in publish['steps']))
+        self.assertFalse(any('build ' in step.get('run', '') or 'release.py' in step.get('run', '')
+                             for step in publish['steps']))
+
+    def test_required_content_and_release_holds(self):
+        self.test_editorial_docs_and_publication_guard()
+        guide = (ROOT / 'CONTRIBUTING.md').read_text()
+        for phrase in ('passing subset', 'failed comprehensive', 'comprehensive', 'supported reuse',
+                       'release holds', 'effective bindings', 'compatibility', 'regression', 'specification'):
+            self.assertIn(phrase, guide)
+
+    def test_documented_validation_commands(self):
+        guide = (ROOT / 'CONTRIBUTING.md').read_text()
+        for command in ('git diff --check', 'python3 -B -m pytest -q -p no:cacheprovider',
+                        'python3 -B -m unittest discover -s tests', '--durations 0'):
+            self.assertIn(command, guide)
+        for phrase in ('Unknown impact', 'not a universal path selector', 'required gates',
+                       'affected', 'comprehensive', 'Python 3.9+'):
+            self.assertIn(phrase, guide)
+        agents = (ROOT / 'AGENTS.md').read_text()
+        self.assertIn('CONTRIBUTING.md', agents)
+        self.assertIn('Keep explicit required gates in force', agents)
