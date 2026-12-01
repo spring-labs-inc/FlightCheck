@@ -116,7 +116,7 @@ To use `flightcheck-init` before configuring a project, [install it once at user
 | [Lifecycle](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/flight-lifecycle.md) | Approve deferred primary-checkout handoff, reconcile verified owner cleanup and keep audit recommendations read-only. |
 | [Setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) | Configure Codex CLI, Codex Desktop, Claude Desktop, or Claude Code and verify the installation. |
 | [Benchmarks](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/benchmark.md) | Read results and reproduce the pinned trials. |
-| [Contributing](https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md) | Read the contribution policy and run FlightCheck's own tests. |
+| [Contributing](https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md) | Read the contribution policy and FlightCheck's fast, affected and comprehensive contributor checks. |
 
 ## License and commercial use
 

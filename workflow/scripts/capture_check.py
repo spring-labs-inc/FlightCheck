@@ -98,6 +98,10 @@ def checkout_identity(context):
     """Stable execution identity; unrelated Registry edits do not stale proof."""
     if not context or context.get("status") != "verified":
         return None
+    if (isinstance(context.get("execution_policy"), dict)
+            and context["execution_policy"].get("version") == 1
+            and context.get("scoped_binding_digest") and context.get("scoped_head_binding")):
+        return {key: context[key] for key in ("checkout_binding", "scoped_binding_digest", "scoped_head_binding")}
     return {key: context[key] for key in ("checkout_binding", "binding_digest", "head_binding")}
 
 
@@ -140,13 +144,31 @@ def request_dependencies(request):
 
 
 def same_pass_checkout(before, after, dependencies=None):
-    """Narrow settings-only reuse; never used to excuse a mid-check change."""
+    """Reuse identity only; callers must also match exact effective inputs.
+
+    A new commit may preserve those inputs. Mid-check verification continues to
+    use same_checkout, including the actual HEAD, and never takes this route.
+    """
     if not valid_configuration_dependencies(dependencies, after):
         return False
     if same_checkout(before, after):
         return True
+    if (dependencies is not None and before and after and before.get("status") == after.get("status") == "verified"
+            and isinstance(before.get("execution_policy"), dict)
+            and isinstance(after.get("execution_policy"), dict)
+            and before["execution_policy"].get("version") == after["execution_policy"].get("version") == 1
+            and before.get("scoped_binding_digest")
+            and before["scoped_binding_digest"] == after.get("scoped_binding_digest")
+            and before.get("checkout_binding") == after.get("checkout_binding")):
+        return True
+    execution_key = ("scoped_execution_digest" if before and after
+                     and isinstance(before.get("execution_policy"), dict)
+                     and isinstance(after.get("execution_policy"), dict)
+                     and before["execution_policy"].get("version") == after["execution_policy"].get("version") == 1
+                     and before.get("scoped_execution_digest") and after.get("scoped_execution_digest")
+                     else "execution_digest")
     if (dependencies is None or not before or not after or not before.get("execution_digest")
-            or before.get("execution_digest") != after.get("execution_digest")):
+            or before.get(execution_key) != after.get(execution_key)):
         return False
     current = before.get("configuration_revision")
     known = {"resources", "activation", "activation_reference", "nit_tracker", "policy_reference",

@@ -12,21 +12,51 @@ For licensing questions and commercial inquiries, contact [jeff@springfinance.io
 
 Fresh flights follow Plan → UI Approval → Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review → Final Verdict → PR & Merge. Make a lightweight interactive prototype and check its loading/interactions during Plan, then approve UI before full implementation. Non-UI work records explicit Not applicable; valid reuse and scoped owner waiver stay distinct. Keep historical flights on their captured order and renew approval only for affected material UI departures.
 
-## Run the FlightCheck tests
+## Qualify a FlightCheck change
 
-For work on FlightCheck itself, follow the repository's [development instructions](AGENTS.md). These checks verify FlightCheck; adopting projects use their own test commands.
+For work on FlightCheck itself, follow AGENTS.md and use an isolated Python 3.11+ development environment with the pinned tools in requirements.dev.txt. These checks verify FlightCheck; adopting projects keep their own configured commands. Recorder tests invoke pytest, and HTTP/card checks need permission to bind an ephemeral port on 127.0.0.1. Build and installer checks create actual wheel/sdist artifacts and disposable offline installations. Keep their output, scratch state and mutable targets isolated from the source checkout and other flights.
 
-From the FlightCheck checkout, activate a Python 3 virtual environment on a POSIX host. Install pytest in that environment and run the suite:
+Use fast checks while editing and affected qualification for the changed behavior and its callers. Record the exact selected tests, relevant inputs and selection reasons in the existing flight gate. Require comprehensive qualification for broad, shared, transitive, unknown or release impact. The broad #155 fixture/evidence-policy change requires a current comprehensive run; a routine bounded repair can carry verified unchanged required proof through supported reuse. There is no new automatic selector: when affected coverage is uncertain, choose comprehensive coverage. Do not treat a short path list as proof that a shared contract has no other callers. Explicitly required gates, reviewer requests and retained regression controls still apply.
+
+A fast pass is not an affected or comprehensive pass. An affected pass is not a comprehensive pass. Report the exact command, candidate, runtime, selected native identities, outcomes and coverage limits. Retain original output and every governing attempt. If a comprehensive run fails or stops, report that outcome with any passing subset separately; a later subset cannot replace the failed comprehensive receipt. Restore an unavailable runtime or permission before a required run, rather than classifying an unstarted check as a product pass or failure.
+
+Freeze source, tests, configuration and required setup before governing captures. Use the existing recorder and configured fingerprints to bind runs to the actual product, test overlay, runtime and effective policy. Reuse an unchanged valid pass only through supported verification and a retained reuse decision. Changed dependencies, an altered command or scope, damaged proof, current failure, or unresolved obligations require affected renewal at existing gate granularity. Do not narrow fingerprints, discard failed attempts, or relabel a historical pass to manufacture freshness.
+
+## Preserve the behavior a check proves
+
+Keep exact native test identities and meaningful positive controls when optimizing fixtures or moving inexpensive combinations out of costly integration setup. Preserve real boundaries that prove source integration, Git old-OID/endpoint conditions, filesystem/private preservation, installed fresh-process configuration, durable ownership release, unknown reservations and read-only audit behavior. Immutable fixture or build seeds may be reused only when their complete relevant inputs remain bound; each mutable repository, configuration, Registry, evidence directory and installation target stays isolated.
+
+Choose the expectation kind from the public behavior, before interpreting the control result:
+
+| Kind | Required original/control outcome | Current outcome |
+| --- | --- | --- |
+| compatibility | The frozen original passes the exact witness. | Passes. |
+| regression | The frozen original fails the exact witness with a nonzero exit. | Passes. |
+| specification | A documented original or justified contract-violating mutation fails the exact witness with a nonzero exit. | Passes. |
+
+Keep identical test/fixture overlays and exact native identities for control/current comparisons, with separate original-product and overlay identities. A passing original is compatibility evidence, not a before-failure regression. A failing original is not a passing compatibility control. Explain why a specification mutation violates the public contract; do not change an assertion or its label merely to fit an observed outcome. Preserve registered obligations and use the existing audited disposition path if an original oracle is disputed. Independent review judges sensitivity and coverage, not counts alone.
+
+## Evidence, review and publication
+
+The shared workflow still requires applicable conditional CODE review and one independent final code-and-evidence review. Reuse accepted evidence only while its effective bindings and applicability remain verified. Review the current diff, changed dependencies, every applicable criterion/case and all outstanding obligations. Reopen accepted proof for a concrete changed dependency, contradiction or plausible specific counterexample; do not routinely re-review whole historical archives. A retained claim checkpoint from REVISE supports only its verified unaffected claims and never grants approval. Candidate or decision changes require a current final verdict.
+
+Contributor qualification does not authorize publication. Honor current delivery grants and release holds. Ordinary flight timings and a selected matched sample cannot replace a separately authorized benchmark, setup smoke test or client/host/platform qualification. A contributor pass, merge or fixture optimization clears none of those holds.
+
+### Native invocations
+
+Start with whitespace and the fast contributor checks:
 
 ```sh
-python3 -m pip install pytest
-python3 -B -m unittest discover -s tests
+git diff --check
+python3 -B -m pytest -q -p no:cacheprovider tests/test_contributor_efficiency.py tests/test_contributor_docs.py
 ```
 
-The recorder integration tests invoke pytest. The HTTP status-card tests need permission to bind an ephemeral port on `127.0.0.1`.
+Unknown impact requires comprehensive coverage. Select affected native tests from the changed contract and its callers; the exact selection belongs in the flight, not a universal path selector. For a broad change, run the complete suite once after required CODE review:
 
-## Terminal installer contributor checks
+```sh
+python3 -B -m unittest discover -s tests -v --durations 0
+```
 
-Use Python 3.11+ for contributor/release checks (qualified here on Python 3.13; the installed application retains its Python 3.9+ requirement). Install the pinned contributor tools in your isolated development environment with `python3 -m pip install -r requirements.dev.txt`. Run affected checks first, then `python3 -B -m unittest discover -s tests` with loopback permission. The terminal installer tests build actual wheel/sdist artifacts and install them into disposable offline environments; their project checks use a separate existing interpreter.
+`--durations` is an existing unittest option on Python 3.12+. On another supported contributor interpreter, use `python3 -B -m unittest discover -s tests`. The optional timing output does not raise the installed application's Python 3.9+ requirement. Governing runs use the configured interpreter and existing recorder/handoff, retain native IDs and phase timing, and keep report/build/cache output outside the checkout.
 
 For an uncommitted review build, use `FLIGHTCHECK_BUILD_DEVELOPMENT=1 python3 -m build --no-isolation --outdir /private/flightcheck-artifacts`. The backend records a separately labeled immutable development snapshot and its actual tree, retaining the base revision; it does not claim those bytes are a published upstream commit. Clean builds retain their actual Git commit. Build outputs stay outside the checkout. PyPI publication remains a separately authorized release under #67.

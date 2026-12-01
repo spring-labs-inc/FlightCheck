@@ -1,0 +1,62 @@
+"""Cheap editorial and contributor-contract checks without artifact setup."""
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import tempfile
+import unittest
+import yaml
+from contributor_driver import editorial_docs
+
+ROOT = Path(os.environ.get('FLIGHTCHECK_PRODUCT_ROOT', Path(__file__).resolve().parents[1])).resolve()
+
+
+class ContributorDocsTests(unittest.TestCase):
+    def test_editorial_docs_and_publication_guard(self):
+        editorial_docs(self, ROOT)
+        with tempfile.TemporaryDirectory(prefix='flightcheck-cheap-docs-') as area:
+            fixture = Path(area)
+            for name in ('README.md', 'setup/README.md', 'docs/maintainers/releasing.md',
+                         'docs/status-card.md', 'workflow/docs/development-workflow.md',
+                         'docs/flight-lifecycle.md', 'docs/benchmark.md', 'CONTRIBUTING.md'):
+                target = fixture / name; target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, target)
+            readme = fixture / 'README.md'
+            readme.write_text(readme.read_text() + '\nAn incidental editorial sentence.\n')
+            editorial_docs(self, fixture)
+            readme.write_text('\n'.join(line for line in readme.read_text().splitlines()
+                                        if not line.startswith('| [Lifecycle]')) + '\n')
+            with self.assertRaises(AssertionError): editorial_docs(self, fixture)
+        workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
+        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['mode']['default'], 'prepare')
+        publish = workflow['jobs']['publish']
+        for requirement in ("inputs.mode == 'publish'", "vars.FLIGHTCHECK_PYPI_PUBLISH_ENABLED == 'true'",
+                            "needs.verify-publication.result == 'success'"):
+            self.assertIn(requirement, publish['if'])
+        self.assertEqual(publish['environment']['name'], 'pypi')
+        self.assertEqual(publish['permissions']['id-token'], 'write')
+        self.assertFalse(any('checkout' in step.get('uses', '') for step in publish['steps']))
+        self.assertFalse(any('build ' in step.get('run', '') or 'release.py' in step.get('run', '')
+                             for step in publish['steps']))
+
+    def test_required_content_and_release_holds(self):
+        self.test_editorial_docs_and_publication_guard()
+        guide = (ROOT / 'CONTRIBUTING.md').read_text()
+        for phrase in ('passing subset', 'failed comprehensive', 'comprehensive', 'supported reuse',
+                       'release holds', 'effective bindings', 'compatibility', 'regression', 'specification'):
+            self.assertIn(phrase, guide)
+
+    def test_documented_validation_commands(self):
+        guide = (ROOT / 'CONTRIBUTING.md').read_text()
+        commands = [shlex.split(line) for block in re.findall(r'```sh\n(.*?)```', guide, re.DOTALL)
+                    for line in block.splitlines() if line.strip()]
+        self.assertIn(['git', 'diff', '--check'], commands)
+        fast = next(argv for argv in commands if argv[:5] == ['python3', '-B', '-m', 'pytest', '-q'])
+        self.assertEqual(fast[5:7], ['-p', 'no:cacheprovider'])
+        self.assertEqual(set(fast[7:]), {'tests/test_contributor_efficiency.py', 'tests/test_contributor_docs.py'})
+        self.assertTrue(all((ROOT / path).is_file() for path in fast[7:]))
+        self.assertIn(['python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v', '--durations', '0'], commands)
+        self.assertIn('python3 -B -m unittest discover -s tests', guide)
+        self.assertIn('CONTRIBUTING.md', (ROOT / 'AGENTS.md').read_text())

@@ -332,6 +332,7 @@ def resolve_policy(checkout, repository_id, *, branch_names=None):
                 applied.append(summary["id"])
     return {"repository": repository_id, "default_branch": default,
             "protected_branches": sorted(protected_names | {default}),
+            "observed_protected_branches": sorted(protected_names),
             "source": "github-api-current", "applied_rulesets": sorted(set(applied)), "classic_patterns": classic_patterns}
 
 
@@ -473,6 +474,66 @@ def _anchor(state, item):
             "kind": item["kind"], "management": item["management"]}
 
 
+def _execution_policy(record, state, policy):
+    """The freshly verified checkout scope, without unrelated branch inventory.
+
+    Keep the full provider observation in the report. Unknown policy shapes or
+    ownership/delivery scope retain the conservative whole-policy identity.
+    This projection never authorizes an operation or replaces verification.
+    """
+    known = {"repository", "default_branch", "protected_branches", "observed_protected_branches", "source",
+             "applied_rulesets", "classic_patterns", "available"}
+    target = record.get("delivery", {}).get("target")
+    if (set(policy) - known
+            or any(not isinstance(policy.get(key), str) or not policy[key]
+                   for key in ("repository", "default_branch", "source"))
+            or not isinstance(target, str) or not target
+            or not state.get("branch")
+            or not isinstance(policy.get("protected_branches"), list)):
+        return None
+    if target.startswith("refs/heads/"):
+        target = target[len("refs/heads/"):]
+    if not target or any(c.isspace() for c in target) or target.startswith("refs/"):
+        return None
+    names = {policy["default_branch"], target}
+    for item in [record["checkout"], *record["children"]]:
+        branch = item.get("branch")
+        if not isinstance(branch, str) or not branch:
+            return None
+        if branch:
+            names.add(branch)
+    if state.get("branch"):
+        names.add(state["branch"])
+    for item in record.get("cleanup", {}).get("inventory", []):
+        if item.get("kind") not in ("worktree", "local_branch", "remote_branch"):
+            return None
+        if item.get("kind") in ("local_branch", "remote_branch"):
+            ref = item.get("identity")
+            if not isinstance(ref, str) or not ref.startswith("refs/heads/"):
+                return None
+            names.add(ref[len("refs/heads/"):])
+    patterns = policy.get("classic_patterns", [])
+    rulesets = policy.get("applied_rulesets", [])
+    if (not isinstance(patterns, list) or any(not isinstance(p, str) for p in patterns)
+            or not isinstance(rulesets, list) or any(type(r) is not int for r in rulesets)):
+        return None
+    try:
+        relevant_patterns = [p for p in patterns if any(
+            _pattern("refs/heads/" + p, branch, policy["default_branch"]) for branch in names)]
+    except (ValueError, TypeError, KeyError):
+        return None
+    protected_names = set(policy["protected_branches"])
+    observed = policy.get("observed_protected_branches", policy["protected_branches"])
+    if not isinstance(observed, list) or any(not isinstance(name, str) for name in observed):
+        return None
+    return {"version": 1, "repository": policy["repository"],
+            "default_branch": policy["default_branch"], "source": policy["source"],
+            "branches": {name: name in protected_names for name in sorted(names)},
+            "observed_protection": {name: name in observed for name in sorted(names)},
+            "classic_patterns": sorted(set(relevant_patterns)),
+            "applied_rulesets": sorted(set(rulesets))}
+
+
 def _report(registry, revision, record, state, phase, policy):
     guard = record["checkout_guard"]
     main = state["path"] == record["checkout"]["path"]
@@ -489,6 +550,10 @@ def _report(registry, revision, record, state, phase, policy):
                 "policy": policy, "execution_open": record["lifecycle"]["state"] in ("active", "review")}
     binding_digest = _digest(identity)
     execution = {key: value for key, value in identity.items() if key != "configuration"}
+    scope = _execution_policy(record, state, policy)
+    scoped_identity = dict(identity, policy=scope) if scope is not None else None
+    scoped_execution = ({key: value for key, value in scoped_identity.items() if key != "configuration"}
+                        if scoped_identity is not None else None)
     return {"schema": 1, "status": "verified", "flight": record["flight"],
             "registry": str(registry.directory), "registry_revision": revision,
             "checkout_binding": binding, "phase": phase, "repository": copy.deepcopy(record["repository"]),
@@ -497,6 +562,11 @@ def _report(registry, revision, record, state, phase, policy):
             "policy": policy, "binding_digest": binding_digest,
             "head_binding": _digest({"binding_digest": binding_digest, "commit": state["commit"]}),
             "execution_digest": _digest(execution),
+            "execution_policy": scope,
+            "scoped_binding_digest": _digest(scoped_identity) if scoped_identity is not None else None,
+            "scoped_head_binding": (_digest({"binding_digest": _digest(scoped_identity), "commit": state["commit"]})
+                                    if scoped_identity is not None else None),
+            "scoped_execution_digest": _digest(scoped_execution) if scoped_execution is not None else None,
             "settings_adoptions": copy.deepcopy(record.get("settings_adoptions", [])),
             "configuration_dependency_paths": dependency_paths(record["configuration"]["values"]),
             "unfinished_identity": state["unfinished_identity"], "generation": guard["generation"],

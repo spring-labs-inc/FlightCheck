@@ -32,7 +32,7 @@ def array(items):
 
 
 def schema(kind):
-    expectation = obj({"kind": {"enum": ["regression", "compatibility", "specification"]}, "reference": TEXT})
+    expectation = obj({"kind": {"enum": ["regression", "compatibility", "specification"], "description": "compatibility: original passes; regression: original fails; specification: justified failing original or contract-violating mutation"}, "reference": TEXT})
     case = obj({"id": ID, "criterion": ID, "dimension": TEXT, "input": TEXT,
                 "observable": TEXT, "expected": TEXT, "expectation": expectation})
     if kind == "challenge":

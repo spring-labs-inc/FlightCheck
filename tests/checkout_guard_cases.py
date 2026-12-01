@@ -2,12 +2,15 @@
 import contextlib
 import copy
 import importlib.util
+import hashlib
 import json
+import marshal
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import shutil
 from unittest.mock import patch
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1])).resolve()
@@ -30,11 +33,12 @@ class CheckoutCases:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
 
-    def repo(self, path):
+    def _fresh_repo(self, path):
         path.mkdir()
         self.git(path, "init", "-q", "--template=", "-b", "trunk")
         for key, value in (("user.name", "Checkout fixture"), ("user.email", "fixture@example.invalid"),
-                           ("core.hooksPath", os.devnull), ("commit.gpgsign", "false")):
+                           ("core.hooksPath", os.devnull), ("commit.gpgsign", "false"),
+                           ("core.excludesFile", os.devnull), ("core.attributesFile", os.devnull)):
             self.git(path, "config", key, value)
         (path / "existing.txt").write_text("owner file\n")
         (path / ".gitignore").write_text(".flightcheck/\n")
@@ -44,6 +48,76 @@ class CheckoutCases:
         self.git(path, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
         self.git(path, "remote", "add", "origin", "https://github.com/fixture/repo.git")
         return path
+
+    def repo(self, path):
+        # Only the known producer uses this seed. Custom/mocked producers keep
+        # their existing independent path rather than guessing dependencies.
+        if (getattr(self.git, "__func__", None) is not _SEED_GIT_DRIVER
+                or getattr(self._fresh_repo, "__func__", None) is not _SEED_REPO_PRODUCER):
+            return self._fresh_repo(path)
+        seed_date = "2001-01-01T00:00:00Z"
+        forced = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                  "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1"}
+        # Git configuration injection and other unknown Git inputs can reach
+        # files through unchanged strings. Preserve fresh semantics instead of
+        # guessing an include/parameters dependency graph. The captured producer
+        # never invokes a pager; only the runtime's literal cat is recognized.
+        optional = {"GIT_PAGER": "cat", "GIT_AUTHOR_DATE": seed_date, "GIT_COMMITTER_DATE": seed_date}
+        git_environment = {key: value for key, value in self.env.items() if key.startswith("GIT_")}
+        if (any(git_environment.get(key) != value for key, value in forced.items())
+                or set(git_environment) - set(forced) - set(optional)
+                or any(key in git_environment and git_environment[key] != value
+                       for key, value in optional.items())):
+            return self._fresh_repo(path)
+        seed_path = PRODUCT / "tests/fixture_seed.py"
+        if not seed_path.is_file():
+            return self._fresh_repo(path)
+        # Read the inherited creation mask in an isolated child. Never toggle
+        # this process's mask while other fixtures or server threads can write.
+        try:
+            observation = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", "import os; print(os.umask(0))"],
+                                         stdin=subprocess.DEVNULL, env=self.env, capture_output=True,
+                                         text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return self._fresh_repo(path)
+        if (observation.returncode or not isinstance(observation.stdout, str)
+                or not isinstance(observation.stderr, str) or observation.stderr.strip()):
+            return self._fresh_repo(path)
+        mask = observation.stdout.strip()
+        if not (mask.isascii() and mask.isdecimal() and 1 <= len(mask) <= 3) or int(mask) > 0o777:
+            return self._fresh_repo(path)
+        module_name = "fixture_seed_" + hashlib.sha256(str(seed_path).encode()).hexdigest()
+        seed_module = sys.modules.get(module_name)
+        if seed_module is None:
+            spec = importlib.util.spec_from_file_location(module_name, seed_path)
+            seed_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(seed_module)
+            sys.modules[module_name] = seed_module
+        copy_repo = seed_module.copy_repo
+        executable = Path(shutil.which("git", path=self.env["PATH"])).resolve()
+        # Process-local keys use the pinned runtime's pre-sharing format so
+        # an observer retaining argv constants cannot change code identity.
+        inputs = {"git": str(executable), "git_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+                  "producer": hashlib.sha256(marshal.dumps(self._fresh_repo.__func__.__code__, 2)).hexdigest(),
+                  "git_driver": hashlib.sha256(marshal.dumps(self.git.__func__.__code__, 2)).hexdigest(),
+                  "creation_umask": int(mask),
+                  "environment": {key: value for key, value in self.env.items()
+                                  if key.startswith("GIT_") or key in ("LANG", "LC_ALL", "LC_CTYPE", "TZ")}}
+        # Freeze the seed's implicit commit clock; descendant commits and every
+        # mutable repository/worktree/configuration remain case-local.
+        inputs["seed_date"] = seed_date
+        def produce(seed):
+            original = self.env
+            self.env = dict(original, GIT_AUTHOR_DATE=inputs["seed_date"], GIT_COMMITTER_DATE=inputs["seed_date"])
+            try:
+                return self._fresh_repo(seed)
+            finally:
+                self.env = original
+        copied = copy_repo(path, produce, inputs)
+        # The copied index still describes the seed's file stat information.
+        # Initialize only this mutable copy before any preservation witness.
+        self.git(copied, "update-index", "--refresh")
+        return copied
 
     def worktree(self, path, branch=None):
         args = ["worktree", "add", "-q"] + (["-b", branch] if branch else ["--detach"])
@@ -70,7 +144,7 @@ class CheckoutCases:
         with tempfile.TemporaryDirectory(prefix="checkout-guard-") as directory:
             self.area = Path(directory).resolve()
             self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                            GIT_TERMINAL_PROMPT="0", PYTHONDONTWRITEBYTECODE="1")
+                            GIT_TERMINAL_PROMPT="0", GIT_ATTR_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
             for name in ("FLIGHTCHECK_CHECKOUT_REGISTRY", "FLIGHTCHECK_REGISTRY", "FLIGHTCHECK_FLIGHT",
                          "FLIGHTCHECK_CLIENT", "FLIGHTCHECK_SESSION", "CODEX_THREAD_ID", "CLAUDE_SESSION_ID"):
                 self.env.pop(name, None)
@@ -98,7 +172,7 @@ class CheckoutCases:
                             " assert a[a.index('--header')+1]=='Accept: application/vnd.github+json',a\n"
                             " e=a[1] if not a[1].startswith('--') else a[-1]\n"
                             " if e=='repos/fixture/repo':v={'full_name':'fixture/repo','default_branch':'trunk'}\n"
-                            " elif e=='repos/fixture/repo/branches?per_page=100&page=1':v=[{'name':'trunk','protected':True},{'name':'release','protected':True}]\n"
+                            " elif e=='repos/fixture/repo/branches?per_page=100&page=1':v=c.get('branches',[{'name':'trunk','protected':True},{'name':'release','protected':True}])\n"
                             " elif e=='repos/fixture/repo/rulesets?includes_parents=true&per_page=100&page=1':v=[]\n"
                             " else:raise SystemExit('Unexpected provider request: '+e)\n"
                             "print(json.dumps(v))\n")
@@ -241,3 +315,9 @@ class CheckoutCases:
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result, list(evidence.glob("check-*/run.json"))
+
+
+# Freeze the qualified producer identities; class-level instrumentation or
+# overrides must not accidentally become the recognized shared producer.
+_SEED_GIT_DRIVER = CheckoutCases.git
+_SEED_REPO_PRODUCER = CheckoutCases._fresh_repo
