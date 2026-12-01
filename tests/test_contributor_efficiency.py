@@ -288,6 +288,55 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
             self.assertTrue(self.associations.reservation_conflicts(closed, ref='refs/heads/unresolved-B'))
             self.assertFalse(any(x.get('event') == 'native_ack' for x in closed['cleanup'].get('operations', [])))
 
+        # Only approval varies between the two independently isolated worlds.
+        # Pin the Git clock so the source/ref/delivery identities also match.
+        self.extra_unknown = False
+        matched = None
+        with patch.dict(os.environ, GIT_AUTHOR_DATE='2001-01-01T00:00:00Z',
+                        GIT_COMMITTER_DATE='2001-01-01T00:00:00Z'):
+            for approved in (False, True):
+                retention = DeferredDispositionCases.policy()
+                retention['allowed_reasons']['uncertain'] = {
+                    'next_action': 'Owner revalidates this ordinary observation', 'responsible': 'Fixture owner'}
+                self.deferred = retention if approved else None
+                with self.subTest(retention_approved=approved), self.world(kinds=('remote_branch',)):
+                    self.client_state['handoff'] = self.handoff()
+                    original = self.registry.get('fixture'); item = original['cleanup']['inventory'][0]
+                    signature = (self.head, item['identity'], item['endpoint'], self.delivery)
+                    if matched is None: matched = signature
+                    else: self.assertEqual(signature, matched)
+                    real = self.life._advertised
+                    def unavailable(root, endpoint, ref):
+                        if ref == item['identity']:
+                            raise OSError('Same ordinary target-only observation unavailable')
+                        return real(root, endpoint, ref)
+                    with patch.object(self.life, '_advertised', side_effect=unavailable), \
+                            patch.object(self.guard, '_gh', return_value=self.delivery), \
+                            patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                        report = self.plan(); row = report['artifacts'][0]
+                        self.assertTrue(report['integration']['verified'])
+                        self.assertEqual(row['reason_code'], 'uncertain')
+                        self.assertEqual(row['disposition'], 'retained_accepted' if approved else 'pending')
+                        self.assertEqual(report['disposition_complete'], approved)
+                        self.assertFalse(report['cleanup_complete'])
+                        if approved:
+                            closed = self.guard.release(self.registry, 'fixture', 'Approved ordinary uncertainty',
+                                policy=self.policy, control_checkout=self.root, client_state=self.client_state,
+                                preservation=self.saved_assets)['record']
+                            self.assertTrue(self.associations.reservation_conflicts(closed, ref=item['identity']))
+                            self.assertEqual(closed['lifecycle']['state'], 'closed')
+                        else:
+                            with self.assertRaises(ValueError):
+                                self.guard.release(self.registry, 'fixture', 'Unapproved uncertainty cannot release',
+                                    policy=self.policy, control_checkout=self.root, client_state=self.client_state,
+                                    preservation=self.saved_assets)
+                            self.assertEqual(self.registry.get('fixture'), original)
+                        self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
+                                             for call in calls.call_args_list))
+                    self.assertEqual(self.remote_tip(item['identity']), self.head)
+                    self.assertFalse(any(event.get('event') == 'native_ack'
+                                         for event in self.registry.get('fixture')['cleanup']['operations']))
+
     def test_verification_precedes_observation_errors(self):
         self.deferred = self.policy(); self.deferred['allowed_reasons']['uncertain'] = {
             'next_action': 'Owner verifies ordinary observation', 'responsible': 'Fixture owner'}
@@ -308,6 +357,49 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(self.registry.get('fixture'), original)
             self.assertEqual(self.guard.verify(self.source, self.registry, policy=self.policy,
                 session={'client': 'codex', 'session': 'session-1'})['flight'], 'fixture')
+
+        # A known native intent requires completed saved-copy verification
+        # before a later ordinary worktree observation can fail. This fixture
+        # adapter refuses removal; no live native action or deletion occurs.
+        self.deferred = DeferredDispositionCases.policy()
+        with self.world(kinds=('worktree',)):
+            self.client_state['handoff'] = self.handoff()
+            self.apply(self.plan(), native_cleanup=lambda request: dict(
+                request, success=False, reason='Sanitized fixture native refusal'))
+            original = self.registry.get('fixture')
+            verify = self.life._saved_preservation
+            observe = self.life.launch_detection._state
+            for available in (True, False):
+                events = []
+                def verified(*args, **kwargs):
+                    events.append('verification-start')
+                    result = verify(*args, **kwargs)
+                    events.append('verification-complete')
+                    return result
+                def observed(path, common):
+                    if Path(path) == self.source:
+                        events.append('observation-success' if available else 'observation-failure')
+                        if not available:
+                            return {'available': False, 'reason': 'Scoped target state unavailable after valid copies'}
+                    return observe(path, common)
+                with self.subTest(target_observation_available=available), \
+                        patch.object(self.life, '_saved_preservation', side_effect=verified), \
+                        patch.object(self.life.launch_detection, '_state', side_effect=observed), \
+                        patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                    report = self.plan()
+                    outcome = 'observation-success' if available else 'observation-failure'
+                    self.assertIn('verification-complete', events)
+                    self.assertIn(outcome, events)
+                    self.assertLess(events.index('verification-complete'), events.index(outcome), events)
+                    self.assertFalse(report['cleanup_complete'])
+                    self.assertEqual(report['disposition_complete'], available, report)
+                    self.assertEqual(report['artifacts'][0]['disposition'], 'retained_accepted' if available else 'pending')
+                    self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
+                        or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
+                self.assertEqual(self.registry.get('fixture'), original)
+                self.assertTrue(self.source.exists())
+                self.assertFalse(any(event.get('event') == 'native_ack' and event.get('state') == 'removed'
+                                     for event in original['cleanup']['operations']))
 
     def test_cleanup_cas_then_release_without_retention(self):
         # Actual Git CAS race after planning/advertisement, no retention policy
