@@ -20,6 +20,22 @@ Use the optional [project resource index](project-resources.md) only when the ta
 | Interactive task status | Optional path to the task publisher and loopback server, private snapshot location, and port allocation. Record the task's stable route on activation and reuse it on resume. |
 | Delivery | Target repository and branch, permitted provider writes, the tracker for nits, required checks, and the owner's grant and holds. Recheck current provider policy before delivery. |
 
+## Select proportional checks
+
+During Plan, discover this project's native check commands, relevant callers and dependencies, and mandatory testing policy. Inspect the changed contract and its consumers; an edited path alone does not establish the affected scope. Record exact commands, scope and rationale in existing gate definitions, with their prerequisites and effective inputs. Apply this default when an owner asks for an ordinary change; the owner need not name a check tier.
+
+| Coverage | When it fits the known impact |
+| --- | --- |
+| Fast | For an isolated change with a native focused check that proves its behavior, where project policy and existing obligations permit. |
+| Affected integration | For known callers or integrations affected by the change; include the native checks for each relevant consumer. |
+| Comprehensive | The complete required coverage when impact or project policy demands it. |
+
+Require comprehensive coverage for broad, shared, transitive or uncertain impact, release qualification, or an explicit project requirement. Honor mandatory project checks and already-frozen gates at every level; selection never relaxes those obligations. A selected subset is not a full-suite pass: report only the scope and outcomes actually established.
+
+During repair, use the existing planner and recorder to renew affected proof. A changed shared dependency requires fresh evidence for the checks that consume it. Retain genuinely unaffected valid proof only after verifying unchanged effective inputs and applicability through the supported reuse path. Preserve material failures and their original output; an earlier pass does not resolve a current failure. Preserve current-candidate binding and independent final review. Do not narrow effective inputs or fingerprints to obtain reuse. See [evidence and reuse](#evidence-and-reuse) and [recovering proof after repairs](#recovering-proof-after-repairs) for the existing commands and guards.
+
+Use the adopting project's own commands. FlightCheck contributor paths are examples, not commands imposed on an adopter. Fresh installations from an updated source receive this default Plan guidance. Existing pinned installations retain their current instructions until their supported update; this guidance does not update an installation or change activation.
+
 ## Verified execution checkout
 
 Before editing a selected flight, run the existing related-work detector and use
