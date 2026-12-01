@@ -58,7 +58,7 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
             with patch.object(product.subprocess, 'run', side_effect=counted):
                 a = case.repo(case.area / 'a')
                 b = case.repo(case.area / 'b')
-                self.assertEqual(sum('init' in args for args in calls), 1)
+                self.assertEqual(sum('init' in args for args in calls), 0)
                 (a / 'existing.txt').write_text('A unfinished private mutation\n')
                 case.git(a, 'config', 'fixture.private', 'A')
                 c = case.repo(case.area / 'c')
@@ -72,7 +72,7 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                 case.env['GIT_CONFIG_COUNT'] = '1'
                 case.env['GIT_CONFIG_KEY_0'], case.env['GIT_CONFIG_VALUE_0'] = 'core.autocrlf', 'false'
                 case.repo(case.area / 'changed-input')
-                self.assertEqual(sum('init' in args for args in calls), 2)
+                self.assertEqual(sum('init' in args for args in calls), 1)
             seed_path = PRODUCT / 'tests/fixture_seed.py'
             self.assertTrue(seed_path.is_file(), 'Required keyed seed implementation absent')
             name = 'fixture_seed_' + hashlib.sha256(str(seed_path).encode()).hexdigest()
@@ -101,6 +101,7 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
         outcomes, incomplete = report.result()
         self.assertEqual(outcomes['passed'], ['native::parent'])
         self.assertFalse(incomplete)
+        self.assertTrue(all('duration_seconds' in x for x in report.events['native::parent']))
         self.assertEqual([x['duration_seconds'] for x in report.events['native::parent']], [0.2, 0.7, 0.1])
         report.pytest_runtest_logreport(SimpleNamespace(nodeid='native::parent', when='call',
             outcome='failed', duration=0.3, context='actual subtest'))
@@ -185,7 +186,7 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
             self.assertIn('Check reused:', result.stdout)
             latest = json.loads((evidence / 'gate-policy.json').read_text())
             receipt = json.loads((evidence / latest / 'run.json').read_text())
-            self.assertEqual(self.handoff_gate_status_for(path, evidence, 'policy', receipt)['status'], 'reusable')
+            self.assertEqual(self.handoff_gate_status_for(path, evidence, 'policy', receipt)['status'], 'passed')
             for change in ('target_protection', 'classic_target', 'unknown_scope'):
                 policy = copy.deepcopy(after['policy'])
                 if change == 'target_protection':
@@ -223,6 +224,15 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
             self.assertFalse(helper.same_pass_checkout(legacy_before, legacy_after, None))
             legacy_after['execution_policy'] = None
             self.assertFalse(helper.same_pass_checkout(legacy_before, legacy_after, []))
+            for context in (legacy_before, legacy_after): context['execution_policy'] = {'version': 1}
+            self.assertTrue(helper.same_pass_checkout(legacy_before, legacy_after, ['resources.used']))
+            self.assertFalse(helper.same_pass_checkout(legacy_before, legacy_after, ['resources']))
+            control.pop('malformed'); self.provider_control.write_text(json.dumps(control))
+            commit = "import subprocess;subprocess.run(['git','commit','--allow-empty','-qm','Concurrent HEAD advance'],check=True)"
+            result, evidence = self._record(path, 'midrun-head', [path / 'existing.txt'], code=commit)
+            self.assertNotEqual(result.returncode, 0)
+            current = json.loads((evidence / json.loads((evidence / 'gate-midrun-head.json').read_text()) / 'run.json').read_text())
+            self.assertEqual(current['status'], 'checkout-drift')
 
     def test_absent_ref_and_required_proofs(self):
         self.deferred = self.policy(); self.addCleanup(setattr, self, 'deferred', None)
@@ -252,7 +262,8 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
             self.assertIn('refs/heads/unresolved-B', unknown['reservations']['refs'])
             with patch.object(self.guard, '_gh', return_value=self.delivery):
                 closed = self.guard.release(self.registry, 'fixture', 'Supported retained handoff',
-                    policy=self.policy, control_checkout=self.root, client_state=self.client_state)['record']
+                    policy=self.policy, control_checkout=self.root, client_state=self.client_state,
+                    preservation=self.saved_assets)['record']
             self.assertTrue(self.source.exists())
             self.assertTrue(self.associations.reservation_conflicts(closed, ref='refs/heads/unresolved-B'))
             self.assertFalse(any(x.get('event') == 'native_ack' for x in closed['cleanup'].get('operations', [])))

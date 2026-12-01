@@ -1,6 +1,7 @@
 """Unchanged assertion drivers, separate from fixture and guard products."""
 from contextlib import contextmanager
 from pathlib import Path
+import re
 
 
 @contextmanager
@@ -41,8 +42,15 @@ def editorial_docs(case, root):
     case.assertIn('flightcheck init . --agent claude', quickstart)
     case.assertIn('flightcheck doctor .', quickstart)
     case.assertNotIn('pipx install "git+https://github.com/spring-labs-inc/FlightCheck.git"', quickstart)
-    rows = [line.split(']')[0].split('[')[-1] for line in readme.splitlines() if line.startswith('| [')]
-    case.assertEqual(rows, ['Status Card', 'Workflow', 'Verdict', 'Lifecycle', 'Setup', 'Benchmarks', 'Contributing'])
+    rows = re.findall(r'^\| \[([^]]+)\]\(([^)]+)\)', readme, re.MULTILINE)
+    required = {'Status Card': 'docs/status-card.md', 'Workflow': 'workflow/docs/development-workflow.md',
+                'Verdict': 'workflow/docs/development-workflow.md#landing', 'Lifecycle': 'docs/flight-lifecycle.md',
+                'Setup': 'setup/README.md', 'Benchmarks': 'docs/benchmark.md', 'Contributing': 'CONTRIBUTING.md'}
+    for label, target in required.items():
+        matches = [link for name, link in rows if name == label]
+        case.assertEqual(len(matches), 1, 'Required guide must be linked exactly once: ' + label)
+        case.assertEqual(matches[0].split('/blob/main/', 1)[-1], target)
+        case.assertTrue((root / target.split('#', 1)[0]).is_file())
     guide = (root / 'docs/maintainers/releasing.md').read_text()
     for phrase in ('Retained published a2 checkpoint', 'required human reviewers', 'same bytes', 'actual PyPI', 'simulated_registry_match', '#14'):
         case.assertIn(phrase, guide)

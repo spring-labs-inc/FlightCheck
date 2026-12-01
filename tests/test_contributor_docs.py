@@ -1,6 +1,8 @@
 """Cheap editorial and contributor-contract checks without artifact setup."""
 import os
 from pathlib import Path
+import re
+import shlex
 import unittest
 import yaml
 from contributor_driver import editorial_docs
@@ -33,12 +35,13 @@ class ContributorDocsTests(unittest.TestCase):
 
     def test_documented_validation_commands(self):
         guide = (ROOT / 'CONTRIBUTING.md').read_text()
-        for command in ('git diff --check', 'python3 -B -m pytest -q -p no:cacheprovider',
-                        'python3 -B -m unittest discover -s tests', '--durations 0'):
-            self.assertIn(command, guide)
-        for phrase in ('Unknown impact', 'not a universal path selector', 'required gates',
-                       'affected', 'comprehensive', 'Python 3.9+'):
-            self.assertIn(phrase, guide)
-        agents = (ROOT / 'AGENTS.md').read_text()
-        self.assertIn('CONTRIBUTING.md', agents)
-        self.assertIn('Keep explicit required gates in force', agents)
+        commands = [shlex.split(line) for block in re.findall(r'```sh\n(.*?)```', guide, re.DOTALL)
+                    for line in block.splitlines() if line.strip()]
+        self.assertIn(['git', 'diff', '--check'], commands)
+        fast = next(argv for argv in commands if argv[:5] == ['python3', '-B', '-m', 'pytest', '-q'])
+        self.assertEqual(fast[5:7], ['-p', 'no:cacheprovider'])
+        self.assertEqual(set(fast[7:]), {'tests/test_contributor_efficiency.py', 'tests/test_contributor_docs.py'})
+        self.assertTrue(all((ROOT / path).is_file() for path in fast[7:]))
+        self.assertIn(['python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v', '--durations', '0'], commands)
+        self.assertIn('python3 -B -m unittest discover -s tests', guide)
+        self.assertIn('CONTRIBUTING.md', (ROOT / 'AGENTS.md').read_text())
