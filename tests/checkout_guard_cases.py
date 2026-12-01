@@ -96,7 +96,11 @@ class CheckoutCases:
                 return self._fresh_repo(seed)
             finally:
                 self.env = original
-        return copy_repo(path, produce, inputs)
+        copied = copy_repo(path, produce, inputs)
+        # The copied index still describes the seed's file stat information.
+        # Initialize only this mutable copy before any preservation witness.
+        self.git(copied, "update-index", "--refresh")
+        return copied
 
     def worktree(self, path, branch=None):
         args = ["worktree", "add", "-q"] + (["-b", branch] if branch else ["--detach"])
