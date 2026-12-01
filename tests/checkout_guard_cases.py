@@ -81,9 +81,11 @@ class CheckoutCases:
             sys.modules[module_name] = seed_module
         copy_repo = seed_module.copy_repo
         executable = Path(shutil.which("git", path=self.env["PATH"])).resolve()
+        # Process-local keys use the pinned runtime's pre-sharing format so
+        # an observer retaining argv constants cannot change code identity.
         inputs = {"git": str(executable), "git_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
-                  "producer": hashlib.sha256(marshal.dumps(self._fresh_repo.__func__.__code__)).hexdigest(),
-                  "git_driver": hashlib.sha256(marshal.dumps(self.git.__func__.__code__)).hexdigest(),
+                  "producer": hashlib.sha256(marshal.dumps(self._fresh_repo.__func__.__code__, 2)).hexdigest(),
+                  "git_driver": hashlib.sha256(marshal.dumps(self.git.__func__.__code__, 2)).hexdigest(),
                   "environment": {key: value for key, value in self.env.items()
                                   if key.startswith("GIT_") or key in ("LANG", "LC_ALL", "LC_CTYPE", "TZ")}}
         # Freeze the seed's implicit commit clock; descendant commits and every
