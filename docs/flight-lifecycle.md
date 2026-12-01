@@ -246,9 +246,16 @@ python3 -B setup/install.py audit --checkout /path/to/project --registry /privat
 ```
 
 The packaged entry point is `flightcheck audit`; the copied helper is
-`.flightcheck/scripts/repository_audit.py`. It emits a report to stdout. Retain the
-report outside the audited repository when desired. No selected flight, Registry
-creation or project installation is required merely to inspect a repository.
+`.flightcheck/scripts/repository_audit.py`. One command emits the existing
+schema-1 model to stdout and automatically saves complete private HTML and JSON.
+`report_files.html` and `report_files.json` give absolute paths to `report.html`
+and `report.json` in a fresh owner-only directory under standard temporary storage
+(`TMPDIR` when supplied). The files are owner-readable/writable only. Unsafe,
+missing or overlapping destinations fail without overwriting an existing target.
+Outputs stay outside audited current/historical checkouts, common Git,
+Registry/state and explicitly supplied inputs. Pure in-process `audit()` callers,
+including Settings, return the model without writing reports. No selected flight,
+Registry creation or project installation is required merely to inspect a repository.
 
 `--registry` and `--repository` are optional. An explicit `--registry` overrides
 all automatic Registry selection, including an environment binding; an explicit
@@ -265,8 +272,23 @@ Relay its actionable limitation: clarify or reconcile the existing Registry/flig
 binding, or use a user-supplied explicit `--registry`; an identity-only problem may
 need `--repository`. Supplying only `--repository` cannot repair an invalid
 Registry binding. Do not search other private locations or create context. The
-explicit-only `$flightcheck-audit` / `/flightcheck-audit` skill runs this same
-offline audit and summarizes it without starting a flight.
+explicit-only `$flightcheck-audit` / `/flightcheck-audit` skill completes this same
+bounded investigation and returns private report links and ordered actions without
+starting a flight or asking a second discovery/save question. Normal execution
+uses already permitted read-only provider access; `--offline` explicitly disables
+provider queries. Denied, unavailable and partial sources preserve useful independent
+facts and report pagination, omitted coverage and concrete missing evidence.
+
+An optional repeated `--known-context /exact/authorized/metadata.json` names
+explicit owner-authorized retention/runtime metadata. Each bounded JSON input
+contains `schema: 1`, the exact `repository` identity (`id` and `git_common_dir`),
+`authority: "owner"`, a provenance `reference`, and `dependencies`. Each dependency
+names an absolute `target`, `kind`, `responsible` party and `next_action`; an optional
+absolute `path` identifies a known installed-link/runtime location for metadata
+observation. Optional `input_roots` identify additional report-write exclusions.
+Inputs for another clone remain a stated limitation and confer no local dependency.
+This supplements the selected Registry; it never replaces it, discovers unrelated
+private directories, changes defaults or grants cleanup authority.
 
 The inventory covers discoverable worktrees, local branches, actual advertised
 remote branches, cached remote-tracking refs and recorded missing paths, including
@@ -280,10 +302,23 @@ physical identity is unavailable. Report their policy, actual outcome, retention
 reason, next action, responsibility and exact reservations. Keep missing identity
 and native coverage limits explicit; recommendations remain read-only.
 
+The report separates conservative classification from enriched recommendation,
+confidence, present eligibility and authorization. Missing issue/Registry links
+alone need not prevent a conditional delivered retirement recommendation with
+independent exact delivery proof. Explain actual ownership/retention and checkout
+prerequisites, who resolves them, and the supported next action. Metadata-only,
+non-following remnant observations distinguish absence, empty directories,
+directory skeletons, remaining files/links, unreadable and truncated inspection.
+Keep historical Registry and evidence records even when a physical registration
+is obsolete. Assess proposed ref retirements together: delivered squash/rebase
+content does not preserve original commit identities. List preservation prerequisites
+before a batch that would lose the last observed anchors. The audit creates none.
+
 Audit is strictly read-only: no fetch, even without prune; no prune, delete,
 archive, checkout switch, commit, stash, configured-check execution or client-state
 write, owner amendment, manual reconciliation, execution release or Registry
-mutation. It cannot silently transition into maintenance execution. Use bounded
+mutation. Its sole write allowance is the fresh private report output above.
+It cannot silently transition into maintenance execution. Use bounded
 read commands with optional locks and filesystem monitoring
 disabled. Unsafe/custom remote helpers, unavailable authorization or policy,
 unknown client activity, remote-only OIDs absent locally and truncated observations

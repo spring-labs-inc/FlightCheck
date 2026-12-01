@@ -324,6 +324,8 @@ class DeferredBoundaryRequestTests(DeferredDispositionCases, unittest.TestCase):
     def audit_trace(self, audit):
         """Record attempted mutations, including ones a caller might catch/revert."""
         attempts, commands = [], []
+        report_parent = Path(self.env['TMPDIR']).resolve()
+        directory_fds = {}
         run, popen, opened, io_opened, os_opened = subprocess.run, subprocess.Popen, builtins.open, io.open, os.open
         assessor_codes = {
             "import sys,json;sys.path.insert(0,sys.argv[1]);from checkout_guard import resolve_policy;"
@@ -369,18 +371,40 @@ class DeferredBoundaryRequestTests(DeferredDispositionCases, unittest.TestCase):
             def denied(*args, **kwargs):
                 attempts.append((name, str(args))); raise AssertionError('Audit mutation interface: ' + name)
             return denied
+        def resolved_output(path, kwargs=None):
+            if isinstance(path, int):
+                return None
+            path = Path(path)
+            if not path.is_absolute() and kwargs and kwargs.get('dir_fd') in directory_fds:
+                path = directory_fds[kwargs['dir_fd']] / path
+            return path.resolve()
+        def owned_report_path(path, kwargs=None):
+            value = resolved_output(path, kwargs)
+            return value is not None and report_parent in value.parents
         def file_open(original):
             def read_only(file, mode='r', *args, **kwargs):
-                if any(flag in mode for flag in 'wax+'):
+                if any(flag in mode for flag in 'wax+') and not owned_report_path(file):
                     return mutation('file write')(file, mode)
                 return original(file, mode, *args, **kwargs)
             return read_only
         def descriptor_open(path, flags, *args, **kwargs):
             if path == os.devnull:
                 return os_opened(path, flags, *args, **kwargs)
-            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND) and not owned_report_path(path, kwargs):
                 return mutation('descriptor write')(path, flags)
-            return os_opened(path, flags, *args, **kwargs)
+            descriptor = os_opened(path, flags, *args, **kwargs)
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                directory_fds[descriptor] = resolved_output(path, kwargs)
+            else:
+                directory_fds.pop(descriptor, None)
+            return descriptor
+        def report_operation(name, original):
+            def restricted(*args, **kwargs):
+                paths = args[:2] if name in ('replace', 'rename') else args[:1]
+                if paths and all(owned_report_path(path, kwargs) for path in paths):
+                    return original(*args, **kwargs)
+                return mutation(name)(*args, **kwargs)
+            return restricted
         def launch(argv, *args, **kwargs):
             # run() passes through this too; direct Popen cannot evade tracing.
             args_text = list(map(str, argv)); commands.append(args_text)
@@ -405,9 +429,12 @@ class DeferredBoundaryRequestTests(DeferredDispositionCases, unittest.TestCase):
             for owner, names in ((self.associations.Registry, ('save',)),
                 (self.life, ('apply', 'amend_owner', 'reconcile_owner', 'acknowledge_native')),
                 (self.guard, ('adopt', 'reconcile', 'release')),
-                (os, ('replace', 'unlink', 'remove', 'rmdir', 'mkdir', 'rename', 'chmod', 'fchmod', 'chown', 'fchown', 'lchown', 'utime'))):
+                (os, ('fchmod', 'chown', 'fchown', 'lchown', 'utime'))):
                 for name in names:
                     stack.enter_context(patch.object(owner, name, side_effect=mutation(name)))
+            for name in ('replace', 'unlink', 'remove', 'rmdir', 'mkdir', 'rename', 'chmod'):
+                original = getattr(os, name)
+                stack.enter_context(patch.object(os, name, side_effect=report_operation(name, original)))
             yield attempts, commands
 
     def assert_stateful_audit(self, report, manual_id, unknown):

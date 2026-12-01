@@ -1,5 +1,6 @@
 """Complete repository metadata audit with strict no-mutation witnesses."""
 import copy
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import unittest
 
 from lifecycle_cases import LifecycleCases
+from deferred_disposition_cases import DeferredDispositionCases
 
 
 class RepositoryAuditTests(LifecycleCases, unittest.TestCase):
@@ -361,3 +363,490 @@ class RepositoryAuditTests(LifecycleCases, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
+    """Sanitized public-contract witnesses for actionable, report-only audits.
+
+    These test IDs and fixtures are shared unchanged by original/current controls.
+    Provider responses are bounded GET observations; all Git history is disposable.
+    """
+
+    def item(self, report, kind, *, ref=None, path=None):
+        rows = [x for x in report['artifacts'] if x['kind'] == kind
+                and (ref is None or x['identity'].get('ref') == ref)
+                and (path is None or x['identity'].get('path') == str(path))]
+        self.assertEqual(len(rows), 1, (kind, ref, path, rows))
+        return rows[0]
+
+    def pr(self, number=181, *, head=None, name=None, repository='fixture/repo', opened=False):
+        return {'number': number, 'html_url': 'https://github.com/fixture/repo/pull/' + str(number),
+                'title': '<script>provider-title</script>', 'body': 'Closes #42\nRefs #43',
+                'state': 'open' if opened else 'closed', 'merged': not opened,
+                'merged_at': None if opened else '2026-01-01T00:00:00Z',
+                'merge_commit_sha': None if opened else self.merge,
+                'head': {'ref': name or self.topic, 'sha': head or self.head,
+                         'repo': {'full_name': repository}},
+                'base': {'ref': 'trunk', 'sha': self.merge, 'repo': {'full_name': 'fixture/repo'}}}
+
+    @contextlib.contextmanager
+    def provider(self, audit, pulls=None, *, denied=False, full_page=False):
+        """Inject only provider transport, preserving actual bounded Git reads."""
+        pulls = [self.pr()] if pulls is None else pulls
+        calls = []
+        original = audit._Reader.run
+        def observed(reader, argv, label, **kwargs):
+            if argv[0] != 'gh':
+                return original(reader, argv, label, **kwargs)
+            calls.append(list(argv))
+            self.assertIn('--method', argv)
+            self.assertEqual(argv[argv.index('--method') + 1], 'GET', argv)
+            self.assertNotIn('mutation', ' '.join(argv).lower())
+            endpoint = argv[2]
+            if denied:
+                raise audit.AuditUnavailable('provider association lookup denied (fixture403)')
+            if '/pulls?' in endpoint:
+                page = __import__('urllib.parse', fromlist=['parse_qs']).parse_qs(endpoint.partition('?')[2]).get('page', ['1'])[0]
+                if page != '1' and full_page:
+                    raise audit.AuditUnavailable('provider association page2 unavailable (fixture)')
+                value = pulls if page == '1' else []
+                if full_page and page == '1':
+                    value = [dict(pulls[0], number=181 + n) for n in range(100)]
+            elif '/pulls/' in endpoint:
+                number = int(endpoint.rsplit('/', 1)[1].partition('?')[0])
+                value = next((x for x in pulls if x['number'] == number), {})
+            elif '/commits/' in endpoint and '/pulls' in endpoint:
+                value = pulls
+            elif '/issues/' in endpoint:
+                value = {'number': int(endpoint.rsplit('/', 1)[1]), 'state': 'closed',
+                         'html_url': 'https://github.com/fixture/repo/issues/42'}
+            else:
+                raise AssertionError('Unplanned provider interface: ' + endpoint)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(value).encode(), b'')
+        with patch.object(audit._Reader, 'run', observed):
+            yield calls
+
+    def report(self, audit, *, registry=None, **kwargs):
+        return audit.audit(self.root, registry or self.registry, 'fixture/repo', policy=self.policy, **kwargs)
+
+    def details(self, row):
+        detail = row['recommendation_details']
+        for key in ('category', 'confidence', 'reason', 'responsible', 'next_action', 'eligibility', 'authorization'):
+            self.assertTrue(detail.get(key), (key, row))
+        self.assertIs(row['cleanup_authorized'], False)
+        self.assertEqual(detail['authorization'], 'not_authorized')
+        self.assertIsInstance(detail['prerequisites'], list)
+        return detail
+
+    def test_coverage_under_source_failure(self):
+        with self.world():
+            audit = self.feature('repository_audit')
+            absent = self.area / 'absent-selected-registry'
+            with patch.dict(os.environ, FLIGHTCHECK_REGISTRY='invalid', FLIGHTCHECK_FLIGHT=''):
+                selected, repository, context = audit.resolve_context(self.root, absent, 'fixture/explicit')
+                self.assertEqual(selected, absent)
+                self.assertEqual(repository, 'fixture/explicit')
+                self.assertEqual(context['registry']['source'], 'explicit')
+                with self.assertRaises(audit.AuditUnavailable):
+                    audit.resolve_context(self.root, repository_id='fixture/explicit')
+            with patch.dict(os.environ, FLIGHTCHECK_REGISTRY=str(self.registry.directory), FLIGHTCHECK_FLIGHT='fixture'):
+                selected, repository, context = audit.resolve_context(self.root)
+                self.assertEqual(repository, 'fixture/repo')
+                self.assertEqual(context['registry']['source'], 'environment')
+            with self.provider(audit) as calls:
+                offline = self.report(audit, remote=False)
+                self.assertEqual(calls, [])
+                self.assertTrue(offline['artifacts'])
+                self.assertNotEqual(offline['coverage']['provider']['status'], 'complete')
+            for options, status in [({'denied': True}, 'denied'), ({'full_page': True}, 'partial')]:
+                with self.subTest(status=status), self.provider(audit, **options):
+                    report = self.report(audit)
+                    coverage = report['coverage']['provider']
+                    self.assertEqual(coverage['status'], status, coverage)
+                    self.assertTrue(coverage['observed_at'])
+                    self.assertTrue(coverage['limits'])
+                    if status == 'partial':
+                        self.assertGreaterEqual(coverage['pages_observed'], 1)
+                        self.assertTrue(coverage['omitted'])
+                    self.assertTrue(any(x['kind'] == 'local_branch' for x in report['artifacts']))
+                    self.assertTrue(any(x['kind'] == 'remote_branch' for x in report['artifacts']))
+            self.assertFalse(absent.exists(), 'selection never creates the Registry')
+
+    def test_overlap_and_association(self):
+        with self.world(mode='squash'):
+            audit = self.feature('repository_audit')
+            local_main, actual_main = self.base, self.merge
+            self.git(self.root, 'reset', '--hard', local_main)
+            self.git(self.root, 'update-ref', 'refs/remotes/origin/trunk', self.head)
+            self.git(self.root, 'update-ref', 'refs/remotes/origin/cache-only', self.head)
+            self.git(self.root, 'push', 'origin', self.merge + ':refs/heads/live-only')
+            self.git(self.root, 'branch', 'deleted-source', self.base)
+            self.git(self.root, 'branch', 'codex/issue-99-unverified', self.base)
+            pr = self.pr()
+            wrong = self.pr(182, repository='other/fork')
+            missing = self.pr(183, head=self.base, name='deleted-source')
+            missing['merge_commit_sha'] = 'f' * 40
+            with self.provider(audit, [pr, wrong, missing]):
+                report = self.report(audit, registry=self.associations.Registry(self.area / 'legacy-absent'))
+            grouped = next(x for x in report['branches'] if x['name'] == self.topic)
+            self.assertEqual(grouped['local']['oid'], self.head)
+            self.assertEqual(grouped['cached'][0]['oid'], self.head)
+            self.assertEqual(grouped['live'][0]['oid'], self.head)
+            self.assertEqual(grouped['relationships']['local_live'], 'equal')
+            divergent = next(x for x in report['branches'] if x['name'] == 'trunk')
+            self.assertEqual(divergent['local']['oid'], local_main)
+            self.assertEqual(divergent['cached'][0]['oid'], self.head)
+            self.assertEqual(divergent['live'][0]['oid'], actual_main)
+            self.assertEqual(divergent['relationships']['local_live'], 'different')
+            self.assertEqual(divergent['relationships']['cached_live'], 'different')
+            names = [x['name'] for x in report['branches']]
+            self.assertEqual(len(names), len(set(names)))
+            self.assertIn('live-only', names)
+            self.assertIn('cache-only', names)
+            main = report['main_observations']
+            self.assertEqual(main['local']['oid'], local_main)
+            self.assertEqual(main['cached'][0]['oid'], self.head)
+            self.assertEqual(main['live'][0]['oid'], actual_main)
+            row = self.item(report, 'local_branch', ref='refs/heads/' + self.topic)
+            confirmed = [x for x in row['associations'] if x['kind'] == 'pull_request' and x['basis'] != 'name_hint']
+            self.assertEqual([x['number'] for x in confirmed], [181])
+            self.assertTrue(any(x['kind'] == 'issue' and x['number'] == 42 and x['basis'] == 'closing_metadata'
+                                for x in row['associations']))
+            self.assertTrue(row['integration']['verified'], row['integration'])
+            self.assertEqual(row['target']['oid'], actual_main)
+            self.assertNotEqual(row['target']['freshness'], 'local-current')
+            self.assertEqual(row['owners'], [], 'provider association never fabricates Registry ownership')
+            deleted = self.item(report, 'local_branch', ref='refs/heads/deleted-source')
+            self.assertFalse(deleted['integration']['verified'])
+            self.assertTrue(deleted['integration']['blockers'])
+            self.assertTrue(any(x['number'] == 183 for x in deleted['associations'] if x['kind'] == 'pull_request'))
+            self.assertFalse(any(x['kind'] == 'remote_branch' and x['identity']['ref'] == 'refs/heads/deleted-source'
+                                 for x in report['artifacts']))
+            hinted = self.item(report, 'local_branch', ref='refs/heads/codex/issue-99-unverified')
+            self.assertTrue(any(x['basis'] == 'name_hint' and x['number'] == 99 for x in hinted['associations']))
+            self.assertEqual(hinted['owners'], [])
+            self.assertFalse(hinted['cleanup_authorized'])
+            self.assertFalse(report['cleanup_authorized'])
+
+    def test_integration_evidence(self):
+        # Compatibility attaches to delivered integration_status, not new audit fields.
+        for mode in ('merge', 'squash', 'rebase'):
+            with self.subTest(mode=mode), self.world(mode=mode):
+                with patch.dict(os.environ, FC_AUDIT_READONLY='1'):
+                    good = self.life.integration_status(self.root, self.head, 'trunk', delivery=self.delivery,
+                        remote_observation={'available': True, 'target_tip': self.merge})
+                    self.assertTrue(good['verified'], good)
+                    self.assertTrue(good['changed_paths'])
+                    self.assertTrue(all(x['verified'] for x in good['changed_paths']))
+                    local = self.life.integration_status(self.root, self.head, 'trunk', delivery=self.delivery)
+                    self.assertIn('remote freshness not established', local['coverage']['target'])
+                    variants = [dict(self.delivery, head=self.base), dict(self.delivery, target='elsewhere'),
+                                dict(self.delivery, merge_commit=self.base), dict(self.delivery, source_base='f' * 40)]
+                    for delivery in variants:
+                        result = self.life.integration_status(self.root, self.head, 'trunk', delivery=delivery,
+                            remote_observation={'available': True, 'target_tip': self.base if delivery['merge_commit'] == self.base else self.merge})
+                        self.assertFalse(result['verified'], result)
+                        self.assertTrue(result['blockers'])
+                # Actual corrupt integration alternatives prove bytes/mode/deletion sensitivity.
+                for defect in ('blob', 'mode', 'deletion'):
+                    self.git(self.root, 'checkout', '--detach', self.merge)
+                    if defect == 'blob': (self.root / 'feature-one.txt').write_text('wrong content\n')
+                    elif defect == 'mode': (self.root / 'tool.sh').chmod(0o644)
+                    else: (self.root / 'obsolete.txt').write_text('must remain deleted\n')
+                    self.git(self.root, 'add', '-A'); self.git(self.root, 'commit', '-qm', 'Bad integration ' + defect)
+                    bad_tip = self.git(self.root, 'rev-parse', 'HEAD')
+                    result = self.life.integration_status(self.root, self.head, 'trunk',
+                        delivery=dict(self.delivery, merge_commit=bad_tip),
+                        remote_observation={'available': True, 'target_tip': bad_tip})
+                    self.assertFalse(result['verified'], (defect, result))
+                    self.assertTrue(any('not preserved' in x for x in result['blockers']))
+                with patch.dict(os.environ, FC_AUDIT_READONLY='1'):
+                    unreachable = self.life.integration_status(self.root, self.head, 'trunk', delivery=self.delivery,
+                        remote_observation={'available': True, 'target_tip': self.base})
+                    self.assertFalse(unreachable['verified'])
+                calls = [json.loads(x)['args'] for x in self.git_calls.read_text().splitlines() if json.loads(x)['readonly']]
+                self.assertFalse(any('fetch' in x or 'prune' in x for x in calls))
+
+    def test_ordered_action_dependencies(self):
+        with self.world(mode='squash'):
+            audit = self.feature('repository_audit')
+            empty = self.associations.Registry(self.area / 'unlinked-registry')
+            self.git(self.root, 'branch', 'delivered-unlinked', self.head)
+            with self.provider(audit, [self.pr(name='delivered-unlinked')]):
+                before = self.report(audit, registry=empty)
+            delivered = self.item(before, 'local_branch', ref='refs/heads/delivered-unlinked')
+            detail = self.details(delivered)
+            self.assertEqual(detail['category'], 'delivered_retirement_candidate')
+            self.assertEqual(delivered['owners'], [])
+            self.assertFalse(any('register' in json.dumps(x).lower() or 'issue link' in json.dumps(x).lower()
+                                 for x in detail['prerequisites']))
+            checked = self.item(before, 'local_branch', ref='refs/heads/' + self.topic)
+            self.assertTrue(any('checkout' in json.dumps(x).lower() for x in self.details(checked)['prerequisites']))
+            self.git(self.source, 'switch', '--detach', self.head)
+            with self.provider(audit, [self.pr(name='delivered-unlinked')]):
+                after = self.report(audit, registry=empty)
+            released = self.item(after, 'local_branch', ref='refs/heads/' + self.topic)
+            self.assertNotEqual(checked['recommendation_details']['prerequisites'],
+                                released['recommendation_details']['prerequisites'])
+            protected = self.item(after, 'local_branch', ref='refs/heads/trunk')
+            self.assertEqual(self.details(protected)['category'], 'preserve_active_or_protected')
+            for report in (before, after):
+                for row in report['artifacts']: self.details(row)
+                self.assertTrue(report['actions'])
+                for action in report['actions']:
+                    self.assertTrue(action['target'])
+                    self.assertTrue(action['responsible'])
+                    self.assertTrue(action['next_action'])
+                    self.assertEqual(action['authorization'], 'not_authorized')
+
+    def historical(self, path, name):
+        record = copy.deepcopy(self.registry.get('fixture'))
+        record.update(flight='historic-' + name, task='historic-task-' + name, card='historic-card-' + name)
+        record.pop('checkout_guard', None); record.pop('cleanup', None)
+        record['checkout']['path'] = str(path); record['checkout']['branch'] = name
+        record['lifecycle'] = {'state': 'closed', 'disposition': 'retained'}
+        self.registry.save(record, expected_revision=self.registry.read()['revision'])
+
+    def test_bounded_remnant_observation(self):
+        with self.world():
+            audit = self.feature('repository_audit')
+            expected = {}
+            for name in ('absent', 'empty', 'empty_skeleton', 'nonempty', 'symlink', 'unreadable', 'truncated'):
+                path = self.area / ('remnant-' + name)
+                if name != 'absent': path.mkdir()
+                if name == 'empty_skeleton': (path / 'a/b').mkdir(parents=True)
+                if name == 'nonempty': (path / 'private.txt').write_text('NEVER_READ_REMNANT_CONTENT')
+                if name == 'symlink': (path / 'outward').symlink_to(self.area / 'DO-NOT-FOLLOW')
+                if name == 'truncated':
+                    for n in range(8): (path / str(n)).mkdir()
+                self.historical(path, name)
+                expected[str(path)] = 'nonempty' if name == 'symlink' else name
+            scan = os.scandir
+            def bounded(path, *args, **kwargs):
+                if str(path) == str(self.area / 'remnant-unreadable'): raise PermissionError('fixture denied')
+                return scan(path, *args, **kwargs)
+            with patch.object(audit, 'MAX_PATHS', 4), patch.object(audit.os, 'scandir', side_effect=bounded):
+                report = self.report(audit, remote=False)
+            for path, status in expected.items():
+                row = self.item(report, 'recorded_checkout', path=path)
+                self.assertEqual(row['filesystem']['status'], status, row)
+                self.assertTrue(row['filesystem']['metadata_only'])
+                self.assertFalse(row['filesystem']['followed_symlinks'])
+                self.assertTrue(self.details(row)['next_action'])
+                self.assertIn('histor', json.dumps(row['recommendation_details']).lower())
+            self.assertNotIn('NEVER_READ_REMNANT_CONTENT', json.dumps(report))
+            self.assertFalse((self.area / 'DO-NOT-FOLLOW').exists())
+
+    def test_lifecycle_outcome_compatibility(self):
+        # Original public lifecycle readers and already-delivered audit owner facts.
+        self.extra_unknown = True
+        with self.world():
+            decision, result, _ = self.manual_fixture(scope_local_ref=True)
+            record = self.registry.get('fixture')
+            unknown = copy.deepcopy(next(x for x in record['cleanup']['inventory'] if x['id'] == 'unknown-B'))
+            retained = copy.deepcopy(decision)
+            retained.update(kind='deferred-disposition', reference='Fixture exact unknown retention',
+                            retention=type(self).policy())
+            retained['artifacts'] = [{'id': unknown['id'], 'identity': unknown['identity'],
+                'expected_oid': self.head, 'reservations': unknown['reservations']}]
+            self.life.amend_owner(self.root, self.registry, 'fixture', retained)
+            self.reconcile(result)
+            self.guard.release(self.registry, 'fixture', 'Fixture completed manual disposition and retained unknown handoff',
+                policy=self.policy, control_checkout=self.root, client_state=self.client_state,
+                preservation=self.saved_assets)
+            record = self.registry.get('fixture')
+            obligations = self.associations.retained_artifacts(record)
+            pending = next(x for x in obligations if x['id'] == 'unknown-B')
+            self.assertEqual(pending['operation_state'], 'unknown')
+            self.assertEqual(pending['reservations'], unknown['reservations'])
+            self.assertTrue(self.associations.reservation_conflicts(record, name='unresolved-B'))
+            audit = self.feature('repository_audit')
+            report = self.report(audit, remote=False)
+            owners = [o for r in report['artifacts'] for o in r['owners'] if o['flight'] == 'fixture']
+            self.assertTrue(owners)
+            for owner in owners:
+                state = owner['disposition']
+                self.assertTrue(state['disposition_complete'])
+                self.assertFalse(state['cleanup_complete'])
+                self.assertTrue(any(x['event'] == 'owner_manual' and x['method'] == 'owner_cli'
+                                    and x['native_archive_success'] is False for x in state['actual_operations']))
+                self.assertTrue(any(x['event'] == 'native_ack' and x['state'] == 'failed' for x in state['actual_operations']))
+                self.assertIn('do not establish native', state['native_archive_coverage'])
+
+    def test_dependency_provenance(self):
+        with self.world():
+            audit = self.feature('repository_audit')
+            other = self.repo(self.area / 'same-repository-other-clone')
+            context = self.area / 'authorized-context.json'
+            known = {'schema': 1, 'repository': self.associations.repository_identity(self.root, 'fixture/repo'),
+                'authority': 'owner', 'reference': 'Explicit fixture runtime/retention input',
+                'dependencies': [{'target': str(self.source), 'kind': 'owner_retention', 'reason': 'Owner keeps source',
+                    'responsible': 'Owner', 'next_action': 'Owner resolves retention before a separate grant'},
+                    {'target': str(self.source), 'kind': 'installed_skill', 'path': str(self.area / 'installed-skill'),
+                     'responsible': 'Runtime maintainer', 'next_action': 'Preserve and verify relocated runtime first'}]}
+            (self.area / 'installed-skill').symlink_to(self.source / 'tool.sh')
+            context.write_text(json.dumps(known))
+            (self.source / '.env').write_text('PRIVATE_DEPENDENCY_SENTINEL')
+            (self.source / 'unfinished').write_text('Owner untracked work')
+            with self.provider(audit, [self.pr(opened=True)]):
+                report = self.report(audit, known_context=[context])
+            row = self.item(report, 'worktree', path=self.source)
+            self.assertEqual({x['kind'] for x in row['dependencies']}, {'owner_retention', 'installed_skill'})
+            for dependency in row['dependencies']:
+                self.assertEqual(dependency['source'], str(context))
+                self.assertEqual(dependency['git_common_dir'], known['repository']['git_common_dir'])
+                self.assertTrue(dependency['responsible']); self.assertTrue(dependency['next_action'])
+            self.assertEqual(self.details(row)['category'], 'retain_explicit_purpose')
+            second = audit.audit(other, self.associations.Registry(self.area / 'other-registry'), 'fixture/repo',
+                                 remote=False, policy=self.policy, known_context=[context])
+            self.assertFalse(any(x.get('dependencies') for x in second['artifacts']))
+            self.assertTrue(any('clone' in x.lower() for x in second['coverage']['limits']))
+            self.assertNotIn('PRIVATE_DEPENDENCY_SENTINEL', json.dumps(report))
+
+    def test_combined_original_history(self):
+        with self.world(mode='squash'):
+            audit = self.feature('repository_audit')
+            self.git(self.source, 'switch', '--detach', self.merge)
+            self.git(self.root, 'branch', '-D', self.topic)
+            self.git(self.root, 'push', 'origin', ':refs/heads/' + self.topic)
+            self.git(self.root, 'update-ref', '-d', 'refs/remotes/origin/' + self.topic)
+            for name in ('stale-a', 'stale-b'): self.git(self.root, 'update-ref', 'refs/remotes/origin/' + name, self.head)
+            empty = self.associations.Registry(self.area / 'unlinked-registry')
+            with self.provider(audit, []): report = self.report(audit, registry=empty)
+            history = report['history_analysis']
+            self.assertIn(self.head, history['at_risk_commits'])
+            self.assertTrue({'refs/remotes/origin/stale-a', 'refs/remotes/origin/stale-b'} <= set(history['proposed_refs']))
+            self.assertTrue(history['preservation_prerequisites'])
+            self.git(self.root, 'branch', 'explicit-history-anchor', self.head)
+            with self.provider(audit, []): anchored = self.report(audit, registry=empty)
+            self.assertNotIn(self.head, anchored['history_analysis']['at_risk_commits'])
+            available = audit._object_available
+            with patch.object(audit, '_object_available', side_effect=lambda r, p, oid: False if oid == self.head else available(r, p, oid)), self.provider(audit, []):
+                missing = self.report(audit, registry=empty)
+            self.assertNotEqual(missing['history_analysis']['status'], 'complete')
+            self.assertTrue(missing['history_analysis']['limits'])
+
+    def cli(self, audit, parent):
+        import io
+        import tempfile
+        with patch.dict(os.environ, TMPDIR=str(parent)), patch.object(tempfile, 'tempdir', None), __import__('contextlib').redirect_stdout(io.StringIO()) as stream:
+            code = audit.main(['--checkout', str(self.root), '--registry', str(self.registry.directory),
+                               '--repository', 'fixture/repo', '--offline'])
+        return code, json.loads(stream.getvalue())
+
+    def test_consistent_private_rendering(self):
+        with self.world():
+            audit = self.feature('repository_audit')
+            parent = self.area / 'private-report-parent'; parent.mkdir(mode=0o700)
+            code, report = self.cli(audit, parent)
+            self.assertEqual(code, 0, report)
+            paths = report['report_files']
+            human, machine = Path(paths['html']), Path(paths['json'])
+            self.assertTrue(human.is_file() and machine.is_file())
+            saved = json.loads(machine.read_text())
+            self.assertEqual(saved['artifacts'], report['artifacts'])
+            self.assertEqual(saved['recommendations'], report['recommendations'])
+            self.assertEqual(saved['actions'], report['actions'])
+            text = human.read_text()
+            from html.parser import HTMLParser
+            class Rows(HTMLParser):
+                ids = []
+                def handle_starttag(self, tag, attrs):
+                    value = dict(attrs)
+                    if tag == 'tr' and 'data-artifact-id' in value: self.ids.append(value['data-artifact-id'])
+                    self.assert_safe(tag, value)
+                def assert_safe(self, tag, attrs):
+                    assert tag not in ('iframe', 'img')
+                    assert not (tag == 'script' and 'src' in attrs)
+                    assert not attrs.get('href', '').lower().startswith(('javascript:', 'data:'))
+            parser = Rows(); parser.feed(text)
+            self.assertEqual(set(parser.ids), {x['id'] for x in report['artifacts']})
+            self.assertIn('id="search"', text); self.assertIn('id="category"', text)
+            # Escaping applies to the same model, including unknowns and unsafe provider links.
+            model = copy.deepcopy(report)
+            model['artifacts'][0]['identity']['path'] = '<script>escaped-fixture</script>'
+            model['artifacts'][0]['associations'] = [{'kind': 'issue', 'number': 9,
+                'title': '<b>provider-markup</b>', 'url': 'javascript:alert(1)', 'basis': 'reference_metadata'}]
+            rendered = audit.render_html(model)
+            self.assertNotIn('<script>escaped-fixture</script>', rendered)
+            self.assertIn('&lt;script&gt;escaped-fixture&lt;/script&gt;', rendered)
+            self.assertNotIn('href="javascript:', rendered)
+            self.assertNotIn('<b>provider-markup</b>', rendered)
+
+    def test_report_destination(self):
+        with self.world():
+            audit = self.feature('repository_audit')
+            historical = self.area / 'missing-historical-output'; self.historical(historical, 'output-history')
+            safe = self.area / 'safe-parent'; safe.mkdir(mode=0o700)
+            forbidden = [self.root, self.source, Path(self.git(self.root, 'rev-parse', '--absolute-git-dir')),
+                         self.registry.directory, historical]
+            alias = self.area / 'output-symlink'; alias.symlink_to(self.root, target_is_directory=True)
+            forbidden.append(alias)
+            for parent in forbidden:
+                with self.subTest(parent=parent):
+                    existed = parent.exists()
+                    code, result = self.cli(audit, parent)
+                    self.assertNotEqual(code, 0, result)
+                    self.assertNotIn('report_files', result)
+                    self.assertEqual(parent.exists(), existed)
+            outputs = []
+            for _ in range(2):
+                code, report = self.cli(audit, safe); self.assertEqual(code, 0, report)
+                files = report['report_files']; paths = [Path(files['html']), Path(files['json'])]
+                self.assertEqual([p.name for p in paths], ['report.html', 'report.json'])
+                self.assertTrue(all(p.is_absolute() and safe in p.parents for p in paths))
+                self.assertEqual(paths[0].parent.stat().st_mode & 0o777, 0o700)
+                self.assertTrue(all((p.stat().st_mode & 0o777) == 0o600 for p in paths))
+                outputs.append(paths)
+            self.assertNotEqual(outputs[0][0].parent, outputs[1][0].parent)
+            before = outputs[0][0].read_bytes()
+            code, result = self.cli(audit, outputs[0][0])
+            self.assertNotEqual(code, 0, result)
+            self.assertEqual(outputs[0][0].read_bytes(), before)
+
+    def test_attempted_readonly_boundary(self):
+        with self.world():
+            audit = self.feature('repository_audit')
+            private = self.source / '.env'; private.write_text('PRIVATE_READONLY_SENTINEL')
+            (self.source / 'untracked').write_text('Keep owner work')
+            before = self.snapshot()
+            registry_before = copy.deepcopy(self.registry.read()['records'])
+            attempts, commands = [], []
+            run, refs, save = audit._Reader.run, audit._refs, self.associations.Registry.save
+            changed = []
+            def observe(reader, argv, label, **kwargs):
+                commands.append(list(argv))
+                if argv[0] == 'gh': raise audit.AuditUnavailable('Fixture provider denied')
+                return run(reader, argv, label, **kwargs)
+            def forbidden(registry, *args, **kwargs):
+                attempts.append('Registry.save'); raise AssertionError('Audit attempted Registry mutation')
+            def independent(reader, root):
+                result = refs(reader, root)
+                if not changed:
+                    self.git(self.root, 'update-ref', 'refs/heads/independent-drift', self.head)
+                    record = self.registry.get('fixture'); record['external_observation'] = 'independent actor'
+                    save(self.registry, record, expected_revision=self.registry.read()['revision'])
+                    changed.append(self.registry.read()['revision'])
+                return result
+            with patch.object(audit._Reader, 'run', observe), patch.object(audit, '_refs', independent), patch.object(self.associations.Registry, 'save', forbidden), patch.dict(os.environ, FC_AUDIT_READONLY='1'):
+                report = self.report(audit)
+            self.assertEqual(attempts, [])
+            self.assertTrue(commands)
+            self.assertEqual(self.git(self.root, 'rev-parse', 'refs/heads/independent-drift'), self.head)
+            self.assertEqual(self.registry.read()['revision'], changed[0])
+            registry_after = copy.deepcopy(self.registry.read()['records'])
+            for record in registry_after:
+                if record['flight'] == 'fixture':
+                    self.assertEqual(record.pop('external_observation'), 'independent actor')
+            self.assertEqual(registry_before, registry_after)
+            self.assertTrue(any('Registry changed' in x for x in report['coverage']['limits']))
+            self.assertNotIn('PRIVATE_READONLY_SENTINEL', json.dumps(report))
+            after = self.snapshot()
+            # Exact independently owned changes are excluded; all other protected bytes/modes remain.
+            expected = ('/refs/heads/independent-drift', '/registry/', '/registry')
+            clean = lambda values: {k: v for k, v in values.items()
+                if not any(part in k for part in expected) and v[3] != 'directory'}
+            self.assertEqual(clean(before), clean(after))
+            forbidden_words = {'fetch', 'prune', 'delete', 'switch', 'stash', 'commit', 'reset', 'clean'}
+            for command in commands:
+                self.assertFalse(any(x in forbidden_words for x in command), command)

@@ -236,7 +236,7 @@ Installation adds four project skills per selected client: `.agents/skills/<name
 | --- | --- | --- | --- |
 | `flightcheck-init` | `$flightcheck-init` | `/flightcheck-init` | Setup through the existing initializer. |
 | `flightcheck` | `$flightcheck` | `/flightcheck` | Start or resume a flight. |
-| `flightcheck-audit` | `$flightcheck-audit` | `/flightcheck-audit` | Read-only repository audit summary. |
+| `flightcheck-audit` | `$flightcheck-audit` | `/flightcheck-audit` | One read-only investigation with complete private HTML/JSON reports, links and ordered actions. |
 | `flightcheck-card` | `$flightcheck-card` | `/flightcheck-card` | Open or recover an existing flight card. |
 
 Start a fresh session after installation. Type `$` (Codex) or `/` (Claude) and confirm that all four appear, or invoke one by name. `flightcheck` keeps the configured activation. Init, audit and card recovery are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
