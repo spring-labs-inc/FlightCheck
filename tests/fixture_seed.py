@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 
 
@@ -17,17 +18,20 @@ _SEEDS = {}
 
 
 def manifest(root):
+    root = Path(root)
     result = {}
-    for path in sorted(Path(root).rglob("*")):
+    for path in [root, *sorted(root.rglob("*"))]:
         if path.is_symlink():
             raise ValueError("Fixture seed cannot contain external or mutable links")
-        if path.is_file():
+        if path.is_dir():
+            result[str(path.relative_to(root))] = {"kind": "directory", "mode": stat.S_IMODE(path.stat().st_mode)}
+        elif path.is_file():
             digest = hashlib.sha256()
             with path.open("rb") as stream:
                 for block in iter(lambda: stream.read(65536), b""):
                     digest.update(block)
-            result[str(path.relative_to(root))] = {"sha256": digest.hexdigest(),
-                                                   "mode": path.stat().st_mode & 0o777}
+            result[str(path.relative_to(root))] = {"kind": "file", "sha256": digest.hexdigest(),
+                                                   "mode": stat.S_IMODE(path.stat().st_mode)}
     return result
 
 

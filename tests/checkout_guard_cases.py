@@ -72,6 +72,20 @@ class CheckoutCases:
         seed_path = PRODUCT / "tests/fixture_seed.py"
         if not seed_path.is_file():
             return self._fresh_repo(path)
+        # Read the inherited creation mask in an isolated child. Never toggle
+        # this process's mask while other fixtures or server threads can write.
+        try:
+            observation = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", "import os; print(os.umask(0))"],
+                                         stdin=subprocess.DEVNULL, env=self.env, capture_output=True,
+                                         text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return self._fresh_repo(path)
+        if (observation.returncode or not isinstance(observation.stdout, str)
+                or not isinstance(observation.stderr, str) or observation.stderr.strip()):
+            return self._fresh_repo(path)
+        mask = observation.stdout.strip()
+        if not (mask.isascii() and mask.isdecimal() and 1 <= len(mask) <= 3) or int(mask) > 0o777:
+            return self._fresh_repo(path)
         module_name = "fixture_seed_" + hashlib.sha256(str(seed_path).encode()).hexdigest()
         seed_module = sys.modules.get(module_name)
         if seed_module is None:
@@ -86,6 +100,7 @@ class CheckoutCases:
         inputs = {"git": str(executable), "git_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
                   "producer": hashlib.sha256(marshal.dumps(self._fresh_repo.__func__.__code__, 2)).hexdigest(),
                   "git_driver": hashlib.sha256(marshal.dumps(self.git.__func__.__code__, 2)).hexdigest(),
+                  "creation_umask": int(mask),
                   "environment": {key: value for key, value in self.env.items()
                                   if key.startswith("GIT_") or key in ("LANG", "LC_ALL", "LC_CTYPE", "TZ")}}
         # Freeze the seed's implicit commit clock; descendant commits and every
