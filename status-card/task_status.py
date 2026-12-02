@@ -219,13 +219,15 @@ def publish_locked(path, data, details, record_verdict=False, *, now=None, heart
 
 def publish(path, data, details, record_verdict=False, **kwargs):
     """Serialize every snapshot writer, including the standalone publisher."""
-    from link_metadata import prepare_publication, check_publication_base
+    from link_metadata import prepare_publication, check_publication_base, work_links_current
     project = kwargs.pop("project", None)
     before = read_task(path) if path.exists() else {}
     if before and before['task'] != data['task']:
         raise ValueError('A snapshot belongs to one task')
     prepared = prepare_publication(path, data, details, project, before=before)
     prepared.pop("checkout_binding", None)
+    if not work_links_current(prepared):
+        raise ValueError("Work Links associations changed during preparation; prepare the current flight")
     with (path.parent / "card.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = read_task(path) if path.exists() else {}

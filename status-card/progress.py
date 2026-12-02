@@ -522,65 +522,110 @@ def details_source_value(config):
     return None
 
 
-def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recovery=None, metadata=None):
-    """One deterministic observation tick; returns whether monitoring continues."""
+def monitor_active(directory, config, data, now, runtime):
+    fresh = data["freshness"]
+    if fresh["state"] in ("closed", "expired"):
+        return False
+    expired = now >= seconds(fresh["owner_expires_at"])
+    lifetime = now - config["started_at"] >= MAX_MONITOR_SECONDS
+    if runtime is not None:
+        lease_elapsed, max_elapsed = runtime.expired(fresh, config["started_at"], now)
+        expired |= lease_elapsed
+        lifetime |= max_elapsed
+    if terminal(data):
+        publish_locked(directory / "status.json", data, {}, now=now, renew_owner=False, lifecycle="closed")
+        return False
+    if expired or lifetime:
+        publish_locked(directory / "status.json", data, {}, now=now, renew_owner=False, lifecycle="expired",
+                       action="Run prepare to resume progress on the preserved task route.")
+        return False
+    return True
+
+
+def monitor_heartbeat(directory, token, runtime):
     import maintainer
-    from link_metadata import work_links_current
+    with locked(directory):
+        config = maintainer.read_json(directory / "monitor.json")
+        if config.get("token") != token:
+            return None
+        data = snapshot(directory, config["task"])
+        now = time.time()
+        if not monitor_active(directory, config, data, now, runtime):
+            return None
+        fresh = data["freshness"]
+        if now - seconds(fresh["publisher_heartbeat_at"]) >= HEARTBEAT_SECONDS - 2:
+            publish_locked(directory / "status.json", data, {}, now=now, heartbeat=True, renew_owner=False,
+                           action=fresh.get("action"))
+        return config["task"]
+
+
+def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recovery=None, metadata=None):
+    """Observe source and checkout work independently of the publisher heartbeat."""
+    import maintainer
+    from link_metadata import work_links_current, work_links_registry_current
     directory = Path(directory)
-    now = time.time() if now is None else now
-    # Provider work never holds card.lock or delays ordinary progress/heartbeat.
+    observed = maintainer.read_json(directory / "monitor.json")
+    if observed.get("token") != token:
+        return False
+    previous = snapshot(directory, observed["task"])
+    checkout = Path(observed["checkout"])
+    automatic = "work_links_notice" in previous
     prepared = source_value = prepared_candidate = None
     if metadata is not None:
-        observed = maintainer.read_json(directory / "monitor.json")
-        if observed.get("token") == token:
-            source_value = details_source_value(observed)
+        source_value = details_source_value(observed)
         if source_value is not None:
             try:
                 prior = observed.get("source_value", {})
-                current = snapshot(directory, observed["task"])
                 links = source_value.get("links")
-                automatic = "work_links_notice" in current or source_value.get("checkout_binding") is not None
-                if links is not None or automatic:
-                    prepared_candidate = maintainer.candidate(Path(observed["checkout"]))
+                if links is not None or automatic or source_value.get("checkout_binding") is not None:
+                    prepared_candidate = maintainer.candidate(checkout)
                     changed = any(source_value.get(key) != prior.get(key) for key in LINK_SOURCE_FIELDS)
                     pending = any(row.get("metadata", {}).get("candidate") != prepared_candidate
-                                  for row in current.get("links", []))
+                                  for row in previous.get("links", []))
                     if automatic or changed or pending or metadata.key is not None or isinstance(metadata, LinkPreparation):
                         prepared = metadata.poll(directory, observed["checkout"], observed["task"],
                                                  prepared_candidate, links, fetch=changed,
-                                                 source=source_value, before=current)
+                                                 source=source_value, before=previous)
             except (OSError, ValueError, TypeError, KeyError):
                 source_value = None
+    value = details_source_value(observed) if automatic or observed.get("details_source") else None
+    current_candidate = maintainer.candidate(checkout)
+    same_source = value is not None and all(value.get(key) == (source_value or {}).get(key)
+                                            for key in LINK_SOURCE_FIELDS)
+    if prepared_candidate != current_candidate or not same_source:
+        prepared = None
+    execution = None
+    if value is not None:
+        try:
+            identity = maintainer.checkout_details(checkout, observed["task"], value.get("checkout_binding"), current_candidate)
+            execution = normalize_details({"execution": identity["execution"]})["execution"]
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            pass
+    # Checkout verification can be slow. The final lock protects only the
+    # publication preimage and quick comparisons with the Registry and source.
+    work_changed = isinstance(prepared, dict) and not work_links_current(
+        prepared, lambda: maintainer.candidate(checkout) == current_candidate)
     with locked(directory):
         config = maintainer.read_json(directory / "monitor.json")
         if config.get("token") != token:
             return False
         data = snapshot(directory, config["task"])
-        fresh = data.get("freshness", {})
-        expired = now >= seconds(fresh["owner_expires_at"])
-        lifetime = now - config["started_at"] >= MAX_MONITOR_SECONDS
-        if runtime is not None:
-            lease_elapsed, max_elapsed = runtime.expired(fresh, config["started_at"], now)
-            expired |= lease_elapsed
-            lifetime |= max_elapsed
-        if terminal(data):
-            publish_locked(directory / "status.json", data, {}, now=now, renew_owner=False, lifecycle="closed")
+        now = time.time() if now is None else now
+        if not monitor_active(directory, config, data, now, runtime):
             return False
-        if expired or lifetime:
-            publish_locked(directory / "status.json", data, {}, now=now, renew_owner=False, lifecycle="expired",
-                           action="Run prepare to resume progress on the preserved task route.")
-            return False
-        details = {}
-        automatic = "work_links_notice" in data
-        value = details_source_value(config) if automatic or config.get("details_source") else None
-        checkout = Path(config["checkout"])
-        current_candidate = maintainer.candidate(checkout)
-        same_source = value is not None and all(value.get(key) == (source_value or {}).get(key)
-                                                 for key in LINK_SOURCE_FIELDS)
-        if prepared_candidate != current_candidate or not same_source:
-            prepared = None
+        fresh = data["freshness"]
+        config_changed = any(config.get(key) != observed.get(key) for key in
+                             ("task", "checkout", "details_source", "source_value", "recovery"))
+        publication_changed = any(data.get(key) != previous.get(key) for key in
+                                  ("candidate", *LINK_SOURCE_FIELDS, "work_links_notice", "execution"))
+        if config_changed or publication_changed:
+            return True
         candidate_changed = current_candidate != data["candidate"]
+        source_changed = value is not None and details_source_value(config) != value
+        if source_changed or work_changed or isinstance(prepared, dict) and not work_links_registry_current(prepared):
+            value = prepared = None
         awaiting_work = automatic and metadata is not None and candidate_changed and not isinstance(prepared, dict)
+        details = {}
         if value is not None and not awaiting_work:
             try:
                 before = config.get("source_value", {})
@@ -589,9 +634,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 # Execution belongs to the recorded flight projection, even when
                 # that projection has not changed since the previous source tick.
                 details.pop("execution", None)
-                identity = maintainer.checkout_details(checkout, config["task"], value.get("checkout_binding"), current_candidate)
-                execution = normalize_details({"execution": identity["execution"]})["execution"]
-                if execution != data.get("execution"):
+                if execution is not None and execution != data.get("execution"):
                     # Refresh selected-flight identity without replacing source-owned
                     # legacy branch/worktree metadata during provider work.
                     details["execution"] = execution
@@ -624,19 +667,10 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                     details["checks"] = list(current.values())
             except (OSError, ValueError, TypeError, KeyError):
                 details = {}
-            # The controller can be distinct from all Registry-owned checkouts.
-            # Recheck it after their observations, then compare the details source last.
-            work_changed = isinstance(prepared, dict) and not work_links_current(
-                prepared, lambda: maintainer.candidate(checkout) == current_candidate)
-            if work_changed or details_source_value(config) != value:
-                details = {}
-                awaiting_work = automatic and metadata is not None and candidate_changed
-            elif details:
+            if details:
                 config["source_value"] = value
         if candidate_changed and not awaiting_work:
             data["candidate"] = current_candidate
-        # Publish on the 8s source tick, leaving healthy processing margin
-        # inside the 10s heartbeat bound instead of waiting for the 12s tick.
         heartbeat = now - seconds(fresh["publisher_heartbeat_at"]) >= HEARTBEAT_SECONDS - 2
         if details or heartbeat or (candidate_changed and not awaiting_work):
             publish_locked(directory / "status.json", data, details, now=now, heartbeat=heartbeat, renew_owner=False,
@@ -645,6 +679,38 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
     if probe and recovery is not None:
         recovery.poll(config["task"])
     return True
+
+
+def monitor(directory, token):
+    runtime = LeaseClock()
+    recovery = ListenerRecovery(directory, token)
+    metadata = LinkPreparation()
+    stopped = threading.Event()
+    cadence = max(1, EVENT_SECONDS - 1)
+
+    def keep_publishing():
+        heartbeat_clock = LeaseClock()
+        try:
+            while not stopped.is_set():
+                task = monitor_heartbeat(directory, token, heartbeat_clock)
+                if task is None:
+                    return
+                recovery.poll(task)
+                stopped.wait(cadence)
+        finally:
+            stopped.set()
+
+    # A slow source observation cannot stop the heartbeat or listener recovery.
+    heartbeat = threading.Thread(target=keep_publishing, daemon=True, name="card-heartbeat")
+    heartbeat.start()
+    next_tick = time.monotonic()
+    try:
+        while not stopped.is_set() and monitor_step(directory, token, probe=False, runtime=runtime, metadata=metadata):
+            next_tick = max(next_tick + cadence, time.monotonic())
+            stopped.wait(max(0, next_tick - time.monotonic()))
+    finally:
+        stopped.set()
+        heartbeat.join()
 
 
 def main():
@@ -661,23 +727,7 @@ def main():
     parser.add_argument("--summary")
     args = parser.parse_args()
     if args.command == "monitor":
-        runtime = LeaseClock()
-        recovery = ListenerRecovery(args.directory, args.token)
-        metadata = LinkPreparation()
-        # Leave one second of the event budget for healthy source/probe work.
-        # Anchor ticks to elapsed time rather than adding that work to a 5s
-        # sleep. Fault recovery has its separate bounded recovery deadline.
-        cadence = max(1, EVENT_SECONDS - 1)
-        next_tick = time.monotonic()
-        while monitor_step(args.directory, args.token, runtime=runtime, recovery=recovery, metadata=metadata):
-            next_tick += cadence
-            delay = next_tick - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-            else:
-                # After an outage, observe the source immediately without
-                # replaying a backlog of missed health checks.
-                next_tick = time.monotonic()
+        monitor(args.directory, args.token)
     else:
         if not all((args.task, args.candidate, args.id, args.kind, args.name, args.state)):
             parser.error("activity needs task, candidate, id, kind, name and state")

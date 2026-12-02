@@ -557,25 +557,31 @@ def association_key(rows):
     return [(r.get('kind'), r.get('label'), r.get('url'), r.get('flight')) for r in rows]
 
 
-def work_links_current(details, controller_matches=None):
+def work_links_registry_current(details):
     source = details.get("_work_links_registry")
-    from work_links import checkouts_current, registry_stamp
+    from work_links import registry_stamp
     try:
-        if source is not None and registry_stamp(source[0]) != source[1]:
-            return False
-        if not checkouts_current(details.get("_work_links_checkouts", [])):
+        return source is None or registry_stamp(source[0]) == source[1]
+    except OSError:
+        return False
+
+
+def work_links_current(details, controller_matches=None):
+    from work_links import checkouts_current
+    try:
+        if not work_links_registry_current(details) or not checkouts_current(details.get("_work_links_checkouts", [])):
             return False
         if controller_matches is not None and not controller_matches():
             return False
         # A Registry writer can run during either independent observation.
-        return source is None or registry_stamp(source[0]) == source[1]
+        return work_links_registry_current(details)
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def check_publication_base(before, current, data, details, *, controller_matches=None):
+def check_publication_base(before, current, data, details):
     """A delayed lookup cannot overwrite a newer task/candidate/link selection."""
-    if not work_links_current(details, controller_matches):
+    if not work_links_registry_current(details):
         raise ValueError("Work Links associations changed during preparation; prepare the current flight")
     details.pop("_work_links_registry", None)
     details.pop("_work_links_checkouts", None)

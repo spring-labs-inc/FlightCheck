@@ -291,20 +291,28 @@ def show_card(checkout, state, args):
     directory = task_dir(state, args.task)
     snapshot = directory / "status.json"
     endpoint_file = directory / "endpoint.json"
-    from link_metadata import prepare_publication, check_publication_base
+    from link_metadata import prepare_publication, check_publication_base, work_links_current
     before = read_task(snapshot) if snapshot.exists() else {}
     original_details = json.loads(args.details.read_text(encoding="utf-8")) if args.details else {}
     if not isinstance(original_details, dict):
         raise ValueError("Expected a details object")
     prepared_candidate = candidate(checkout)
-    prepared = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": prepared_candidate},
+    details = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": prepared_candidate},
                                    original_details, checkout, before=before)
+    current = candidate(checkout)
+    automatic = "work_links_notice" in details
+    if automatic and current != prepared_candidate:
+        raise ValueError("Checkout changed during Work Link preparation; prepare the current candidate")
+    details.pop("branch", None)
+    details.pop("worktree", None)
+    binding = details.pop("checkout_binding", None)
+    details.update(checkout_details(checkout, args.task, binding, current))
+    controller_matches = (lambda: candidate(checkout) == current) if automatic else None
+    if not work_links_current(details, controller_matches):
+        raise ValueError("Work Links associations changed during preparation; prepare the current flight")
     with (directory / "card.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = read_task(snapshot) if snapshot.exists() else {}
-        current = candidate(checkout)
-        if "work_links_notice" in prepared and current != prepared_candidate:
-            raise ValueError("Checkout changed during Work Link preparation; prepare the current candidate")
         data = {
             "mode": "flight",
             "task": args.task, "title": args.title if args.title is not None else previous.get("title", "FlightCheck " + args.task),
@@ -314,15 +322,7 @@ def show_card(checkout, state, args):
             "verdict_candidate": args.verdict_candidate if args.verdict else previous.get("verdict_candidate"),
             "verdict_evidence": previous.get("verdict_evidence"),
         }
-        details = prepared
-        details.pop("branch", None)
-        details.pop("worktree", None)
-        binding = details.pop("checkout_binding", None)
-        details.update(checkout_details(checkout, args.task, binding, current))
-        controller_matches = None
-        if "work_links_notice" in details:
-            controller_matches = lambda: candidate(checkout) == current
-        check_publication_base(before, previous, data, details, controller_matches=controller_matches)
+        check_publication_base(before, previous, data, details)
         if args.details and json.loads(args.details.read_text(encoding="utf-8")) != original_details:
             raise ValueError("Details source changed during card preparation")
         publish_locked(snapshot, data, details, record_verdict=bool(args.verdict))

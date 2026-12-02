@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -925,3 +926,64 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(self.registry.read()["revision"], registry)
         self.assertEqual(self.source.read_bytes(), source)
         self.retain_observations("work-links-owner-scan-direct.json", {"prior": prior, "retried": current})
+
+    def test_heartbeat_during_slow_owner_revalidation(self):
+        from link_metadata import prepare_publication
+        early, _, details = self.independent_owner_scan()
+        directory, token, _ = self.monitor_fixture(details, via_reply=True)
+        prior = self.progress.snapshot(directory, CARD)
+        (self.project / "product.txt").write_text("controller update held during slow checkout validation\n")
+        candidate = self.maintainer.candidate(self.project)
+        prepared = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": candidate}, details, self.project, before=prior)
+        first_checkout = self.workers[early][0]
+        real_observe = self.guard.observe
+        outstanding, release = threading.Event(), threading.Event()
+        visits = 0
+
+        def slow_reverse_read(path, *args, **kwargs):
+            nonlocal visits
+            if Path(path) == first_checkout:
+                visits += 1
+                if visits == 2:
+                    outstanding.set()
+                    release.wait(2 * self.progress.HEARTBEAT_SECONDS)
+            return real_observe(path, *args, **kwargs)
+
+        def wait_for(predicate, timeout):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                match = next((row for row in emitted if predicate(row)), None)
+                if match:
+                    return match
+                time.sleep(.05)
+            return None
+
+        arguments = ["progress.py", "monitor", "--directory", str(directory), "--token", token]
+        with self.publications(directory) as emitted, patch.object(sys, "argv", arguments), \
+                patch.object(self.progress.LinkPreparation, "poll", return_value=prepared), \
+                patch.object(self.guard, "observe", side_effect=slow_reverse_read):
+            thread = threading.Thread(target=self.progress.main, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(outstanding.wait(5), "Expected the slow reverse pass after a healthy forward pass")
+                anchored = self.progress.snapshot(directory, CARD)["freshness"]["publisher_heartbeat_at"]
+                heartbeat = wait_for(lambda row: row["freshness"]["publisher_heartbeat_at"] > anchored,
+                                     self.progress.HEARTBEAT_SECONDS + .25)
+                self.assertIsNotNone(heartbeat, "Publisher heartbeat did not advance while checkout validation was held")
+                self.assertEqual(heartbeat["candidate"], prior["candidate"])
+                self.assertEqual(self.visible(heartbeat), self.visible(prior))
+                self.assertFalse(any(row["candidate"] == candidate for row in emitted))
+                release.set()
+                updated = wait_for(lambda row: row["candidate"] == candidate, 8)
+                self.assertIsNotNone(updated, "Validated candidate did not publish after releasing the held checkout")
+                self.assertEqual(self.visible(updated), self.visible(prior))
+            finally:
+                release.set()
+                with self.progress.locked(directory):
+                    config = self.maintainer.read_json(directory / "monitor.json")
+                    config["token"] = "retired-test-monitor"
+                    self.maintainer.write_json(directory / "monitor.json", config)
+                thread.join(8)
+        self.assertFalse(thread.is_alive())
+        self.retain_observations("work-links-slow-checkout-heartbeat.json", {"prior": prior, "emitted": emitted})
