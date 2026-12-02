@@ -71,6 +71,21 @@ def actual_checkout(record, row):
     return actual
 
 
+def checkout_signature(actual):
+    keys = ("path", "git_dir", "git_common_dir", "branch", "execution_host", "unfinished_identity")
+    return {key: actual[key] for key in keys}
+
+
+def checkouts_current(observations):
+    if not observations:
+        return True
+    from checkout_guard import observe
+    try:
+        return all(checkout_signature(observe(observed["path"])) == observed for observed in observations)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return False
+
+
 def work_facts(record):
     """Return candidate and durable work facts qualified to this adopted flight."""
     lifecycle = record["lifecycle"]["state"]
@@ -82,9 +97,9 @@ def work_facts(record):
                     if (item := observations.get(str(issue), {})).get("state") == "accepted"
                     and scopes.get(issue, {}).get("scope") == "full"
                     and scopes[issue].get("role") in ("implementation", "implementation_epic")}
-        return None, accepted, {}
+        return None, accepted, {}, []
     if lifecycle not in ("active", "review", "paused", "merged"):
-        return None, {}, {}
+        return None, {}, {}, []
     from maintainer import candidate
     main = record["checkout"]
     observed = [actual_checkout(record, item) for item in [main, *record["children"]]]
@@ -103,7 +118,7 @@ def work_facts(record):
             # A legacy flight may have observable authored work even when its
             # former tracker policy kept no lifecycle observations.
             started[issue] = None
-    return current, {}, started
+    return current, {}, started, [checkout_signature(item) for item in observed]
 
 
 def configured_epics(record, repository):
@@ -123,7 +138,7 @@ def configured_epics(record, repository):
         except ValueError:
             continue
         if key["repository"] == repository:
-            role = "roadmap_context" if name == "roadmap_epic" else "implementation_parent"
+            role = "roadmap_context" if name == "roadmap_epic" else "implementation_context"
             yield key["number"], role
 
 
@@ -155,6 +170,7 @@ def project_links(project, data, details, supplied, repository, *, before, paren
     active, accepted, owned = defaultdict(list), defaultdict(list), defaultdict(list)
     pull_requests = set()
     tracked = {}
+    checkout_observations = []
     context_epics = {}
     tracked_source = details.get("tracked_flights", before.get("tracked_flights", {}))
     for record in records:
@@ -163,10 +179,11 @@ def project_links(project, data, details, supplied, repository, *, before, paren
             owned[issue].append(record)
         pull_requests.update(record["pull_requests"])
         try:
-            head, completed, started = work_facts(record)
+            head, completed, started, checkouts = work_facts(record)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             notice = ASSOCIATION_NOTICE
             continue
+        checkout_observations.extend(checkouts)
         if head is not None:
             tracked[flight] = {"candidate": head}
             observation = tracked_source.get(flight, {})
@@ -195,7 +212,7 @@ def project_links(project, data, details, supplied, repository, *, before, paren
         entries = active[issue] or accepted[issue]
         if len(active[issue]) > 1 or (not active[issue] and len(accepted[issue]) > 1):
             add("issue", issue)
-            notice = AMBIGUITY_NOTICE
+            notice = f"{AMBIGUITY_NOTICE} See #{issue}."
             continue
         if not entries:
             add("issue", issue)
@@ -209,10 +226,10 @@ def project_links(project, data, details, supplied, repository, *, before, paren
             rows.pop(("issue", row["url"]), None)
         else:
             row["flight"] = record["flight"]
-        if not active[issue]:
+        if active[issue]:
+            qualify(row, "active", "started", observed_at)
+        else:
             qualify(row, "completed", "accepted", observed_at)
-            continue
-        qualify(row, "active", "started", observed_at)
         for epic, role in configured_epics(record, repository):
             if epic != issue:
                 context_epics.setdefault(epic, (role, observed_at))
@@ -236,4 +253,4 @@ def project_links(project, data, details, supplied, repository, *, before, paren
             # unowned/wrong-kind row instead of deriving work from its details.
             qualify(row, "pending", "not_started")
     registered_prs = {url_for(repository, "pr", number) for number in pull_requests}
-    return list(rows.values()), tracked, notice, registered_prs, source
+    return list(rows.values()), tracked, notice, registered_prs, source, checkout_observations

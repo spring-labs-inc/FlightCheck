@@ -420,8 +420,9 @@ class LinkPreparation:
         except (OSError, ValueError, KeyError, TypeError, StopIteration, ImportError, subprocess.SubprocessError):
             observed_registry = None
         key = sha(canonical([task, candidate, requested, observed_registry]))
+        registry_changed = observed_registry != getattr(self, "observed_registry", None)
         # A newer source event can arrive while the previous batch is busy.
-        self.fetch_pending = self.fetch_pending or fetch
+        self.fetch_pending = self.fetch_pending or fetch or registry_changed
         if self.thread is not None and self.thread.is_alive():
             return None
         if self.key == key and not self.fetch_pending and self.result is not None:
@@ -430,6 +431,7 @@ class LinkPreparation:
         if self.key == key and not self.fetch_pending and "work_links_notice" not in before:
             return None
         self.key, self.result = key, None
+        self.observed_registry = observed_registry
         self.started_at = time.time()
         acquire = self.fetch_pending or "work_links_notice" in before
 

@@ -3,6 +3,7 @@ import copy
 import importlib
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -79,7 +80,7 @@ class WorkLinkPublicationTests(unittest.TestCase):
         self.git(self.project, "worktree", "add", "--quiet", "-b", branch, str(path), self.base)
         return path
 
-    def adopt(self, issue, name=None, child=None, roadmap=True, card=CARD):
+    def adopt(self, issue, name=None, child=None, roadmap=True, card=CARD, repository=REPOSITORY):
         name = name or f"execution-{issue}"
         path = self.worktree(name)
         children = [self.worktree(child)] if child else []
@@ -98,13 +99,13 @@ class WorkLinkPublicationTests(unittest.TestCase):
 
         record = {
             "schema": 1, "flight": name, "task": name, "card": card, "issues": [issue], "pull_requests": [],
-            "repository": self.associations.repository_identity(path, REPOSITORY),
+            "repository": self.associations.repository_identity(path, repository),
             "client": {"name": "codex", "sessions": ["controller-session"]}, "configuration": configuration,
             "checkout": row(path), "children": [row(value) for value in children], "delivery": {"target": "main"},
             "lifecycle": {"state": "active", "disposition": "pending"}, "grants": {},
             "status_sync": {"work": [{"issue": issue, "role": "implementation", "scope": "full", "reference": "Fixture implementation scope"}]},
         }
-        self.guard.adopt(path, self.registry, record, base=self.base, policy=self.policy,
+        self.guard.adopt(path, self.registry, record, base=self.base, policy={**self.policy, "repository": repository},
                          client_observation={"client": "codex", "session": "controller-session", "available": True,
                                              "selection": "native", "capabilities": {}},
                          decision={"accepted": True, "authority": "owner", "reference": "Verified fixture scope",
@@ -118,7 +119,8 @@ class WorkLinkPublicationTests(unittest.TestCase):
             self.registry, name, {"kind": kind, "issues": [issue], "reference": "Actual scoped fixture work"},
             checkout=checkout or self.workers[name][0],
             verifier=lambda where, registry, record, event: self.guard.verify(
-                where, registry, record["flight"], phase="check", policy=self.policy),
+                where, registry, record["flight"], phase="check",
+                policy={**self.policy, "repository": record["repository"]["id"]}),
         )
 
     def update_record(self, name, change):
@@ -165,7 +167,8 @@ const {harness,snapshot} = require(process.argv[1]);
       details:h.byId('work-link-description').textContent,
       destination:h.byId('work-link-destination').children[0]?.href};
   });
-  console.log(JSON.stringify({hidden:h.byId('links-panel').hidden, visible}));
+  console.log(JSON.stringify({hidden:h.byId('links-panel').hidden, visible,
+    notice:h.byId('receipt-status').textContent}));
 })().catch(error => { console.error(error); process.exitCode=1; });
 """
         observed = self.root / "render-input.json"
@@ -181,6 +184,8 @@ const {harness,snapshot} = require(process.argv[1]);
     def test_combined_first_publication(self):
         flight = self.adopt(STARTED)
         self.adopt(QUEUED)
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}/parent"] = self.tracker_row(PARENT)
+        self.provider.save()
         self.start(STARTED)
         result = self.publish(self.details([self.link(STARTED), self.link(QUEUED)]))
         self.assertTrue(result["completeness"]["ready"])
@@ -189,7 +194,8 @@ const {harness,snapshot} = require(process.argv[1]);
         for issue in (STARTED, QUEUED):
             self.assertTrue(by_url[self.link(issue)["url"]]["metadata"]["ready"])
             self.assertEqual(by_url[self.link(issue)["url"]]["description"], f"Tracker details {issue}.")
-        self.assertEqual(self.visible(result), {self.link(STARTED)["url"]: "active", self.link(ROADMAP)["url"]: "active"})
+        self.assertEqual(self.visible(result), {self.link(STARTED)["url"]: "active", self.link(PARENT)["url"]: "active",
+                                                self.link(ROADMAP)["url"]: "active"})
         self.assertEqual(by_url[self.link(STARTED)["url"]]["flight"], flight)
         self.assertFalse(any(row[4] != "GET" for row in self.provider.calls()))
 
@@ -199,6 +205,7 @@ const {harness,snapshot} = require(process.argv[1]);
         data = self.publish(self.details(), card="single-flight", checkout=self.workers[flight][0])
         self.assertTrue(data["completeness"]["ready"])
         self.assertEqual(self.visible(data), {self.link(STARTED)["url"]: "active"})
+        self.assertEqual(data["links"][0]["flight"], flight)
 
     def test_resume_candidate_and_child_checkout(self):
         flight = self.adopt(STARTED, child="editing-child", roadmap=False)
@@ -237,7 +244,8 @@ const {harness,snapshot} = require(process.argv[1]);
         self.provider.save()
         queued = {**self.link(QUEUED), "flight": b}
         details = self.details([self.link(STARTED), queued])
-        details["tracked_flights"] = {b: {"candidate": "queued-candidate", "stage_candidate": "queued-candidate", "stage": "Implement"}}
+        queued_head = self.maintainer.candidate(self.workers[b][0])
+        details["tracked_flights"] = {b: {"candidate": queued_head, "stage_candidate": queued_head, "stage": "Implement"}}
         self.assertTrue(self.layout(self.publish(details))["hidden"])
         self.update_record(b, lambda record: record["pull_requests"].append(152))
         subtask = {self.link(152, "pr")["url"]: "completed"}
@@ -248,22 +256,22 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_a})
         self.start(QUEUED)
         self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_a, **active_b})
+        self.provider.rows[f"repos/{REPOSITORY}/pulls/151"].pop("merged_at")
+        self.provider.save()
         self.finish(STARTED, a)
-        self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_b,
-                         self.link(STARTED)["url"]: "completed", self.link(151, "pr")["url"]: "completed"})
+        self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_b, self.link(STARTED)["url"]: "completed"})
 
     def finish(self, issue, flight):
         def integrated(record):
             record["pull_requests"] = [151]
             record["lifecycle"] = {"state": "closed", "disposition": "closed—cleanup complete"}
         self.update_record(flight, integrated)
-        self.sync.synchronize(
-            self.registry, flight, {"kind": "accepted_completion", "issues": [issue],
-            "reference": "Fixture independently accepted scope and disposition",
-            "completion": {"accepted": True, "full_scope": True, "reference": "Fixture accepted full issue"}},
-            checkout=self.project,
-            verifier=lambda *args: {"status": "verified", "closed": True},
-        )
+        event = {"kind": "accepted_completion", "issues": [issue],
+                 "reference": "Fixture independently accepted scope and disposition",
+                 "completion": {"accepted": True, "full_scope": True, "reference": "Fixture accepted full issue"}}
+        with patch.object(self.sync, "_accepted_issue", return_value=True, create=True):
+            self.sync.synchronize(self.registry, flight, event, checkout=self.project,
+                                  verifier=lambda *args: {"status": "verified", "closed": True})
 
     def test_verified_epic_roles(self):
         flight = self.adopt(STARTED)
@@ -275,43 +283,147 @@ const {harness,snapshot} = require(process.argv[1]);
         first = self.publish(details)
         self.assertEqual(self.visible(first), {self.link(STARTED)["url"]: "active", self.link(PARENT)["url"]: "active",
                                                self.link(ROADMAP)["url"]: "active"})
-        roles = {row["label"]: row.get("epic_role") for row in first["links"] if row["kind"] == "epic"}
+        roles = {row["label"]: row["epic_role"] for row in first["links"] if row.get("epic_role")}
         self.assertEqual(roles["#84"], "implementation_parent")
         self.assertEqual(roles["#110"], "roadmap_context")
         self.finish(STARTED, flight)
         last = self.publish(details)
-        self.assertEqual(self.visible(last), {self.link(STARTED)["url"]: "completed", self.link(151, "pr")["url"]: "completed"})
+        self.assertEqual(self.visible(last), {self.link(STARTED)["url"]: "completed", self.link(151, "pr")["url"]: "completed",
+                                              self.link(PARENT)["url"]: "active", self.link(ROADMAP)["url"]: "active"})
+        self.assertEqual({row["label"]: row["epic_role"] for row in last["links"] if row.get("epic_role")}, roles)
         self.assertEqual(self.registry.get(flight)["issues"], [STARTED])
         self.assertFalse(any(row[4] != "GET" for row in self.provider.calls()))
 
-    def age_metadata(self):
-        for path in (self.root / "link-metadata").glob("item-*.json"):
+    def monitor_fixture(self, details, *, checkout=None, via_reply=False):
+        checkout = checkout or self.project
+        self.source.write_text(json.dumps(details))
+        directory = self.root / "maintainer-card"
+        directory.mkdir(mode=0o700)
+        state = self.maintainer.state_dir(checkout)
+        args = SimpleNamespace(task=CARD, title="Combined PM", summary="Fixture progress", details=self.source,
+                               verdict=None, verdict_candidate=None, session=None)
+        with patch.object(self.maintainer, "task_dir", return_value=directory), patch.object(self.progress, "start_monitor"):
+            if via_reply:
+                # Codex and Claude use the same portable reply prepare entry.
+                from reply import prepare
+                args.execution = "local"
+                args.user_url = None
+                result = prepare(checkout, state, args)
+                endpoint = self.maintainer.read_json(directory / "endpoint.json")
+                if endpoint.get("pid"):
+                    self.addCleanup(self.stop_listener, endpoint["pid"])
+                self.assertEqual(result["publication"], "verified")
+            else:
+                with patch.object(self.maintainer, "start_listener", return_value={"port": 31337}), \
+                     patch.object(self.maintainer, "prepared_card_url", return_value=None):
+                    self.maintainer.show_card(checkout, state, args)
+        config = self.maintainer.read_json(directory / "monitor.json")
+        return directory, config["token"], self.progress.LinkPreparation()
+
+    @staticmethod
+    def stop_listener(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    def heartbeat(self, directory, token, metadata):
+        self.assertTrue(self.progress.monitor_step(directory, token, now=time.time(), probe=False, metadata=metadata))
+        if getattr(metadata, "thread", None) is not None:
+            metadata.thread.join(timeout=10)
+        return self.progress.snapshot(directory, CARD)
+
+    @staticmethod
+    def item(data, number):
+        return next(row for row in data["links"] if row["kind"] == "issue" and row["label"] == f"#{number}")
+
+    def age_metadata(self, directory, number):
+        for path in (directory / "link-metadata").glob("item-*.json"):
             entry = json.loads(path.read_text())
-            if entry.get("identity", {}).get("number") == QUEUED:
-                entry["observed_at"] = entry["failed_at"] = 1
+            if entry.get("identity", {}).get("number") == number:
+                entry["observed_at"] = 1
                 path.write_text(json.dumps(entry))
 
     def test_transport_loss_and_recovery(self):
         self.adopt(STARTED, roadmap=False)
         self.adopt(QUEUED, roadmap=False)
         self.start(STARTED)
+        self.start(QUEUED)
+        # Warm the negative parent observation before the combined card after
+        # its resume. The actual test starts from both details loaded with B queued.
         details = self.details([self.link(STARTED), self.link(QUEUED)])
-        first = self.publish(details)
+        directory, token, metadata = self.monitor_fixture(details)
+        self.update_record(f"execution-{QUEUED}", lambda record: record["status_sync"].get("card_work", {}).pop(str(QUEUED), None))
+        initial = [self.heartbeat(directory, token, metadata) for _ in range(3)][-1]
+        active_a = {self.link(STARTED)["url"]: "active"}
+        active_b = {self.link(QUEUED)["url"]: "active"}
+        self.assertEqual(self.visible(initial), active_a)
+        self.assertTrue(self.item(initial, QUEUED)["metadata"]["ready"])
+        self.assertTrue(any("parent" in path.name for path in (directory / "link-metadata").glob("parent-*.json")))
+        source = self.source.read_bytes()
         self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"] = {"error": "HTTP 503"}
         self.provider.save()
-        self.age_metadata()
-        outage = self.publish(details, candidate="controller-resumed")
-        self.assertEqual(self.visible(outage), self.visible(first))
+        self.age_metadata(directory, QUEUED)
+        outage = [self.heartbeat(directory, token, metadata) for _ in range(4)][-1]
+        self.assertEqual(self.visible(outage), active_a)
+        self.assertEqual(self.item(outage, QUEUED)["metadata"]["state"], "stale")
+        self.assertEqual(self.item(outage, QUEUED)["description"], "Tracker details 146.")
         self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"] = self.tracker_row(
             QUEUED, body="Recovered current details.", updated_at="2026-02-01T00:00:00Z")
         self.provider.save()
         self.start(QUEUED)
-        self.age_metadata()
-        recovered = self.publish(details, candidate="controller-recovered")
-        self.assertEqual(self.visible(recovered), {self.link(STARTED)["url"]: "active", self.link(QUEUED)["url"]: "active"})
-        queued = next(row for row in recovered["links"] if row["label"] == f"#{QUEUED}")
-        self.assertTrue(queued["metadata"]["ready"])
-        self.assertEqual(queued["description"], "Recovered current details.")
+        observations = [self.heartbeat(directory, token, metadata) for _ in range(6)]
+        self.assertEqual(self.source.read_bytes(), source)
+        for publication in observations:
+            has_recovered_details = self.item(publication, QUEUED).get("description") == "Recovered current details."
+            has_active_issue = self.visible(publication) == {**active_a, **active_b}
+            self.assertEqual(has_recovered_details, has_active_issue)
+        latest = observations[-1]
+        self.assertEqual(self.visible(latest), {**active_a, **active_b})
+        self.assertTrue(self.item(latest, QUEUED)["metadata"]["ready"])
+
+    def test_late_independent_checkout_result(self):
+        from link_metadata import prepare_publication
+        flight = self.adopt(STARTED, child="editing-child", roadmap=False)
+        self.adopt(STARTED, name="other-execution", card="different-card", roadmap=False)
+        foreign = self.adopt(STARTED, name="foreign-execution", roadmap=False, repository="other/project")
+        self.start(STARTED)
+        self.start(STARTED, "other-execution")
+        self.start(STARTED, foreign)
+        main, (child,) = self.workers[flight]
+        raw = self.details([self.link(STARTED)])
+        directory, token, metadata = self.monitor_fixture(raw)
+        first = self.progress.snapshot(directory, CARD)
+        candidate = first["candidate"]
+
+        def prepare():
+            return prepare_publication(directory / "status.json",
+                                       {"mode": "flight", "task": CARD, "candidate": candidate}, raw, self.project,
+                                       before=self.progress.snapshot(directory, CARD))
+
+        class Delayed:
+            key = "fixture-held"
+            def __init__(self, batch):
+                self.batch = batch
+            def poll(self, *args, **kwargs):
+                return self.batch
+
+        held = prepare()
+        (main / "product.txt").write_text("current execution changes independently\n")
+        current = [self.heartbeat(directory, token, metadata) for _ in range(3)][-1]
+        self.assertEqual(current["candidate"], candidate)
+        new_head = self.maintainer.candidate(main)
+        self.assertEqual(current["tracked_flights"][flight]["candidate"], new_head)
+        self.assertEqual(self.item(current, STARTED)["flight"], flight)
+        delayed = self.heartbeat(directory, token, Delayed(held))
+        self.assertEqual(delayed["tracked_flights"][flight]["candidate"], new_head)
+        current_batch = prepare()
+        self.git(child, "checkout", "-qb", "unrecorded-child")
+        rejected = self.heartbeat(directory, token, Delayed(current_batch))
+        self.assertEqual(rejected["tracked_flights"][flight]["candidate"], new_head)
+        current = [self.heartbeat(directory, token, metadata) for _ in range(4)][-1]
+        self.assertTrue(self.layout(current)["hidden"])
+        self.assertIn("association", self.layout(current)["notice"].lower())
 
     def test_legacy_and_unresolved_association(self):
         details = self.details([self.link(STARTED)])
@@ -323,27 +435,17 @@ const {harness,snapshot} = require(process.argv[1]);
         scoped = self.details([self.link(STARTED)])
         full_checkout = self.workers[flight][0]
         scoped["checkout_binding"] = {"registry": str(self.registry.directory), "flight": flight}
-        self.source.write_text(json.dumps(scoped))
-        directory = self.root / "maintainer-card"
-        directory.mkdir(mode=0o700)
-        state = self.maintainer.state_dir(full_checkout)
-        args = SimpleNamespace(task=CARD, title="Combined PM", summary="Fixture progress", details=self.source,
-                               verdict=None, verdict_candidate=None, session=None)
-        with patch.object(self.maintainer, "task_dir", return_value=directory), \
-             patch.object(self.maintainer, "start_listener", return_value={"port": 31337}), \
-             patch.object(self.maintainer, "prepared_card_url", return_value=None), \
-             patch.object(self.progress, "start_monitor"):
-            self.maintainer.show_card(full_checkout, state, args)
+        directory, token, metadata = self.monitor_fixture(scoped, checkout=full_checkout, via_reply=True)
         ambiguous = self.progress.snapshot(directory, CARD)
-        self.assertTrue(self.layout(ambiguous)["hidden"])
-        self.assertIn("association", ambiguous.get("work_links_notice", "").lower())
+        rendered = self.layout(ambiguous)
+        self.assertTrue(rendered["hidden"])
+        self.assertIn("association", rendered["notice"].lower())
         self.update_record(other, lambda record: record.update(card="different-card"))
-        token = self.maintainer.read_json(directory / "monitor.json")["token"]
-        metadata = self.progress.LinkPreparation()
-        for _ in range(3):
-            self.progress.monitor_step(directory, token, now=time.time(), probe=False, metadata=metadata)
-            if metadata.thread is not None:
-                metadata.thread.join(timeout=10)
-        resolved = self.progress.snapshot(directory, CARD)
-        self.assertEqual(self.visible(resolved), {self.link(STARTED)["url"]: "active"})
-        self.assertFalse(resolved.get("work_links_notice"))
+        observed = [self.heartbeat(directory, token, metadata) for _ in range(3)]
+        expected = {self.link(STARTED)["url"]: "active"}
+        for publication in observed:
+            if self.visible(publication):
+                self.assertEqual(self.visible(publication), expected)
+                self.assertNotIn("association", self.layout(publication)["notice"].lower())
+        self.assertEqual(self.visible(observed[-1]), expected)
+        self.assertFalse(observed[-1].get("work_links_notice"))

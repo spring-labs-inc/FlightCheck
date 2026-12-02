@@ -108,7 +108,7 @@ def link(row, task=None, candidate=None):
     if result["kind"] == "issue" and row.get("flight") is not None:
         result["flight"] = task_id(row["flight"])
     if result["kind"] == "epic" and row.get("epic_role") is not None:
-        result["epic_role"] = choice(row["epic_role"], ("implementation_parent", "roadmap_context", "implementation_epic"))
+        result["epic_role"] = choice(row["epic_role"], ("implementation_parent", "implementation_context", "roadmap_context", "implementation_epic"))
     if "work_status" in row:
         result["work_status"] = work_status(row["work_status"])
     if 'metadata' in row:

@@ -417,10 +417,16 @@ def prepare_links(links, cache_dir, project, task, candidate, *, fetch=True, now
             continue
         path = cache / ('item-' + sha(canonical(key)) + '.json')
         prior = cache_read(path, task, scope['authority'], key)
-        if prior and prior.get('safe') and not refresh and now < prior['observed_at'] + CACHE_SECONDS:
+        # A new verified start after a failed lookup warrants one acquisition
+        # without waiting out the older failure's normal backoff.
+        work = row.get("work_status", {})
+        failed_at = prior.get("failed_at") if prior else None
+        new_work = (failed_at is not None and work.get("state") == "active"
+                    and seconds(work["observed_at"]) > failed_at > prior.get("observed_at", 0))
+        if prior and prior.get('safe') and not refresh and not new_work and now < prior['observed_at'] + CACHE_SECONDS:
             result.append(bind(row, task, candidate, key, prior))
             continue
-        if not fetch or (prior and now < prior.get('failed_at', -FAILURE_SECONDS) + FAILURE_SECONDS):
+        if not fetch or (prior and not new_work and now < prior.get('failed_at', -FAILURE_SECONDS) + FAILURE_SECONDS):
             result.append(bind(row, task, candidate, key, prior, reason=prior.get('reason') if prior else None, stale=bool(prior and prior.get('safe'))))
             continue
         try:
@@ -509,23 +515,36 @@ def prepare_publication(path, data, details, project=None, *, fetch=True, before
         selected = project_links(checkout, data, details, raw, scope["repository"],
                                  before=before, parent_for=parent_for, now=now)
     except (Unavailable, OSError, ValueError):
-        if details.get("checkout_binding") is not None:
+        if details.get("checkout_binding") is not None or "work_links_notice" in before:
             result["work_links_notice"] = ASSOCIATION_NOTICE
+            for row in raw:
+                row.pop("flight", None)
+                row["work_status"] = {"state": "unknown", "basis": "unknown", "candidate": candidate,
+                                      "observed_at": iso(now)}
+            result["links"] = raw
     if selected is None:
         if "links" in details:
             result["links"] = prepare_links(raw, cache_dir, checkout, task, candidate, fetch=fetch, limits=limits)
         return result
 
-    rows, tracked, notice, pull_requests, source = selected
+    rows, tracked, notice, pull_requests, source, checkouts = selected
     prepared = prepare_links(rows, cache_dir, checkout, task, candidate, fetch=fetch, now=now, limits=limits)
+    prior_rows = {(row["kind"], row["url"]): row for row in before.get("links", [])}
     for row in prepared:
         metadata = row.get("metadata", {})
+        previous = prior_rows.get((row["kind"], row["url"]), {})
+        work = row.get("work_status", {})
+        if (metadata.get("state") == "stale" and work.get("state") == "active"
+                and previous and previous.get("work_status", {}).get("state") != "active"):
+            # Keep the last-known row coherent during recovery. A current
+            # observation and the newly qualifying work publish together.
+            row["work_status"] = {**work, "state": "pending", "basis": "not_started"}
         if (row["kind"] == "pr" and row["url"] in pull_requests and metadata.get("provider_state") == "merged"
                 and metadata.get("candidate") == candidate and metadata.get("observed_at")):
             row["work_status"] = {"state": "completed", "basis": "merged", "candidate": candidate,
                                   "observed_at": metadata["observed_at"]}
     result.update(links=prepared, tracked_flights=tracked, work_links_notice=notice,
-                  _work_links_registry=source)
+                  _work_links_registry=source, _work_links_checkouts=checkouts)
     unavailable = dict(details.get("links_unavailable", before.get("links_unavailable", {})))
     for kind in ("issue", "pr"):
         if any(row["kind"] == kind for row in prepared):
@@ -540,12 +559,11 @@ def association_key(rows):
 
 def work_links_current(details):
     source = details.get("_work_links_registry")
-    if source is None:
-        return True
-    from work_links import registry_stamp
-    path, observed = source
+    from work_links import checkouts_current, registry_stamp
     try:
-        return registry_stamp(path) == observed
+        if source is not None and registry_stamp(source[0]) != source[1]:
+            return False
+        return checkouts_current(details.get("_work_links_checkouts", []))
     except OSError:
         return False
 
@@ -555,6 +573,7 @@ def check_publication_base(before, current, data, details):
     if not work_links_current(details):
         raise ValueError("Work Links associations changed during preparation; prepare the current flight")
     details.pop("_work_links_registry", None)
+    details.pop("_work_links_checkouts", None)
     if not current:
         return
     if current['task'] != data['task']:
