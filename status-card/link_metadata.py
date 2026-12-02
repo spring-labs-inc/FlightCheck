@@ -563,7 +563,10 @@ def work_links_current(details):
     try:
         if source is not None and registry_stamp(source[0]) != source[1]:
             return False
-        return checkouts_current(details.get("_work_links_checkouts", []))
+        if not checkouts_current(details.get("_work_links_checkouts", [])):
+            return False
+        # A Registry writer can run while we observe the independent checkouts.
+        return source is None or registry_stamp(source[0]) == source[1]
     except OSError:
         return False
 

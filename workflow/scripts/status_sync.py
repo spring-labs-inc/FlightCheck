@@ -107,18 +107,7 @@ def _target(record, work, event, observation, prior):
     return "in_progress"
 
 
-def _accepted_issue(record, issue, deadline):
-    """Read accepted issue closure without requiring a board configuration."""
-    from checkout_guard import _gh
-    repository = record["repository"]["id"]
-    result = _gh(f"repos/{repository}/issues/{issue}", deadline)
-    return (isinstance(result, dict) and result.get("number") == issue
-            and result.get("state") == "closed" and result.get("state_reason") == "completed"
-            and not result.get("pull_request") and isinstance(result.get("html_url"), str)
-            and result["html_url"].casefold() == f"https://github.com/{repository}/issues/{issue}".casefold())
-
-
-def _card_work(registry, record, sync, owned, event, *, accepted_issues=()):
+def _card_work(registry, record, sync, owned, event):
     """Retain verified work lifecycle facts regardless of board sync policy."""
     transitions = sync.get("card_work", {})
     if not isinstance(transitions, dict):
@@ -135,7 +124,7 @@ def _card_work(registry, record, sync, owned, event, *, accepted_issues=()):
         state = "started"
         if event["kind"] == "accepted_completion":
             completion = event.get("completion", {})
-            if (issue not in accepted_issues or scope["scope"] != "full" or record["lifecycle"]["state"] != "closed"
+            if (scope["scope"] != "full" or record["lifecycle"]["state"] != "closed"
                     or not isinstance(completion, dict) or completion.get("accepted") is not True
                     or completion.get("full_scope") is not True or not _text(completion.get("reference"))):
                 continue
@@ -205,15 +194,10 @@ def synchronize(registry, flight, event, *, checkout, provider=None, verifier=No
         proof = (verifier or _verify)(checkout, registry, record, event)
         if proof.get("status") != "verified":
             raise ProviderError("ownership_unverified", "Actual selected ownership or completion could not be verified.")
-        if event["kind"] != "accepted_completion":
-            record = _card_work(registry, record, sync, owned, event)
+        # Scope acceptance is durable work evidence even if tracker closure
+        # is delayed. The separate board decision still verifies actual closure.
+        record = _card_work(registry, record, sync, owned, event)
         if disabled:
-            if event["kind"] == "accepted_completion":
-                deadline = time.monotonic() + 15
-                accepted = [issue for issue in issues if owned.get(issue, {}).get("scope") == "full"
-                            and owned[issue]["role"] in ("implementation", "implementation_epic")
-                            and _accepted_issue(record, issue, deadline)]
-                _card_work(registry, record, sync, owned, event, accepted_issues=accepted)
             return disabled_result
         provider = provider or resolve(record["repository"]["id"], record["configuration"])
         if getattr(provider, "name", None) != policy["provider"]:
@@ -260,8 +244,6 @@ def synchronize(registry, flight, event, *, checkout, provider=None, verifier=No
             if prior is not None and (not isinstance(prior, dict) or not isinstance(prior.get("observation"), dict)):
                 raise ProviderError("reconciliation_required", "Prior Status observation is malformed; inspect its retained original.")
             logical = _target(record, scope, event, current, prior)
-            if logical == "done":
-                record = _card_work(registry, record, sync, owned, event, accepted_issues=(issue,))
             target = policy["options"][logical]
             pending = sync["pending"].get(key)
             if pending is not None and (not isinstance(pending, dict) or not isinstance(pending.get("before"), dict)

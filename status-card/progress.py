@@ -24,6 +24,7 @@ OWNER_LEASE_SECONDS = 120
 MAX_MONITOR_SECONDS = 28800
 RECOVERY_ATTEMPTS = 3
 RECOVERY_SECONDS = 15
+LINK_SOURCE_FIELDS = ("links", "checkout_binding", "tracked_flights", "links_unavailable")
 
 
 class LeaseClock:
@@ -409,8 +410,7 @@ class LinkPreparation:
     def poll(self, directory, checkout, task, candidate, links, *, fetch, source=None, before=None):
         from link_metadata import canonical, sha, prepare_publication
         source, before = source or {}, before or {}
-        requested = {key: source[key] for key in ("checkout_binding", "tracked_flights", "links_unavailable")
-                     if key in source}
+        requested = {key: source[key] for key in LINK_SOURCE_FIELDS if key in source}
         if links is not None:
             requested["links"] = links
         try:
@@ -422,7 +422,7 @@ class LinkPreparation:
         key = sha(canonical([task, candidate, requested, observed_registry]))
         registry_changed = observed_registry != getattr(self, "observed_registry", None)
         # A newer source event can arrive while the previous batch is busy.
-        self.fetch_pending = self.fetch_pending or fetch or registry_changed
+        self.fetch_pending = self.fetch_pending or (fetch and self.key != key) or registry_changed
         if self.thread is not None and self.thread.is_alive():
             return None
         if self.key == key and not self.fetch_pending and self.result is not None:
@@ -526,8 +526,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 links = source_value.get("links")
                 automatic = "work_links_notice" in current or source_value.get("checkout_binding") is not None
                 if links is not None or automatic:
-                    changed = any(source_value.get(key) != prior.get(key)
-                                  for key in ("links", "checkout_binding", "tracked_flights"))
+                    changed = any(source_value.get(key) != prior.get(key) for key in LINK_SOURCE_FIELDS)
                     pending = any(row.get("metadata", {}).get("candidate") != prepared_candidate
                                   for row in current.get("links", []))
                     if automatic or changed or pending or metadata.key is not None or isinstance(metadata, LinkPreparation):
@@ -556,19 +555,28 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                            action="Run prepare to resume progress on the preserved task route.")
             return False
         details = {}
-        if isinstance(prepared, dict) and not work_links_current(prepared):
-            prepared = None
+        value = None
+        source = config.get("details_source")
+        if source:
+            try:
+                parsed = json.loads(Path(source).read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    value = parsed
+            except (OSError, ValueError, TypeError):
+                pass
         current_candidate = maintainer.candidate(Path(config["checkout"]))
+        same_source = value is not None and all(value.get(key) == (source_value or {}).get(key)
+                                                 for key in LINK_SOURCE_FIELDS)
+        if (prepared_candidate != current_candidate or not same_source
+                or isinstance(prepared, dict) and not work_links_current(prepared)):
+            prepared = None
         candidate_changed = current_candidate != data["candidate"]
         automatic = "work_links_notice" in data
-        awaiting_work = automatic and metadata is not None and candidate_changed and (
-            not isinstance(prepared, dict) or prepared_candidate != current_candidate)
+        awaiting_work = automatic and metadata is not None and candidate_changed and not isinstance(prepared, dict)
         if candidate_changed and not awaiting_work:
             data["candidate"] = current_candidate
-        source = config.get("details_source")
-        if source and not awaiting_work:
+        if value is not None and not awaiting_work:
             try:
-                value = json.loads(Path(source).read_text(encoding="utf-8"))
                 before = config.get("source_value", {})
                 details = {key: item for key, item in value.items() if before.get(key) != item}
                 details.pop("checkout_binding", None)
@@ -586,9 +594,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                         details.pop(key, None)
                 elif "links" in details:
                     details["links"] = pending_links(details["links"], data, now)
-                if (prepared is not None and current_candidate == prepared_candidate
-                        and all(value.get(key) == (source_value or {}).get(key)
-                                for key in ("links", "checkout_binding", "tracked_flights", "links_unavailable"))):
+                if prepared is not None:
                     if isinstance(prepared, dict):
                         for key in ("links", "tracked_flights", "work_links_notice", "links_unavailable"):
                             if key in prepared and (key not in data or prepared[key] != data[key]):

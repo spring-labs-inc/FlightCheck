@@ -261,7 +261,7 @@ const {harness,snapshot} = require(process.argv[1]);
         self.finish(STARTED, a)
         self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_b, self.link(STARTED)["url"]: "completed"})
 
-    def finish(self, issue, flight):
+    def finish(self, issue, flight, *, tracker_open=False):
         def integrated(record):
             record["pull_requests"] = [151]
             record["lifecycle"] = {"state": "closed", "disposition": "closed—cleanup complete"}
@@ -269,7 +269,14 @@ const {harness,snapshot} = require(process.argv[1]);
         event = {"kind": "accepted_completion", "issues": [issue],
                  "reference": "Fixture independently accepted scope and disposition",
                  "completion": {"accepted": True, "full_scope": True, "reference": "Fixture accepted full issue"}}
-        with patch.object(self.sync, "_accepted_issue", return_value=True, create=True):
+        endpoint = f"repos/{REPOSITORY}/issues/{issue}"
+        self.provider.rows[endpoint].update(state="open" if tracker_open else "closed",
+                                            state_reason=None if tracker_open else "completed")
+        self.provider.save()
+        def read_issue(route, *args, **kwargs):
+            self.assertEqual(route, endpoint)
+            return self.provider.rows[route]
+        with patch.object(self.guard, "_gh", side_effect=read_issue):
             self.sync.synchronize(self.registry, flight, event, checkout=self.project,
                                   verifier=lambda *args: {"status": "verified", "closed": True})
 
@@ -449,3 +456,90 @@ const {harness,snapshot} = require(process.argv[1]);
                 self.assertNotIn("association", self.layout(publication)["notice"].lower())
         self.assertEqual(self.visible(observed[-1]), expected)
         self.assertFalse(observed[-1].get("work_links_notice"))
+
+    def test_acceptance_event_survives_late_tracker_closure(self):
+        a = self.adopt(STARTED, roadmap=False)
+        self.adopt(QUEUED, roadmap=False)
+        self.start(STARTED)
+        details = self.details([self.link(STARTED), self.link(QUEUED)])
+        previously_active = self.publish(details)
+        self.assertEqual(self.visible(previously_active), {self.link(STARTED)["url"]: "active"})
+        self.provider.rows[f"repos/{REPOSITORY}/pulls/151"].pop("merged_at")
+        self.provider.save()
+        self.finish(STARTED, a, tracker_open=True)
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}"].update(state="closed", state_reason="completed")
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"].update(state="closed", state_reason="completed")
+        self.provider.save()
+        self.age_metadata(self.root, STARTED)
+        self.age_metadata(self.root, QUEUED)
+        after = self.publish(details, candidate="after-tracker-closure")
+        self.assertEqual(self.visible(after), {self.link(STARTED)["url"]: "completed"})
+        self.assertEqual(self.item(after, STARTED)["metadata"]["provider_state"], "closed")
+        self.assertEqual(self.item(after, QUEUED)["metadata"]["provider_state"], "closed")
+        self.assertFalse(any(row[4] != "GET" for row in self.provider.calls()))
+
+    def test_registry_write_during_validation_rejects_publication(self):
+        from link_metadata import prepare_publication
+        from task_status import publish
+        import work_links
+        a = self.adopt(STARTED, roadmap=False)
+        self.start(STARTED)
+        details = self.details([self.link(STARTED)])
+        directory, token, metadata = self.monitor_fixture(details)
+        snapshot = self.progress.snapshot(directory, CARD)
+        data = {"mode": "flight", "task": CARD, "candidate": snapshot["candidate"], "title": "Fixture"}
+        path = directory / "status.json"
+        revalidate = work_links.checkouts_current
+
+        def reassign(observations):
+            self.update_record(a, lambda record: record.update(card="reassigned-card"))
+            return revalidate(observations)
+
+        with patch.object(work_links, "checkouts_current", side_effect=reassign):
+            with self.assertRaisesRegex(ValueError, "associations changed"):
+                publish(path, data, details, project=self.project)
+        self.assertEqual(self.progress.snapshot(directory, CARD), snapshot)
+        self.update_record(a, lambda record: record.update(card=CARD))
+        held = prepare_publication(path, data, details, self.project, before=snapshot)
+
+        class Held:
+            key = "before-registry-write"
+            def poll(self, *args, **kwargs):
+                return held
+
+        with patch.object(work_links, "checkouts_current", side_effect=reassign):
+            updated = self.heartbeat(directory, token, Held())
+        self.assertEqual(updated["tracked_flights"], snapshot["tracked_flights"])
+        observations = [self.heartbeat(directory, token, metadata) for _ in range(4)]
+        self.assertTrue(self.layout(observations[-1])["hidden"])
+        self.assertNotIn(a, observations[-1]["tracked_flights"])
+
+    def test_candidate_waits_for_matching_details_source(self):
+        from link_metadata import prepare_publication
+        a = self.adopt(STARTED, roadmap=False)
+        self.start(STARTED)
+        source_one = self.details([self.link(STARTED)])
+        directory, token, metadata = self.monitor_fixture(source_one)
+        old = self.progress.snapshot(directory, CARD)
+        (self.project / "product.txt").write_text("changed controller candidate\n")
+        candidate = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": candidate}, source_one, self.project, before=old)
+        source_two = self.details([self.link(STARTED), self.link(99)])
+
+        class ReplacedSource:
+            key = "prepared-before-source-change"
+            def poll(_, *args, **kwargs):
+                self.source.write_text(json.dumps(source_two))
+                return held
+
+        mixed = self.heartbeat(directory, token, ReplacedSource())
+        self.assertEqual(mixed["candidate"], old["candidate"])
+        self.assertEqual(self.visible(mixed), {self.link(STARTED)["url"]: "active"})
+        observations = [self.heartbeat(directory, token, metadata) for _ in range(5)]
+        current = [data for data in observations if data["candidate"] == candidate]
+        self.assertTrue(current)
+        for publication in current:
+            self.assertEqual(self.item(publication, 99)["description"], "Tracker details 99.")
+            self.assertEqual(self.visible(publication), {self.link(STARTED)["url"]: "active"})
+            self.assertIn(a, publication["tracked_flights"])
