@@ -80,8 +80,16 @@ def checkouts_current(observations):
     if not observations:
         return True
     from checkout_guard import observe
+
+    def matches(expected):
+        return checkout_signature(observe(expected["path"])) == expected
+
     try:
-        return all(checkout_signature(observe(observed["path"])) == observed for observed in observations)
+        if not all(map(matches, observations)):
+            return False
+        # Revisit earlier samples after reaching the last checkout so an
+        # intervening state change can invalidate the entire batch.
+        return all(map(matches, reversed(observations[:-1])))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return False
 

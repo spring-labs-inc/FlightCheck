@@ -832,3 +832,96 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(first["tracked_flights"][flight], details["tracked_flights"][flight])
         self.assertTrue(self.item(first, STARTED)["metadata"]["ready"])
         self.assertTrue(self.item(first, QUEUED)["metadata"]["ready"])
+
+    def independent_owner_scan(self):
+        early = self.adopt(STARTED, name="a-owner", child="adopted-child", roadmap=False)
+        later = self.adopt(QUEUED, name="b-owner", roadmap=False)
+        self.start(STARTED, early)
+        self.start(QUEUED, later)
+        head = self.maintainer.candidate(self.workers[early][0])
+        details = self.details([self.link(STARTED), self.link(QUEUED)])
+        details["tracked_flights"] = {
+            early: {"candidate": head, "stage_candidate": head, "stage": "Implement"},
+        }
+        return early, later, details
+
+    @contextmanager
+    def switch_earlier_child_during_scan(self, early, later, *, later_observation):
+        real_observe = self.guard.observe
+        child, = self.workers[early][1]
+        later_checkout = self.workers[later][0]
+        order = []
+
+        def observe_and_switch(path, *args, **kwargs):
+            checkout = Path(path)
+            if checkout == later_checkout and order.count(later_checkout) == later_observation - 1:
+                self.assertIn(child, order)
+                self.git(child, "switch", "-qc", "unadopted-child-branch")
+            order.append(checkout)
+            return real_observe(path, *args, **kwargs)
+
+        with patch.object(self.guard, "observe", side_effect=observe_and_switch):
+            yield
+        self.assertEqual(self.git(child, "branch", "--show-current"), "unadopted-child-branch")
+
+    def assert_reconciled_owner_scan(self, publication, early, later):
+        self.assertEqual(self.visible(publication), {self.link(QUEUED)["url"]: "active"})
+        self.assertNotIn(early, publication["tracked_flights"])
+        self.assertIn(later, publication["tracked_flights"])
+        self.assertIn("association unavailable", publication["work_links_notice"])
+
+    def test_owner_drift_heartbeat_after_own_validation(self):
+        from link_metadata import prepare_publication
+        early, later, details = self.independent_owner_scan()
+        directory, token, metadata = self.monitor_fixture(details)
+        prior = self.progress.snapshot(directory, CARD)
+        self.assertEqual(self.visible(prior), {self.link(STARTED)["url"]: "active", self.link(QUEUED)["url"]: "active"})
+        (self.project / "product.txt").write_text("new controller candidate during owner observation fixture\n")
+        candidate = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": candidate}, details, self.project, before=prior)
+        registry = self.registry.read()["revision"]
+        source = self.source.read_bytes()
+
+        class Held:
+            key = "batch-before-early-checkout-drift"
+            def poll(self, *args, **kwargs):
+                return held
+
+        with self.publications(directory) as emitted:
+            with self.switch_earlier_child_during_scan(early, later, later_observation=1):
+                held_result = self.heartbeat(directory, token, Held())
+            self.assertEqual(held_result["candidate"], prior["candidate"])
+            for _ in range(5):
+                self.heartbeat(directory, token, metadata)
+        current = [publication for publication in emitted if publication["candidate"] == candidate]
+        self.assertTrue(current)
+        for publication in current:
+            self.assert_reconciled_owner_scan(publication, early, later)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.retain_observations("work-links-owner-scan-heartbeat.json", {"prior": prior, "emitted": emitted})
+
+    def test_owner_drift_direct_after_own_validation(self):
+        early, later, details = self.independent_owner_scan()
+        directory, _, _ = self.monitor_fixture(details, via_reply=True)
+        prior = self.progress.snapshot(directory, CARD)
+        self.assertEqual(prior["tracked_flights"][early]["stage"], "Implement")
+        details["tracked_flights"][early]["stage"] = "Independent Code Review"
+        self.maintainer.write_json(self.source, details)
+        source = self.source.read_bytes()
+        registry = self.registry.read()["revision"]
+        state = self.maintainer.state_dir(self.project)
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=self.source, session=None,
+                               verdict=None, verdict_candidate=None)
+        with patch.object(self.maintainer, "task_dir", return_value=directory), patch.object(self.progress, "start_monitor"):
+            with self.switch_earlier_child_during_scan(early, later, later_observation=2):
+                with self.assertRaisesRegex(ValueError, "associations changed"):
+                    self.maintainer.show_card(self.project, state, args)
+            self.assertEqual(self.progress.snapshot(directory, CARD), prior)
+            self.maintainer.show_card(self.project, state, args)
+        current = self.progress.snapshot(directory, CARD)
+        self.assert_reconciled_owner_scan(current, early, later)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.retain_observations("work-links-owner-scan-direct.json", {"prior": prior, "retried": current})
