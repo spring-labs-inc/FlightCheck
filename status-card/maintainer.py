@@ -301,17 +301,15 @@ def show_card(checkout, state, args):
     details = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": prepared_candidate},
                                    original_details, checkout, before=before)
     current = candidate(checkout)
-    automatic = "work_links_notice" in details
-    if automatic and current != prepared_candidate:
-        raise ValueError("Checkout changed during Work Link preparation; prepare the current candidate")
+    if current != prepared_candidate:
+        raise ValueError("Checkout changed during card preparation; prepare the current candidate")
     details.pop("branch", None)
     details.pop("worktree", None)
     binding = details.pop("checkout_binding", None)
     details.update(checkout_details(checkout, args.task, binding, current))
-    controller_matches = (lambda: candidate(checkout) == current) if automatic else None
-    if not work_links_current(details, controller_matches):
-        raise ValueError("Work Links associations changed during preparation; prepare the current flight")
-    with publication_lock(directory, immediate=automatic) as acquired:
+    if not work_links_current(details, lambda: candidate(checkout) == current):
+        raise ValueError("Checkout or Work Links associations changed during preparation; prepare the current flight")
+    with publication_lock(directory, immediate=True) as acquired:
         if not acquired:
             raise ValueError("Card publication is busy; prepare the current checkout again")
         previous = read_task(snapshot) if snapshot.exists() else {}

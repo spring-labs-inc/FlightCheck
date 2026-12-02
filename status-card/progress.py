@@ -602,9 +602,10 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
             pass
     # Checkout verification can be slow. The final lock protects only the
     # publication preimage and quick comparisons with the Registry and source.
-    work_changed = isinstance(prepared, dict) and not work_links_current(
-        prepared, lambda: maintainer.candidate(checkout) == current_candidate)
-    with locked(directory, immediate=isinstance(prepared, dict)) as acquired:
+    associations = prepared if isinstance(prepared, dict) else {}
+    if not work_links_current(associations, lambda: maintainer.candidate(checkout) == current_candidate):
+        return True
+    with locked(directory, immediate=True) as acquired:
         if acquired is None:
             # Retry on a later tick with a fresh checkout observation.
             return True
@@ -624,7 +625,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
             return True
         candidate_changed = current_candidate != data["candidate"]
         source_changed = value is not None and details_source_value(config) != value
-        if source_changed or work_changed or isinstance(prepared, dict) and not work_links_registry_current(prepared):
+        if source_changed or not work_links_registry_current(associations):
             value = prepared = None
         awaiting_work = automatic and metadata is not None and candidate_changed and not isinstance(prepared, dict)
         details = {}

@@ -1089,3 +1089,89 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertTrue(emitted)
         self.assert_reconciled_owner_scan(emitted[0], early, later)
         self.retain_observations("work-links-lock-handoff-direct.json", {"prior": prior, "emitted": emitted})
+
+    def unbound_publication_fixture(self, *, via_reply=False):
+        controller = self.project / "product.txt"
+        original = controller.read_text()
+        controller.write_text("third legacy controller candidate\n")
+        current = self.maintainer.candidate(self.project)
+        controller.write_text(original)
+        details = self.details([self.link(STARTED)])
+        details["check_plan"] = ["legacy check"]
+        details.pop("checks_unavailable")
+        details["checks"] = [{"name": "legacy check", "candidate": self.maintainer.candidate(self.project),
+                              "state": "passed", "observed_at": self.progress.utc_time()}]
+        directory, token, metadata = self.monitor_fixture(details, via_reply=via_reply)
+        prior = self.progress.snapshot(directory, CARD)
+        self.assertTrue(prior["completeness"]["ready"])
+        self.assertTrue(self.item(prior, STARTED)["metadata"]["ready"])
+        self.assertNotIn("work_links_notice", prior)
+        self.assertNotIn("checkout_binding", details)
+        self.assertEqual(self.registry.read()["records"], [])
+        details["stages"].update({"Implement": "completed", "Cheap Tests": "current"})
+        details["checks"][0].update(candidate=current, observed_at=self.progress.utc_time())
+        self.maintainer.write_json(self.source, details)
+        controller.write_text("second legacy controller candidate\n")
+        superseded = self.maintainer.candidate(self.project)
+        return directory, token, metadata, controller, prior, superseded, current, details
+
+    def assert_unbound_publication_uses_current_candidate(self, prior, during, superseded, current, emitted):
+        self.assertEqual(during, prior, "Keep the ready legacy card during a contended commit")
+        self.assertFalse(any(row["candidate"] == superseded for row in emitted),
+                         "The candidate observed before waiting for the lock was superseded")
+        new = next(row for row in emitted if row["candidate"] != prior["candidate"])
+        self.assertEqual(new["candidate"], current)
+        self.assertTrue(new["completeness"]["ready"])
+        self.assertNotIn("work_links_notice", new)
+        self.assertEqual(new["stages"]["Cheap Tests"], "current")
+        self.assertEqual([(row["candidate"], row["state"]) for row in new["checks"] if not row["stale"]],
+                         [(current, "passed")])
+        self.assertEqual(self.item(new, STARTED)["metadata"]["candidate"], current)
+        self.assertTrue(self.item(new, STARTED)["metadata"]["ready"])
+
+    def test_unbound_monitor_retries_after_controller_drift_during_lock_wait(self):
+        directory, token, metadata, controller, prior, superseded, current, details = self.unbound_publication_fixture()
+        source = self.source.read_bytes()
+
+        def prepare_legacy_links(candidate):
+            metadata.poll(directory, str(self.project), CARD, candidate, details["links"],
+                          fetch=False, source=details, before=self.progress.snapshot(directory, CARD))
+            metadata.thread.join(8)
+            self.assertIsInstance(metadata.result, list, "Exercise the legacy monitor result, without automatic Work Links")
+
+        prepare_legacy_links(superseded)
+        with self.publications(directory) as emitted:
+            errors = self.hold_publication_lock(
+                directory, lambda: self.heartbeat(directory, token, metadata),
+                lambda: controller.write_text("third legacy controller candidate\n"))
+            during = self.progress.snapshot(directory, CARD)
+            prepare_legacy_links(current)
+            self.heartbeat(directory, token, metadata)
+        self.retain_observations("work-links-unbound-lock-monitor.json", {"prior": prior, "during": during, "emitted": emitted})
+        self.assertEqual(errors, [])
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assert_unbound_publication_uses_current_candidate(prior, during, superseded, current, emitted)
+
+    def test_unbound_direct_retries_after_controller_drift_during_lock_wait(self):
+        directory, _, _, controller, prior, superseded, current, _ = self.unbound_publication_fixture(via_reply=True)
+        state = self.maintainer.state_dir(self.project)
+        source = self.source.read_bytes()
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=self.source, session=None,
+                               verdict=None, verdict_candidate=None)
+
+        def publish():
+            self.maintainer.show_card(self.project, state, args)
+
+        with self.publications(directory) as emitted, \
+                patch.object(self.maintainer, "task_dir", return_value=directory), \
+                patch.object(self.progress, "start_monitor"):
+            errors = self.hold_publication_lock(
+                directory, publish, lambda: controller.write_text("third legacy controller candidate\n"))
+            during = self.progress.snapshot(directory, CARD)
+            publish()
+        self.retain_observations("work-links-unbound-lock-direct.json", {"prior": prior, "during": during, "emitted": emitted})
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assert_unbound_publication_uses_current_candidate(prior, during, superseded, current, emitted)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], ValueError)
+        self.assertIn("publication is busy", str(errors[0]))
