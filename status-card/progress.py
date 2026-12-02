@@ -505,6 +505,17 @@ def completed_links(rows, data, started_at=None):
     return result
 
 
+def details_source_value(source):
+    if source:
+        try:
+            value = json.loads(Path(source).read_text(encoding="utf-8"))
+            if isinstance(value, dict):
+                return value
+        except (OSError, ValueError, TypeError):
+            pass
+    return None
+
+
 def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recovery=None, metadata=None):
     """One deterministic observation tick; returns whether monitoring continues."""
     import maintainer
@@ -515,11 +526,10 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
     prepared = source_value = prepared_candidate = None
     if metadata is not None:
         observed = maintainer.read_json(directory / "monitor.json")
-        if observed.get("token") == token and observed.get("details_source"):
+        if observed.get("token") == token:
+            source_value = details_source_value(observed.get("details_source"))
+        if source_value is not None:
             try:
-                source_value = json.loads(Path(observed["details_source"]).read_text(encoding="utf-8"))
-                if not isinstance(source_value, dict):
-                    raise ValueError("Expected a details object")
                 prior = observed.get("source_value", {})
                 current = snapshot(directory, observed["task"])
                 prepared_candidate = maintainer.candidate(Path(observed["checkout"]))
@@ -555,15 +565,8 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                            action="Run prepare to resume progress on the preserved task route.")
             return False
         details = {}
-        value = None
         source = config.get("details_source")
-        if source:
-            try:
-                parsed = json.loads(Path(source).read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    value = parsed
-            except (OSError, ValueError, TypeError):
-                pass
+        value = details_source_value(source)
         current_candidate = maintainer.candidate(Path(config["checkout"]))
         same_source = value is not None and all(value.get(key) == (source_value or {}).get(key)
                                                  for key in LINK_SOURCE_FIELDS)
@@ -573,8 +576,6 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
         candidate_changed = current_candidate != data["candidate"]
         automatic = "work_links_notice" in data
         awaiting_work = automatic and metadata is not None and candidate_changed and not isinstance(prepared, dict)
-        if candidate_changed and not awaiting_work:
-            data["candidate"] = current_candidate
         if value is not None and not awaiting_work:
             try:
                 before = config.get("source_value", {})
@@ -593,7 +594,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                     for key in ("links", "tracked_flights", "work_links_notice", "links_unavailable"):
                         details.pop(key, None)
                 elif "links" in details:
-                    details["links"] = pending_links(details["links"], data, now)
+                    details["links"] = pending_links(details["links"], {**data, "candidate": current_candidate}, now)
                 if prepared is not None:
                     if isinstance(prepared, dict):
                         for key in ("links", "tracked_flights", "work_links_notice", "links_unavailable"):
@@ -601,7 +602,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                                 details[key] = prepared[key]
                     elif not automatic:
                         # A changed legacy source retains its own work status.
-                        latest = {**data, "links": details.get("links", data.get("links", []))}
+                        latest = {**data, "candidate": current_candidate, "links": details.get("links", data.get("links", []))}
                         completed = completed_links(prepared, latest, metadata.started_at)
                         normalized_links = normalize_details({"links": completed, "task": data["task"],
                                                                "candidate": current_candidate})["links"]
@@ -616,10 +617,17 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                         if old.get(key) != row:
                             current[key] = row
                     details["checks"] = list(current.values())
-                if details:
-                    config["source_value"] = value
             except (OSError, ValueError, TypeError, KeyError):
                 details = {}
+            # Source writers can replace the details file while Git and Registry
+            # observations are being validated. Recheck it at the publish boundary.
+            if details_source_value(source) != value:
+                details = {}
+                awaiting_work = automatic and metadata is not None and candidate_changed
+            elif details:
+                config["source_value"] = value
+        if candidate_changed and not awaiting_work:
+            data["candidate"] = current_candidate
         # Publish on the 8s source tick, leaving healthy processing margin
         # inside the 10s heartbeat bound instead of waiting for the 12s tick.
         heartbeat = now - seconds(fresh["publisher_heartbeat_at"]) >= HEARTBEAT_SECONDS - 2

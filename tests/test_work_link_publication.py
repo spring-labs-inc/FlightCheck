@@ -543,3 +543,54 @@ const {harness,snapshot} = require(process.argv[1]);
             self.assertEqual(self.item(publication, 99)["description"], "Tracker details 99.")
             self.assertEqual(self.visible(publication), {self.link(STARTED)["url"]: "active"})
             self.assertIn(a, publication["tracked_flights"])
+
+    def test_source_replacement_during_checkout_revalidation(self):
+        from link_metadata import prepare_publication
+        import work_links
+        flight = self.adopt(STARTED, roadmap=False)
+        self.start(STARTED)
+        execution_candidate = self.maintainer.candidate(self.workers[flight][0])
+        source_one = self.details([self.link(STARTED)])
+        source_one["tracked_flights"] = {
+            flight: {"candidate": execution_candidate, "stage_candidate": execution_candidate, "stage": "Implement"},
+        }
+        directory, token, metadata = self.monitor_fixture(source_one)
+        prior = self.progress.snapshot(directory, CARD)
+        (self.project / "product.txt").write_text("new controller candidate\n")
+        candidate = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": candidate}, source_one, self.project, before=prior)
+        source_two = copy.deepcopy(source_one)
+        source_two["links"].append(self.link(99))
+        source_two["tracked_flights"][flight]["stage"] = "Authoritative Gates"
+        revalidate = work_links.checkouts_current
+        publish = self.progress.publish_locked
+        publications = []
+
+        class Held:
+            key = "prepared-before-checkout-revalidation"
+            def poll(self, *args, **kwargs):
+                return held
+
+        def replace_source(observations):
+            self.maintainer.write_json(self.source, source_two)
+            return revalidate(observations)
+
+        def observe_publication(*args, **kwargs):
+            publish(*args, **kwargs)
+            publications.append(self.progress.snapshot(directory, CARD))
+
+        with patch.object(self.progress, "publish_locked", side_effect=observe_publication):
+            with patch.object(work_links, "checkouts_current", side_effect=replace_source) as replaced:
+                observed = self.heartbeat(directory, token, Held())
+            replaced.assert_called_once()
+            self.assertEqual(observed["candidate"], prior["candidate"])
+            self.assertEqual(observed["tracked_flights"][flight]["stage"], "Implement")
+            for _ in range(5):
+                self.heartbeat(directory, token, metadata)
+        current = [data for data in publications if data["candidate"] == candidate]
+        self.assertTrue(current)
+        for publication in current:
+            self.assertEqual(self.item(publication, 99)["description"], "Tracker details 99.")
+            self.assertEqual(publication["tracked_flights"][flight]["stage"], "Authoritative Gates")
+            self.assertEqual(self.visible(publication), {self.link(STARTED)["url"]: "active"})
