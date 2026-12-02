@@ -1,5 +1,6 @@
 """Public card publication tests with real Git checkouts and read-only tracker fixtures."""
 import copy
+from contextlib import contextmanager
 import importlib
 import json
 import os
@@ -62,6 +63,7 @@ class WorkLinkPublicationTests(unittest.TestCase):
         for pull in (151, 152):
             self.provider.rows[f"repos/{REPOSITORY}/pulls/{pull}"] = self.tracker_row(
                 pull, route="pull", merged_at="2026-01-02T00:00:00Z")
+        self.provider.rows[f"repos/{REPOSITORY}/pulls/153"] = self.tracker_row(153, route="pull")
         self.provider.save()
 
     def tracker_row(self, number, route="issues", **changes):
@@ -243,7 +245,7 @@ const {harness,snapshot} = require(process.argv[1]);
         self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"]["state"] = "closed"
         self.provider.save()
         queued = {**self.link(QUEUED), "flight": b}
-        details = self.details([self.link(STARTED), queued])
+        details = self.details([self.link(STARTED), queued, self.link(153, "pr")])
         queued_head = self.maintainer.candidate(self.workers[b][0])
         details["tracked_flights"] = {b: {"candidate": queued_head, "stage_candidate": queued_head, "stage": "Implement"}}
         self.assertTrue(self.layout(self.publish(details))["hidden"])
@@ -255,30 +257,105 @@ const {harness,snapshot} = require(process.argv[1]);
         active_b = {self.link(QUEUED)["url"]: "active"}
         self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_a})
         self.start(QUEUED)
-        self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_a, **active_b})
-        self.provider.rows[f"repos/{REPOSITORY}/pulls/151"].pop("merged_at")
-        self.provider.save()
-        self.finish(STARTED, a)
-        self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_b, self.link(STARTED)["url"]: "completed"})
+        both = self.publish(details)
+        self.assertEqual(self.visible(both), {**subtask, **active_a, **active_b})
+        delivery, remote = self.integrate(a)
+        delivery_pr = {self.link(151, "pr")["url"]: "completed"}
+        merged_only = self.publish(details)
+        self.assertEqual(self.visible(merged_only), {**subtask, **delivery_pr, **active_a, **active_b})
+        self.release_fixture(a, delivery)
 
-    def finish(self, issue, flight, *, tracker_open=False):
-        def integrated(record):
+        actual = self.provider.rows[f"repos/{REPOSITORY}/pulls/151"]
+        actual["merge_commit_sha"] = delivery["head"]
+        rejected = self.accept_delivered(STARTED, a, remote)
+        self.assertEqual(rejected.get("work_observation"), "unverified")
+        self.assertNotEqual(self.registry.get(a)["status_sync"]["card_work"][str(STARTED)]["state"], "accepted")
+        invalid_delivery = self.publish(details)
+        self.assertNotEqual(self.visible(invalid_delivery).get(self.link(STARTED)["url"]), "completed")
+
+        actual["merge_commit_sha"] = delivery["merge_commit"]
+        result = self.accept_delivered(STARTED, a, remote)
+        self.assertEqual(result["state"], "disabled")
+        self.assertNotIn("work_observation", result)
+        expected = {**subtask, **delivery_pr, **active_b, self.link(STARTED)["url"]: "completed"}
+        accepted_open = self.publish(details)
+        self.assertEqual(self.visible(accepted_open), expected)
+        self.assertEqual(self.item(accepted_open, STARTED)["metadata"]["provider_state"], "open")
+        unmerged = next(row for row in accepted_open["links"] if row["url"] == self.link(153, "pr")["url"])
+        self.assertTrue(unmerged["metadata"]["ready"])
+        self.assertEqual(unmerged["metadata"]["provider_state"], "open")
+        self.assertEqual(unmerged["work_status"]["state"], "pending")
+
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}"].update(state="closed", state_reason="completed")
+        self.provider.save()
+        self.age_metadata(self.root, STARTED)
+        accepted_closed = self.publish(details)
+        self.assertEqual(self.visible(accepted_closed), expected)
+        self.assertEqual(self.item(accepted_closed, STARTED)["metadata"]["provider_state"], "closed")
+        self.retain_observations("work-links-completion-transitions.json", {
+            "both_started": both, "merged_only": merged_only, "invalid_delivery": invalid_delivery,
+            "invalid_delivery_event": rejected, "accepted_before_tracker_closure": accepted_open,
+            "accepted_after_tracker_closure": accepted_closed,
+        })
+
+    def integrate(self, flight):
+        worker = self.workers[flight][0]
+        (worker / "accepted.txt").write_text("integrated fixture delivery\n")
+        self.git(worker, "add", "accepted.txt")
+        self.git(worker, "commit", "-qm", "Accepted fixture delivery")
+        head = self.git(worker, "rev-parse", "HEAD")
+        self.git(self.project, "merge", "--no-ff", "-qm", "Integrated fixture delivery", flight)
+        merge = self.git(self.project, "rev-parse", "HEAD")
+        remote = self.root / "delivery-fixture.git"
+        self.git(self.project, "init", "-q", "--bare", str(remote))
+        self.git(self.project, "push", "-q", str(remote), "refs/heads/main:refs/heads/main")
+        repository = {"full_name": REPOSITORY}
+        self.provider.rows[f"repos/{REPOSITORY}/pulls/151"].update(
+            merged=True, state="closed", merge_commit_sha=merge,
+            base={"ref": "main", "repo": repository}, head={"sha": head, "repo": repository})
+        self.provider.save()
+        self.update_record(flight, lambda record: record.update(pull_requests=[151]))
+        delivery = {"repository": REPOSITORY, "source_base": self.base, "head": head,
+                    "merge_commit": merge, "merged": True, "target": "main", "pull_request": 151}
+        return delivery, remote
+
+    def release_fixture(self, flight, delivery):
+        def released(record):
             record["pull_requests"] = [151]
             record["lifecycle"] = {"state": "closed", "disposition": "closed—cleanup complete"}
-        self.update_record(flight, integrated)
+            record["cleanup"] = {"protocol": "required-v1", "inventory": [], "operations": [], "state": "closed",
+                                 "frozen_binding": {"source_head": delivery["head"]}, "frozen_delivery": delivery,
+                                 "closure": {"complete": True, "cleanup_complete": True, "blockers": [], "artifacts": []}}
+        self.update_record(flight, released)
+        worker = self.workers[flight][0]
+        self.git(self.project, "worktree", "remove", str(worker))
+        self.assertFalse(worker.exists())
+
+    def accept_delivered(self, issue, flight, remote):
         event = {"kind": "accepted_completion", "issues": [issue],
                  "reference": "Fixture independently accepted scope and disposition",
                  "completion": {"accepted": True, "full_scope": True, "reference": "Fixture accepted full issue"}}
-        endpoint = f"repos/{REPOSITORY}/issues/{issue}"
-        self.provider.rows[endpoint].update(state="open" if tracker_open else "closed",
-                                            state_reason=None if tracker_open else "completed")
-        self.provider.save()
-        def read_issue(route, *args, **kwargs):
-            self.assertEqual(route, endpoint)
+        lifecycle = importlib.import_module("flight_lifecycle")
+        advertised = lifecycle._advertised
+
+        def fixture_provider_read(route, *args, **kwargs):
+            self.assertIn(route, (f"repos/{REPOSITORY}/pulls/151", f"repos/{REPOSITORY}/issues/{issue}"))
             return self.provider.rows[route]
-        with patch.object(self.guard, "_gh", side_effect=read_issue):
-            self.sync.synchronize(self.registry, flight, event, checkout=self.project,
-                                  verifier=lambda *args: {"status": "verified", "closed": True})
+
+        def fixture_target(checkout, endpoint, ref):
+            self.assertEqual(endpoint, f"https://github.com/{REPOSITORY}.git")
+            return advertised(checkout, str(remote), ref)
+
+        with patch.object(self.guard, "_gh", side_effect=fixture_provider_read), \
+                patch.object(lifecycle, "_advertised", side_effect=fixture_target):
+            return self.sync.synchronize(self.registry, flight, event, checkout=self.project)
+
+    def finish(self, issue, flight):
+        delivery, remote = self.integrate(flight)
+        self.release_fixture(flight, delivery)
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{issue}"].update(state="closed", state_reason="completed")
+        self.provider.save()
+        return self.accept_delivered(issue, flight, remote)
 
     def test_verified_epic_roles(self):
         flight = self.adopt(STARTED)
@@ -345,6 +422,24 @@ const {harness,snapshot} = require(process.argv[1]);
             metadata.thread.join(timeout=10)
         return self.progress.snapshot(directory, CARD)
 
+    @contextmanager
+    def publications(self, directory):
+        publish = self.progress.publish_locked
+        observed = []
+
+        def record(*args, **kwargs):
+            publish(*args, **kwargs)
+            observed.append(self.progress.snapshot(directory, CARD))
+
+        with patch.object(self.progress, "publish_locked", side_effect=record):
+            yield observed
+
+    @staticmethod
+    def retain_observations(name, observations):
+        directory = os.environ.get("FLIGHTCHECK_REPORT_DIR")
+        if directory:
+            (Path(directory) / name).write_text(json.dumps(observations, indent=2) + "\n")
+
     @staticmethod
     def item(data, number):
         return next(row for row in data["links"] if row["kind"] == "issue" and row["label"] == f"#{number}")
@@ -376,23 +471,36 @@ const {harness,snapshot} = require(process.argv[1]);
         self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"] = {"error": "HTTP 503"}
         self.provider.save()
         self.age_metadata(directory, QUEUED)
-        outage = [self.heartbeat(directory, token, metadata) for _ in range(4)][-1]
-        self.assertEqual(self.visible(outage), active_a)
-        self.assertEqual(self.item(outage, QUEUED)["metadata"]["state"], "stale")
-        self.assertEqual(self.item(outage, QUEUED)["description"], "Tracker details 146.")
+        with self.publications(directory) as outage:
+            for _ in range(4):
+                latest = self.heartbeat(directory, token, metadata)
+        self.assertTrue(outage)
+        for observation in outage:
+            self.assertEqual(self.visible(observation), active_a)
+            self.assertEqual(self.item(observation, STARTED)["description"], "Tracker details 150.")
+            self.assertEqual(self.item(observation, QUEUED)["description"], "Tracker details 146.")
+        self.assertEqual(self.item(latest, QUEUED)["metadata"]["state"], "stale")
         self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"] = self.tracker_row(
             QUEUED, body="Recovered current details.", updated_at="2026-02-01T00:00:00Z")
         self.provider.save()
         self.start(QUEUED)
-        observations = [self.heartbeat(directory, token, metadata) for _ in range(6)]
+        with self.publications(directory) as recovery:
+            for _ in range(6):
+                latest = self.heartbeat(directory, token, metadata)
         self.assertEqual(self.source.read_bytes(), source)
-        for publication in observations:
+        self.assertTrue(recovery)
+        for publication in recovery:
+            visible = self.visible(publication)
+            self.assertEqual(visible.get(self.link(STARTED)["url"]), "active")
+            self.assertEqual(self.item(publication, STARTED)["description"], "Tracker details 150.")
             has_recovered_details = self.item(publication, QUEUED).get("description") == "Recovered current details."
-            has_active_issue = self.visible(publication) == {**active_a, **active_b}
+            has_active_issue = visible.get(self.link(QUEUED)["url"]) == "active"
             self.assertEqual(has_recovered_details, has_active_issue)
-        latest = observations[-1]
         self.assertEqual(self.visible(latest), {**active_a, **active_b})
         self.assertTrue(self.item(latest, QUEUED)["metadata"]["ready"])
+        self.retain_observations("work-links-outage-publications.json", {
+            "initial": initial, "outage": outage, "recovery": recovery,
+        })
 
     def test_late_independent_checkout_result(self):
         from link_metadata import prepare_publication
@@ -469,19 +577,26 @@ const {harness,snapshot} = require(process.argv[1]);
         details = self.details([self.link(STARTED), self.link(QUEUED)])
         previously_active = self.publish(details)
         self.assertEqual(self.visible(previously_active), {self.link(STARTED)["url"]: "active"})
-        self.provider.rows[f"repos/{REPOSITORY}/pulls/151"].pop("merged_at")
-        self.provider.save()
-        self.finish(STARTED, a, tracker_open=True)
+        delivery, remote = self.integrate(a)
+        self.release_fixture(a, delivery)
+        result = self.accept_delivered(STARTED, a, remote)
+        self.assertNotIn("work_observation", result)
+        delivery_pr = self.link(151, "pr")["url"]
+        expected = {self.link(STARTED)["url"]: "completed", delivery_pr: "completed"}
+        preclosure = self.publish(details, candidate="before-tracker-closure")
+        self.assertEqual(self.visible(preclosure), expected)
+        self.assertEqual(self.item(preclosure, STARTED)["metadata"]["provider_state"], "open")
         self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}"].update(state="closed", state_reason="completed")
         self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"].update(state="closed", state_reason="completed")
         self.provider.save()
         self.age_metadata(self.root, STARTED)
         self.age_metadata(self.root, QUEUED)
         after = self.publish(details, candidate="after-tracker-closure")
-        self.assertEqual(self.visible(after), {self.link(STARTED)["url"]: "completed"})
+        self.assertEqual(self.visible(after), expected)
         self.assertEqual(self.item(after, STARTED)["metadata"]["provider_state"], "closed")
         self.assertEqual(self.item(after, QUEUED)["metadata"]["provider_state"], "closed")
         self.assertFalse(any(row[4] != "GET" for row in self.provider.calls()))
+        self.retain_observations("work-links-late-tracker-closure.json", {"before": preclosure, "after": after})
 
     def test_registry_write_during_validation_rejects_publication(self):
         from link_metadata import prepare_publication
@@ -667,3 +782,53 @@ const {harness,snapshot} = require(process.argv[1]);
             self.assertTrue(publication["completeness"]["ready"])
             self.assertEqual(set(publication["tracked_flights"]), {started, queued})
             self.assertEqual(self.visible(publication), expected)
+
+    def test_controller_drift_mid_validation(self):
+        from link_metadata import prepare_publication
+        import work_links
+        flight = self.adopt(STARTED, roadmap=False)
+        self.adopt(QUEUED, roadmap=False)
+        self.start(STARTED)
+        head = self.maintainer.candidate(self.workers[flight][0])
+        details = self.details([self.link(STARTED), self.link(QUEUED)])
+        details["tracked_flights"] = {
+            flight: {"candidate": head, "stage_candidate": head, "stage": "Implement"},
+        }
+        directory, token, metadata = self.monitor_fixture(details)
+        prior = self.progress.snapshot(directory, CARD)
+        controller_file = self.project / "product.txt"
+        controller_file.write_text("controller candidate two\n")
+        held_candidate = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": held_candidate}, details, self.project, before=prior)
+        real_revalidate = work_links.checkouts_current
+        registry = self.registry.read()["revision"]
+        source = self.source.read_bytes()
+
+        class Held:
+            key = "prepared-before-controller-change"
+            def poll(self, *args, **kwargs):
+                return held
+
+        def advance_controller(observations):
+            controller_file.write_text("controller candidate three\n")
+            return real_revalidate(observations)
+
+        with self.publications(directory) as emitted:
+            with patch.object(work_links, "checkouts_current", side_effect=advance_controller) as changed:
+                during_drift = self.heartbeat(directory, token, Held())
+            changed.assert_called_once()
+            self.assertEqual(during_drift["candidate"], prior["candidate"])
+            current = self.maintainer.candidate(self.project)
+            for _ in range(5):
+                self.heartbeat(directory, token, metadata)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertFalse(any(row["candidate"] == held_candidate for row in emitted))
+        current_publications = [row for row in emitted if row["candidate"] == current]
+        self.assertTrue(current_publications)
+        first = current_publications[0]
+        self.assertEqual(self.visible(first), {self.link(STARTED)["url"]: "active"})
+        self.assertEqual(first["tracked_flights"][flight], details["tracked_flights"][flight])
+        self.assertTrue(self.item(first, STARTED)["metadata"]["ready"])
+        self.assertTrue(self.item(first, QUEUED)["metadata"]["ready"])

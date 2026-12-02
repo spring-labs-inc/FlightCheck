@@ -573,11 +573,11 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
         details = {}
         automatic = "work_links_notice" in data
         value = details_source_value(config) if automatic or config.get("details_source") else None
-        current_candidate = maintainer.candidate(Path(config["checkout"]))
+        checkout = Path(config["checkout"])
+        current_candidate = maintainer.candidate(checkout)
         same_source = value is not None and all(value.get(key) == (source_value or {}).get(key)
                                                  for key in LINK_SOURCE_FIELDS)
-        if (prepared_candidate != current_candidate or not same_source
-                or isinstance(prepared, dict) and not work_links_current(prepared)):
+        if prepared_candidate != current_candidate or not same_source:
             prepared = None
         candidate_changed = current_candidate != data["candidate"]
         awaiting_work = automatic and metadata is not None and candidate_changed and not isinstance(prepared, dict)
@@ -589,7 +589,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 # Execution belongs to the recorded flight projection, even when
                 # that projection has not changed since the previous source tick.
                 details.pop("execution", None)
-                identity = maintainer.checkout_details(Path(config["checkout"]), config["task"], value.get("checkout_binding"), current_candidate)
+                identity = maintainer.checkout_details(checkout, config["task"], value.get("checkout_binding"), current_candidate)
                 execution = normalize_details({"execution": identity["execution"]})["execution"]
                 if execution != data.get("execution"):
                     # Refresh selected-flight identity without replacing source-owned
@@ -624,9 +624,11 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                     details["checks"] = list(current.values())
             except (OSError, ValueError, TypeError, KeyError):
                 details = {}
-            # Source writers can replace the details file while Git and Registry
-            # observations are being validated. Recheck it at the publish boundary.
-            if details_source_value(config) != value:
+            # The controller can be distinct from all Registry-owned checkouts.
+            # Recheck it after their observations, then compare the details source last.
+            work_changed = isinstance(prepared, dict) and not work_links_current(
+                prepared, lambda: maintainer.candidate(checkout) == current_candidate)
+            if work_changed or details_source_value(config) != value:
                 details = {}
                 awaiting_work = automatic and metadata is not None and candidate_changed
             elif details:

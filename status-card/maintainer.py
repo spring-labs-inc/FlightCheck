@@ -319,7 +319,10 @@ def show_card(checkout, state, args):
         details.pop("worktree", None)
         binding = details.pop("checkout_binding", None)
         details.update(checkout_details(checkout, args.task, binding, current))
-        check_publication_base(before, previous, data, details)
+        controller_matches = None
+        if "work_links_notice" in details:
+            controller_matches = lambda: candidate(checkout) == current
+        check_publication_base(before, previous, data, details, controller_matches=controller_matches)
         if args.details and json.loads(args.details.read_text(encoding="utf-8")) != original_details:
             raise ValueError("Details source changed during card preparation")
         publish_locked(snapshot, data, details, record_verdict=bool(args.verdict))
