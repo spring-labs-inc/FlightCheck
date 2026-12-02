@@ -202,13 +202,14 @@ class Fixture(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="fc135-")
         self.addCleanup(temporary.cleanup)
         self.area = Path(temporary.name).resolve()
-        for name in ("home", "xdg-state", "xdg-config", "state", "installer-state"):
+        for name in ("home", "xdg-state", "xdg-config", "state", "installer-state", "audit-report-output"):
             (self.area / name).mkdir(mode=0o700)
         self.env = {key: value for key, value in os.environ.items()
                     if key not in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "FLIGHTCHECK_REGISTRY", "FLIGHTCHECK_FLIGHT")}
         self.env.update(HOME=str(self.area / "home"), XDG_STATE_HOME=str(self.area / "xdg-state"),
                         XDG_CONFIG_HOME=str(self.area / "xdg-config"), FLIGHTCHECK_STATE_DIR=str(self.area / "state"),
                         FLIGHTCHECK_INSTALLER_STATE_DIR=str(self.area / "installer-state"),
+                        TMPDIR=str(self.area / "audit-report-output"),
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
                         GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
                         GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid",
@@ -939,6 +940,28 @@ class InitSkillTests(Fixture):
 
 
 class AuditTests(Fixture):
+    def test_canonical_actionable_contract(self):
+        project = self.project(origin="https://github.com/acme/widget.git")
+        source = self.source(PRODUCT, "actionable-canonical-source")
+        self.install(source, project)
+        helper = "workflow/scripts/repository_audit.py"
+        self.assertEqual((project / ".flightcheck/scripts/repository_audit.py").read_bytes(),
+                         (source / helper).read_bytes(), "Both clients must use the actual shared backend")
+        canonical = (source / "workflow/skills/flightcheck-audit/SKILL.md").read_text()
+        for base in CLIENT_ROOTS.values():
+            installed = project / base / "flightcheck-audit"
+            text = (installed / "SKILL.md").read_text()
+            self.assertEqual(body(installed / "SKILL.md"), body(source / "workflow/skills/flightcheck-audit/SKILL.md"))
+            for required in ("HTML", "JSON", "report_files", "--offline"):
+                self.assertIn(required, text)
+            self.assertNotIn("Offer to save", text)
+            public_commands = [line.strip() for line in code_text(text).splitlines()
+                               if " audit" in line and not line.strip().startswith("#")]
+            self.assertTrue(any("--offline" not in line for line in public_commands),
+                            "Normal permitted enrichment must not be hardcoded offline")
+            self.assertIs(frontmatter(installed / "SKILL.md")["disable-model-invocation"], True)
+        self.assertIn("read-only", canonical)
+
     def run_audit(self, project, *args, entry=None):
         command = [sys.executable, "-B", str(entry or PRODUCT / "workflow/scripts/repository_audit.py")]
         command += ["audit"] if entry else ["--checkout", str(project)]

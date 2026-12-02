@@ -495,8 +495,8 @@ def _integration(reader, root, oid, record, target, delivery):
         return _unknown("Source object is absent locally; audit does not fetch")
     if not record or not delivery:
         return _unknown("No uniquely associated, fresh verified delivery metadata")
-    if not target.get("oid") or target.get("freshness") == "cached":
-        return _unknown(target.get("reason") or "Actual target object unavailable")
+    if not target.get("oid") or target.get("freshness") != "actual-remote":
+        return _unknown(target.get("reason") or "Actual remote target observation unavailable; local/cached comparison is not current remote proof")
     try:
         # Isolate inherited Git configuration/environment without changing the
         # caller's process state. The shared function is a read-only assessor.
@@ -573,7 +573,625 @@ def _recommendation(row):
             "prerequisites": prerequisites, "cleanup_authorized": False}
 
 
-def audit(checkout, registry, repository_id, remote=True, policy=None, client_observations=None):
+MAX_PROVIDER_PAGES = 3
+MAX_HISTORY_COMMITS = 2000
+
+
+def _provider_inventory(reader, repository, enabled):
+    coverage = {'status': 'offline' if not enabled else 'unavailable', 'source': 'bounded GitHub GET',
+                'observed_at': _now(), 'pages_observed': 0, 'limits': [], 'omitted': False}
+    if not enabled or not _REPOSITORY.fullmatch(repository):
+        coverage['limits'].append('Live provider associations not observed in explicit offline mode'
+                                  if not enabled else 'Supported provider identity unavailable')
+        return [], coverage
+    rows = []
+    for page in range(1, MAX_PROVIDER_PAGES + 1):
+        try:
+            response = reader.run(['gh', 'api', 'repos/' + repository + '/pulls?state=all&per_page=100&page=' + str(page),
+                                   '--method', 'GET', '--hostname', 'github.com', '--header',
+                                   'Accept: application/vnd.github+json'], 'provider association listing', allow_failure=True)
+            if response.returncode:
+                denied = bool(re.search(rb'\b(401|403)\b|forbidden|denied', response.stderr, re.I))
+                raise AuditUnavailable('Provider association access denied' if denied else 'Provider association source unavailable')
+            values = json.loads(response.stdout)
+            if not isinstance(values, list):
+                raise AuditUnavailable('Provider association page malformed')
+            coverage['pages_observed'] += 1
+            rows.extend(value for value in values[:100] if isinstance(value, dict))
+            if len(values) < 100:
+                coverage['status'] = 'complete'
+                break
+            coverage['omitted'] = True
+        except (AuditUnavailable, OSError, ValueError) as error:
+            coverage['status'] = 'partial' if rows else ('denied' if 'denied' in str(error).lower() else 'unavailable')
+            coverage['omitted'] = bool(rows)
+            coverage['limits'].append('Association page ' + str(page) + ': ' + str(error))
+            break
+    else:
+        coverage['status'] = 'partial'
+        coverage['limits'].append('Association pagination stopped at bounded page ' + str(MAX_PROVIDER_PAGES))
+    if coverage['status'] == 'complete':
+        coverage['omitted'] = False
+    return rows, coverage
+
+
+def _associations(row, pulls, repository):
+    identity = row['identity']; ref = identity.get('ref') or ''
+    name = ref.removeprefix('refs/heads/') if ref.startswith('refs/heads/') else None
+    if ref.startswith('refs/remotes/'):
+        name = ref[len('refs/remotes/'):].partition('/')[2]
+    result, matched = [], []
+    for owner in row['owners']:
+        for kind, field, segment in [('issue', 'issues', 'issues'), ('pull_request', 'pull_requests', 'pull')]:
+            for number in owner[field]:
+                result.append({'kind': kind, 'number': number, 'basis': 'registry', 'source': owner['flight'],
+                               'url': 'https://github.com/' + repository + '/' + segment + '/' + str(number)})
+    for pull in pulls:
+        head, base = pull.get('head') or {}, pull.get('base') or {}
+        head_repo, base_repo = head.get('repo') or {}, base.get('repo') or {}
+        if (head_repo.get('full_name', '').lower() != repository.lower()
+                or base_repo.get('full_name', '').lower() != repository.lower()):
+            continue
+        exact = (identity.get('oid') == head.get('sha') and name == head.get('ref'))
+        merge_identity = identity.get('oid') == pull.get('merge_commit_sha') and _OID.fullmatch(identity.get('oid') or '')
+        if not exact and not merge_identity:
+            continue
+        number = pull.get('number')
+        if type(number) is not int or number <= 0:
+            continue
+        matched.append(pull)
+        result.append({'kind': 'pull_request', 'number': number, 'basis': 'exact_source_identity' if exact else 'merge_identity',
+                       'repository': repository, 'head_ref': head.get('ref'), 'head_oid': head.get('sha'),
+                       'title': pull.get('title', ''), 'state': pull.get('state'),
+                       'url': 'https://github.com/' + repository + '/pull/' + str(number), 'source': 'fresh provider metadata'})
+        body = pull.get('body') or ''
+        if not isinstance(body, str):
+            body = ''
+        closing = {int(n) for n in re.findall(r'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b', body)}
+        references = {int(n) for n in re.findall(r'(?<![A-Za-z0-9_/])#(\d+)\b', body)}
+        for issue in sorted(closing | references):
+            result.append({'kind': 'issue', 'number': issue,
+                           'basis': 'closing_metadata' if issue in closing else 'reference_metadata',
+                           'source': 'PR ' + str(number) + ' body directive/reference; not an issue-completion observation',
+                           'url': 'https://github.com/' + repository + '/issues/' + str(issue)})
+    if name:
+        for number in set(re.findall(r'(?i)\bissue[-_/]?(\d+)\b', name)):
+            result.append({'kind': 'issue', 'number': int(number), 'basis': 'name_hint',
+                           'source': 'Branch spelling only; no ownership, completion or authority',
+                           'url': 'https://github.com/' + repository + '/issues/' + number})
+    unique = []
+    for value in result:
+        if value not in unique:
+            unique.append(value)
+    return unique, matched
+
+
+def _actual_target(reader, root, branch, remotes, repository, fallback):
+    branch = branch or fallback.get('ref') or ''
+    branch = branch.removeprefix('refs/heads/')
+    if branch.startswith('refs/remotes/'):
+        branch = branch[len('refs/remotes/'):].partition('/')[2]
+    endpoints = [x for x in remotes if (x.get('repository') or '').lower() == repository.lower()
+                 and 'fetch' in x.get('roles', [])]
+    preferred = [x for x in endpoints if x['remote'] == 'origin']
+    endpoints = preferred or endpoints
+    if len(endpoints) == 1 and endpoints[0]['available']:
+        endpoint = endpoints[0]
+        oid = endpoint['heads'].get('refs/heads/' + branch)
+        return {'ref': 'refs/remotes/' + endpoint['remote'] + '/' + branch, 'oid': oid,
+                'freshness': 'actual-remote', 'remote': endpoint['remote'], 'endpoint': endpoint['endpoint'],
+                'reason': None if oid else 'Actual advertised target is absent'}
+    if not endpoints:
+        reason = 'No matching repository fetch endpoint establishes the actual target'
+    elif len(endpoints) != 1:
+        reason = 'Multiple matching fetch endpoints require exact actual-target reconciliation'
+    else:
+        reason = 'Actual target advertisement unavailable: ' + (endpoints[0].get('reason') or 'No live observation')
+    return {'ref': 'refs/heads/' + branch if branch else None, 'oid': None,
+            'freshness': 'unavailable', 'reason': reason}
+
+
+def _associated_delivery(reader, root, oid, pull, records):
+    if not (pull.get('merged') is True or pull.get('merged_at')):
+        return None
+    merge, head = pull.get('merge_commit_sha'), (pull.get('head') or {}).get('sha')
+    if (oid not in (head, merge) or not _OID.fullmatch(head or '')
+            or not _OID.fullmatch(merge or '')):
+        return None
+    base = next((x.get('checkout_guard', {}).get('base', {}).get('commit') for x in records
+                 if x.get('delivery', {}).get('head') == head), None)
+    if not base:
+        # The integration's first parent identifies the pre-integration target;
+        # use its common ancestor with the exact original source, never current main.
+        parent = reader.git(root, 'rev-parse', '--verify', '--end-of-options', merge + '^1', allow_failure=True)
+        if parent.returncode:
+            return None
+        prior = os.fsdecode(parent.stdout).strip()
+        answer = reader.git(root, 'merge-base', head, prior, allow_failure=True)
+        base = os.fsdecode(answer.stdout).strip() if not answer.returncode else None
+    if not _OID.fullmatch(base or ''):
+        return None
+    return {'repository': (pull.get('base', {}).get('repo') or {}).get('full_name'), 'merged': True,
+            'source_base': base, 'head': head, 'merge_commit': merge, 'target': pull.get('base', {}).get('ref'),
+            'pull_request': pull['number'], 'method': 'Exact provider source and local integration-parent preservation'}
+
+
+def _remnant(path, deadline=None):
+    import stat
+    result = {'status': 'absent', 'metadata_only': True, 'followed_symlinks': False,
+              'directories': 0, 'files': 0, 'symlinks': 0, 'entries_observed': 0, 'limits': []}
+    parent_fd = root_fd = None
+    unreadable = truncated = False
+    try:
+        target = Path(path).absolute()
+        parent_fd = _output_directory(target.parent)
+        info = os.stat(target.name or '.', dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            result.update(status='nonempty', symlinks=int(stat.S_ISLNK(info.st_mode)), files=int(not stat.S_ISLNK(info.st_mode)))
+            return result
+        root_fd = os.open(target.name or '.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        os.close(parent_fd)
+        parent_fd = None
+        opened = os.fstat(root_fd)
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            raise AuditUnavailable('Remnant root changed before observation')
+        # Queue relative identities, never pathname scans. Reopen every
+        # component from the pinned root with no-follow and inode checks.
+        pending = [()]
+        while pending:
+            if deadline is not None and time.monotonic() >= deadline:
+                truncated = True
+                break
+            chain = pending.pop()
+            descriptor = os.dup(root_fd)
+            try:
+                for name, expected in chain:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        truncated = True
+                        break
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                    os.close(descriptor)
+                    descriptor = child
+                    observed = os.fstat(descriptor)
+                    if (observed.st_dev, observed.st_ino) != expected:
+                        raise AuditUnavailable('Remnant directory entry changed before observation')
+                if truncated:
+                    break
+                with os.scandir(descriptor) as entries:
+                    for entry in entries:
+                        if result['entries_observed'] >= MAX_PATHS:
+                            truncated = True
+                            break
+                        result['entries_observed'] += 1
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(info.st_mode):
+                            result['symlinks'] += 1
+                        elif stat.S_ISDIR(info.st_mode):
+                            result['directories'] += 1
+                            pending.append((*chain, (entry.name, (info.st_dev, info.st_ino))))
+                        else:
+                            result['files'] += 1
+            except (OSError, ValueError, NotImplementedError, TypeError):
+                unreadable = True
+            finally:
+                os.close(descriptor)
+            if truncated:
+                break
+    except FileNotFoundError:
+        return result
+    except (OSError, ValueError, NotImplementedError, TypeError):
+        unreadable = True
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+        if root_fd is not None:
+            os.close(root_fd)
+    result['status'] = ('unreadable' if unreadable else 'truncated' if truncated else 'nonempty'
+                        if result['files'] or result['symlinks'] else 'empty_skeleton' if result['directories'] else 'empty')
+    if unreadable:
+        result['limits'].append('Subtree metadata denied, changed or descriptor observation unavailable; remaining content is unknown and no symlink is followed')
+    if truncated:
+        result['limits'].append('Metadata traversal stopped at ' + str(MAX_PATHS) + ' entries')
+    return result
+
+
+def _known_dependencies(paths, repository, common, limits, records, worktrees):
+    """Read explicitly supplied observations without rebinding the Registry.
+
+    Existing public records and post-setup owner decisions are consumed directly.
+    Their authority/closure semantics remain observations, never new grants.
+    """
+    import stat
+    from flight_associations import validate_record
+    dependencies, roots, sources = [], [], []
+    selected = [x for x in records if x['repository']['id'] == repository
+                and x['repository']['git_common_dir'] == common]
+    for supplied in list(paths or [])[:50]:
+        path = Path(supplied).expanduser().absolute()
+        roots.append(str(path))
+        observation = {'path': str(path), 'source': 'explicit authorized context', 'observed_at': _now(),
+                       'qualification': 'unqualified'}
+        sources.append(observation)
+        source_start = len(dependencies)
+        try:
+            parent_fd = descriptor = None
+            try:
+                parent_fd = _output_directory(path.parent.resolve(strict=True))
+                checked = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISREG(checked.st_mode) or checked.st_size > 1024 * 1024:
+                    raise ValueError('Explicit context must be bounded regular metadata, not a symlink')
+                descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+                def observed_identity(info):
+                    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_size,
+                            info.st_mtime_ns, info.st_ctime_ns)
+                def verify_source():
+                    current_parent = _output_directory(path.parent.resolve(strict=True))
+                    try:
+                        current = os.fstat(current_parent); pinned = os.fstat(parent_fd)
+                        if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
+                            raise ValueError('Explicit context parent changed before qualification')
+                    finally:
+                        os.close(current_parent)
+                    opened = os.fstat(descriptor)
+                    current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(opened.st_mode) or observed_identity(opened) != observed_identity(checked) or observed_identity(current) != observed_identity(checked):
+                        raise ValueError('Explicit context file changed before qualification')
+                # Bind both the pinned parent and actual regular inode before any
+                # read. Recheck ordinary drift before attributing the bytes.
+                verify_source()
+                data = bytearray()
+                while len(data) < 1024 * 1024 + 1:
+                    chunk = os.read(descriptor, min(65536, 1024 * 1024 + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                if len(data) > 1024 * 1024:
+                    raise ValueError('Explicit context exceeds the metadata byte limit')
+                verify_source()
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+                if parent_fd is not None:
+                    os.close(parent_fd)
+            value = json.loads(data)
+            if not isinstance(value, dict) or value.get('schema') != 1:
+                raise ValueError('Unsupported explicit metadata document')
+            # Retain the exact recorded distinctions even when clone binding
+            # cannot be established. Do not translate a later retention decision
+            # into setup approval, protocol closure, release or native success.
+            semantics = {key: value[key] for key in ('kind', 'flight', 'source', 'reason', 'responsible', 'next_action',
+                'deletion_authority', 'represents_setup_retention_approval', 'automatic_protocol_closed_status_claimed') if key in value}
+            if isinstance(value.get('native_operation'), dict):
+                semantics['native_operation'] = {key: value['native_operation'][key] for key in
+                    ('operation_id', 'outcome', 'request', 'raw_result', 'material_observation', 'instruction')
+                    if key in value['native_operation']}
+            observation['recorded_semantics'] = semantics
+            identity = value.get('repository')
+            if identity is not None and (not isinstance(identity, dict) or identity.get('id') != repository
+                                         or identity.get('git_common_dir') != common):
+                raise ValueError('Explicit context repository/clone conflicts with this audit')
+            raw_dependencies = None
+            if 'checkout' in value and 'flight' in value and isinstance(identity, dict):
+                public = validate_record(value)
+                if identity.get('id') != repository or identity.get('git_common_dir') != common:
+                    raise ValueError('Explicit public record belongs to another repository/clone')
+                observation['public_owner'] = _minimal_owner(public)
+                observation['binding_limit'] = 'Explicit public-record history only; selected Registry binding and current native/physical facts remain independent'
+                raw_dependencies = []
+                for obligation in retained_artifacts(public):
+                    observation.setdefault('retained_obligations', []).append(obligation)
+                    if obligation['kind'] in ('worktree', 'local_branch'):
+                        raw_dependencies.append({'target': obligation['identity'], 'artifact_kind': obligation['kind'],
+                            'kind': 'owner_retention', 'reason': obligation['reason'],
+                            'responsible': obligation.get('responsible') or 'Original flight owner',
+                            'next_action': obligation['next_action']})
+                provenance = 'Explicit existing public record ' + public['flight']
+            elif isinstance(value.get('retained_artifacts'), list):
+                if value.get('authority') != 'owner' or not value.get('flight'):
+                    raise ValueError('Existing retention decision lacks owner/flight provenance')
+                artifacts = value['retained_artifacts']
+                candidates = []
+                for record in selected:
+                    if record['flight'] != value['flight']:
+                        continue
+                    checkouts = [record['checkout'], *record['children']]
+                    matched = True
+                    for artifact in artifacts:
+                        if not isinstance(artifact, dict):
+                            matched = False; break
+                        kind, target = artifact.get('kind'), artifact.get('identity')
+                        if kind == 'worktree':
+                            owned = [x for x in checkouts if x['path'] == target]
+                            expected = artifact.get('expected_source_head')
+                        elif kind == 'local_branch':
+                            owned = [x for x in checkouts if x.get('branch') and 'refs/heads/' + x['branch'] == target]
+                            expected = artifact.get('expected_oid')
+                        else:
+                            matched = False; break
+                        if len(owned) != 1:
+                            matched = False; break
+                        observed = [x.get('oid') for x in worktrees if x['path'] == owned[0]['path']]
+                        identities = [owned[0]['commit'], record.get('delivery', {}).get('head'), *observed]
+                        if expected is not None and expected not in identities:
+                            matched = False; break
+                    if matched and artifacts:
+                        candidates.append(record)
+                if len(candidates) != 1:
+                    raise ValueError('Retention decision has no unique selected Registry flight/clone/path/artifact identity; no name-only association')
+                bound = candidates[0]
+                observation['repository_binding'] = {'basis': 'Unique selected Registry flight and exact artifact identity',
+                                                     'flight': bound['flight'], 'git_common_dir': common}
+                raw_dependencies = []
+                for artifact in artifacts:
+                    raw_dependencies.append({'target': artifact['identity'], 'artifact_kind': artifact['kind'],
+                        'kind': 'owner_retention', 'reason': value.get('reason') or value.get('owner_instruction') or 'Owner retention',
+                        'responsible': value.get('responsible') or 'Original flight owner',
+                        'next_action': value.get('next_action') or 'Original owner resolves this explicit retention before any conflicting action',
+                        'recorded_semantics': semantics})
+                installation = value.get('installation_dependency')
+                if isinstance(installation, dict):
+                    observation['installation_dependency'] = installation
+                    targets = [x['identity'] for x in artifacts if x['kind'] == 'worktree']
+                    for link in installation.get('user_skill_paths', [])[:MAX_PATHS]:
+                        if len(targets) == 1 and isinstance(link, str) and Path(link).is_absolute():
+                            raw_dependencies.append({'target': targets[0], 'artifact_kind': 'worktree', 'kind': 'installed_skill',
+                                'path': link, 'responsible': value.get('responsible') or 'Owner / runtime maintainer',
+                                'next_action': installation.get('instruction') or 'Preserve and verify runtime/link relocation before source retirement',
+                                'recorded_semantics': semantics})
+                provenance = value.get('source') or value.get('decision_id') or 'Explicit post-setup owner decision'
+            else:
+                if not isinstance(identity, dict) or identity.get('id') != repository or identity.get('git_common_dir') != common:
+                    raise ValueError('Explicit context repository/clone does not match this audit')
+                if value.get('authority') != 'owner' or not value.get('reference'):
+                    raise ValueError('Explicit dependency context lacks owner provenance')
+                raw_dependencies = value.get('dependencies', [])
+                provenance = value['reference']
+            if not isinstance(raw_dependencies, list):
+                raise ValueError('Dependencies must be a bounded list')
+            for item in raw_dependencies[:MAX_PATHS]:
+                if not isinstance(item, dict) or not isinstance(item.get('target'), str):
+                    raise ValueError('Dependency target must be exact text')
+                if not Path(item['target']).is_absolute() and not (item.get('artifact_kind') == 'local_branch' and item['target'].startswith('refs/heads/')):
+                    raise ValueError('Dependency needs an exact absolute path or confirmed local branch identity')
+                row = dict(item, source=str(path), git_common_dir=common, provenance=provenance)
+                if not all(isinstance(row.get(key), str) and row[key] for key in ('kind', 'responsible', 'next_action')):
+                    raise ValueError('Dependency needs kind, responsibility and next action')
+                if row.get('path'):
+                    observed = Path(row['path']); roots.append(str(observed))
+                    try:
+                        observed.lstat()
+                        row['observation'] = {'exists': True, 'symlink': observed.is_symlink(),
+                                              'link_target': os.readlink(observed) if observed.is_symlink() else None}
+                    except OSError:
+                        row['observation'] = {'exists': None, 'reason': 'Exact dependency metadata unavailable'}
+                dependencies.append(row)
+                if Path(row['target']).is_absolute():
+                    roots.append(row['target'])
+            for item in value.get('input_roots', []):
+                if isinstance(item, str) and Path(item).is_absolute():
+                    roots.append(item)
+            observation['qualification'] = 'qualified'
+        except (OSError, ValueError, TypeError) as error:
+            del dependencies[source_start:]
+            observation['limit'] = str(error)
+            limits.append('Explicit known context ' + str(path) + ': ' + str(error))
+    if len(paths or []) > 50:
+        limits.append('Explicit context source list truncated at 50')
+    return dependencies, roots, sources
+
+
+def _detail(row):
+    label = row['identity'].get('path') or row['identity'].get('ref') or row['identity'].get('operation') or row['id']
+    prerequisites = [{'kind': 'authorization', 'target': label, 'responsible': 'Owner / flight PM',
+                      'next_action': 'Separately authorize the exact target after fresh execution-time ownership, protection, integration and preservation checks'}]
+    protected = row['protected']['status'] == 'protected' or row.get('repository_main')
+    active = row['active']['recorded_unfinished_owner'] or row['active']['native'] == 'active'
+    state = row['state']; fs = row.get('filesystem', {})
+    dependencies = row.get('dependencies', [])
+    open_pr = any(x.get('state') == 'open' for x in row.get('associations', []))
+    if protected:
+        category, reason, action = 'preserve_active_or_protected', 'Main/default/protected/shared target', 'Preserve this exact protected/shared target'
+    elif dependencies or row.get('retained_obligations'):
+        category, reason = 'retain_explicit_purpose', 'Explicit retention/runtime/history or unresolved native obligation'
+        action = '; '.join(x.get('next_action', '') for x in dependencies + row.get('retained_obligations', []))
+    elif active or open_pr or state.get('locked') or state.get('dirty') or state.get('untracked_count') or state.get('ignored_count') or state.get('private_data_count'):
+        category, reason = 'preserve_active_or_protected', 'Active/open/locked or unfinished/private checkout work'
+        action = 'Recorded owner preserves unfinished/private work and resolves the actual active/open/locked condition before revalidation'
+    elif row['kind'] in ('recorded_checkout', 'worktree') and not state.get('available', True) and fs.get('status') in ('absent', 'empty', 'empty_skeleton'):
+        category, reason, action = 'stale_registration_candidate', 'Stale registration or historical remnant with bounded physical metadata', 'Owning native client or authorized Git maintainer reconciles this exact stale registration/remnant; preserve historical Registry/evidence records'
+    elif row['kind'] == 'remote_tracking_ref' and state.get('stale') is True:
+        category, reason, action = 'stale_cache_candidate', 'Actual remote is absent or differs from this cached tip', 'Review exact original-history preservation, then separately authorize this precise cache reconciliation; no prune is performed'
+    elif row['integration'].get('verified'):
+        category, reason, action = 'delivered_retirement_candidate', 'Exact delivered source preservation supports conditional retirement', 'Owner confirms retention/ownership purpose and separately authorizes this exact delivered target after listed prerequisites'
+    else:
+        category, reason = 'blocked_unresolved', 'Specific ownership, integration, protection or native/physical evidence is unresolved'
+        missing = row['integration'].get('blockers') or ([state['reason']] if state.get('reason') else [])
+        action = 'Owner / original native mechanism verifies ' + ('; '.join(missing) if missing else 'the exact ownership, intended disposition and unavailable source/native evidence') + '; retain historical Registry/evidence records'
+    if row.get('checked_out_in'):
+        for path in row['checked_out_in']:
+            prerequisites.insert(0, {'kind': 'checkout', 'target': path, 'responsible': 'Owning native client / authorized Git maintainer',
+                                    'next_action': 'Preserve and separately dispose or release the checkout before retiring its checked-out local ref; retain historical records'})
+    if not row['owners'] and category == 'delivered_retirement_candidate':
+        prerequisites.append({'kind': 'ownership', 'target': label, 'responsible': 'Owner / flight PM',
+                              'next_action': 'Confirm the actual artifact owner and absence of a retention purpose; additional tracker associations are optional'})
+    for dependency in dependencies + row.get('retained_obligations', []):
+        prerequisites.insert(0, {'kind': 'retention', 'target': dependency.get('target') or dependency.get('identity') or label,
+                                'responsible': dependency.get('responsible') or 'Original owner / native mechanism',
+                                'next_action': dependency.get('next_action') or 'Reconcile the original unresolved operation and reservations'})
+    return {'category': category, 'confidence': 'high' if protected or dependencies or row['integration'].get('verified') or fs.get('status') in ('absent', 'empty', 'empty_skeleton') else 'limited',
+            'reason': reason, 'responsible': 'Owner / original flight or native maintainer', 'next_action': action,
+            'eligibility': {'status': 'conditional' if 'candidate' in category else 'blocked',
+                            'reason': 'Fresh execution-time checks and exact separate authority remain necessary'},
+            'authorization': 'not_authorized', 'prerequisites': prerequisites}
+
+
+def _history(reader, root, rows, refs, worktrees, remotes):
+    proposed = {x['identity']['ref'] for x in rows if x['kind'] in ('local_branch', 'remote_tracking_ref')
+                and x['recommendation_details']['category'] in ('delivered_retirement_candidate', 'stale_cache_candidate')}
+    result = {'status': 'complete', 'proposed_refs': sorted(proposed), 'at_risk_commits': [],
+              'surviving_anchors': [], 'preservation_prerequisites': [], 'limits': [],
+              'meaning': 'Combined proposed retirements excluded together; delivered content and exact original identities are distinct'}
+    anchors = {x['oid'] for x in refs if x['ref'] not in proposed and not x.get('symbolic_target')}
+    anchors.update(x.get('oid') for x in worktrees if x.get('oid'))
+    anchors.discard(None)
+    result['surviving_anchors'] = sorted(anchors)
+    sources = {x['oid'] for x in refs if x['ref'] in proposed}
+    available = []
+    for oid in sorted(anchors | sources):
+        if not _object_available(reader, root, oid):
+            result['status'] = 'unavailable'; result['limits'].append('Exact history object unavailable locally: ' + oid)
+        elif oid in anchors:
+            available.append(oid)
+    if result['status'] == 'complete' and sources:
+        try:
+            argv = ['rev-list', '--max-count=' + str(MAX_HISTORY_COMMITS + 1), *sorted(sources), '--not', *available]
+            commits = reader.text(root, *argv).splitlines()
+            if len(commits) > MAX_HISTORY_COMMITS:
+                result['status'] = 'partial'; result['limits'].append('Combined history traversal truncated at ' + str(MAX_HISTORY_COMMITS))
+            result['at_risk_commits'] = commits[:MAX_HISTORY_COMMITS]
+        except AuditUnavailable as error:
+            result['status'] = 'unavailable'; result['limits'].append(str(error))
+    if result['at_risk_commits'] or result['status'] != 'complete':
+        result['preservation_prerequisites'] = [{'target': ref, 'responsible': 'Evidence/runtime owner and repository maintainer',
+            'next_action': 'Independently establish and verify durable exact-commit preservation before any separately authorized combined retirement; audit creates no anchors'} for ref in sorted(proposed)]
+    return result
+
+
+def _enrich_report(report, reader, root, records, refs, worktrees, remotes, policy, known_context):
+    repository = report['repository']['id']; common = report['repository']['git_common_dir']
+    pulls, provider = _provider_inventory(reader, repository, report.pop('_remote_enabled'))
+    report['coverage']['provider'] = provider
+    dependencies, context_roots, context_sources = _known_dependencies(known_context, repository, common, report['coverage']['limits'], records, worktrees)
+    report['coverage']['explicit_context'] = context_sources
+    excluded = {str(root), common, report.pop('_registry_root'), *context_roots}
+    for record in records:
+        excluded.update(x['path'] for x in [record['checkout'], *record['children']])
+        evidence_root = record['configuration']['values'].get('evidence_dir')
+        if isinstance(evidence_root, str) and Path(evidence_root).is_absolute():
+            excluded.add(evidence_root)
+        for obligation in retained_artifacts(record):
+            excluded.update(obligation.get('reservations', {}).get('paths', []))
+    integration_observations, delivery_observations = {}, {}
+    integration_records = [x for x in records if x['repository']['id'] == repository
+                           and x['repository']['git_common_dir'] == common]
+    for row in report['artifacts']:
+        path = row['identity'].get('path')
+        if path:
+            excluded.add(path)
+        row['dependencies'] = [x for x in dependencies
+                               if (x['target'] == path and x.get('artifact_kind') in (None, 'worktree'))
+                               or (row['kind'] == 'local_branch' and x.get('artifact_kind') == 'local_branch'
+                                   and x['target'] == row['identity'].get('ref'))]
+        row['associations'], matched = _associations(row, pulls, repository)
+        if row['kind'] in ('worktree', 'recorded_checkout') and not row['state'].get('available', True):
+            row['filesystem'] = _remnant(path, reader.deadline)
+        else:
+            row['filesystem'] = {'status': 'git_checkout' if path else 'not_applicable', 'metadata_only': True, 'followed_symlinks': False}
+        # Direct Registry delivery and bulk associations are independent
+        # observations. Keep each proof paired with the target it assessed.
+        outcomes = [(row['integration'], row['target'])] if row['integration'].get('verified') else []
+        oid = row['identity'].get('oid')
+        if matched and oid:
+            for pull in matched:
+                # A source/merge/target observation is shared by local, live,
+                # cached and checkout rows, and by duplicate provider entries.
+                # Association provenance remains on each row; repeated process
+                # launches cannot improve the same exact preservation proof.
+                head, base = pull.get('head') or {}, pull.get('base') or {}
+                target = _actual_target(reader, root, base.get('ref'), remotes, repository, row['local_comparison'])
+                declared_bases = tuple(sorted({x.get('checkout_guard', {}).get('base', {}).get('commit') or ''
+                                              for x in integration_records if x.get('delivery', {}).get('head') == head.get('sha')}))
+                source_key = (common, repository, oid, (head.get('repo') or {}).get('full_name'),
+                              head.get('ref'), head.get('sha'), (base.get('repo') or {}).get('full_name'),
+                              base.get('ref'), pull.get('merge_commit_sha'), declared_bases,
+                              pull.get('merged') is True or bool(pull.get('merged_at')))
+                try:
+                    if source_key not in delivery_observations:
+                        delivery_observations[source_key] = _associated_delivery(reader, root, oid, pull, integration_records)
+                    delivered = delivery_observations[source_key]
+                    if delivered:
+                        # A reused preservation result never replaces the
+                        # provenance of the particular provider association.
+                        delivery = dict(delivered, pull_request=pull['number'])
+                        key = (common, repository, delivery['source_base'], delivery['head'],
+                               delivery['merge_commit'], delivery['target'], delivery['method'],
+                               target.get('ref'), target.get('oid'), target.get('endpoint'), target.get('freshness'))
+                        if key not in integration_observations:
+                            integration_observations[key] = _integration(reader, root, delivery['head'], {'flight': 'provider-associated'}, target, delivery)
+                        value = dict(integration_observations[key])
+                        # Preserve the original PR head in its shared proof;
+                        # the audited ref may instead name the exact merge.
+                        value['audited_tip'] = oid
+                        if 'delivery' in value:
+                            value['delivery'] = dict(value['delivery'], pull_request=pull['number'])
+                        outcomes.append((value, target))
+                    elif pull.get('merged') is True or pull.get('merged_at'):
+                        outcomes.append((_unknown('Exact merged integration/source-base objects or identity unavailable locally; no fetch'), target))
+                except AuditUnavailable as error:
+                    outcomes.append((_unknown(str(error)), target))
+        if outcomes:
+            row['integration'], row['target'] = next((x for x in outcomes if x[0].get('verified')), outcomes[0])
+        row['association_limit'] = None if row['associations'] else 'No supported issue/PR association observed; naming never supplies authority'
+        row['recommendation_details'] = _detail(row)
+    branches = {}
+    for row in report['artifacts']:
+        ref = row['identity'].get('ref', '')
+        if row['kind'] == 'local_branch':
+            name, source = ref.removeprefix('refs/heads/'), 'local'
+        elif row['kind'] == 'remote_branch':
+            name, source = ref.removeprefix('refs/heads/'), 'live'
+        elif row['kind'] == 'remote_tracking_ref' and not row['state'].get('symbolic_target'):
+            name, source = ref.removeprefix('refs/remotes/').partition('/')[2], 'cached'
+        else:
+            continue
+        group = branches.setdefault(name, {'name': name, 'local': None, 'live': [], 'cached': [], 'artifact_ids': []})
+        observation = dict(row['identity'], artifact_id=row['id'])
+        if source == 'local': group[source] = observation
+        else: group[source].append(observation)
+        group['artifact_ids'].append(row['id'])
+    for group in branches.values():
+        def relation(a, b):
+            return 'unobserved_or_absent' if not a or not b else 'equal' if a.get('oid') == b.get('oid') else 'different'
+        live = group['live'][0] if len(group['live']) == 1 else None
+        cached = group['cached'][0] if len(group['cached']) == 1 else None
+        group['relationships'] = {'local_live': relation(group['local'], live), 'cached_live': relation(cached, live),
+                                  'local_cached': relation(group['local'], cached)}
+    report['branches'] = [branches[key] for key in sorted(branches)]
+    default = policy.get('default_branch') or next((x['configuration']['values'].get('default_branch') for x in records), None)
+    report['main_observations'] = branches.get(default, {'name': default, 'local': None, 'live': [], 'cached': []})
+    report['coverage']['reconciled_branch_names'] = len(branches)
+    try:
+        history = _history(reader, root, report['artifacts'], refs, worktrees, remotes)
+    except AuditUnavailable as error:
+        history = {'status': 'unavailable', 'proposed_refs': [], 'at_risk_commits': [], 'surviving_anchors': [],
+                   'preservation_prerequisites': [], 'limits': [str(error)]}
+    report['history_analysis'] = history
+    actions = []
+    if history['preservation_prerequisites']:
+        actions.append({'id': 'preserve-original-history', 'target': ', '.join(history['proposed_refs']),
+                        'responsible': 'Evidence/runtime owner', 'next_action': 'Preserve/verify exact original commits or resolve missing graph coverage before retiring the combined refs',
+                        'authorization': 'not_authorized', 'depends_on': [], 'priority': 0})
+    priority = {'retain_explicit_purpose': 1, 'preserve_active_or_protected': 2, 'blocked_unresolved': 3,
+                'stale_registration_candidate': 4, 'delivered_retirement_candidate': 5, 'stale_cache_candidate': 6}
+    for row in report['artifacts']:
+        detail = row['recommendation_details']; label = row['identity'].get('path') or row['identity'].get('ref') or row['id']
+        depends = []
+        if row['identity'].get('ref') in history['proposed_refs'] and history['preservation_prerequisites']:
+            depends.append('preserve-original-history')
+            detail['prerequisites'].insert(0, {'kind': 'history', 'target': row['identity']['ref'],
+                'responsible': 'Evidence/runtime owner', 'next_action': 'Resolve the combined exact-history preservation prerequisites first'})
+        actions.append({'id': row['id'], 'target': label, 'responsible': detail['responsible'], 'next_action': detail['next_action'],
+                        'reason': detail['reason'], 'prerequisites': detail['prerequisites'], 'authorization': 'not_authorized',
+                        'depends_on': depends, 'priority': priority[detail['category']]})
+    report['actions'] = sorted(actions, key=lambda x: (x['priority'], x['target']))
+    report['excluded_output_roots'] = sorted(excluded)
+    report['coverage']['limits'].extend(provider['limits'])
+    report['coverage']['snapshot'] = 'Bounded timestamped observations, not an atomic snapshot; unobserved concurrent changes may exist. No state is restored or overwritten.'
+    return report
+
+
+
+def audit(checkout, registry, repository_id, remote=True, policy=None, client_observations=None, known_context=None):
     """Report current metadata and recommendations without granting or doing cleanup."""
     if not isinstance(repository_id, str) or not repository_id.strip():
         raise AuditUnavailable("Explicit repository identity is required")
@@ -642,11 +1260,14 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
             target = {"ref": target_ref, "oid": None, "freshness": "unavailable", "reason": str(error)}
         owner = matching[0] if len(matching) == 1 else None
         delivered = deliveries.get(owner["flight"]) if owner else None
+        proof_target = _actual_target(reader, root, (delivered or {}).get("target") or target_ref,
+                                      remotes, repository_id, target)
         oid = identity.get("oid")
-        key = (oid, owner["flight"] if owner else None, target.get("oid"), target.get("freshness"))
+        key = (oid, owner["flight"] if owner else None, proof_target.get("ref"), proof_target.get("oid"),
+               proof_target.get("endpoint"), proof_target.get("freshness"))
         if key not in integration_cache:
             try:
-                integration_cache[key] = _integration(reader, root, oid, owner, target, delivered)
+                integration_cache[key] = _integration(reader, root, oid, owner, proof_target, delivered)
             except AuditUnavailable as error:
                 integration_cache[key] = _unknown(str(error))
         indicator = {"unmerged": {"available": False, "reason": "No usable local target/source"},
@@ -674,7 +1295,8 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
                "state": state, "checked_out_in": checked_paths or [], "repository_main": primary,
                "active": _activity(matching, client_observations, identity.get("path")),
                "protected": _protection(branch, protection if origin_policy else {}, configured if origin_policy else set()),
-               "target": target, "integration": integration_cache[key], "branch_indicators": indicator,
+               "target": proof_target, "local_comparison": target,
+               "integration": integration_cache[key], "branch_indicators": indicator,
                "cleanup_authorized": False}
         obligations = list(retained_rows) if retained_rows is not None else []
         if retained_rows is None:
@@ -800,7 +1422,7 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
                                      "cleanup_authorized": False}
     if omitted_artifacts[0]:
         reader.limits.append("Artifact report truncated: " + str(omitted_artifacts[0]) + " additional observations omitted")
-    return {"schema": 1, "status": "reported", "read_only": True, "cleanup_authorized": False,
+    report = {"schema": 1, "status": "reported", "read_only": True, "cleanup_authorized": False,
             "repository": {"id": repository_id, "git_common_dir": common}, "registry_revision": saved["revision"],
             "observed_at": _now(), "privacy": "Local paths and associations: retain report privately; file contents and credentials omitted",
             "coverage": {"local_branches": {"count": sum(row["kind"] == "local_branch" for row in artifacts)},
@@ -820,6 +1442,197 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
                                    for record in records + foreign
                                    if record.get("cleanup", {}).get("registration", {}).get("retention_policy")],
             "recommendations": [{"artifact_id": row["id"], **row["recommendation"]} for row in artifacts]}
+    report['_remote_enabled'] = remote
+    report['_registry_root'] = str(registry.directory if isinstance(registry, Registry) else Path(registry).absolute())
+    return _enrich_report(report, reader, root, records + foreign, refs, worktrees, remotes, protection, known_context)
+
+
+REPORT_CSS = 'body{font:15px/1.5 system-ui,sans-serif;max-width:1600px;margin:32px auto;padding:0 20px;color:#17212b;background:#f7f9fb}h1,h2{line-height:1.2}header,section{background:white;padding:22px;margin:18px 0;border:1px solid #dce2e8;border-radius:10px}code{font-size:12px;overflow-wrap:anywhere}a{color:#0757a8}table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid #dce2e8}th{background:#edf2f7;position:sticky;top:0}td:last-child{min-width:260px}td:first-child{min-width:190px}.scroll{overflow:auto}input,select{font:inherit;padding:8px;margin-right:10px;border:1px solid #aab7c4;border-radius:4px}tr[data-category=candidate]{background:#f0faf4}tr[data-category=metadata]{background:#fff8e8}.muted{color:#586879}.stats{font-size:17px;font-weight:600}nav a{margin-right:18px}.controls{position:sticky;top:0;background:#f7f9fb;padding:12px 0;z-index:5}.controls input{width:min(550px,70vw)}@media print{.controls{display:none}body{background:white;margin:0}section{page-break-inside:auto}.scroll{overflow:visible}th{position:static}}'
+REPORT_FILTER_JS = "const search=document.querySelector('#search'),category=document.querySelector('#category');function filter(){const q=search.value.toLowerCase(),c=category.value;let n=0;document.querySelectorAll('tbody tr').forEach(r=>{const ok=(!q||r.textContent.toLowerCase().includes(q))&&(!c||r.dataset.category===c);r.hidden=!ok;if(ok)n++;});document.querySelector('#visible').textContent=n+' rows shown';}search.addEventListener('input',filter);category.addEventListener('change',filter);filter();"
+
+def render_html(report):
+    """Render the complete shared model using the approved private report shell."""
+    import html
+    escape = lambda value: html.escape(str(value), quote=True)
+    packed = lambda value: escape(json.dumps(value, ensure_ascii=False, indent=2))
+    by_id = {x['id']: x for x in report['artifacts']}
+    categories = {'delivered_retirement_candidate': 'candidate', 'stale_cache_candidate': 'candidate',
+                  'stale_registration_candidate': 'metadata', 'retain_explicit_purpose': 'hold',
+                  'preserve_active_or_protected': 'hold', 'blocked_unresolved': 'review'}
+    def links(values):
+        parts = []
+        for value in values:
+            url = value.get('url', '')
+            parsed = urlsplit(url)
+            safe = parsed.scheme == 'https' and parsed.hostname == 'github.com' and not parsed.username and not parsed.password
+            label = escape(value.get('kind', '') + ' #' + str(value.get('number', '')))
+            parts.append(('<a href="' + escape(url) + '">' + label + '</a>' if safe else label)
+                         + ' · ' + escape(value.get('basis', '')) + ' · ' + escape(value.get('title', '')))
+        return '<br>'.join(parts) or 'No supported association observed'
+    def recommendation(row):
+        detail = row['recommendation_details']
+        return '<b>' + escape(detail['category']) + '</b><br>' + escape(detail['reason']) + '<br>' + escape(detail['next_action']) + '<pre><code>' + packed(detail) + '</code></pre>'
+    result = ['<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
+              '<title>FlightCheck branch and worktree inspection</title><style>', REPORT_CSS, '</style><header><h1>Branch and worktree inspection</h1>',
+              '<p class="muted">Private report · ', escape(report['observed_at']), ' · read-only; recommendations grant no cleanup authority</p>',
+              '<p class="stats">', str(len(report['branches'])), ' distinct branch names · ', str(len(report['artifacts'])), ' bounded artifact observations</p>',
+              '<p>Selected repository: ', escape(report['repository']['id']), '</p><p>Observed main local/live/cached: <code>', packed(report['main_observations']), '</code></p>',
+              '<nav><a href="#actions">Ordered actions</a><a href="#branches">Branches</a><a href="#worktrees">Worktrees</a><a href="#cache">Stale cache</a><a href="#history">Historical paths</a><a href="#operations">Unknown operations</a><a href="#limits">Sources and limits</a><a href="report.json">JSON data</a></nav></header>',
+              '<div class="controls"><input id="search" placeholder="Filter by branch, issue, PR, path or reason" aria-label="Search report rows"><select id="category" aria-label="Recommendation filter"><option value="">All recommendations</option><option value="candidate">Retirement candidates</option><option value="metadata">Stale registration first</option><option value="hold">Hold / preserve</option><option value="review">Further review</option></select><span id="visible" class="muted"></span></div>',
+              '<section id="actions"><h2>Prioritized actions and prerequisites</h2><ol>']
+    for action in report['actions']:
+        result += ['<li><b>', escape(action['target']), '</b> · ', escape(action['responsible']), '<br>',
+                   escape(action['next_action']), '<pre><code>', packed(action), '</code></pre></li>']
+    result += ['</ol></section><section id="branches"><h2>Local, live remote and cached branch comparison</h2><div class="scroll"><table><thead><tr><th>Branch</th><th>Local</th><th>Actual remote</th><th>Cached</th><th>Association basis</th><th>Recommendation and reason</th></tr></thead><tbody>']
+    for branch in report['branches']:
+        rows = [by_id[x] for x in branch['artifact_ids']]
+        category = categories[rows[0]['recommendation_details']['category']]
+        result += ['<tr data-category="', category, '"><td><code>', escape(branch['name']), '</code></td><td><code>', packed(branch['local']),
+                   '</code></td><td><code>', packed(branch['live']), '</code></td><td><code>', packed(branch['cached']), '</code></td><td>',
+                   '<hr>'.join(links(x['associations']) for x in rows), '</td><td>', '<hr>'.join(recommendation(x) for x in rows), '</td></tr>']
+    result += ['</tbody></table></div></section>']
+    sections = [('branch-details', 'Detailed local and actual remote targets', {'local_branch', 'remote_branch'}),
+                ('worktrees', 'Registered worktrees and filesystem findings', {'worktree'}),
+                ('cache', 'Cached refs and combined exact-history preservation', {'remote_tracking_ref'}),
+                ('history', 'Historical Registry paths; retain evidence records', {'recorded_checkout'}),
+                ('operations', 'Unknown native operations and retained obligations', {'native_operation', 'retained_artifact'})]
+    for anchor, title, kinds in sections:
+        result += ['<section id="', anchor, '"><h2>', title, '</h2><div class="scroll"><table><thead><tr><th>Exact target / state</th><th>Association and evidence</th><th>Recommendation, reason and next action</th></tr></thead><tbody>']
+        for row in report['artifacts']:
+            if row['kind'] not in kinds:
+                continue
+            detail = row['recommendation_details']
+            result += ['<tr data-artifact-id="', escape(row['id']), '" data-category="', categories[detail['category']], '"><td><code>',
+                       packed({'kind': row['kind'], 'identity': row['identity'], 'state': row['state'], 'filesystem': row['filesystem']}), '</code></td><td>',
+                       links(row['associations']), '<pre><code>', packed({k: v for k, v in row.items() if k not in ('identity', 'state', 'filesystem', 'recommendation_details', 'associations')}),
+                       '</code></pre></td><td>', recommendation(row), '</td></tr>']
+        result += ['</tbody></table></div></section>']
+    result += ['<section id="retained"><h2>Explicit retention/runtime sources and original outcomes</h2><pre><code>', packed(report['coverage'].get('explicit_context', [])), '</code></pre></section><section id="limits"><h2>Sources, coverage and uncertainty</h2><pre><code>',
+               packed({'context': report.get('context'), 'coverage': report['coverage'], 'history_analysis': report['history_analysis'],
+                       'retention_policies': report['retention_policies']}), '</code></pre></section><script>', REPORT_FILTER_JS, '</script></html>']
+    return ''.join(result)
+
+
+def _output_directory(path):
+    """Open a canonical existing directory through non-following descriptors."""
+    if not getattr(os, 'O_DIRECTORY', 0) or not getattr(os, 'O_NOFOLLOW', 0):
+        raise AuditUnavailable('Required no-follow directory observation is unavailable')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open('/', flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except (NotImplementedError, TypeError) as error:
+        os.close(descriptor)
+        raise AuditUnavailable('Required descriptor-relative directory observation is unavailable') from error
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def save_reports(report):
+    """The CLI's sole write allowance: a fresh private report directory.
+
+    In-process audit() remains pure. Existing output/input targets are never
+    overwritten. Directory descriptors prevent a symlink swap from redirecting
+    report writes into an audited root after containment validation.
+    """
+    import secrets
+    import stat
+    import tempfile
+    supplied = os.environ.get('TMPDIR')
+    # This stdlib function only lists names. gettempdir() must not be used:
+    # its cold-cache writability probe writes before containment validation.
+    candidates = [supplied] if supplied is not None else tempfile._candidate_tempdir_list()
+    excluded = [Path(x).resolve(strict=False) for x in report['excluded_output_roots']]
+    descriptor = None
+    for candidate in candidates:
+        try:
+            raw = Path(candidate).expanduser()
+            if not raw.is_absolute():
+                raise AuditUnavailable('Report TMPDIR must be an existing absolute safe directory')
+            parent = raw.resolve(strict=True)
+            if not parent.is_dir():
+                raise AuditUnavailable('Report TMPDIR is not a directory; no existing target is overwritten')
+            if any(parent == root or root in parent.parents for root in excluded):
+                raise AuditUnavailable('Report TMPDIR is within an audited checkout, Git, Registry/state or supplied input root')
+            # Metadata-only availability check; never create a discovery file.
+            if supplied is None and not os.access(parent, os.W_OK | os.X_OK):
+                continue
+            descriptor = _output_directory(parent)
+            break
+        except (OSError, ValueError):
+            if supplied is not None:
+                raise
+    if descriptor is None:
+        raise AuditUnavailable('No permitted default report parent is available; no discovery probe was written')
+    child_fd = None
+    completed = {}
+    try:
+        for attempt in range(32):
+            name = 'flightcheck-audit-' + secrets.token_hex(12)
+            child = parent / name
+            if any(child == root or root in child.parents or child in root.parents for root in excluded):
+                continue
+            try:
+                os.mkdir(name, 0o700, dir_fd=descriptor)
+            except FileExistsError:
+                continue
+            child_fd = os.open(name, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0), dir_fd=descriptor)
+            break
+        if child_fd is None:
+            raise AuditUnavailable('No unique safe report directory available; existing paths preserved')
+        info = os.fstat(child_fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise AuditUnavailable('New report directory does not establish owner-only privacy')
+        report['report_files'] = {'html': str(child / 'report.html'), 'json': str(child / 'report.json')}
+        values = {'report.html': render_html(report).encode(),
+                  'report.json': (json.dumps(report, indent=2) + '\n').encode()}
+        for filename, content in values.items():
+            temporary = '.' + filename + '.tmp'
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=child_fd)
+            completed[filename] = fd
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                raise AuditUnavailable('Report file does not establish owner-only privacy')
+            remaining = memoryview(content)
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    raise OSError('Incomplete report write')
+                remaining = remaining[written:]
+            os.fsync(fd)
+            # linkat publishes a completed file without clobbering even a raced
+            # existing name; all names belong to this newly created directory.
+            os.link(temporary, filename, src_dir_fd=child_fd, dst_dir_fd=child_fd, follow_symlinks=False)
+            os.unlink(temporary, dir_fd=child_fd)
+        actual = child.lstat()
+        if child.is_symlink() or (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+            raise AuditUnavailable('Report directory path changed during production; no usable links claimed')
+        current_parent = parent.lstat(); opened_parent = os.fstat(descriptor)
+        if (current_parent.st_dev, current_parent.st_ino) != (opened_parent.st_dev, opened_parent.st_ino):
+            raise AuditUnavailable('Report parent changed during production; no usable links claimed')
+        # Keep both completed descriptors open through publication and verify
+        # each final name without following a substituted symlink.
+        for filename, fd in completed.items():
+            written = os.fstat(fd)
+            published = os.stat(filename, dir_fd=child_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(published.st_mode) or not stat.S_ISREG(written.st_mode)
+                    or published.st_uid != os.geteuid() or written.st_uid != os.geteuid()
+                    or stat.S_IMODE(published.st_mode) != 0o600 or stat.S_IMODE(written.st_mode) != 0o600
+                    or (published.st_dev, published.st_ino) != (written.st_dev, written.st_ino)
+                    or published.st_size != len(values[filename]) or written.st_size != len(values[filename])):
+                raise AuditUnavailable('Published report changed during production; no usable links claimed')
+    finally:
+        for fd in completed.values():
+            os.close(fd)
+        if child_fd is not None:
+            os.close(child_fd)
+        os.close(descriptor)
+    return report['report_files']
+
 
 
 def resolve_context(checkout, registry=None, repository_id=None):
@@ -893,11 +1706,13 @@ def main(argv=None):
     parser.add_argument("--registry", type=Path, help="Private Registry; default: confirmed flight binding, then this clone's Registry")
     parser.add_argument("--repository", help="owner/repo; default: this clone's recorded association, else origin")
     parser.add_argument("--offline", action="store_true", help="Report cached remote limits without network queries")
+    parser.add_argument("--known-context", type=Path, action="append", default=[], help="Explicit authorized retention/runtime metadata; no private-directory discovery")
     args = parser.parse_args(argv)
     try:
         registry, repository, context = resolve_context(args.checkout, args.registry, args.repository)
-        result = audit(args.checkout, registry, repository, remote=not args.offline)
+        result = audit(args.checkout, registry, repository, remote=not args.offline, known_context=args.known_context)
         result["context"] = context
+        save_reports(result)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(json.dumps({"schema": 1, "status": "unavailable", "read_only": True,
                           "cleanup_authorized": False, "reason": str(error)}))

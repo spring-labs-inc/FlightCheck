@@ -6,7 +6,7 @@ FlightCheck installs four skills for your selected coding tool. The [flightcheck
 | --- | --- | --- | --- |
 | [flightcheck-init](../workflow/skills/flightcheck-init/SKILL.md) | Set up a repository through the existing `flightcheck init` preview/apply/recover flow. | `$flightcheck-init` | `/flightcheck-init` |
 | [flightcheck](../workflow/skills/flightcheck/SKILL.md) | Start or resume a development flight. | `$flightcheck` | `/flightcheck` |
-| [flightcheck-audit](../workflow/skills/flightcheck-audit/SKILL.md) | Summarize the read-only [repository audit](flight-lifecycle.md#optional-on-demand-audit). | `$flightcheck-audit` | `/flightcheck-audit` |
+| [flightcheck-audit](../workflow/skills/flightcheck-audit/SKILL.md) | Complete the read-only [repository audit](flight-lifecycle.md#optional-on-demand-audit), save private HTML/JSON and return ordered actions and links in one invocation. | `$flightcheck-audit` | `/flightcheck-audit` |
 | [flightcheck-card](../workflow/skills/flightcheck-card/SKILL.md) | Open or recover an existing flight card using its recorded connection. | `$flightcheck-card` | `/flightcheck-card` |
 
 `flightcheck` follows the project's configured activation (explicit opt-in by default). `flightcheck-init`, `flightcheck-audit` and `flightcheck-card` are always explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters ship `agents/openai.yaml` with `policy.allow_implicit_invocation: false`. These operational skills start no development flight. Init and audit do not publish a card; card recovery restores the existing one without changing its stages or evidence.

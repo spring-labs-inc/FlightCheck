@@ -149,6 +149,9 @@ class CheckoutCases:
                          "FLIGHTCHECK_CLIENT", "FLIGHTCHECK_SESSION", "CODEX_THREAD_ID", "CLAUDE_SESSION_ID"):
                 self.env.pop(name, None)
             self.env["FLIGHTCHECK_STATE_DIR"] = str(self.area / "unbound-state")
+            report_parent = self.area / "audit-report-output"
+            report_parent.mkdir(mode=0o700)
+            self.env["TMPDIR"] = str(report_parent)
             tools = self.area / "tools"
             tools.mkdir()
             self.provider_log = self.area / "provider-reads.jsonl"
