@@ -801,6 +801,7 @@ def _known_dependencies(paths, repository, common, limits, records, worktrees):
     Existing public records and post-setup owner decisions are consumed directly.
     Their authority/closure semantics remain observations, never new grants.
     """
+    import stat
     from flight_associations import validate_record
     dependencies, roots, sources = [], [], []
     selected = [x for x in records if x['repository']['id'] == repository
@@ -813,9 +814,46 @@ def _known_dependencies(paths, repository, common, limits, records, worktrees):
         sources.append(observation)
         source_start = len(dependencies)
         try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
-                raise ValueError('Explicit context must be bounded regular metadata, not a symlink')
-            value = json.loads(path.read_bytes())
+            parent_fd = descriptor = None
+            try:
+                parent_fd = _output_directory(path.parent.resolve(strict=True))
+                checked = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISREG(checked.st_mode) or checked.st_size > 1024 * 1024:
+                    raise ValueError('Explicit context must be bounded regular metadata, not a symlink')
+                descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+                def observed_identity(info):
+                    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_size,
+                            info.st_mtime_ns, info.st_ctime_ns)
+                def verify_source():
+                    current_parent = _output_directory(path.parent.resolve(strict=True))
+                    try:
+                        current = os.fstat(current_parent); pinned = os.fstat(parent_fd)
+                        if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
+                            raise ValueError('Explicit context parent changed before qualification')
+                    finally:
+                        os.close(current_parent)
+                    opened = os.fstat(descriptor)
+                    current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(opened.st_mode) or observed_identity(opened) != observed_identity(checked) or observed_identity(current) != observed_identity(checked):
+                        raise ValueError('Explicit context file changed before qualification')
+                # Bind both the pinned parent and actual regular inode before any
+                # read. Recheck ordinary drift before attributing the bytes.
+                verify_source()
+                data = bytearray()
+                while len(data) < 1024 * 1024 + 1:
+                    chunk = os.read(descriptor, min(65536, 1024 * 1024 + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                if len(data) > 1024 * 1024:
+                    raise ValueError('Explicit context exceeds the metadata byte limit')
+                verify_source()
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+                if parent_fd is not None:
+                    os.close(parent_fd)
+            value = json.loads(data)
             if not isinstance(value, dict) or value.get('schema') != 1:
                 raise ValueError('Unsupported explicit metadata document')
             # Retain the exact recorded distinctions even when clone binding
@@ -1532,6 +1570,7 @@ def save_reports(report):
     if descriptor is None:
         raise AuditUnavailable('No permitted default report parent is available; no discovery probe was written')
     child_fd = None
+    completed = {}
     try:
         for attempt in range(32):
             name = 'flightcheck-audit-' + secrets.token_hex(12)
@@ -1555,18 +1594,16 @@ def save_reports(report):
         for filename, content in values.items():
             temporary = '.' + filename + '.tmp'
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=child_fd)
-            try:
-                if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
-                    raise AuditUnavailable('Report file does not establish owner-only privacy')
-                remaining = memoryview(content)
-                while remaining:
-                    written = os.write(fd, remaining)
-                    if not written:
-                        raise OSError('Incomplete report write')
-                    remaining = remaining[written:]
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            completed[filename] = fd
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                raise AuditUnavailable('Report file does not establish owner-only privacy')
+            remaining = memoryview(content)
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    raise OSError('Incomplete report write')
+                remaining = remaining[written:]
+            os.fsync(fd)
             # linkat publishes a completed file without clobbering even a raced
             # existing name; all names belong to this newly created directory.
             os.link(temporary, filename, src_dir_fd=child_fd, dst_dir_fd=child_fd, follow_symlinks=False)
@@ -1577,7 +1614,20 @@ def save_reports(report):
         current_parent = parent.lstat(); opened_parent = os.fstat(descriptor)
         if (current_parent.st_dev, current_parent.st_ino) != (opened_parent.st_dev, opened_parent.st_ino):
             raise AuditUnavailable('Report parent changed during production; no usable links claimed')
+        # Keep both completed descriptors open through publication and verify
+        # each final name without following a substituted symlink.
+        for filename, fd in completed.items():
+            written = os.fstat(fd)
+            published = os.stat(filename, dir_fd=child_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(published.st_mode) or not stat.S_ISREG(written.st_mode)
+                    or published.st_uid != os.geteuid() or written.st_uid != os.geteuid()
+                    or stat.S_IMODE(published.st_mode) != 0o600 or stat.S_IMODE(written.st_mode) != 0o600
+                    or (published.st_dev, published.st_ino) != (written.st_dev, written.st_ino)
+                    or published.st_size != len(values[filename]) or written.st_size != len(values[filename])):
+                raise AuditUnavailable('Published report changed during production; no usable links claimed')
     finally:
+        for fd in completed.values():
+            os.close(fd)
         if child_fd is not None:
             os.close(child_fd)
         os.close(descriptor)

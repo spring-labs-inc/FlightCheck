@@ -957,6 +957,77 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
             self.assertFalse(any(x.get('dependencies') for x in second['artifacts']))
             self.assertTrue(any('clone' in x.lower() for x in second['coverage']['limits']))
             self.assertNotIn('PRIVATE_DEPENDENCY_SENTINEL', json.dumps(report))
+            # The same acquisition hooks exercise pathname and descriptor readers.
+            # Substitutions occur after validation, immediately before real I/O.
+            for substitution in ('leaf-regular', 'leaf-symlink', 'ancestor', 'growth'):
+                with self.subTest(context_substitution=substitution):
+                    directory = self.area / ('context-race-' + substitution); directory.mkdir(mode=0o700)
+                    supplied = directory / 'context.json'
+                    supplied.write_text(json.dumps(known))
+                    checked_stream = supplied.open('rb'); self.addCleanup(checked_stream.close)
+                    checked = os.fstat(checked_stream.fileno())
+                    expected_inode = (checked.st_dev, checked.st_ino)
+                    replacement = self.area / ('context-replacement-' + substitution + '.json')
+                    replacement_value = copy.deepcopy(known)
+                    replacement_value['reference'] = 'SUBSTITUTED_CONTEXT_BYTES'
+                    replacement_bytes = json.dumps(replacement_value).encode()
+                    replacement.write_bytes(replacement_bytes)
+                    triggered, reads, opened = [], [], set()
+                    read_bytes, os_open, os_read, os_close = Path.read_bytes, os.open, os.read, os.close
+                    def substitute():
+                        if triggered: return
+                        triggered.append(substitution)
+                        if substitution == 'growth':
+                            with supplied.open('ab') as stream: stream.write(b' ' * (1024 * 1024 + 4096))
+                        elif substitution == 'ancestor':
+                            directory.rename(directory.with_name(directory.name + '-checked'))
+                            directory.mkdir(mode=0o700)
+                            supplied.write_bytes(replacement_bytes)
+                        else:
+                            supplied.unlink()
+                            if substitution == 'leaf-symlink': supplied.symlink_to(replacement)
+                            else: supplied.write_bytes(replacement_bytes)
+                    def path_read(path):
+                        if path != supplied: return read_bytes(path)
+                        substitute()
+                        info = path.stat()
+                        data = read_bytes(path)
+                        reads.append(((info.st_dev, info.st_ino), len(data)))
+                        return data
+                    def descriptor_open(path, flags, mode=0o777, *, dir_fd=None):
+                        selected = os.fsdecode(path) in (str(supplied), supplied.name) and not flags & os.O_CREAT
+                        if selected and substitution != 'growth': substitute()
+                        fd = os_open(path, flags, mode, dir_fd=dir_fd)
+                        if selected: opened.add(fd)
+                        return fd
+                    def descriptor_read(fd, count):
+                        if fd in opened:
+                            if substitution == 'growth': substitute()
+                            info = os.fstat(fd)
+                            data = os_read(fd, count)
+                            reads.append(((info.st_dev, info.st_ino), len(data)))
+                            return data
+                        return os_read(fd, count)
+                    def descriptor_close(fd):
+                        opened.discard(fd)
+                        return os_close(fd)
+                    with patch.object(Path, 'read_bytes', path_read), patch.object(os, 'open', descriptor_open), \
+                         patch.object(os, 'read', descriptor_read), patch.object(os, 'close', descriptor_close):
+                        rejected = self.report(audit, remote=False, known_context=[supplied])
+                    self.assertEqual(triggered, [substitution])
+                    self.assertEqual(replacement.read_bytes(), replacement_bytes)
+                    self.assertEqual([identity for identity, size in reads if size and identity != expected_inode], [], reads)
+                    self.assertLessEqual(sum(size for _, size in reads), 1024 * 1024 + 1, reads)
+                    self.assertEqual(rejected['coverage']['explicit_context'][0]['qualification'], 'unqualified')
+                    self.assertTrue(rejected['coverage']['explicit_context'][0].get('limit'))
+                    self.assertFalse(any(dependency['source'] == str(supplied)
+                        for artifact in rejected['artifacts'] for dependency in artifact.get('dependencies', [])))
+                    rejected_row = self.item(rejected, 'worktree', path=self.source)
+                    self.assertEqual(self.details(rejected_row)['category'], 'preserve_active_or_protected')
+                    rejected_action = next(x for x in rejected['actions'] if x['id'] == rejected_row['id'])
+                    self.assertEqual(rejected_action['priority'], 2)
+                    self.assertIn('preserves unfinished/private work', rejected_action['next_action'])
+                    self.assertFalse(any(x['kind'] == 'retention' for x in rejected_action['prerequisites']))
 
     def test_combined_original_history(self):
         with self.world(mode='squash'):
@@ -1123,6 +1194,63 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
             self.assertTrue(cold['operations'])
             self.assertTrue(all(Path(x['path']) == directory or directory in Path(x['path']).parents
                                 for x in cold['operations']), cold['operations'])
+            # Replace only the temporary leaf at the real publication boundary;
+            # the report parent and child keep their original identities.
+            for substitution in ('regular', 'symlink'):
+                with self.subTest(publication_substitution=substitution):
+                    outside = self.area / ('publication-target-' + substitution)
+                    outside_bytes = b'OUTSIDE_PUBLICATION_TARGET_BYTES'
+                    outside.write_bytes(outside_bytes); outside.chmod(0o600)
+                    parent_before = safe.stat()
+                    completed, substitutions = {}, []
+                    os_link, os_write, os_open = os.link, os.write, os.open
+                    descriptors = {}
+                    def opened(path, flags, mode=0o777, *, dir_fd=None):
+                        fd = os_open(path, flags, mode, dir_fd=dir_fd)
+                        if os.fsdecode(path).startswith('.report.') and flags & os.O_CREAT:
+                            info = os.fstat(fd)
+                            descriptors[fd] = (os.fsdecode(path), (info.st_dev, info.st_ino))
+                        return fd
+                    def written(fd, data):
+                        count = os_write(fd, data)
+                        if fd in descriptors:
+                            name, identity = descriptors[fd]
+                            item = completed.setdefault(name, {'identity': identity, 'bytes': bytearray()})
+                            item['bytes'].extend(data[:count])
+                        return count
+                    def linked(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+                        if os.fsdecode(src).startswith('.report.') and not substitutions:
+                            child_before = os.fstat(src_dir_fd)
+                            os.unlink(src, dir_fd=src_dir_fd)
+                            if substitution == 'symlink':
+                                os.symlink(str(outside), src, dir_fd=src_dir_fd)
+                            else:
+                                replacement_fd = os_open(src, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=src_dir_fd)
+                                try: os_write(replacement_fd, outside_bytes)
+                                finally: os.close(replacement_fd)
+                            child_after = os.fstat(src_dir_fd)
+                            self.assertEqual((child_before.st_dev, child_before.st_ino), (child_after.st_dev, child_after.st_ino))
+                            substitutions.append(os.fsdecode(src))
+                        return os_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd,
+                                       follow_symlinks=follow_symlinks)
+                    with patch.object(os, 'open', opened), patch.object(os, 'write', written), patch.object(os, 'link', linked):
+                        code, result = self.cli(audit, safe)
+                    self.assertEqual(len(substitutions), 1)
+                    self.assertTrue(completed)
+                    self.assertEqual(outside.read_bytes(), outside_bytes)
+                    parent_after = safe.stat()
+                    self.assertEqual((parent_before.st_dev, parent_before.st_ino), (parent_after.st_dev, parent_after.st_ino))
+                    self.assertEqual(outputs[0][0].read_bytes(), before)
+                    if code == 0:
+                        for path in map(Path, result['report_files'].values()):
+                            info = path.lstat()
+                            exact = completed['.' + path.name + '.tmp']
+                            self.assertFalse(path.is_symlink())
+                            self.assertEqual(info.st_mode & 0o777, 0o600)
+                            self.assertEqual((info.st_dev, info.st_ino), exact['identity'])
+                            self.assertEqual(path.read_bytes(), bytes(exact['bytes']))
+                    else:
+                        self.assertNotIn('report_files', result)
 
     def test_attempted_readonly_boundary(self):
         with self.world():
