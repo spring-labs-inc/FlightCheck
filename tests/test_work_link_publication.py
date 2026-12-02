@@ -301,13 +301,18 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(self.registry.get(flight)["issues"], [STARTED])
         self.assertFalse(any(row[4] != "GET" for row in self.provider.calls()))
 
-    def monitor_fixture(self, details, *, checkout=None, via_reply=False):
+    def monitor_fixture(self, details, *, checkout=None, via_reply=False, seed=None):
         checkout = checkout or self.project
-        self.source.write_text(json.dumps(details))
         directory = self.root / "maintainer-card"
         directory.mkdir(mode=0o700)
         state = self.maintainer.state_dir(checkout)
-        args = SimpleNamespace(task=CARD, title="Combined PM", summary="Fixture progress", details=self.source,
+        if seed is not None:
+            self.snap = directory / "status.json"
+            self.publish(seed, candidate=self.maintainer.candidate(checkout), checkout=checkout)
+        if details is not None:
+            self.source.write_text(json.dumps(details))
+        args = SimpleNamespace(task=CARD, title="Combined PM", summary="Fixture progress",
+                               details=self.source if details is not None else None,
                                verdict=None, verdict_candidate=None, session=None)
         with patch.object(self.maintainer, "task_dir", return_value=directory), patch.object(self.progress, "start_monitor"):
             if via_reply:
@@ -594,3 +599,71 @@ const {harness,snapshot} = require(process.argv[1]);
             self.assertEqual(self.item(publication, 99)["description"], "Tracker details 99.")
             self.assertEqual(publication["tracked_flights"][flight]["stage"], "Authoritative Gates")
             self.assertEqual(self.visible(publication), {self.link(STARTED)["url"]: "active"})
+
+    def test_maintainer_rejects_stale_association_source(self):
+        import work_links
+        flight = self.adopt(STARTED, roadmap=False)
+        self.start(STARTED)
+        candidate = self.maintainer.candidate(self.workers[flight][0])
+        first = self.details([self.link(STARTED), self.link(QUEUED)])
+        first["tracked_flights"] = {
+            flight: {"candidate": candidate, "stage_candidate": candidate, "stage": "Implement"},
+        }
+        directory, token, metadata = self.monitor_fixture(first, via_reply=True)
+        before = self.progress.snapshot(directory, CARD)
+        self.assertEqual(before["tracked_flights"][flight]["stage"], "Implement")
+        replacement = copy.deepcopy(first)
+        replacement["tracked_flights"][flight]["stage"] = "Independent Code Review"
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=self.source, session=None,
+                               verdict=None, verdict_candidate=None)
+        state = self.maintainer.state_dir(self.project)
+        revalidate = work_links.checkouts_current
+        recover = self.progress.recover_listener
+        later = copy.deepcopy(replacement)
+        later["stages"].update({"Implement": "completed", "Cheap Tests": "current"})
+
+        def replace_source(observations):
+            self.maintainer.write_json(self.source, replacement)
+            return revalidate(observations)
+
+        def replace_after_publication(*args, **kwargs):
+            self.maintainer.write_json(self.source, later)
+            return recover(*args, **kwargs)
+
+        with patch.object(self.maintainer, "task_dir", return_value=directory), patch.object(self.progress, "start_monitor"):
+            with patch.object(work_links, "checkouts_current", side_effect=replace_source) as replaced:
+                with self.assertRaisesRegex(ValueError, "source changed"):
+                    self.maintainer.show_card(self.project, state, args)
+            replaced.assert_called_once()
+            self.assertEqual(self.progress.snapshot(directory, CARD), before)
+            with patch.object(self.progress, "recover_listener", side_effect=replace_after_publication):
+                self.maintainer.show_card(self.project, state, args)
+        after = self.progress.snapshot(directory, CARD)
+        self.assertEqual(after["tracked_flights"][flight]["stage"], "Independent Code Review")
+        self.assertEqual(self.visible(after), {self.link(STARTED)["url"]: "active"})
+        observed = self.heartbeat(directory, token, metadata)
+        self.assertEqual(observed["stages"]["Cheap Tests"], "current")
+
+    def test_registry_backed_heartbeat_without_details_source(self):
+        started = self.adopt(STARTED, roadmap=False)
+        queued = self.adopt(QUEUED, roadmap=False)
+        self.start(STARTED)
+        seed = self.details([self.link(STARTED), self.link(QUEUED)])
+        directory, token, metadata = self.monitor_fixture(None, via_reply=True, seed=seed)
+        registration = self.maintainer.read_json(directory / "monitor.json")
+        self.assertNotIn("details_source", registration)
+        before = self.progress.snapshot(directory, CARD)
+        self.assertTrue(before["completeness"]["ready"])
+        self.assertEqual(self.visible(before), {self.link(STARTED)["url"]: "active"})
+        self.assertEqual(self.item(before, QUEUED)["description"], "Tracker details 146.")
+        (self.project / "product.txt").write_text("controller changes candidate without a details source\n")
+        candidate = self.maintainer.candidate(self.project)
+        self.start(QUEUED)
+        publications = [self.heartbeat(directory, token, metadata) for _ in range(5)]
+        current = [data for data in publications if data["candidate"] == candidate]
+        self.assertTrue(current, "Heartbeat must advance the candidate without a details file")
+        expected = {self.link(STARTED)["url"]: "active", self.link(QUEUED)["url"]: "active"}
+        for publication in current:
+            self.assertTrue(publication["completeness"]["ready"])
+            self.assertEqual(set(publication["tracked_flights"]), {started, queued})
+            self.assertEqual(self.visible(publication), expected)

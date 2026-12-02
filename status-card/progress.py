@@ -149,7 +149,7 @@ def register_locator(checkout, state, directory, task, binding=None, remote_pyth
     return True
 
 
-def register(checkout, state, directory, task, details_source=None):
+def register(checkout, state, directory, task, details_source=None, *, source_value=None):
     """Remember explicitly prepared sources; never search an evidence archive."""
     import maintainer
     directory, checkout = Path(directory), Path(checkout).resolve()
@@ -163,7 +163,8 @@ def register(checkout, state, directory, task, details_source=None):
         if source == checkout or checkout in source.parents:
             raise ValueError("Progress details must remain outside the checkout")
         config["details_source"] = str(source)
-        config["source_value"] = json.loads(source.read_text(encoding="utf-8"))
+        config["source_value"] = (json.loads(source.read_text(encoding="utf-8"))
+                                  if source_value is None else source_value)
     else:
         for key in ("details_source", "source_value"):
             if key in previous:
@@ -505,14 +506,19 @@ def completed_links(rows, data, started_at=None):
     return result
 
 
-def details_source_value(source):
-    if source:
-        try:
-            value = json.loads(Path(source).read_text(encoding="utf-8"))
-            if isinstance(value, dict):
-                return value
-        except (OSError, ValueError, TypeError):
-            pass
+def details_source_value(config):
+    source = config.get("details_source")
+    if source is None:
+        # A ready Registry-backed card can be resumed without a details file.
+        recovery = config.get("recovery")
+        binding = recovery.get("checkout_binding") if isinstance(recovery, dict) else None
+        return {"checkout_binding": binding} if binding else {}
+    try:
+        value = json.loads(Path(source).read_text(encoding="utf-8"))
+        if isinstance(value, dict):
+            return value
+    except (OSError, ValueError, TypeError):
+        pass
     return None
 
 
@@ -527,15 +533,15 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
     if metadata is not None:
         observed = maintainer.read_json(directory / "monitor.json")
         if observed.get("token") == token:
-            source_value = details_source_value(observed.get("details_source"))
+            source_value = details_source_value(observed)
         if source_value is not None:
             try:
                 prior = observed.get("source_value", {})
                 current = snapshot(directory, observed["task"])
-                prepared_candidate = maintainer.candidate(Path(observed["checkout"]))
                 links = source_value.get("links")
                 automatic = "work_links_notice" in current or source_value.get("checkout_binding") is not None
                 if links is not None or automatic:
+                    prepared_candidate = maintainer.candidate(Path(observed["checkout"]))
                     changed = any(source_value.get(key) != prior.get(key) for key in LINK_SOURCE_FIELDS)
                     pending = any(row.get("metadata", {}).get("candidate") != prepared_candidate
                                   for row in current.get("links", []))
@@ -565,8 +571,8 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                            action="Run prepare to resume progress on the preserved task route.")
             return False
         details = {}
-        source = config.get("details_source")
-        value = details_source_value(source)
+        automatic = "work_links_notice" in data
+        value = details_source_value(config) if automatic or config.get("details_source") else None
         current_candidate = maintainer.candidate(Path(config["checkout"]))
         same_source = value is not None and all(value.get(key) == (source_value or {}).get(key)
                                                  for key in LINK_SOURCE_FIELDS)
@@ -574,7 +580,6 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 or isinstance(prepared, dict) and not work_links_current(prepared)):
             prepared = None
         candidate_changed = current_candidate != data["candidate"]
-        automatic = "work_links_notice" in data
         awaiting_work = automatic and metadata is not None and candidate_changed and not isinstance(prepared, dict)
         if value is not None and not awaiting_work:
             try:
@@ -621,7 +626,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 details = {}
             # Source writers can replace the details file while Git and Registry
             # observations are being validated. Recheck it at the publish boundary.
-            if details_source_value(source) != value:
+            if details_source_value(config) != value:
                 details = {}
                 awaiting_work = automatic and metadata is not None and candidate_changed
             elif details:

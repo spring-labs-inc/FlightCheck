@@ -294,6 +294,8 @@ def show_card(checkout, state, args):
     from link_metadata import prepare_publication, check_publication_base
     before = read_task(snapshot) if snapshot.exists() else {}
     original_details = json.loads(args.details.read_text(encoding="utf-8")) if args.details else {}
+    if not isinstance(original_details, dict):
+        raise ValueError("Expected a details object")
     prepared_candidate = candidate(checkout)
     prepared = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": prepared_candidate},
                                    original_details, checkout, before=before)
@@ -313,17 +315,13 @@ def show_card(checkout, state, args):
             "verdict_evidence": previous.get("verdict_evidence"),
         }
         details = prepared
-        check_publication_base(before, previous, data, details)
-        # If the source changed during I/O, do not publish its older link set.
-        latest_details = json.loads(args.details.read_text(encoding="utf-8")) if args.details else {}
-        if latest_details.get('links') != original_details.get('links'):
-            raise ValueError('Link source changed during metadata preparation')
-        if not isinstance(details, dict):
-            raise ValueError("Expected a details object")
         details.pop("branch", None)
         details.pop("worktree", None)
         binding = details.pop("checkout_binding", None)
         details.update(checkout_details(checkout, args.task, binding, current))
+        check_publication_base(before, previous, data, details)
+        if args.details and json.loads(args.details.read_text(encoding="utf-8")) != original_details:
+            raise ValueError("Details source changed during card preparation")
         publish_locked(snapshot, data, details, record_verdict=bool(args.verdict))
     # Listener recovery must not hold up status producers for its 15s budget.
     # A separate lock serializes service ownership; card.lock only protects
@@ -344,7 +342,7 @@ def show_card(checkout, state, args):
         fcntl.flock(lock, fcntl.LOCK_EX)
         data = read_task(snapshot)
         if data["completeness"]["ready"]:
-            register(checkout, state, directory, args.task, args.details)
+            register(checkout, state, directory, args.task, args.details, source_value=original_details)
             start_monitor(directory)
 
     if args.session:
