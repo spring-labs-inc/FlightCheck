@@ -14,7 +14,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime
 
-from task_status import read_task, publish_locked, utc_time
+from task_status import read_task, publication_lock, publish_locked, utc_time
 from task_details import task_id, normalize_details
 
 EVENT_SECONDS = 5
@@ -50,14 +50,13 @@ def seconds(value):
 
 
 @contextmanager
-def locked(directory):
+def locked(directory, *, immediate=False):
     directory = Path(directory)
     metadata = directory.stat()
     if directory.is_symlink() or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
         raise ValueError("Progress storage must be private to the current user")
-    with (directory / "card.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield directory
+    with publication_lock(directory, immediate=immediate) as acquired:
+        yield directory if acquired else None
 
 
 def snapshot(directory, task, candidate=None):
@@ -605,7 +604,10 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
     # publication preimage and quick comparisons with the Registry and source.
     work_changed = isinstance(prepared, dict) and not work_links_current(
         prepared, lambda: maintainer.candidate(checkout) == current_candidate)
-    with locked(directory):
+    with locked(directory, immediate=isinstance(prepared, dict)) as acquired:
+        if acquired is None:
+            # Retry on a later tick with a fresh checkout observation.
+            return True
         config = maintainer.read_json(directory / "monitor.json")
         if config.get("token") != token:
             return False

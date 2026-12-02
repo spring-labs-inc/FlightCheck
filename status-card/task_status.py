@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import fcntl
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -14,6 +15,21 @@ from task_details import (STAGE_NAMES, CURRENT_WORKFLOW, STAGE_LABELS, normalize
                           task_id, update_details, timestamp, short_text)
 
 VERDICTS = ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS", "REVISE")
+
+
+@contextmanager
+def publication_lock(directory, *, immediate=False):
+    """Serialize a snapshot commit without queueing a checkout observation."""
+    with (directory / "card.lock").open("a") as lock:
+        operation = fcntl.LOCK_EX | fcntl.LOCK_NB if immediate else fcntl.LOCK_EX
+        try:
+            fcntl.flock(lock, operation)
+        except BlockingIOError:
+            if not immediate:
+                raise
+            yield False
+        else:
+            yield True
 
 
 def utc_time(value=None):
@@ -228,8 +244,9 @@ def publish(path, data, details, record_verdict=False, **kwargs):
     prepared.pop("checkout_binding", None)
     if not work_links_current(prepared):
         raise ValueError("Work Links associations changed during preparation; prepare the current flight")
-    with (path.parent / "card.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with publication_lock(path.parent, immediate="work_links_notice" in prepared) as acquired:
+        if not acquired:
+            raise ValueError("Card publication is busy; prepare the current checkout again")
         current = read_task(path) if path.exists() else {}
         check_publication_base(before, current, data, prepared)
         return publish_locked(path, data, prepared, record_verdict, **kwargs)

@@ -292,6 +292,7 @@ def show_card(checkout, state, args):
     snapshot = directory / "status.json"
     endpoint_file = directory / "endpoint.json"
     from link_metadata import prepare_publication, check_publication_base, work_links_current
+    from task_status import publication_lock
     before = read_task(snapshot) if snapshot.exists() else {}
     original_details = json.loads(args.details.read_text(encoding="utf-8")) if args.details else {}
     if not isinstance(original_details, dict):
@@ -310,8 +311,9 @@ def show_card(checkout, state, args):
     controller_matches = (lambda: candidate(checkout) == current) if automatic else None
     if not work_links_current(details, controller_matches):
         raise ValueError("Work Links associations changed during preparation; prepare the current flight")
-    with (directory / "card.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with publication_lock(directory, immediate=automatic) as acquired:
+        if not acquired:
+            raise ValueError("Card publication is busy; prepare the current checkout again")
         previous = read_task(snapshot) if snapshot.exists() else {}
         data = {
             "mode": "flight",

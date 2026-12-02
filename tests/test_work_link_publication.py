@@ -1,6 +1,7 @@
 """Public card publication tests with real Git checkouts and read-only tracker fixtures."""
 import copy
 from contextlib import contextmanager
+import fcntl
 import importlib
 import json
 import os
@@ -432,7 +433,8 @@ const {harness,snapshot} = require(process.argv[1]);
             publish(*args, **kwargs)
             observed.append(self.progress.snapshot(directory, CARD))
 
-        with patch.object(self.progress, "publish_locked", side_effect=record):
+        with patch.object(self.progress, "publish_locked", side_effect=record), \
+                patch.object(self.maintainer, "publish_locked", side_effect=record):
             yield observed
 
     @staticmethod
@@ -987,3 +989,103 @@ const {harness,snapshot} = require(process.argv[1]);
                 thread.join(8)
         self.assertFalse(thread.is_alive())
         self.retain_observations("work-links-slow-checkout-heartbeat.json", {"prior": prior, "emitted": emitted})
+
+    def hold_publication_lock(self, directory, publish, change_checkout):
+        reached_lock = threading.Event()
+        real_flock = fcntl.flock
+        errors = []
+
+        def observe_attempt(lock, operation):
+            if operation & fcntl.LOCK_EX and threading.current_thread() is writer:
+                if operation & fcntl.LOCK_NB:
+                    try:
+                        return real_flock(lock, operation)
+                    finally:
+                        reached_lock.set()
+                reached_lock.set()
+            return real_flock(lock, operation)
+
+        def run_writer():
+            try:
+                publish()
+            except Exception as error:
+                errors.append(error)
+
+        writer = threading.Thread(target=run_writer, daemon=True)
+        with patch.object(fcntl, "flock", side_effect=observe_attempt):
+            with self.progress.locked(directory):
+                writer.start()
+                self.assertTrue(reached_lock.wait(10), "Writer did not reach commit after checkout validation")
+                change_checkout()
+            writer.join(10)
+        self.assertFalse(writer.is_alive())
+        return errors
+
+    def test_monitor_discards_checkout_observation_when_commit_lock_is_held(self):
+        from link_metadata import prepare_publication
+        early, _, details = self.independent_owner_scan()
+        directory, token, metadata = self.monitor_fixture(details)
+        prior = self.progress.snapshot(directory, CARD)
+        controller_file = self.project / "product.txt"
+        controller_file.write_text("controller candidate two\n")
+        superseded = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": superseded}, details, self.project, before=prior)
+        source = self.source.read_bytes()
+        registry = self.registry.read()["revision"]
+
+        class Held:
+            key = "candidate-before-publication-lock"
+            def poll(self, *args, **kwargs):
+                return held
+
+        with self.publications(directory) as emitted:
+            errors = self.hold_publication_lock(
+                directory, lambda: self.heartbeat(directory, token, Held()),
+                lambda: controller_file.write_text("controller candidate three\n"))
+            self.assertEqual(errors, [])
+            self.assertEqual(self.progress.snapshot(directory, CARD)["candidate"], prior["candidate"])
+            current = self.maintainer.candidate(self.project)
+            for _ in range(5):
+                self.heartbeat(directory, token, metadata)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertFalse(any(row["candidate"] == superseded for row in emitted))
+        new_rows = [row for row in emitted if row["candidate"] == current]
+        self.assertTrue(new_rows)
+        self.assertEqual(self.visible(new_rows[0]), self.visible(prior))
+        self.assertEqual(new_rows[0]["tracked_flights"][early], prior["tracked_flights"][early])
+        self.retain_observations("work-links-lock-handoff-monitor.json", {"prior": prior, "emitted": emitted})
+
+    def test_direct_publisher_retries_after_checkout_drift_during_lock_wait(self):
+        early, later, details = self.independent_owner_scan()
+        directory, _, _ = self.monitor_fixture(details, via_reply=True)
+        prior = self.progress.snapshot(directory, CARD)
+        details["tracked_flights"][early]["stage"] = "Independent Code Review"
+        self.maintainer.write_json(self.source, details)
+        source = self.source.read_bytes()
+        registry = self.registry.read()["revision"]
+        child, = self.workers[early][1]
+        state = self.maintainer.state_dir(self.project)
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=self.source, session=None,
+                               verdict=None, verdict_candidate=None)
+
+        def publish():
+            self.maintainer.show_card(self.project, state, args)
+
+        with self.publications(directory) as emitted, \
+                patch.object(self.maintainer, "task_dir", return_value=directory), \
+                patch.object(self.progress, "start_monitor"):
+            errors = self.hold_publication_lock(
+                directory, publish, lambda: self.git(child, "switch", "-qc", "invalid-after-lock-wait"))
+            self.assertEqual(emitted, [], "A direct publication used checkout evidence that waited for the lock")
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], ValueError)
+            self.assertIn("publication is busy", str(errors[0]))
+            self.assertEqual(self.progress.snapshot(directory, CARD), prior)
+            publish()
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertTrue(emitted)
+        self.assert_reconciled_owner_scan(emitted[0], early, later)
+        self.retain_observations("work-links-lock-handoff-direct.json", {"prior": prior, "emitted": emitted})
