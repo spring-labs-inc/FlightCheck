@@ -802,8 +802,11 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
                 self.historical(path, name)
                 expected[str(path)] = 'nonempty' if name == 'symlink' else name
             scan = os.scandir
+            denied = self.area / 'remnant-unreadable'
+            denied_identity = (denied.stat().st_dev, denied.stat().st_ino)
             def bounded(path, *args, **kwargs):
-                if str(path) == str(self.area / 'remnant-unreadable'): raise PermissionError('fixture denied')
+                info = os.fstat(path) if isinstance(path, int) else os.stat(path)
+                if (info.st_dev, info.st_ino) == denied_identity: raise PermissionError('fixture denied')
                 return scan(path, *args, **kwargs)
             with patch.object(audit, 'MAX_PATHS', 4), patch.object(audit.os, 'scandir', side_effect=bounded):
                 report = self.report(audit, remote=False)
@@ -816,6 +819,35 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
                 self.assertIn('histor', json.dumps(row['recommendation_details']).lower())
             self.assertNotIn('NEVER_READ_REMNANT_CONTENT', json.dumps(report))
             self.assertFalse((self.area / 'DO-NOT-FOLLOW').exists())
+            # Replace a queued child only after its parent enumeration ends.
+            # Both the outside target and the moved child are fixture-owned.
+            raced = self.area / 'remnant-raced'; raced.mkdir()
+            child = raced / 'queued'; child.mkdir()
+            outside = self.area / 'controlled-outside'; outside.mkdir()
+            (outside / 'outside-only-metadata').mkdir()
+            self.historical(raced, 'raced')
+            root_identity = (raced.stat().st_dev, raced.stat().st_ino)
+            outside_identity = (outside.stat().st_dev, outside.stat().st_ino)
+            observations, swapped = [], []
+            @contextlib.contextmanager
+            def racing_scan(path):
+                info = os.fstat(path) if isinstance(path, int) else os.stat(path)
+                identity = (info.st_dev, info.st_ino)
+                observations.append(identity)
+                with scan(path) as entries:
+                    yield entries
+                if identity == root_identity and not swapped:
+                    child.rename(self.area / 'original-queued-child')
+                    child.symlink_to(outside, target_is_directory=True)
+                    swapped.append(True)
+            with patch.object(audit.os, 'scandir', side_effect=racing_scan):
+                changed = self.report(audit, remote=False)
+            self.assertTrue(swapped, observations)
+            self.assertNotIn(outside_identity, observations, 'Queued path followed the substituted outward symlink')
+            row = self.item(changed, 'recorded_checkout', path=raced)
+            self.assertTrue(row['filesystem']['limits'], row)
+            self.assertFalse(row['filesystem']['followed_symlinks'])
+            self.assertEqual(row['filesystem']['files'], 0)
 
     def test_lifecycle_outcome_compatibility(self):
         # Original public lifecycle readers and already-delivered audit owner facts.
@@ -957,6 +989,56 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
                                '--repository', 'fixture/repo', '--offline'])
         return code, json.loads(stream.getvalue())
 
+    @contextlib.contextmanager
+    def cold_default_cli(self, audit, parent):
+        """Confine even the old tempfile probe to disposable fixture paths."""
+        import io
+        import stat
+        import tempfile
+        operations, descriptors, device_io = [], {}, []
+        original = {name: getattr(os, name) for name in ('open', 'write', 'mkdir', 'unlink', 'link')}
+        def path_for(path, dir_fd=None):
+            value = Path(os.fsdecode(path))
+            return value if value.is_absolute() else descriptors.get(dir_fd, Path.cwd()) / value
+        def record(operation, path):
+            value = Path(path).absolute()
+            self.assertTrue(value == self.area or self.area in value.parents, (operation, value))
+            operations.append({'operation': operation, 'path': str(value)})
+        def opened(path, flags, mode=0o777, *, dir_fd=None):
+            value = path_for(path, dir_fd)
+            device = (value == Path(os.devnull) and not flags & (os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+                      and stat.S_ISCHR(os.stat(value).st_mode))
+            if device:
+                device_io.append({'operation': 'open-device', 'path': str(value), 'flags': flags})
+            elif flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                record('open-write', value)
+            fd = original['open'](path, flags, mode, dir_fd=dir_fd)
+            descriptors[fd] = value
+            return fd
+        def written(fd, data):
+            self.assertIn(fd, descriptors)
+            record('write', descriptors[fd]); return original['write'](fd, data)
+        def made(path, mode=0o777, *, dir_fd=None):
+            record('mkdir', path_for(path, dir_fd)); return original['mkdir'](path, mode, dir_fd=dir_fd)
+        def removed(path, *, dir_fd=None):
+            record('unlink', path_for(path, dir_fd)); return original['unlink'](path, dir_fd=dir_fd)
+        def linked(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+            record('link-source', path_for(src, src_dir_fd)); record('link-target', path_for(dst, dst_dir_fd))
+            return original['link'](src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+        def invoke():
+            with contextlib.redirect_stdout(io.StringIO()) as stream:
+                code = audit.main(['--checkout', str(self.root), '--registry', str(self.registry.directory),
+                                   '--repository', 'fixture/repo', '--offline'])
+            return code, json.loads(stream.getvalue())
+        candidates = [str(self.area / 'missing-default-parent'), str(parent)]
+        with patch.dict(os.environ), patch.object(tempfile, 'tempdir', None), \
+             patch.object(tempfile, '_candidate_tempdir_list', return_value=candidates), \
+             patch.object(os, 'open', opened), patch.object(os, 'write', written), \
+             patch.object(os, 'mkdir', made), patch.object(os, 'unlink', removed), patch.object(os, 'link', linked), \
+             contextlib.chdir(self.root):
+            for key in ('TMPDIR', 'TEMP', 'TMP'): os.environ.pop(key, None)
+            yield {'invoke': invoke, 'operations': operations, 'device_io': device_io, 'candidates': candidates}
+
     def test_consistent_private_rendering(self):
         with self.world():
             audit = self.feature('repository_audit')
@@ -1026,6 +1108,21 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
             code, result = self.cli(audit, outputs[0][0])
             self.assertNotEqual(code, 0, result)
             self.assertEqual(outputs[0][0].read_bytes(), before)
+            # Cold default discovery must not write a probe before checking
+            # containment. Every candidate, including cwd, is fixture-owned.
+            with self.cold_default_cli(audit, self.root) as cold:
+                code, result = cold['invoke']()
+            protected = [x for x in cold['operations'] if Path(x['path']) == self.root or self.root in Path(x['path']).parents]
+            self.assertEqual(protected, [], protected)
+            self.assertNotEqual(code, 0, result)
+            self.assertNotIn('report_files', result)
+            with self.cold_default_cli(audit, safe) as cold:
+                code, result = cold['invoke']()
+            self.assertEqual(code, 0, result)
+            directory = Path(result['report_files']['html']).parent
+            self.assertTrue(cold['operations'])
+            self.assertTrue(all(Path(x['path']) == directory or directory in Path(x['path']).parents
+                                for x in cold['operations']), cold['operations'])
 
     def test_attempted_readonly_boundary(self):
         with self.world():
@@ -1073,3 +1170,10 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
             forbidden_words = {'fetch', 'prune', 'delete', 'switch', 'stash', 'commit', 'reset', 'clean'}
             for command in commands:
                 self.assertFalse(any(x in forbidden_words for x in command), command)
+            # Compatibility: original public CLI need not produce the new pair.
+            # It must perform no transient mutation in an excluded default cwd.
+            with self.cold_default_cli(audit, self.root) as cold:
+                _, result = cold['invoke']()
+            self.assertEqual([x for x in cold['operations'] if Path(x['path']) == self.root
+                              or self.root in Path(x['path']).parents], [], cold['operations'])
+            self.assertNotIn('report_files', result)

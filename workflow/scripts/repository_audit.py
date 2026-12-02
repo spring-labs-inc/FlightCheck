@@ -720,45 +720,76 @@ def _remnant(path, deadline=None):
     import stat
     result = {'status': 'absent', 'metadata_only': True, 'followed_symlinks': False,
               'directories': 0, 'files': 0, 'symlinks': 0, 'entries_observed': 0, 'limits': []}
+    parent_fd = root_fd = None
+    unreadable = truncated = False
     try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return result
-    except OSError:
-        result.update(status='unreadable', limits=['Root metadata unavailable; absence not established'])
-        return result
-    if not stat.S_ISDIR(info.st_mode):
-        result.update(status='nonempty', symlinks=int(stat.S_ISLNK(info.st_mode)), files=int(not stat.S_ISLNK(info.st_mode)))
-        return result
-    pending = [str(path)]; unreadable = truncated = False
-    while pending:
-        if deadline is not None and time.monotonic() >= deadline:
-            truncated = True
-            break
-        directory = pending.pop()
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    if result['entries_observed'] >= MAX_PATHS:
+        target = Path(path).absolute()
+        parent_fd = _output_directory(target.parent)
+        info = os.stat(target.name or '.', dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            result.update(status='nonempty', symlinks=int(stat.S_ISLNK(info.st_mode)), files=int(not stat.S_ISLNK(info.st_mode)))
+            return result
+        root_fd = os.open(target.name or '.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        os.close(parent_fd)
+        parent_fd = None
+        opened = os.fstat(root_fd)
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            raise AuditUnavailable('Remnant root changed before observation')
+        # Queue relative identities, never pathname scans. Reopen every
+        # component from the pinned root with no-follow and inode checks.
+        pending = [()]
+        while pending:
+            if deadline is not None and time.monotonic() >= deadline:
+                truncated = True
+                break
+            chain = pending.pop()
+            descriptor = os.dup(root_fd)
+            try:
+                for name, expected in chain:
+                    if deadline is not None and time.monotonic() >= deadline:
                         truncated = True
                         break
-                    result['entries_observed'] += 1
-                    info = entry.stat(follow_symlinks=False)
-                    if stat.S_ISLNK(info.st_mode):
-                        result['symlinks'] += 1
-                    elif stat.S_ISDIR(info.st_mode):
-                        result['directories'] += 1
-                        pending.append(entry.path)
-                    else:
-                        result['files'] += 1
-        except OSError:
-            unreadable = True
-        if truncated:
-            break
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                    os.close(descriptor)
+                    descriptor = child
+                    observed = os.fstat(descriptor)
+                    if (observed.st_dev, observed.st_ino) != expected:
+                        raise AuditUnavailable('Remnant directory entry changed before observation')
+                if truncated:
+                    break
+                with os.scandir(descriptor) as entries:
+                    for entry in entries:
+                        if result['entries_observed'] >= MAX_PATHS:
+                            truncated = True
+                            break
+                        result['entries_observed'] += 1
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(info.st_mode):
+                            result['symlinks'] += 1
+                        elif stat.S_ISDIR(info.st_mode):
+                            result['directories'] += 1
+                            pending.append((*chain, (entry.name, (info.st_dev, info.st_ino))))
+                        else:
+                            result['files'] += 1
+            except (OSError, ValueError, NotImplementedError, TypeError):
+                unreadable = True
+            finally:
+                os.close(descriptor)
+            if truncated:
+                break
+    except FileNotFoundError:
+        return result
+    except (OSError, ValueError, NotImplementedError, TypeError):
+        unreadable = True
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+        if root_fd is not None:
+            os.close(root_fd)
     result['status'] = ('unreadable' if unreadable else 'truncated' if truncated else 'nonempty'
                         if result['files'] or result['symlinks'] else 'empty_skeleton' if result['directories'] else 'empty')
     if unreadable:
-        result['limits'].append('Subtree metadata denied/unavailable; remaining content is unknown')
+        result['limits'].append('Subtree metadata denied, changed or descriptor observation unavailable; remaining content is unknown and no symlink is followed')
     if truncated:
         result['limits'].append('Metadata traversal stopped at ' + str(MAX_PATHS) + ' entries')
     return result
@@ -1446,7 +1477,9 @@ def render_html(report):
 
 def _output_directory(path):
     """Open a canonical existing directory through non-following descriptors."""
-    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    if not getattr(os, 'O_DIRECTORY', 0) or not getattr(os, 'O_NOFOLLOW', 0):
+        raise AuditUnavailable('Required no-follow directory observation is unavailable')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open('/', flags)
     try:
         for part in path.parts[1:]:
@@ -1454,6 +1487,9 @@ def _output_directory(path):
             os.close(descriptor)
             descriptor = child
         return descriptor
+    except (NotImplementedError, TypeError) as error:
+        os.close(descriptor)
+        raise AuditUnavailable('Required descriptor-relative directory observation is unavailable') from error
     except BaseException:
         os.close(descriptor)
         raise
@@ -1470,16 +1506,31 @@ def save_reports(report):
     import stat
     import tempfile
     supplied = os.environ.get('TMPDIR')
-    raw = Path(supplied if supplied is not None else tempfile.gettempdir()).expanduser()
-    if not raw.is_absolute():
-        raise AuditUnavailable('Report TMPDIR must be an existing absolute safe directory')
-    parent = raw.resolve(strict=True)
-    if not parent.is_dir():
-        raise AuditUnavailable('Report TMPDIR is not a directory; no existing target is overwritten')
+    # This stdlib function only lists names. gettempdir() must not be used:
+    # its cold-cache writability probe writes before containment validation.
+    candidates = [supplied] if supplied is not None else tempfile._candidate_tempdir_list()
     excluded = [Path(x).resolve(strict=False) for x in report['excluded_output_roots']]
-    if any(parent == root or root in parent.parents for root in excluded):
-        raise AuditUnavailable('Report TMPDIR is within an audited checkout, Git, Registry/state or supplied input root')
-    descriptor = _output_directory(parent)
+    descriptor = None
+    for candidate in candidates:
+        try:
+            raw = Path(candidate).expanduser()
+            if not raw.is_absolute():
+                raise AuditUnavailable('Report TMPDIR must be an existing absolute safe directory')
+            parent = raw.resolve(strict=True)
+            if not parent.is_dir():
+                raise AuditUnavailable('Report TMPDIR is not a directory; no existing target is overwritten')
+            if any(parent == root or root in parent.parents for root in excluded):
+                raise AuditUnavailable('Report TMPDIR is within an audited checkout, Git, Registry/state or supplied input root')
+            # Metadata-only availability check; never create a discovery file.
+            if supplied is None and not os.access(parent, os.W_OK | os.X_OK):
+                continue
+            descriptor = _output_directory(parent)
+            break
+        except (OSError, ValueError):
+            if supplied is not None:
+                raise
+    if descriptor is None:
+        raise AuditUnavailable('No permitted default report parent is available; no discovery probe was written')
     child_fd = None
     try:
         for attempt in range(32):
