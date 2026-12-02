@@ -426,7 +426,12 @@ class LinkPreparation:
         if self.thread is not None and self.thread.is_alive():
             return None
         if self.key == key and not self.fetch_pending and self.result is not None:
-            result, self.result = self.result, None
+            result = self.result
+            if isinstance(result, dict):
+                # A checkout observation is usable for one commit attempt.
+                # The next poll can prepare again even before the first
+                # automatic snapshot establishes the Work Links notice.
+                self.key = self.result = None
             return result
         if self.key == key and not self.fetch_pending and "work_links_notice" not in before:
             return None
@@ -445,6 +450,11 @@ class LinkPreparation:
         self.thread.start()
         self.fetch_pending = False
         return None
+
+    def acknowledge(self, result):
+        """Release legacy metadata after the same-key snapshot uses it."""
+        if self.result is result:
+            self.result = None
 
 
 def link_key(row):
@@ -629,6 +639,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
             value = prepared = None
         awaiting_work = automatic and metadata is not None and candidate_changed and not isinstance(prepared, dict)
         details = {}
+        legacy_applied = False
         if value is not None and not awaiting_work:
             try:
                 before = config.get("source_value", {})
@@ -659,6 +670,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                                                                "candidate": current_candidate})["links"]
                         if normalized_links != data.get("links"):
                             details["links"] = completed
+                        legacy_applied = True
                 # Individual native results survive an unrelated source update.
                 if "checks" in details:
                     old = {(row["name"], row["candidate"]): row for row in before.get("checks", [])}
@@ -670,6 +682,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                     details["checks"] = list(current.values())
             except (OSError, ValueError, TypeError, KeyError):
                 details = {}
+                legacy_applied = False
             if details:
                 config["source_value"] = value
         if candidate_changed and not awaiting_work:
@@ -679,6 +692,8 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
             publish_locked(directory / "status.json", data, details, now=now, heartbeat=heartbeat, renew_owner=False,
                            action=fresh.get("action"))
             maintainer.write_json(directory / "monitor.json", config)
+        if legacy_applied and isinstance(metadata, LinkPreparation):
+            metadata.acknowledge(prepared)
     if probe and recovery is not None:
         recovery.poll(config["task"])
     return True

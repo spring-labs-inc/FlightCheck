@@ -1175,3 +1175,46 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], ValueError)
         self.assertIn("publication is busy", str(errors[0]))
+
+    def test_unbound_monitor_reuses_same_key_metadata_after_lock_miss(self):
+        details = self.details([self.link(STARTED)])
+        directory, token, metadata = self.monitor_fixture(details)
+        prior = self.progress.snapshot(directory, CARD)
+        candidate = prior["candidate"]
+        self.assertTrue(prior["completeness"]["ready"])
+        self.assertNotIn("work_links_notice", prior)
+        details["links"].append(self.link(QUEUED))
+        self.maintainer.write_json(self.source, details)
+        source = self.source.read_bytes()
+        registry = self.registry.read()["revision"]
+        corrected_title = "Prepared details from the same legacy input"
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"]["title"] = corrected_title
+        self.provider.save()
+        metadata.poll(directory, str(self.project), CARD, candidate, details["links"],
+                      fetch=True, source=details, before=prior)
+        metadata.thread.join(8)
+        self.assertIsInstance(metadata.result, list)
+        self.assertEqual(self.item({"links": metadata.result}, QUEUED)["title"], corrected_title)
+        key = metadata.key
+        provider_calls = self.provider.calls()
+        with self.publications(directory) as emitted:
+            errors = self.hold_publication_lock(
+                directory, lambda: self.heartbeat(directory, token, metadata), lambda: None)
+            during = self.progress.snapshot(directory, CARD)
+            for _ in range(4):
+                after = self.heartbeat(directory, token, metadata)
+        self.retain_observations("work-links-unbound-same-key-retry.json",
+                                 {"prior": prior, "during": during, "emitted": emitted, "after": after})
+        self.assertEqual(errors, [])
+        self.assertEqual(during, prior)
+        self.assertEqual(metadata.key, key)
+        self.assertEqual(self.maintainer.candidate(self.project), candidate)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertEqual(self.provider.calls(), provider_calls)
+        self.assertTrue(emitted)
+        ready = self.item(emitted[0], QUEUED)
+        self.assertEqual(ready["title"], corrected_title)
+        self.assertEqual(ready["metadata"]["candidate"], candidate)
+        self.assertTrue(ready["metadata"]["ready"])
+        self.assertIsNone(metadata.result)
