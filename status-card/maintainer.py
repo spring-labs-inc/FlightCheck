@@ -203,7 +203,7 @@ def current_card(task, port, expected_candidate, publication_port=None, timeout=
 
 def card_matches(status, data):
     fields = ("branch", "worktree", "execution", "stages", "stages_declared", "stage_updated_at", "links", "checks", "ci", "history",
-              "mode", "completeness", "check_plan", "checks_unavailable", "links_unavailable",
+              "mode", "completeness", "check_plan", "checks_unavailable", "links_unavailable", "work_links_notice",
               "verdict", "verdict_candidate", "verdict_evidence")
     freshness = data.get("freshness")
     observed = status.get("freshness", {})
@@ -294,12 +294,15 @@ def show_card(checkout, state, args):
     from link_metadata import prepare_publication, check_publication_base
     before = read_task(snapshot) if snapshot.exists() else {}
     original_details = json.loads(args.details.read_text(encoding="utf-8")) if args.details else {}
-    prepared = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": candidate(checkout)},
-                                   original_details, checkout)
+    prepared_candidate = candidate(checkout)
+    prepared = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": prepared_candidate},
+                                   original_details, checkout, before=before)
     with (directory / "card.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = read_task(snapshot) if snapshot.exists() else {}
         current = candidate(checkout)
+        if "work_links_notice" in prepared and current != prepared_candidate:
+            raise ValueError("Checkout changed during Work Link preparation; prepare the current candidate")
         data = {
             "mode": "flight",
             "task": args.task, "title": args.title if args.title is not None else previous.get("title", "FlightCheck " + args.task),

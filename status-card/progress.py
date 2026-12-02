@@ -406,25 +406,38 @@ class LinkPreparation:
         self.started_at = None
         self.fetch_pending = False
 
-    def poll(self, directory, checkout, task, candidate, links, *, fetch):
+    def poll(self, directory, checkout, task, candidate, links, *, fetch, source=None, before=None):
         from link_metadata import canonical, sha, prepare_publication
-        key = sha(canonical([task, candidate, links]))
+        source, before = source or {}, before or {}
+        requested = {key: source[key] for key in ("checkout_binding", "tracked_flights", "links_unavailable")
+                     if key in source}
+        if links is not None:
+            requested["links"] = links
+        try:
+            from work_links import registry_for, registry_stamp
+            registry = registry_for(checkout, requested.get("checkout_binding"))
+            observed_registry = registry_stamp(registry.path)
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, ImportError, subprocess.SubprocessError):
+            observed_registry = None
+        key = sha(canonical([task, candidate, requested, observed_registry]))
         # A newer source event can arrive while the previous batch is busy.
-        # Retain its acquisition requirement until the latest batch starts.
         self.fetch_pending = self.fetch_pending or fetch
         if self.thread is not None and self.thread.is_alive():
             return None
-        if self.key == key and not self.fetch_pending:
+        if self.key == key and not self.fetch_pending and self.result is not None:
             result, self.result = self.result, None
             return result
+        if self.key == key and not self.fetch_pending and "work_links_notice" not in before:
+            return None
         self.key, self.result = key, None
         self.started_at = time.time()
-        acquire = self.fetch_pending
+        acquire = self.fetch_pending or "work_links_notice" in before
 
         def run():
-            self.result = prepare_publication(Path(directory) / "status.json",
-                {"mode": "flight", "task": task, "candidate": candidate},
-                {"links": links}, checkout, fetch=acquire)["links"]
+            prepared = prepare_publication(Path(directory) / "status.json",
+                {"mode": "flight", "task": task, "candidate": candidate}, requested,
+                checkout, fetch=acquire, before=before)
+            self.result = prepared if "work_links_notice" in prepared else prepared.get("links")
 
         self.thread = threading.Thread(target=run, daemon=True, name="link-metadata-preparation")
         self.thread.start()
@@ -493,6 +506,7 @@ def completed_links(rows, data, started_at=None):
 def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recovery=None, metadata=None):
     """One deterministic observation tick; returns whether monitoring continues."""
     import maintainer
+    from link_metadata import work_links_current
     directory = Path(directory)
     now = time.time() if now is None else now
     # Provider work never holds card.lock or delays ordinary progress/heartbeat.
@@ -508,13 +522,16 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 current = snapshot(directory, observed["task"])
                 prepared_candidate = maintainer.candidate(Path(observed["checkout"]))
                 links = source_value.get("links")
-                if links is not None:
-                    changed = links != prior.get("links")
+                automatic = "work_links_notice" in current or source_value.get("checkout_binding") is not None
+                if links is not None or automatic:
+                    changed = any(source_value.get(key) != prior.get(key)
+                                  for key in ("links", "checkout_binding", "tracked_flights"))
                     pending = any(row.get("metadata", {}).get("candidate") != prepared_candidate
                                   for row in current.get("links", []))
-                    if changed or pending or metadata.key is not None:
+                    if automatic or changed or pending or metadata.key is not None or isinstance(metadata, LinkPreparation):
                         prepared = metadata.poll(directory, observed["checkout"], observed["task"],
-                                                 prepared_candidate, links, fetch=changed)
+                                                 prepared_candidate, links, fetch=changed,
+                                                 source=source_value, before=current)
             except (OSError, ValueError, TypeError, KeyError):
                 source_value = None
     with locked(directory):
@@ -537,12 +554,17 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                            action="Run prepare to resume progress on the preserved task route.")
             return False
         details = {}
+        if isinstance(prepared, dict) and not work_links_current(prepared):
+            prepared = None
         current_candidate = maintainer.candidate(Path(config["checkout"]))
         candidate_changed = current_candidate != data["candidate"]
-        if candidate_changed:
+        automatic = "work_links_notice" in data
+        awaiting_work = automatic and metadata is not None and candidate_changed and (
+            not isinstance(prepared, dict) or prepared_candidate != current_candidate)
+        if candidate_changed and not awaiting_work:
             data["candidate"] = current_candidate
         source = config.get("details_source")
-        if source:
+        if source and not awaiting_work:
             try:
                 value = json.loads(Path(source).read_text(encoding="utf-8"))
                 before = config.get("source_value", {})
@@ -557,18 +579,26 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                     # Refresh selected-flight identity without replacing source-owned
                     # legacy branch/worktree metadata during provider work.
                     details["execution"] = execution
-                if "links" in details:
+                if automatic:
+                    for key in ("links", "tracked_flights", "work_links_notice", "links_unavailable"):
+                        details.pop(key, None)
+                elif "links" in details:
                     details["links"] = pending_links(details["links"], data, now)
                 if (prepared is not None and current_candidate == prepared_candidate
-                        and value.get("links") == (source_value or {}).get("links")):
-                    # Same-tick source qualification wins over completed metadata
-                    # prepared from a formerly eligible row with the same URL.
-                    latest = {**data, "links": details.get("links", data.get("links", []))}
-                    completed = completed_links(prepared, latest, metadata.started_at)
-                    normalized_links = normalize_details({"links": completed, "task": data["task"],
-                                                           "candidate": current_candidate})["links"]
-                    if normalized_links != data.get("links"):
-                        details["links"] = completed
+                        and all(value.get(key) == (source_value or {}).get(key)
+                                for key in ("links", "checkout_binding", "tracked_flights", "links_unavailable"))):
+                    if isinstance(prepared, dict):
+                        for key in ("links", "tracked_flights", "work_links_notice", "links_unavailable"):
+                            if key in prepared and (key not in data or prepared[key] != data[key]):
+                                details[key] = prepared[key]
+                    elif not automatic:
+                        # A changed legacy source retains its own work status.
+                        latest = {**data, "links": details.get("links", data.get("links", []))}
+                        completed = completed_links(prepared, latest, metadata.started_at)
+                        normalized_links = normalize_details({"links": completed, "task": data["task"],
+                                                               "candidate": current_candidate})["links"]
+                        if normalized_links != data.get("links"):
+                            details["links"] = completed
                 # Individual native results survive an unrelated source update.
                 if "checks" in details:
                     old = {(row["name"], row["candidate"]): row for row in before.get("checks", [])}
@@ -585,7 +615,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
         # Publish on the 8s source tick, leaving healthy processing margin
         # inside the 10s heartbeat bound instead of waiting for the 12s tick.
         heartbeat = now - seconds(fresh["publisher_heartbeat_at"]) >= HEARTBEAT_SECONDS - 2
-        if details or heartbeat or candidate_changed:
+        if details or heartbeat or (candidate_changed and not awaiting_work):
             publish_locked(directory / "status.json", data, details, now=now, heartbeat=heartbeat, renew_owner=False,
                            action=fresh.get("action"))
             maintainer.write_json(directory / "monitor.json", config)

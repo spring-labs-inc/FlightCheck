@@ -6,6 +6,7 @@ checking a checkout, planning work and ordinary replies never call this module.
 
 import argparse
 import copy
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -106,6 +107,40 @@ def _target(record, work, event, observation, prior):
     return "in_progress"
 
 
+def _card_work(registry, record, sync, owned, event):
+    """Retain verified work lifecycle facts regardless of board sync policy."""
+    transitions = sync.get("card_work", {})
+    if not isinstance(transitions, dict):
+        raise ValueError("Recorded card work observations need reconciliation")
+    changed = False
+    for issue in event["issues"]:
+        scope = owned.get(issue)
+        if not scope or scope["role"] not in ("implementation", "implementation_epic"):
+            continue
+        key = str(issue)
+        previous = transitions.get(key, {})
+        if previous.get("state") == "accepted":
+            continue
+        state = "started"
+        if event["kind"] == "accepted_completion":
+            completion = event.get("completion", {})
+            if (scope["scope"] != "full" or record["lifecycle"]["state"] != "closed"
+                    or not isinstance(completion, dict) or completion.get("accepted") is not True
+                    or completion.get("full_scope") is not True or not _text(completion.get("reference"))):
+                continue
+            state = "accepted"
+        elif event["kind"] == "review" and event.get("ready") is not True:
+            continue
+        if previous.get("state") == state:
+            continue
+        transitions[key] = {"state": state, "observed_at": datetime.now(timezone.utc).isoformat()}
+        changed = True
+    if changed:
+        sync["card_work"] = transitions
+        return _save(registry, record, sync)
+    return record
+
+
 def synchronize(registry, flight, event, *, checkout, provider=None, verifier=None, pause=time.sleep):
     """Read, reconcile, mutate only Status when authorized, and verify readback.
 
@@ -120,8 +155,12 @@ def synchronize(registry, flight, event, *, checkout, provider=None, verifier=No
     required = policy["mode"] == "required"
     result = {"flight": flight, "event": event.get("kind") if isinstance(event, dict) else None,
               "mode": policy["mode"], "blocked": False, "outcomes": []}
-    if policy["mode"] == "disabled":
-        return dict(result, state="disabled", detail="Synchronization is disabled; no provider operation.")
+    disabled = policy["mode"] == "disabled"
+    disabled_result = dict(result, state="disabled", detail="Synchronization is disabled; no provider operation.")
+    stored_sync = record.get("status_sync", {})
+    if disabled and (not isinstance(event, dict) or event.get("kind") not in EVENTS
+                     or not isinstance(stored_sync, dict) or not stored_sync.get("work")):
+        return disabled_result
     if isinstance(event, dict) and event.get("kind") in NON_EVENTS:
         return dict(result, state="not_an_event", detail="Planning, inspection and card polling do not synchronize status.")
     if not isinstance(event, dict) or event.get("kind") not in EVENTS:
@@ -131,7 +170,7 @@ def synchronize(registry, flight, event, *, checkout, provider=None, verifier=No
             or any(type(n) is not int or n <= 0 for n in issues) or len(set(issues)) != len(issues)
             or not set(issues) <= set(record["issues"])):
         raise ValueError("Event needs an explicit decision reference and exact changed-issue subset of the recorded flight")
-    sync = copy.deepcopy(record.get("status_sync", {}))
+    sync = copy.deepcopy(stored_sync)
     if not isinstance(sync, dict):
         raise ValueError("Recorded synchronization state must be an object")
     work = sync.get("work", [])
@@ -155,11 +194,16 @@ def synchronize(registry, flight, event, *, checkout, provider=None, verifier=No
         proof = (verifier or _verify)(checkout, registry, record, event)
         if proof.get("status") != "verified":
             raise ProviderError("ownership_unverified", "Actual selected ownership or completion could not be verified.")
+        record = _card_work(registry, record, sync, owned, event)
+        if disabled:
+            return disabled_result
         provider = provider or resolve(record["repository"]["id"], record["configuration"])
         if getattr(provider, "name", None) != policy["provider"]:
             raise ProviderError("unsupported_provider", "Resolved provider does not match the confirmed configuration.")
     except (ProviderError, ValueError, OSError) as error:
         reason = getattr(error, "reason", "ownership_unverified")
+        if disabled:
+            return dict(disabled_result, work_observation="unverified", reason=reason)
         return dict(result, state="unsynchronized", blocked=required,
                     outcomes=[{"state": "unsynchronized", "reason": reason, "detail": str(error)}],
                     automation={"available": False, "semantics_available": False, "inspection": "not_started",

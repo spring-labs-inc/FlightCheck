@@ -224,7 +224,8 @@ def publish(path, data, details, record_verdict=False, **kwargs):
     before = read_task(path) if path.exists() else {}
     if before and before['task'] != data['task']:
         raise ValueError('A snapshot belongs to one task')
-    prepared = prepare_publication(path, data, details, project)
+    prepared = prepare_publication(path, data, details, project, before=before)
+    prepared.pop("checkout_binding", None)
     with (path.parent / "card.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = read_task(path) if path.exists() else {}

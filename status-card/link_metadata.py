@@ -136,7 +136,11 @@ def command(args, deadline):
         raise Unavailable()
     if process.returncode:
         # Raw errors can contain host paths, response bodies or credentials.
-        raise Unavailable('denied' if re.search(rb'\b(401|403)\b', err) else 'unavailable')
+        if re.search(rb'\b(401|403)\b', err):
+            raise Unavailable('denied')
+        if b'HTTP 404' in err and b'No parent issue found' in err:
+            raise Unavailable('no_parent')
+        raise Unavailable()
     if len(out) > 2 * 1024 * 1024:
         raise Unavailable()
     return out
@@ -388,12 +392,13 @@ def normalize(row, task=None, candidate=None, now=None):
         return result
 
 
-def prepare_links(links, cache_dir, project, task, candidate, *, fetch=True, now=None, refresh=False):
+def prepare_links(links, cache_dir, project, task, candidate, *, fetch=True, now=None, refresh=False,
+                  limits=None):
     """Resolve one bounded batch before publication; no operation grants writes."""
     if not links:
         return []
     now = time.time() if now is None else now
-    deadline, budget = time.monotonic() + PREPARE_SECONDS, [0]
+    deadline, budget = limits or (time.monotonic() + PREPARE_SECONDS, [0])
     try:
         cache = private_directory(cache_dir)
         scope = context(project, deadline)
@@ -445,17 +450,87 @@ def prepare_links(links, cache_dir, project, task, candidate, *, fetch=True, now
     return result
 
 
-def prepare_publication(path, data, details, project=None, *, fetch=True):
-    """Controller/changed-link preparation only, called outside card.lock."""
-    if data.get('mode') != 'flight' or 'links' not in details:
-        return copy.deepcopy(details)
-    # Existing schema validation happens before any provider read.
-    from task_details import link, task_id, short_text
-    task_id(data['task']); short_text(data['candidate'])
-    links = [link(row) for row in details['links']]
+def parent_number(cache, scope, task, issue, limits, now, fetch):
+    """Use the existing bounded metadata cache for verified parent observations."""
+    key = {"repository": scope["repository"], "number": issue, "kind": "parent"}
+    path = cache / ("parent-" + sha(canonical(key)) + ".json")
+    prior = cache_read(path, task, scope["authority"], key) or {}
+    if "parent" in prior and now < prior.get("observed_at", 0) + CACHE_SECONDS:
+        return prior["parent"]
+    if not fetch or now < prior.get("failed_at", -FAILURE_SECONDS) + FAILURE_SECONDS:
+        if "parent" in prior:
+            return prior["parent"]
+        raise ValueError("Parent observation unavailable")
+    entry = {"schema": 1, "task": task, "authority": scope["authority"],
+             "identity": key, "observed_at": now}
+    try:
+        response = provider_get(f'repos/{scope["repository"]}/issues/{issue}/parent', *limits)
+        parent = identity({"kind": "epic", "url": response.get("html_url", "")})
+        if (parent["repository"] != scope["repository"] or parent["number"] != response.get("number")
+                or response.get("pull_request") is not None or parent["number"] == issue):
+            raise Unavailable("binding")
+        entry["parent"] = parent["number"]
+    except (Unavailable, ValueError, AttributeError) as error:
+        if getattr(error, "reason", None) == "no_parent":
+            entry["parent"] = None
+        else:
+            cache_write(path, dict(prior or entry, failed_at=now))
+            if "parent" in prior:
+                return prior["parent"]
+            raise ValueError("Parent observation unavailable") from None
+    return cache_write(path, entry)["parent"]
+
+
+def prepare_publication(path, data, details, project=None, *, fetch=True, before=None):
+    """Prepare confirmed work and its details together, outside card.lock."""
     result = copy.deepcopy(details)
-    result['links'] = prepare_links(links, Path(path).parent / 'link-metadata', project or Path.cwd(),
-                                    data['task'], data['candidate'], fetch=fetch)
+    if data.get("mode") != "flight":
+        return result
+    from task_details import link, short_text, task_id
+    from work_links import ASSOCIATION_NOTICE, project_links
+    task, candidate = task_id(data["task"]), short_text(data["candidate"])
+    before = before or {}
+    requested = details.get("links", before.get("links", []))
+    raw = [link(row) for row in requested]
+    checkout = Path(project or Path.cwd()).resolve()
+    limits = time.monotonic() + PREPARE_SECONDS, [0]
+    now = time.time()
+    cache_dir = Path(path).parent / "link-metadata"
+    selected = None
+    try:
+        scope = context(checkout, limits[0])
+
+        def parent_for(issue):
+            try:
+                return parent_number(private_directory(cache_dir), scope, task, issue, limits, now, fetch)
+            except (OSError, Unavailable) as error:
+                raise ValueError("Parent observation unavailable") from error
+
+        selected = project_links(checkout, data, details, raw, scope["repository"],
+                                 before=before, parent_for=parent_for, now=now)
+    except (Unavailable, OSError, ValueError):
+        if details.get("checkout_binding") is not None:
+            result["work_links_notice"] = ASSOCIATION_NOTICE
+    if selected is None:
+        if "links" in details:
+            result["links"] = prepare_links(raw, cache_dir, checkout, task, candidate, fetch=fetch, limits=limits)
+        return result
+
+    rows, tracked, notice, pull_requests, source = selected
+    prepared = prepare_links(rows, cache_dir, checkout, task, candidate, fetch=fetch, now=now, limits=limits)
+    for row in prepared:
+        metadata = row.get("metadata", {})
+        if (row["kind"] == "pr" and row["url"] in pull_requests and metadata.get("provider_state") == "merged"
+                and metadata.get("candidate") == candidate and metadata.get("observed_at")):
+            row["work_status"] = {"state": "completed", "basis": "merged", "candidate": candidate,
+                                  "observed_at": metadata["observed_at"]}
+    result.update(links=prepared, tracked_flights=tracked, work_links_notice=notice,
+                  _work_links_registry=source)
+    unavailable = dict(details.get("links_unavailable", before.get("links_unavailable", {})))
+    for kind in ("issue", "pr"):
+        if any(row["kind"] == kind for row in prepared):
+            unavailable.pop(kind, None)
+    result["links_unavailable"] = unavailable
     return result
 
 
@@ -463,8 +538,23 @@ def association_key(rows):
     return [(r.get('kind'), r.get('label'), r.get('url'), r.get('flight')) for r in rows]
 
 
+def work_links_current(details):
+    source = details.get("_work_links_registry")
+    if source is None:
+        return True
+    from work_links import registry_stamp
+    path, observed = source
+    try:
+        return registry_stamp(path) == observed
+    except OSError:
+        return False
+
+
 def check_publication_base(before, current, data, details):
     """A delayed lookup cannot overwrite a newer task/candidate/link selection."""
+    if not work_links_current(details):
+        raise ValueError("Work Links associations changed during preparation; prepare the current flight")
+    details.pop("_work_links_registry", None)
     if not current:
         return
     if current['task'] != data['task']:
