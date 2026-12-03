@@ -890,6 +890,18 @@ class InitSkillTests(Fixture):
             self.assertLessEqual(used, permitted, used)
             for option in ("--plan", "--apply"):
                 self.assertIn(option, code)
+            for label in ("**Local file**", "**Project**"):
+                self.assertIn(label, text)
+            self.assertIn("run `flightcheck doctor /path/to/project` instead of reinitializing", text)
+            self.assertIn("to `flightcheck config` or `flightcheck settings`", text)
+            self.assertIn("installer-state directory", text)
+            self.assertIn("loopback listener", text)
+            self.assertIn("If **Project** is missing in a configured project", text)
+            self.assertIn("same saved plan in Terminal", text)
+            self.assertLess(text.index("Before asking for approval"), text.index("same saved plan in Terminal"))
+            self.assertLess(text.index("same saved plan in Terminal"), text.index("Apply only after explicit approval"))
+            self.assertIn("`ready_for_client_probe`", text)
+            self.assertIn("Run doctor after a successful Apply", text)
             for entry in FLIGHT_ENTRY:
                 self.assertNotIn(entry, text)
 

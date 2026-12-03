@@ -104,7 +104,7 @@ Healthy configured cards open automatically. For on-demand recovery, invoke `fli
 
 The [Setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) covers installation prerequisites, additional options, and configuration limits.
 
-To use `flightcheck-init` before configuring a project, [install it once at user scope](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#before-a-project-is-configured). This is optional; the terminal command in step 2 performs the same setup.
+The [optional user-scope `flightcheck-init` bootstrap](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#before-a-project-is-configured) appears as **Local file** in the Codex picker for fresh projects. After setup, use **Project** Init in a fresh chat to run doctor. If **Project** is missing, run `flightcheck doctor .` from the configured project. Use FlightCheck Settings or `flightcheck config` for edits.
 
 ## Guides
 

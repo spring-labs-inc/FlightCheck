@@ -14,6 +14,13 @@ from importlib import metadata
 from . import transaction as tx
 from .source import encoded, installer, load_installer, sha
 
+TERMINAL_BANNER = """██████  ██      ██████   █████  ██  ██  ██████   █████  ██  ██  ██████   █████  ██  ██
+██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
+██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ████
+█████   ██        ██    ██ ███  ██████    ██    ██      ██████  █████   ██      ███
+██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ████
+██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██"""
+
 PIN = ".flightcheck/distribution.json"
 ADAPTER_COMPONENTS = (
     "workflow/scripts/project_config.py", "workflow/scripts/status_sync_config.py", "workflow/scripts/flight_associations.py", "workflow/scripts/checkout_guard.py", "workflow/scripts/capture_check.py", "workflow/scripts/handoff.py", "workflow/scripts/flight_lifecycle.py", "setup/install.py",
@@ -109,15 +116,20 @@ def read_plan(path):
     return value
 
 
-def ask(label, default=None):
-    response = input(label + (" [" + str(default) + "]" if default is not None else "") + ": ").strip()
+def ask(label, default=None, *, hint=None):
+    prompt = label
+    if default is not None:
+        prompt += " [" + str(default) + "]"
+    if hint:
+        prompt += " (" + hint + ")"
+    response = input(prompt + ": ").strip()
     value = response or default
     if not value:
         raise ValueError("A value is required for " + label)
     return value
 
 
-def choices(module, root, agent, path):
+def choices(module, root, agent, path, *, interactive):
     if path:
         config = json.loads(tx.no_links(Path(path).expanduser().absolute()).read_text())
         return agent, config
@@ -125,34 +137,66 @@ def choices(module, root, agent, path):
         if not agent:
             agent = module.read_state(root)["agent"]
         return agent, json.loads(module.safe_path(root, module.CONFIG).read_text())
-    if not sys.stdin.isatty():
+    if not interactive:
         raise ValueError("Noninteractive setup requires explicit --agent and --config. Run flightcheck inspect for detected project choices.")
     detected = module.inspect_project(root)
-    print("Project instructions/configuration: " + ", ".join(detected["existing_configuration"]))
-    print("Confirm project choices together. Existing instructions/dependencies/settings are preserved; no provider permissions are granted.")
-    agent = agent or ask("Client: codex, claude, or both")
+    print(TERMINAL_BANNER)
+    print("\n\nThanks for starting FlightCheck configuration! Crew boards first, let's get started:")
+    agent = agent or ask("Client (codex, claude, or both)")
+    if agent not in ("codex", "claude", "both"):
+        raise ValueError("Choose codex, claude, or both")
     existing_python = root / ".venv/bin/python"
     python = str(existing_python) if existing_python.is_file() else str(Path(getattr(sys, "_base_executable", sys.executable)).resolve())
-    config = {"activation": "opt-in", "delivery": "No provider writes without owner approval",
-              "python": ask("Project Python (existing environment)", python),
-              "default_branch": ask("Actual default branch", detected["default_branch"]),
-              "evidence_dir": ask("Private evidence directory outside project", str(tx.directory(root) / "evidence")),
-              "nit_tracker": None,
-              "policy_reference": ask("Project policy/setup decision reference", "Existing project instructions and owner-confirmed terminal setup"),
-              "reviewer_access": ask("Reviewer access decision/reference (no permissions are installed)", "Pending native read-only probe; no automatic grants")}
-    command = shlex.split(ask("Existing non-mutating project check command"))
+    branch_label = "Actual default branch"
+    if detected["default_branch"]:
+        branch_label += " (suggested: " + detected["default_branch"] + ")"
+    config = {
+        "activation": "opt-in",
+        "delivery": "No provider writes without owner approval",
+        "python": ask("Project Python (existing environment)", python, hint="enter to accept"),
+        "default_branch": ask(branch_label, hint="type in the branch name"),
+        "evidence_dir": ask("Private evidence directory outside project",
+                            str(tx.directory(root, create=False) / "evidence"), hint="enter to accept"),
+        "nit_tracker": None,
+        "policy_reference": "Existing project instructions and owner-confirmed terminal setup",
+        "reviewer_access": "Pending native read-only probe; no automatic grants",
+    }
+    # inspect reports tool/configuration hints, which cannot establish a safe project command.
+    preview_configuration(agent, config)
+    print("Project check: pending. Setup is incomplete.")
+    command = shlex.split(input("Existing non-mutating project check command (enter to leave setup pending): "))
     if not command:
-        raise ValueError("A project check command is required")
-    phase = ask("Check phase: cheap or authoritative", "cheap")
-    config["checks"] = [{"name": "Project checks", "command": command, "phase": phase}]
-    print("Activation: explicit opt-in. Delivery: no provider writes. Checks are recorded, not run by setup. Use --config for other reviewed choices or multiple checks.")
+        raise ValueError("To finish setup, rerun init with the project's real check, use guided flightcheck-init, "
+                         "or pass a private --config file with the check and phase")
+    config["checks"] = [{"name": "Project checks", "command": command, "phase": "authoritative"}]
     return agent, config
+
+
+def preview_configuration(agent, config):
+    print("Configuration preview (" + agent + ")")
+    for label, key in (("Project Python", "python"), ("Default branch", "default_branch"),
+                       ("Private evidence directory", "evidence_dir"), ("Activation", "activation"),
+                       ("Delivery", "delivery"), ("Project policy", "policy_reference")):
+        print("  " + label + ": " + config[key])
+    print("  Minor follow-ups: " + (config["nit_tracker"] or "Inherit the main tracker when configured"))
+    print("  Reviewer access: " + config.get("reviewer_access", "Pending native read-only probe; no automatic grants"))
+    checkout = config.get("checkout_policy", {})
+    print("  Checkout: " + checkout.get("mode", "native-choice")
+          + (" (Git fallback on)" if checkout.get("git_fallback") else " (Git fallback off)"))
+    print("  Status sync: " + config.get("status_sync", {}).get("mode", "disabled"))
+    cleanup = config.get("cleanup_policy", {})
+    scopes = [label for key, label in (("local_branches", "local branches"), ("remote_branches", "remote branches"),
+                                       ("temporary_worktrees", "temporary worktrees")) if cleanup.get(key)]
+    print("  Automatic cleanup: " + (", ".join(scopes) if scopes else "Off"))
+    for check in config.get("checks", ()):
+        print("  " + check["name"] + " (" + check["phase"] + "): " + shlex.join(check["command"]))
 
 
 def preview(document, operations, json_output):
     if json_output:
         print(json.dumps(with_digest(document), indent=2))
         return
+    preview_configuration(document["agent"], document["configuration"])
     print("Plan: " + document["target"] + " (" + document["agent"] + ")")
     for op, row in zip(operations, document["operations"]):
         print("  " + op["action"] + " " + op["path"] + "  " + (row["after"] or row["before"])[:12])
@@ -208,6 +252,8 @@ def execute(root, plan_path, json_output):
     result["project"] = str(root)
     result["next"] = ("Start a fresh " + reviewed["agent"] + " session in the project, verify discovery of flightcheck, flightcheck-init, flightcheck-audit and flightcheck-card, and select flightcheck for a flight."
                       " Use flightcheck-init for project setup or installation repair, flightcheck-audit for a read-only audit and flightcheck-card for existing-card recovery; these start no flight. Healthy configured cards still open automatically. Native client/reviewer/browser qualification remains pending.")
+    if not json_output:
+        print("Setup verified. Open a fresh project session to confirm skill discovery.")
     output(result, json_output)
     return 0
 
@@ -695,7 +741,8 @@ def main(argv=None):
                     result = {"status": record["status"] if record else "nothing_to_recover", "journal": str(state / "transaction.json")}
                 output(result, args.json)
                 return 0
-            agent, supplied = choices(module, root, args.agent, args.config)
+            interactive = sys.stdin.isatty() and not args.json
+            agent, supplied = choices(module, root, args.agent, args.config, interactive=interactive)
             document, operations = make_plan(module, source, manifest, identity, root, agent, supplied)
             if args.plan:
                 path = tx.no_links(Path(args.plan).expanduser().absolute())
@@ -709,7 +756,7 @@ def main(argv=None):
             if not args.json:
                 print("Saved plan: " + str(path))
                 print("Apply: flightcheck init " + shlex.quote(str(root)) + " --apply " + shlex.quote(str(path)))
-            if sys.stdin.isatty() and not args.json and input("Apply this complete installation? [y/N]: ").strip().lower() in ("y", "yes"):
+            if interactive and input("Apply this complete installation? [y/N]: ").strip().lower() in ("y", "yes"):
                 return execute(root, path, False)
             return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
