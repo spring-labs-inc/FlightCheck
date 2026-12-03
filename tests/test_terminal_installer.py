@@ -183,27 +183,118 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         self.assertEqual(self.files(), installed, "Doctor in a normal shell must not create project bytecode or other files")
 
+    def terminal(self, answers, *args):
+        code = (
+            "import sys\n"
+            "from unittest.mock import patch\n"
+            "from flightcheck_cli.cli import main\n"
+            "with patch.object(sys.stdin, 'isatty', return_value=True):\n"
+            "    raise SystemExit(main(sys.argv[1:]))\n"
+        )
+        return subprocess.run([str(self.tool / "bin/python"), "-B", "-c", code,
+                               "init", str(self.project), *map(str, args)], cwd=self.project,
+                              env=self.environ, input="\n".join(answers) + "\n", capture_output=True,
+                              text=True, timeout=60)
+
     def test_terminal_choices_and_noninteractive_requirements(self):
         denied = self.cli("init", self.project, expected=1)
         self.assertIn("--config", denied["error"])
         self.assertEqual(self.files(), self.before)
-        # Exercise the real wizard/entry point with controlled terminal answers;
-        # no mutating project check or native model session is launched.
-        answers = [BASE_PYTHON, "", str(self.root / "evidence"), "", "", BASE_PYTHON + " -c pass", "", "y"]
-        code = """from unittest.mock import patch
-import sys
-from flightcheck_cli.cli import main
-with patch('sys.stdin.isatty',return_value=True), patch('builtins.input',side_effect=ANSWERS):
-    raise SystemExit(main(['init',TARGET,'--agent','claude']))
-""".replace("ANSWERS", repr(answers)).replace("TARGET", repr(str(self.project)))
-        r = subprocess.run([str(self.tool / "bin/python"), "-B", "-c", code], cwd=self.project, env=self.environ, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        plan = self.terminal([], "--agent", "claude", "--config", self.config,
+                             "--plan", self.plan_path, "--json")
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        document = json.loads(plan.stdout)
+        self.assertEqual(document["configuration_input"], self.values)
+        self.assertEqual(self.files(), self.before)
+        self.assertFalse((self.project / ".agents").exists())
+
+    def test_fresh_terminal_interview_previews_defaults_and_apply(self):
+        check = "git diff --check"
+        banner = "\n".join((PRODUCT / "README.md").read_text().splitlines()[1:7])
+        for approval in ("", "n"):
+            with self.subTest(approval=approval):
+                denied = self.terminal(["claude", "", "trunk", "", check, approval],
+                                       "--plan", self.plan_path)
+                self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
+                self.assertTrue(denied.stdout.startswith(
+                    banner + "\n\n\nThanks for starting FlightCheck configuration! Crew boards first, let's get started:"))
+                for fragment in ("Client (codex, claude, or both): ",
+                                 "Project Python (existing environment) [" + BASE_PYTHON + "] (enter to accept): ",
+                                 "Actual default branch (suggested: trunk) (type in the branch name): ",
+                                 "Private evidence directory outside project [",
+                                 "(enter to accept): ",
+                                 "Activation: opt-in", "Delivery: No provider writes without owner approval",
+                                 "Minor follow-ups: Inherit the main tracker when configured",
+                                 "Project policy: Existing project instructions and owner-confirmed terminal setup",
+                                 "Reviewer access: Pending native read-only probe; no automatic grants",
+                                 "Status sync: disabled", "Automatic cleanup: Off"):
+                    self.assertIn(fragment, denied.stdout)
+                for obsolete in ("Project instructions/configuration", "Confirm project choices together",
+                                 "Project policy/setup decision reference (", "Check phase: cheap or authoritative"):
+                    self.assertNotIn(obsolete, denied.stdout)
+                self.assertLess(denied.stdout.index("Project checks (authoritative): git diff --check"),
+                                denied.stdout.index("Apply this complete installation? [y/N]"))
+                self.assertEqual(self.files(), self.before)
+        result = self.terminal(["", "trunk", "", check, "yes"], "--agent", "claude", "--plan", self.plan_path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Client (codex, claude, or both)", result.stdout)
+        self.assertIn("Setup verified", result.stdout)
+        self.assertIn("ready_for_client_probe", result.stdout)
         project = json.loads((self.project / ".flightcheck/project.json").read_text())
         self.assertEqual(project["activation"], "opt-in")
         self.assertEqual(project["delivery"], "No provider writes without owner approval")
-        self.assertIn("no automatic grants", project["reviewer_access"])
-        self.assertIsNone(project["nit_tracker"], "Minor follow-ups inherit the main tracker by default")
+        self.assertIsNone(project["nit_tracker"])
+        self.assertEqual(project["checks"], [
+            {"name": "Project checks", "command": ["git", "diff", "--check"], "phase": "authoritative"}])
         self.assertFalse((self.project / ".agents").exists(), "Explicit Claude selection must not install Codex")
+        saved = json.loads(self.plan_path.read_text())
+        self.assertEqual(saved["configuration"]["checks"], project["checks"])
+
+    def test_terminal_pending_check_stays_unconfigured(self):
+        for hints in ((), ("Makefile", "package.json")):
+            with self.subTest(hints=hints):
+                for hint in hints:
+                    (self.project / hint).write_text("")
+                before = self.files()
+                result = self.terminal(["", "trunk", "", ""], "--agent", "codex", "--plan", self.plan_path)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Project check: pending. Setup is incomplete.", result.stdout)
+                self.assertIn("enter to leave setup pending", result.stdout)
+                self.assertIn("guided flightcheck-init", result.stderr)
+                self.assertIn("--config", result.stderr)
+                self.assertNotIn("Apply this complete installation?", result.stdout)
+                self.assertFalse(self.plan_path.exists())
+                self.assertFalse((self.root / "private-state").exists())
+                self.assertEqual(self.files(), before)
+                self.assertEqual(self.cli("inspect", self.project)["configuration"]["status"], "unconfigured")
+                self.assertEqual(self.cli("doctor", self.project, expected=1)["status"], "incomplete")
+        missing_branch = self.terminal(["", ""], "--agent", "codex")
+        self.assertEqual(missing_branch.returncode, 1, missing_branch.stdout + missing_branch.stderr)
+        self.assertIn("A value is required for Actual default branch", missing_branch.stderr)
+        self.assertFalse(self.plan_path.exists())
+
+    def test_denied_apply_at_installer_state_reuses_reviewed_plan(self):
+        self.plan()
+        original = self.plan_path.read_bytes()
+        code = (
+            "import sys\n"
+            "from unittest.mock import patch\n"
+            "from flightcheck_cli.cli import main\n"
+            "with patch('flightcheck_cli.transaction.directory', "
+            "side_effect=PermissionError('private installer-state directory blocked')):\n"
+            "    raise SystemExit(main(sys.argv[1:]))\n"
+        )
+        denied = subprocess.run([str(self.tool / "bin/python"), "-B", "-c", code, "init", str(self.project),
+                                 "--apply", str(self.plan_path), "--json"], cwd=self.project,
+                                env=self.environ, capture_output=True, text=True, timeout=60)
+        self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+        result = json.loads(denied.stdout)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("private installer-state directory blocked", result["error"])
+        self.assertEqual(self.files(), self.before)
+        self.assertEqual(self.plan_path.read_bytes(), original)
+        self.assertEqual(self.apply()["status"], "ready_for_client_probe")
+        self.assertEqual(self.cli("doctor", self.project)["status"], "ready_for_client_probe")
 
     def test_plan_drift_links_and_conflicts(self):
         self.plan()

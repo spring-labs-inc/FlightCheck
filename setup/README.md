@@ -81,7 +81,20 @@ flightcheck doctor .
 
 Use `codex`, `claude`, or `both` explicitly. Installing the application only installs its tool environment and command; it does not configure a project. The CLI and its runtime helpers use Python's standard library. Build dependencies belong to the isolated tool/build environment. Project checks use the project's existing interpreter and dependencies: setup does not install or upgrade application dependencies, run native project checks, enable hooks, or grant provider/reviewer permissions.
 
-`inspect` reads the current project policy/configuration hints and writes nothing. Interactive `init` groups the unresolved choices: client, project Python, actual default branch, private evidence directory, tracker, policy reference, reviewer-access decision, and a real non-mutating check command/phase. Opt-in activation and no provider writes are the safe defaults; a detected value is a suggestion. Confirm answers against existing project instructions. A project interpreter inside the disposable FlightCheck tool environment is refused.
+`inspect` reads project policy and configuration hints without writing. In
+interactive `init`, choose the client when omitted, confirm the project Python,
+type the actual default branch, and confirm the private evidence directory.
+The preview shows the effective defaults, including explicit opt-in and delivery
+requiring owner approval for provider writes. A project interpreter inside the
+disposable FlightCheck tool environment is refused.
+
+Setup requires the project's real non-mutating check. When the check is
+pending, enter the existing command to finish the preview. A check entered this
+way uses the `authoritative` phase. Press Enter at that prompt to leave setup
+pending. You can finish later by rerunning `init`, using guided
+`flightcheck-init`, or supplying a private `--config` file with the check and
+its phase. The complete plan and Apply approval follow the check. Setup records
+the command for use during a flight.
 
 The preview lists every create/update/unchanged operation and content digest, with text diffs for changed instruction files. The full hash-bound plan is saved outside the project under owner-only installer state. No target files change until you confirm application. Successful setup/doctor returns `ready_for_client_probe`, source identity, the complete component count, and real Python-tool/loopback checks. These are not native client qualification or browser-rendering proof.
 
@@ -267,6 +280,21 @@ A live connector can recover its interrupted owned SSH child. A fully stopped co
 ### Before a project is configured
 
 A project adapter only exists after setup. To use `flightcheck-init` before then, install only that skill at user scope with your client's native skill mechanism, from a reviewed FlightCheck revision. Nothing is installed globally by `pip`, Homebrew or project setup.
+
+In the Codex picker, **Local file** is the optional user-scope bootstrap.
+Choose it for a fresh project and keep it for future fresh projects. After
+setup, open a fresh project chat and choose **Project**, the installed copy.
+It runs `flightcheck doctor` for configured projects. If **Project** is missing
+in the picker, run `flightcheck doctor /path/to/project` directly. Use
+FlightCheck Settings or `flightcheck config` to change project choices.
+
+Before guided Apply, the preview explains that the sandbox may block project
+or private installer-state writes, or the loopback bind used to verify setup.
+If Apply is blocked, use the
+same approved saved plan in a normal terminal, then run
+`flightcheck doctor /path/to/project` after Apply succeeds. Setup verification
+is complete when doctor reports `ready_for_client_probe`. In a fresh project
+chat, confirm discovery of all four project skills.
 
 - **GitHub CLI:** install the exact canonical path from a clean, reviewed local FlightCheck checkout:
 
