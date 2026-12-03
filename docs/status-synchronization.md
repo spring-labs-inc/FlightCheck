@@ -59,7 +59,9 @@ not an installation or upgrade. Keep the event a private regular JSON file.
 The existing association's `status_sync.work` explicitly identifies each owned
 `issue`, its `role` (`implementation`, `implementation_epic` or `roadmap`),
 `scope` (`partial` or `full`) and actual decision `reference`. Association alone
-does not grant work/status authority. An event has `kind` (`start`, `resume`,
+does not grant work/status authority. Verified lifecycle events also retain work facts for Work Links in the same Registry, including when board synchronization is disabled. Facts follow exact owned implementation scope and the verified checkout or full accepted completion. An accepted scope stays recorded while tracker closure is pending. The board's Done operation still requires verified completed closure. Publishing a card never invokes a tracker operation.
+
+An event has `kind` (`start`, `resume`,
 `review`, `repair`, `accepted_completion`), exact changed `issues` and its actual
 `reference`. Review additionally requires `ready: true` after scoped full-work
 readiness. A first start can advance an observed Todo/Ready/empty status. Resume

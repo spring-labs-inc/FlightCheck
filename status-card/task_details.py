@@ -107,6 +107,8 @@ def link(row, task=None, candidate=None):
             result[field] = short_text(row[field])
     if result["kind"] == "issue" and row.get("flight") is not None:
         result["flight"] = task_id(row["flight"])
+    if result["kind"] == "epic" and row.get("epic_role") is not None:
+        result["epic_role"] = choice(row["epic_role"], ("implementation_parent", "implementation_context", "roadmap_context", "implementation_epic"))
     if "work_status" in row:
         result["work_status"] = work_status(row["work_status"])
     if 'metadata' in row:
@@ -247,6 +249,9 @@ def normalize_details(data):
             raise ValueError("check_plan names must be unique")
     if "checks_unavailable" in data:
         result["checks_unavailable"] = short_text(data["checks_unavailable"])
+    if "work_links_notice" in data:
+        reason = data["work_links_notice"]
+        result["work_links_notice"] = short_text(reason) if reason is not None else None
     if "links_unavailable" in data:
         missing = data["links_unavailable"]
         if not isinstance(missing, dict) or missing.keys() - {"issue", "pr"}:
@@ -286,7 +291,7 @@ def update_details(previous, details, candidate):
     """Apply explicit section updates and append only new, recorded events."""
     if not isinstance(details, dict) or details.keys() - {
         "branch", "worktree", "execution", "links", "checks", "ci", "events", "stages", "stage_updated_at", "tracked_flights",
-        "check_plan", "checks_unavailable", "links_unavailable",
+        "check_plan", "checks_unavailable", "links_unavailable", "work_links_notice",
         "workflow_version",
     }:
         raise ValueError("Expected a details object with supported task status fields")

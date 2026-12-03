@@ -1,0 +1,1220 @@
+"""Public card publication tests with real Git checkouts and read-only tracker fixtures."""
+import copy
+from contextlib import contextmanager
+import fcntl
+import importlib
+import json
+import os
+import signal
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+import threading
+import unittest
+from unittest.mock import patch
+
+import test_link_metadata as metadata_fixtures
+
+ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY = "example/project"
+CARD = "combined-pm"
+STARTED = 150
+QUEUED = 146
+ROADMAP = 110
+PARENT = 84
+
+
+class WorkLinkPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = metadata_fixtures.MetadataTests("test_publication")
+        self.provider.setUp()
+        self.addCleanup(self.provider.doCleanups)
+        self.root = self.provider.root.resolve()
+        self.project = self.provider.project.resolve()
+        self.git(self.project, "branch", "-M", "main")
+        (self.project / "product.txt").write_text("base\n")
+        self.git(self.project, "add", ".")
+        self.git(self.project, "commit", "-qm", "Original fixture product")
+        self.base = self.git(self.project, "rev-parse", "HEAD")
+        paths = [str(ROOT / "status-card"), str(ROOT / "workflow/scripts")]
+        sys.path[:0] = paths
+        self.addCleanup(lambda: [sys.path.remove(path) for path in paths])
+        self.guard = importlib.import_module("checkout_guard")
+        self.associations = importlib.import_module("flight_associations")
+        self.config = importlib.import_module("project_config")
+        self.sync = importlib.import_module("status_sync")
+        self.maintainer = importlib.import_module("maintainer")
+        self.progress = importlib.import_module("progress")
+        state_dir = self.root / "private-state"
+        state_dir.mkdir(mode=0o700)
+        state = patch.dict(os.environ, FLIGHTCHECK_STATE_DIR=str(state_dir))
+        state.start()
+        self.addCleanup(state.stop)
+        self.maintainer.state_dir(self.project)
+        self.registry = self.guard.default_registry(self.project)
+        self.policy = {"repository": REPOSITORY, "default_branch": "main", "protected_branches": ["main"],
+                       "source": "isolated provider policy"}
+        self.snap = self.root / "status.json"
+        self.source = self.root / "card-details.json"
+        self.workers = {}
+        for issue in (STARTED, QUEUED, ROADMAP, PARENT, 99):
+            self.provider.rows[f"repos/{REPOSITORY}/issues/{issue}"] = self.tracker_row(issue)
+            self.provider.rows[f"repos/{REPOSITORY}/issues/{issue}/parent"] = {"error": "No parent issue found (HTTP 404)"}
+        for pull in (151, 152):
+            self.provider.rows[f"repos/{REPOSITORY}/pulls/{pull}"] = self.tracker_row(
+                pull, route="pull", merged_at="2026-01-02T00:00:00Z")
+        self.provider.rows[f"repos/{REPOSITORY}/pulls/153"] = self.tracker_row(153, route="pull")
+        self.provider.save()
+
+    def tracker_row(self, number, route="issues", **changes):
+        return {"number": number, "html_url": f"https://github.com/{REPOSITORY}/{route}/{number}",
+                "title": f"Tracker title {number}", "body": f"Tracker details {number}.", "state": "open",
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z", **changes}
+
+    def git(self, checkout, *args):
+        return subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fixture",
+                               "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
+                               "-c", "commit.gpgsign=false", *args], check=True, capture_output=True,
+                              text=True, timeout=15).stdout.strip()
+
+    def worktree(self, branch):
+        path = self.root / branch
+        self.git(self.project, "worktree", "add", "--quiet", "-b", branch, str(path), self.base)
+        return path
+
+    def adopt(self, issue, name=None, child=None, roadmap=True, card=CARD, repository=REPOSITORY):
+        name = name or f"execution-{issue}"
+        path = self.worktree(name)
+        children = [self.worktree(child)] if child else []
+        settings = self.config.normalize(path, {
+            "python": sys.executable, "evidence_dir": str(self.root / "evidence"),
+            "policy_reference": "Confirmed fixture scope", "default_branch": "main",
+            "checks": [{"name": "fixture", "command": ["true"], "phase": "cheap"}],
+            "resources": {"roadmap_epic": self.link(ROADMAP)["url"]} if roadmap else {},
+            "status_sync": {"mode": "disabled"},
+        }, origin="setup")
+        configuration = {"revision": self.config.revision(self.config.encoded(settings)), "values": settings}
+
+        def row(checkout):
+            return {"path": str(checkout), "branch": checkout.name, "commit": self.base,
+                    "kind": "disposable-temporary", "management": "native"}
+
+        record = {
+            "schema": 1, "flight": name, "task": name, "card": card, "issues": [issue], "pull_requests": [],
+            "repository": self.associations.repository_identity(path, repository),
+            "client": {"name": "codex", "sessions": ["controller-session"]}, "configuration": configuration,
+            "checkout": row(path), "children": [row(value) for value in children], "delivery": {"target": "main"},
+            "lifecycle": {"state": "active", "disposition": "pending"}, "grants": {},
+            "status_sync": {"work": [{"issue": issue, "role": "implementation", "scope": "full", "reference": "Fixture implementation scope"}]},
+        }
+        self.guard.adopt(path, self.registry, record, base=self.base, policy={**self.policy, "repository": repository},
+                         client_observation={"client": "codex", "session": "controller-session", "available": True,
+                                             "selection": "native", "capabilities": {}},
+                         decision={"accepted": True, "authority": "owner", "reference": "Verified fixture scope",
+                                   "dependent_flight": True})
+        self.workers[name] = (path, children)
+        return name
+
+    def start(self, issue, name=None, *, checkout=None, kind="start"):
+        name = name or f"execution-{issue}"
+        return self.sync.synchronize(
+            self.registry, name, {"kind": kind, "issues": [issue], "reference": "Actual scoped fixture work"},
+            checkout=checkout or self.workers[name][0],
+            verifier=lambda where, registry, record, event: self.guard.verify(
+                where, registry, record["flight"], phase="check",
+                policy={**self.policy, "repository": record["repository"]["id"]}),
+        )
+
+    def update_record(self, name, change):
+        record = self.registry.get(name)
+        change(record)
+        self.registry.save(record, expected_revision=self.registry.read()["revision"])
+
+    def link(self, number, kind="issue"):
+        return {"kind": kind, "label": f"#{number}",
+                "url": f"https://github.com/{REPOSITORY}/{'pull' if kind == 'pr' else 'issues'}/{number}"}
+
+    def details(self, links=None):
+        stages = {stage: "current" if stage == "Implement" else "pending" for stage in metadata_fixtures.STAGES}
+        result = {"stages": stages, "check_plan": [], "checks_unavailable": "Isolated publication fixture.",
+                  "links_unavailable": {"pr": "Fixture has no recorded delivery."}}
+        if links is not None:
+            result["links"] = links
+        else:
+            result["links_unavailable"]["issue"] = "Awaiting automatic Work Links."
+        return result
+
+    def publish(self, details, *, candidate="controller-head", checkout=None, card=CARD):
+        self.source.write_text(json.dumps(details))
+        result = subprocess.run([sys.executable, "-B", str(ROOT / "status-card/task_status.py"),
+                                 "--file", str(self.snap), "--mode", "flight", "--task", card,
+                                 "--title", "Fixture combined card", "--candidate", candidate,
+                                 "--details", str(self.source)], cwd=checkout or self.project,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(self.snap.read_text())
+
+    def layout(self, data):
+        program = r"""
+const fs = require('node:fs');
+const {harness,snapshot} = require(process.argv[1]);
+(async () => {
+  const input = JSON.parse(fs.readFileSync(process.argv[4],'utf8'));
+  const h = await harness(fs.readFileSync(process.argv[2],'utf8'),fs.readFileSync(process.argv[3],'utf8'), {task:input.task});
+  await h.start(snapshot(input));
+  function children(node) { return [node,...node.children.filter(n => typeof n !== 'string').flatMap(children)]; }
+  const visible = children(h.byId('links')).filter(n => n.tagName === 'button').map(button => {
+    button.dispatch('click');
+    return {text:button.textContent,state:button.attributes['aria-label'].split(', ').pop(),
+      details:h.byId('work-link-description').textContent,
+      destination:h.byId('work-link-destination').children[0]?.href};
+  });
+  console.log(JSON.stringify({hidden:h.byId('links-panel').hidden, visible,
+    notice:h.byId('receipt-status').textContent}));
+})().catch(error => { console.error(error); process.exitCode=1; });
+"""
+        observed = self.root / "render-input.json"
+        observed.write_text(json.dumps(data))
+        result = subprocess.run(["node", "-e", program, str(ROOT / "tests/progress_dom.cjs"),
+                                 str(ROOT / "status-card/task.js"), str(ROOT / "status-card/task.html"), str(observed)],
+                                check=True, capture_output=True, text=True, timeout=15)
+        return json.loads(result.stdout)
+
+    def visible(self, data):
+        return {row["destination"]: row["state"] for row in self.layout(data)["visible"]}
+
+    def test_combined_first_publication(self):
+        flight = self.adopt(STARTED)
+        self.adopt(QUEUED)
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}/parent"] = self.tracker_row(PARENT)
+        self.provider.save()
+        self.start(STARTED)
+        result = self.publish(self.details([self.link(STARTED), self.link(QUEUED)]))
+        self.assertTrue(result["completeness"]["ready"])
+        self.assertNotEqual(result["task"], flight)
+        by_url = {row["url"]: row for row in result["links"]}
+        for issue in (STARTED, QUEUED):
+            self.assertTrue(by_url[self.link(issue)["url"]]["metadata"]["ready"])
+            self.assertEqual(by_url[self.link(issue)["url"]]["description"], f"Tracker details {issue}.")
+        self.assertEqual(self.visible(result), {self.link(STARTED)["url"]: "active", self.link(PARENT)["url"]: "active",
+                                                self.link(ROADMAP)["url"]: "active"})
+        self.assertEqual(by_url[self.link(STARTED)["url"]]["flight"], flight)
+        self.assertFalse(any(row[4] != "GET" for row in self.provider.calls()))
+
+    def test_single_issue_automatic_start(self):
+        flight = self.adopt(STARTED, roadmap=False, card="single-flight")
+        self.start(STARTED)
+        data = self.publish(self.details(), card="single-flight", checkout=self.workers[flight][0])
+        self.assertTrue(data["completeness"]["ready"])
+        self.assertEqual(self.visible(data), {self.link(STARTED)["url"]: "active"})
+        self.assertEqual(data["links"][0]["flight"], flight)
+
+    def test_resume_candidate_and_child_checkout(self):
+        flight = self.adopt(STARTED, child="editing-child", roadmap=False)
+        self.adopt(QUEUED, roadmap=False)
+        main, (child,) = self.workers[flight]
+        self.start(STARTED, checkout=child)
+        details = self.details([self.link(STARTED), self.link(QUEUED)])
+        before = self.publish(details)
+        (child / "product.txt").write_text("edited by child\n")
+        self.start(STARTED, checkout=child, kind="resume")
+        stale = copy.deepcopy(details)
+        stale["links"][1].update(flight=flight, work_status={"state": "active", "basis": "started",
+                                "candidate": before["candidate"], "observed_at": "2026-01-01T00:00:00Z"})
+        stale["links"].append({**self.link(STARTED), "url": "https://github.com/other/project/issues/150",
+                               "flight": flight})
+        after = self.publish(stale, candidate="controller-head-two", checkout=child)
+        self.assertEqual(after["candidate"], "controller-head-two")
+        self.assertEqual(self.visible(before), {self.link(STARTED)["url"]: "active"})
+        self.assertEqual(self.visible(after), self.visible(before))
+        self.assertEqual(after["tracked_flights"][flight]["candidate"], self.maintainer.candidate(main))
+        moved = self.root / "moved-execution"
+        self.git(self.project, "worktree", "move", str(main), str(moved))
+        self.guard.reconcile(self.registry, flight, moved, "Verified move and controller handoff",
+                             previous_path=main, session="resumed-controller", policy=self.policy)
+        (moved / "product.txt").write_text("different main candidate\n")
+        latest = self.publish(stale, candidate="controller-head-three", checkout=moved)
+        self.assertEqual(self.visible(latest), self.visible(before))
+        self.assertNotEqual(latest["tracked_flights"][flight]["candidate"], after["tracked_flights"][flight]["candidate"])
+        self.assertEqual(latest["tracked_flights"][flight]["candidate"], self.maintainer.candidate(moved))
+        self.assertFalse(latest.get("work_links_notice"))
+
+    def test_qualification_transitions(self):
+        a = self.adopt(STARTED, roadmap=False)
+        b = self.adopt(QUEUED, roadmap=False)
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"]["state"] = "closed"
+        self.provider.save()
+        queued = {**self.link(QUEUED), "flight": b}
+        details = self.details([self.link(STARTED), queued, self.link(153, "pr")])
+        queued_head = self.maintainer.candidate(self.workers[b][0])
+        details["tracked_flights"] = {b: {"candidate": queued_head, "stage_candidate": queued_head, "stage": "Implement"}}
+        self.assertTrue(self.layout(self.publish(details))["hidden"])
+        self.update_record(b, lambda record: record["pull_requests"].append(152))
+        subtask = {self.link(152, "pr")["url"]: "completed"}
+        self.assertEqual(self.visible(self.publish(details)), subtask)
+        self.start(STARTED)
+        active_a = {self.link(STARTED)["url"]: "active"}
+        active_b = {self.link(QUEUED)["url"]: "active"}
+        self.assertEqual(self.visible(self.publish(details)), {**subtask, **active_a})
+        self.start(QUEUED)
+        both = self.publish(details)
+        self.assertEqual(self.visible(both), {**subtask, **active_a, **active_b})
+        delivery, remote = self.integrate(a)
+        delivery_pr = {self.link(151, "pr")["url"]: "completed"}
+        merged_only = self.publish(details)
+        self.assertEqual(self.visible(merged_only), {**subtask, **delivery_pr, **active_a, **active_b})
+        self.release_fixture(a, delivery)
+
+        actual = self.provider.rows[f"repos/{REPOSITORY}/pulls/151"]
+        actual["merge_commit_sha"] = delivery["head"]
+        rejected = self.accept_delivered(STARTED, a, remote)
+        self.assertEqual(rejected.get("work_observation"), "unverified")
+        self.assertNotEqual(self.registry.get(a)["status_sync"]["card_work"][str(STARTED)]["state"], "accepted")
+        invalid_delivery = self.publish(details)
+        self.assertNotEqual(self.visible(invalid_delivery).get(self.link(STARTED)["url"]), "completed")
+
+        actual["merge_commit_sha"] = delivery["merge_commit"]
+        result = self.accept_delivered(STARTED, a, remote)
+        self.assertEqual(result["state"], "disabled")
+        self.assertNotIn("work_observation", result)
+        expected = {**subtask, **delivery_pr, **active_b, self.link(STARTED)["url"]: "completed"}
+        accepted_open = self.publish(details)
+        self.assertEqual(self.visible(accepted_open), expected)
+        self.assertEqual(self.item(accepted_open, STARTED)["metadata"]["provider_state"], "open")
+        unmerged = next(row for row in accepted_open["links"] if row["url"] == self.link(153, "pr")["url"])
+        self.assertTrue(unmerged["metadata"]["ready"])
+        self.assertEqual(unmerged["metadata"]["provider_state"], "open")
+        self.assertEqual(unmerged["work_status"]["state"], "pending")
+
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}"].update(state="closed", state_reason="completed")
+        self.provider.save()
+        self.age_metadata(self.root, STARTED)
+        accepted_closed = self.publish(details)
+        self.assertEqual(self.visible(accepted_closed), expected)
+        self.assertEqual(self.item(accepted_closed, STARTED)["metadata"]["provider_state"], "closed")
+        self.retain_observations("work-links-completion-transitions.json", {
+            "both_started": both, "merged_only": merged_only, "invalid_delivery": invalid_delivery,
+            "invalid_delivery_event": rejected, "accepted_before_tracker_closure": accepted_open,
+            "accepted_after_tracker_closure": accepted_closed,
+        })
+
+    def integrate(self, flight):
+        worker = self.workers[flight][0]
+        (worker / "accepted.txt").write_text("integrated fixture delivery\n")
+        self.git(worker, "add", "accepted.txt")
+        self.git(worker, "commit", "-qm", "Accepted fixture delivery")
+        head = self.git(worker, "rev-parse", "HEAD")
+        self.git(self.project, "merge", "--no-ff", "-qm", "Integrated fixture delivery", flight)
+        merge = self.git(self.project, "rev-parse", "HEAD")
+        remote = self.root / "delivery-fixture.git"
+        self.git(self.project, "init", "-q", "--bare", str(remote))
+        self.git(self.project, "push", "-q", str(remote), "refs/heads/main:refs/heads/main")
+        repository = {"full_name": REPOSITORY}
+        self.provider.rows[f"repos/{REPOSITORY}/pulls/151"].update(
+            merged=True, state="closed", merge_commit_sha=merge,
+            base={"ref": "main", "repo": repository}, head={"sha": head, "repo": repository})
+        self.provider.save()
+        self.update_record(flight, lambda record: record.update(pull_requests=[151]))
+        delivery = {"repository": REPOSITORY, "source_base": self.base, "head": head,
+                    "merge_commit": merge, "merged": True, "target": "main", "pull_request": 151}
+        return delivery, remote
+
+    def release_fixture(self, flight, delivery):
+        def released(record):
+            record["pull_requests"] = [151]
+            record["lifecycle"] = {"state": "closed", "disposition": "closed—cleanup complete"}
+            record["cleanup"] = {"protocol": "required-v1", "inventory": [], "operations": [], "state": "closed",
+                                 "frozen_binding": {"source_head": delivery["head"]}, "frozen_delivery": delivery,
+                                 "closure": {"complete": True, "cleanup_complete": True, "blockers": [], "artifacts": []}}
+        self.update_record(flight, released)
+        worker = self.workers[flight][0]
+        self.git(self.project, "worktree", "remove", str(worker))
+        self.assertFalse(worker.exists())
+
+    def accept_delivered(self, issue, flight, remote):
+        event = {"kind": "accepted_completion", "issues": [issue],
+                 "reference": "Fixture independently accepted scope and disposition",
+                 "completion": {"accepted": True, "full_scope": True, "reference": "Fixture accepted full issue"}}
+        lifecycle = importlib.import_module("flight_lifecycle")
+        advertised = lifecycle._advertised
+
+        def fixture_provider_read(route, *args, **kwargs):
+            self.assertIn(route, (f"repos/{REPOSITORY}/pulls/151", f"repos/{REPOSITORY}/issues/{issue}"))
+            return self.provider.rows[route]
+
+        def fixture_target(checkout, endpoint, ref):
+            self.assertEqual(endpoint, f"https://github.com/{REPOSITORY}.git")
+            return advertised(checkout, str(remote), ref)
+
+        with patch.object(self.guard, "_gh", side_effect=fixture_provider_read), \
+                patch.object(lifecycle, "_advertised", side_effect=fixture_target):
+            return self.sync.synchronize(self.registry, flight, event, checkout=self.project)
+
+    def finish(self, issue, flight):
+        delivery, remote = self.integrate(flight)
+        self.release_fixture(flight, delivery)
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{issue}"].update(state="closed", state_reason="completed")
+        self.provider.save()
+        return self.accept_delivered(issue, flight, remote)
+
+    def test_verified_epic_roles(self):
+        flight = self.adopt(STARTED)
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}/parent"] = self.tracker_row(PARENT)
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}"]["body"] = "Unconfirmed cross-reference #99."
+        self.provider.save()
+        self.start(STARTED)
+        details = self.details([self.link(STARTED), self.link(99, "epic")])
+        first = self.publish(details)
+        self.assertEqual(self.visible(first), {self.link(STARTED)["url"]: "active", self.link(PARENT)["url"]: "active",
+                                               self.link(ROADMAP)["url"]: "active"})
+        roles = {row["label"]: row["epic_role"] for row in first["links"] if row.get("epic_role")}
+        self.assertEqual(roles["#84"], "implementation_parent")
+        self.assertEqual(roles["#110"], "roadmap_context")
+        self.finish(STARTED, flight)
+        last = self.publish(details)
+        self.assertEqual(self.visible(last), {self.link(STARTED)["url"]: "completed", self.link(151, "pr")["url"]: "completed",
+                                              self.link(PARENT)["url"]: "active", self.link(ROADMAP)["url"]: "active"})
+        self.assertEqual({row["label"]: row["epic_role"] for row in last["links"] if row.get("epic_role")}, roles)
+        self.assertEqual(self.registry.get(flight)["issues"], [STARTED])
+        self.assertFalse(any(row[4] != "GET" for row in self.provider.calls()))
+
+    def monitor_fixture(self, details, *, checkout=None, via_reply=False, seed=None):
+        checkout = checkout or self.project
+        directory = self.root / "maintainer-card"
+        directory.mkdir(mode=0o700)
+        state = self.maintainer.state_dir(checkout)
+        if seed is not None:
+            self.snap = directory / "status.json"
+            self.publish(seed, candidate=self.maintainer.candidate(checkout), checkout=checkout)
+        if details is not None:
+            self.source.write_text(json.dumps(details))
+        args = SimpleNamespace(task=CARD, title="Combined PM", summary="Fixture progress",
+                               details=self.source if details is not None else None,
+                               verdict=None, verdict_candidate=None, session=None)
+        with patch.object(self.maintainer, "task_dir", return_value=directory), patch.object(self.progress, "start_monitor"):
+            if via_reply:
+                # Codex and Claude use the same portable reply prepare entry.
+                from reply import prepare
+                args.execution = "local"
+                args.user_url = None
+                result = prepare(checkout, state, args)
+                endpoint = self.maintainer.read_json(directory / "endpoint.json")
+                if endpoint.get("pid"):
+                    self.addCleanup(self.stop_listener, endpoint["pid"])
+                self.assertEqual(result["publication"], "verified")
+            else:
+                with patch.object(self.maintainer, "start_listener", return_value={"port": 31337}), \
+                     patch.object(self.maintainer, "prepared_card_url", return_value=None):
+                    self.maintainer.show_card(checkout, state, args)
+        config = self.maintainer.read_json(directory / "monitor.json")
+        return directory, config["token"], self.progress.LinkPreparation()
+
+    @staticmethod
+    def stop_listener(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    def heartbeat(self, directory, token, metadata):
+        self.assertTrue(self.progress.monitor_step(directory, token, now=time.time(), probe=False, metadata=metadata))
+        if getattr(metadata, "thread", None) is not None:
+            metadata.thread.join(timeout=10)
+        return self.progress.snapshot(directory, CARD)
+
+    @contextmanager
+    def publications(self, directory):
+        publish = self.progress.publish_locked
+        observed = []
+
+        def record(*args, **kwargs):
+            publish(*args, **kwargs)
+            observed.append(self.progress.snapshot(directory, CARD))
+
+        with patch.object(self.progress, "publish_locked", side_effect=record), \
+                patch.object(self.maintainer, "publish_locked", side_effect=record):
+            yield observed
+
+    @staticmethod
+    def retain_observations(name, observations):
+        directory = os.environ.get("FLIGHTCHECK_REPORT_DIR")
+        if directory:
+            (Path(directory) / name).write_text(json.dumps(observations, indent=2) + "\n")
+
+    @staticmethod
+    def item(data, number):
+        return next(row for row in data["links"] if row["kind"] == "issue" and row["label"] == f"#{number}")
+
+    def age_metadata(self, directory, number):
+        for path in (directory / "link-metadata").glob("item-*.json"):
+            entry = json.loads(path.read_text())
+            if entry.get("identity", {}).get("number") == number:
+                entry["observed_at"] = 1
+                path.write_text(json.dumps(entry))
+
+    def test_transport_loss_and_recovery(self):
+        self.adopt(STARTED, roadmap=False)
+        self.adopt(QUEUED, roadmap=False)
+        self.start(STARTED)
+        self.start(QUEUED)
+        # Warm the negative parent observation before the combined card after
+        # its resume. The actual test starts from both details loaded with B queued.
+        details = self.details([self.link(STARTED), self.link(QUEUED)])
+        directory, token, metadata = self.monitor_fixture(details)
+        self.update_record(f"execution-{QUEUED}", lambda record: record["status_sync"].get("card_work", {}).pop(str(QUEUED), None))
+        initial = [self.heartbeat(directory, token, metadata) for _ in range(3)][-1]
+        active_a = {self.link(STARTED)["url"]: "active"}
+        active_b = {self.link(QUEUED)["url"]: "active"}
+        self.assertEqual(self.visible(initial), active_a)
+        self.assertTrue(self.item(initial, QUEUED)["metadata"]["ready"])
+        self.assertTrue(any("parent" in path.name for path in (directory / "link-metadata").glob("parent-*.json")))
+        source = self.source.read_bytes()
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"] = {"error": "HTTP 503"}
+        self.provider.save()
+        self.age_metadata(directory, QUEUED)
+        with self.publications(directory) as outage:
+            for _ in range(4):
+                latest = self.heartbeat(directory, token, metadata)
+        self.assertTrue(outage)
+        for observation in outage:
+            self.assertEqual(self.visible(observation), active_a)
+            self.assertEqual(self.item(observation, STARTED)["description"], "Tracker details 150.")
+            self.assertEqual(self.item(observation, QUEUED)["description"], "Tracker details 146.")
+        self.assertEqual(self.item(latest, QUEUED)["metadata"]["state"], "stale")
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"] = self.tracker_row(
+            QUEUED, body="Recovered current details.", updated_at="2026-02-01T00:00:00Z")
+        self.provider.save()
+        self.start(QUEUED)
+        with self.publications(directory) as recovery:
+            for _ in range(6):
+                latest = self.heartbeat(directory, token, metadata)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertTrue(recovery)
+        for publication in recovery:
+            visible = self.visible(publication)
+            self.assertEqual(visible.get(self.link(STARTED)["url"]), "active")
+            self.assertEqual(self.item(publication, STARTED)["description"], "Tracker details 150.")
+            has_recovered_details = self.item(publication, QUEUED).get("description") == "Recovered current details."
+            has_active_issue = visible.get(self.link(QUEUED)["url"]) == "active"
+            self.assertEqual(has_recovered_details, has_active_issue)
+        self.assertEqual(self.visible(latest), {**active_a, **active_b})
+        self.assertTrue(self.item(latest, QUEUED)["metadata"]["ready"])
+        self.retain_observations("work-links-outage-publications.json", {
+            "initial": initial, "outage": outage, "recovery": recovery,
+        })
+
+    def test_late_independent_checkout_result(self):
+        from link_metadata import prepare_publication
+        flight = self.adopt(STARTED, child="editing-child", roadmap=False)
+        self.adopt(STARTED, name="other-execution", card="different-card", roadmap=False)
+        foreign = self.adopt(STARTED, name="foreign-execution", roadmap=False, repository="other/project")
+        self.start(STARTED)
+        self.start(STARTED, "other-execution")
+        self.start(STARTED, foreign)
+        main, (child,) = self.workers[flight]
+        raw = self.details([self.link(STARTED)])
+        directory, token, metadata = self.monitor_fixture(raw)
+        first = self.progress.snapshot(directory, CARD)
+        candidate = first["candidate"]
+
+        def prepare():
+            return prepare_publication(directory / "status.json",
+                                       {"mode": "flight", "task": CARD, "candidate": candidate}, raw, self.project,
+                                       before=self.progress.snapshot(directory, CARD))
+
+        class Delayed:
+            key = "fixture-held"
+            def __init__(self, batch):
+                self.batch = batch
+            def poll(self, *args, **kwargs):
+                return self.batch
+
+        held = prepare()
+        (main / "product.txt").write_text("current execution changes independently\n")
+        current = [self.heartbeat(directory, token, metadata) for _ in range(3)][-1]
+        self.assertEqual(current["candidate"], candidate)
+        new_head = self.maintainer.candidate(main)
+        self.assertEqual(current["tracked_flights"][flight]["candidate"], new_head)
+        self.assertEqual(self.item(current, STARTED)["flight"], flight)
+        delayed = self.heartbeat(directory, token, Delayed(held))
+        self.assertEqual(delayed["tracked_flights"][flight]["candidate"], new_head)
+        current_batch = prepare()
+        self.git(child, "checkout", "-qb", "unrecorded-child")
+        rejected = self.heartbeat(directory, token, Delayed(current_batch))
+        self.assertEqual(rejected["tracked_flights"][flight]["candidate"], new_head)
+        current = [self.heartbeat(directory, token, metadata) for _ in range(4)][-1]
+        self.assertTrue(self.layout(current)["hidden"])
+        self.assertIn("association", self.layout(current)["notice"].lower())
+
+    def test_legacy_and_unresolved_association(self):
+        details = self.details([self.link(STARTED)])
+        self.assertTrue(self.layout(self.publish(details))["hidden"])
+        flight = self.adopt(STARTED, roadmap=False)
+        other = self.adopt(STARTED, name="another-owner", roadmap=False)
+        self.start(STARTED, flight)
+        self.start(STARTED, other)
+        scoped = self.details([self.link(STARTED)])
+        full_checkout = self.workers[flight][0]
+        scoped["checkout_binding"] = {"registry": str(self.registry.directory), "flight": flight}
+        directory, token, metadata = self.monitor_fixture(scoped, checkout=full_checkout, via_reply=True)
+        ambiguous = self.progress.snapshot(directory, CARD)
+        rendered = self.layout(ambiguous)
+        self.assertTrue(rendered["hidden"])
+        self.assertIn("association", rendered["notice"].lower())
+        self.update_record(other, lambda record: record.update(card="different-card"))
+        observed = [self.heartbeat(directory, token, metadata) for _ in range(3)]
+        expected = {self.link(STARTED)["url"]: "active"}
+        for publication in observed:
+            if self.visible(publication):
+                self.assertEqual(self.visible(publication), expected)
+                self.assertNotIn("association", self.layout(publication)["notice"].lower())
+        self.assertEqual(self.visible(observed[-1]), expected)
+        self.assertFalse(observed[-1].get("work_links_notice"))
+
+    def test_acceptance_event_survives_late_tracker_closure(self):
+        a = self.adopt(STARTED, roadmap=False)
+        self.adopt(QUEUED, roadmap=False)
+        self.start(STARTED)
+        details = self.details([self.link(STARTED), self.link(QUEUED)])
+        previously_active = self.publish(details)
+        self.assertEqual(self.visible(previously_active), {self.link(STARTED)["url"]: "active"})
+        delivery, remote = self.integrate(a)
+        self.release_fixture(a, delivery)
+        result = self.accept_delivered(STARTED, a, remote)
+        self.assertNotIn("work_observation", result)
+        delivery_pr = self.link(151, "pr")["url"]
+        expected = {self.link(STARTED)["url"]: "completed", delivery_pr: "completed"}
+        preclosure = self.publish(details, candidate="before-tracker-closure")
+        self.assertEqual(self.visible(preclosure), expected)
+        self.assertEqual(self.item(preclosure, STARTED)["metadata"]["provider_state"], "open")
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{STARTED}"].update(state="closed", state_reason="completed")
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"].update(state="closed", state_reason="completed")
+        self.provider.save()
+        self.age_metadata(self.root, STARTED)
+        self.age_metadata(self.root, QUEUED)
+        after = self.publish(details, candidate="after-tracker-closure")
+        self.assertEqual(self.visible(after), expected)
+        self.assertEqual(self.item(after, STARTED)["metadata"]["provider_state"], "closed")
+        self.assertEqual(self.item(after, QUEUED)["metadata"]["provider_state"], "closed")
+        self.assertFalse(any(row[4] != "GET" for row in self.provider.calls()))
+        self.retain_observations("work-links-late-tracker-closure.json", {"before": preclosure, "after": after})
+
+    def test_registry_write_during_validation_rejects_publication(self):
+        from link_metadata import prepare_publication
+        from task_status import publish
+        import work_links
+        a = self.adopt(STARTED, roadmap=False)
+        self.start(STARTED)
+        details = self.details([self.link(STARTED)])
+        directory, token, metadata = self.monitor_fixture(details)
+        snapshot = self.progress.snapshot(directory, CARD)
+        data = {"mode": "flight", "task": CARD, "candidate": snapshot["candidate"], "title": "Fixture"}
+        path = directory / "status.json"
+        revalidate = work_links.checkouts_current
+
+        def reassign(observations):
+            self.update_record(a, lambda record: record.update(card="reassigned-card"))
+            return revalidate(observations)
+
+        with patch.object(work_links, "checkouts_current", side_effect=reassign):
+            with self.assertRaisesRegex(ValueError, "associations changed"):
+                publish(path, data, details, project=self.project)
+        self.assertEqual(self.progress.snapshot(directory, CARD), snapshot)
+        self.update_record(a, lambda record: record.update(card=CARD))
+        held = prepare_publication(path, data, details, self.project, before=snapshot)
+
+        class Held:
+            key = "before-registry-write"
+            def poll(self, *args, **kwargs):
+                return held
+
+        with patch.object(work_links, "checkouts_current", side_effect=reassign):
+            updated = self.heartbeat(directory, token, Held())
+        self.assertEqual(updated["tracked_flights"], snapshot["tracked_flights"])
+        observations = [self.heartbeat(directory, token, metadata) for _ in range(4)]
+        self.assertTrue(self.layout(observations[-1])["hidden"])
+        self.assertNotIn(a, observations[-1]["tracked_flights"])
+
+    def test_candidate_waits_for_matching_details_source(self):
+        from link_metadata import prepare_publication
+        a = self.adopt(STARTED, roadmap=False)
+        self.start(STARTED)
+        source_one = self.details([self.link(STARTED)])
+        directory, token, metadata = self.monitor_fixture(source_one)
+        old = self.progress.snapshot(directory, CARD)
+        (self.project / "product.txt").write_text("changed controller candidate\n")
+        candidate = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": candidate}, source_one, self.project, before=old)
+        source_two = self.details([self.link(STARTED), self.link(99)])
+
+        class ReplacedSource:
+            key = "prepared-before-source-change"
+            def poll(_, *args, **kwargs):
+                self.source.write_text(json.dumps(source_two))
+                return held
+
+        mixed = self.heartbeat(directory, token, ReplacedSource())
+        self.assertEqual(mixed["candidate"], old["candidate"])
+        self.assertEqual(self.visible(mixed), {self.link(STARTED)["url"]: "active"})
+        observations = [self.heartbeat(directory, token, metadata) for _ in range(5)]
+        current = [data for data in observations if data["candidate"] == candidate]
+        self.assertTrue(current)
+        for publication in current:
+            self.assertEqual(self.item(publication, 99)["description"], "Tracker details 99.")
+            self.assertEqual(self.visible(publication), {self.link(STARTED)["url"]: "active"})
+            self.assertIn(a, publication["tracked_flights"])
+
+    def test_source_replacement_during_checkout_revalidation(self):
+        from link_metadata import prepare_publication
+        import work_links
+        flight = self.adopt(STARTED, roadmap=False)
+        self.start(STARTED)
+        execution_candidate = self.maintainer.candidate(self.workers[flight][0])
+        source_one = self.details([self.link(STARTED)])
+        source_one["tracked_flights"] = {
+            flight: {"candidate": execution_candidate, "stage_candidate": execution_candidate, "stage": "Implement"},
+        }
+        directory, token, metadata = self.monitor_fixture(source_one)
+        prior = self.progress.snapshot(directory, CARD)
+        (self.project / "product.txt").write_text("new controller candidate\n")
+        candidate = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": candidate}, source_one, self.project, before=prior)
+        source_two = copy.deepcopy(source_one)
+        source_two["links"].append(self.link(99))
+        source_two["tracked_flights"][flight]["stage"] = "Authoritative Gates"
+        revalidate = work_links.checkouts_current
+        publish = self.progress.publish_locked
+        publications = []
+
+        class Held:
+            key = "prepared-before-checkout-revalidation"
+            def poll(self, *args, **kwargs):
+                return held
+
+        def replace_source(observations):
+            self.maintainer.write_json(self.source, source_two)
+            return revalidate(observations)
+
+        def observe_publication(*args, **kwargs):
+            publish(*args, **kwargs)
+            publications.append(self.progress.snapshot(directory, CARD))
+
+        with patch.object(self.progress, "publish_locked", side_effect=observe_publication):
+            with patch.object(work_links, "checkouts_current", side_effect=replace_source) as replaced:
+                observed = self.heartbeat(directory, token, Held())
+            replaced.assert_called_once()
+            self.assertEqual(observed["candidate"], prior["candidate"])
+            self.assertEqual(observed["tracked_flights"][flight]["stage"], "Implement")
+            for _ in range(5):
+                self.heartbeat(directory, token, metadata)
+        current = [data for data in publications if data["candidate"] == candidate]
+        self.assertTrue(current)
+        for publication in current:
+            self.assertEqual(self.item(publication, 99)["description"], "Tracker details 99.")
+            self.assertEqual(publication["tracked_flights"][flight]["stage"], "Authoritative Gates")
+            self.assertEqual(self.visible(publication), {self.link(STARTED)["url"]: "active"})
+
+    def test_maintainer_rejects_stale_association_source(self):
+        import work_links
+        flight = self.adopt(STARTED, roadmap=False)
+        self.start(STARTED)
+        candidate = self.maintainer.candidate(self.workers[flight][0])
+        first = self.details([self.link(STARTED), self.link(QUEUED)])
+        first["tracked_flights"] = {
+            flight: {"candidate": candidate, "stage_candidate": candidate, "stage": "Implement"},
+        }
+        directory, token, metadata = self.monitor_fixture(first, via_reply=True)
+        before = self.progress.snapshot(directory, CARD)
+        self.assertEqual(before["tracked_flights"][flight]["stage"], "Implement")
+        replacement = copy.deepcopy(first)
+        replacement["tracked_flights"][flight]["stage"] = "Independent Code Review"
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=self.source, session=None,
+                               verdict=None, verdict_candidate=None)
+        state = self.maintainer.state_dir(self.project)
+        revalidate = work_links.checkouts_current
+        recover = self.progress.recover_listener
+        later = copy.deepcopy(replacement)
+        later["stages"].update({"Implement": "completed", "Cheap Tests": "current"})
+
+        def replace_source(observations):
+            self.maintainer.write_json(self.source, replacement)
+            return revalidate(observations)
+
+        def replace_after_publication(*args, **kwargs):
+            self.maintainer.write_json(self.source, later)
+            return recover(*args, **kwargs)
+
+        with patch.object(self.maintainer, "task_dir", return_value=directory), patch.object(self.progress, "start_monitor"):
+            with patch.object(work_links, "checkouts_current", side_effect=replace_source) as replaced:
+                with self.assertRaisesRegex(ValueError, "source changed"):
+                    self.maintainer.show_card(self.project, state, args)
+            replaced.assert_called_once()
+            self.assertEqual(self.progress.snapshot(directory, CARD), before)
+            with patch.object(self.progress, "recover_listener", side_effect=replace_after_publication):
+                self.maintainer.show_card(self.project, state, args)
+        after = self.progress.snapshot(directory, CARD)
+        self.assertEqual(after["tracked_flights"][flight]["stage"], "Independent Code Review")
+        self.assertEqual(self.visible(after), {self.link(STARTED)["url"]: "active"})
+        observed = self.heartbeat(directory, token, metadata)
+        self.assertEqual(observed["stages"]["Cheap Tests"], "current")
+
+    def test_registry_backed_heartbeat_without_details_source(self):
+        started = self.adopt(STARTED, roadmap=False)
+        queued = self.adopt(QUEUED, roadmap=False)
+        self.start(STARTED)
+        seed = self.details([self.link(STARTED), self.link(QUEUED)])
+        directory, token, metadata = self.monitor_fixture(None, via_reply=True, seed=seed)
+        registration = self.maintainer.read_json(directory / "monitor.json")
+        self.assertNotIn("details_source", registration)
+        before = self.progress.snapshot(directory, CARD)
+        self.assertTrue(before["completeness"]["ready"])
+        self.assertEqual(self.visible(before), {self.link(STARTED)["url"]: "active"})
+        self.assertEqual(self.item(before, QUEUED)["description"], "Tracker details 146.")
+        (self.project / "product.txt").write_text("controller changes candidate without a details source\n")
+        candidate = self.maintainer.candidate(self.project)
+        self.start(QUEUED)
+        publications = [self.heartbeat(directory, token, metadata) for _ in range(5)]
+        current = [data for data in publications if data["candidate"] == candidate]
+        self.assertTrue(current, "Heartbeat must advance the candidate without a details file")
+        expected = {self.link(STARTED)["url"]: "active", self.link(QUEUED)["url"]: "active"}
+        for publication in current:
+            self.assertTrue(publication["completeness"]["ready"])
+            self.assertEqual(set(publication["tracked_flights"]), {started, queued})
+            self.assertEqual(self.visible(publication), expected)
+
+    def test_controller_drift_mid_validation(self):
+        from link_metadata import prepare_publication
+        import work_links
+        flight = self.adopt(STARTED, roadmap=False)
+        self.adopt(QUEUED, roadmap=False)
+        self.start(STARTED)
+        head = self.maintainer.candidate(self.workers[flight][0])
+        details = self.details([self.link(STARTED), self.link(QUEUED)])
+        details["tracked_flights"] = {
+            flight: {"candidate": head, "stage_candidate": head, "stage": "Implement"},
+        }
+        directory, token, metadata = self.monitor_fixture(details)
+        prior = self.progress.snapshot(directory, CARD)
+        controller_file = self.project / "product.txt"
+        controller_file.write_text("controller candidate two\n")
+        held_candidate = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": held_candidate}, details, self.project, before=prior)
+        real_revalidate = work_links.checkouts_current
+        registry = self.registry.read()["revision"]
+        source = self.source.read_bytes()
+
+        class Held:
+            key = "prepared-before-controller-change"
+            def poll(self, *args, **kwargs):
+                return held
+
+        def advance_controller(observations):
+            controller_file.write_text("controller candidate three\n")
+            return real_revalidate(observations)
+
+        with self.publications(directory) as emitted:
+            with patch.object(work_links, "checkouts_current", side_effect=advance_controller) as changed:
+                during_drift = self.heartbeat(directory, token, Held())
+            changed.assert_called_once()
+            self.assertEqual(during_drift["candidate"], prior["candidate"])
+            current = self.maintainer.candidate(self.project)
+            for _ in range(5):
+                self.heartbeat(directory, token, metadata)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertFalse(any(row["candidate"] == held_candidate for row in emitted))
+        current_publications = [row for row in emitted if row["candidate"] == current]
+        self.assertTrue(current_publications)
+        first = current_publications[0]
+        self.assertEqual(self.visible(first), {self.link(STARTED)["url"]: "active"})
+        self.assertEqual(first["tracked_flights"][flight], details["tracked_flights"][flight])
+        self.assertTrue(self.item(first, STARTED)["metadata"]["ready"])
+        self.assertTrue(self.item(first, QUEUED)["metadata"]["ready"])
+
+    def independent_owner_scan(self):
+        early = self.adopt(STARTED, name="a-owner", child="adopted-child", roadmap=False)
+        later = self.adopt(QUEUED, name="b-owner", roadmap=False)
+        self.start(STARTED, early)
+        self.start(QUEUED, later)
+        head = self.maintainer.candidate(self.workers[early][0])
+        details = self.details([self.link(STARTED), self.link(QUEUED)])
+        details["tracked_flights"] = {
+            early: {"candidate": head, "stage_candidate": head, "stage": "Implement"},
+        }
+        return early, later, details
+
+    @contextmanager
+    def switch_earlier_child_during_scan(self, early, later, *, later_observation):
+        real_observe = self.guard.observe
+        child, = self.workers[early][1]
+        later_checkout = self.workers[later][0]
+        order = []
+
+        def observe_and_switch(path, *args, **kwargs):
+            checkout = Path(path)
+            if checkout == later_checkout and order.count(later_checkout) == later_observation - 1:
+                self.assertIn(child, order)
+                self.git(child, "switch", "-qc", "unadopted-child-branch")
+            order.append(checkout)
+            return real_observe(path, *args, **kwargs)
+
+        with patch.object(self.guard, "observe", side_effect=observe_and_switch):
+            yield
+        self.assertEqual(self.git(child, "branch", "--show-current"), "unadopted-child-branch")
+
+    def assert_reconciled_owner_scan(self, publication, early, later):
+        self.assertEqual(self.visible(publication), {self.link(QUEUED)["url"]: "active"})
+        self.assertNotIn(early, publication["tracked_flights"])
+        self.assertIn(later, publication["tracked_flights"])
+        self.assertIn("association unavailable", publication["work_links_notice"])
+
+    def test_owner_drift_heartbeat_after_own_validation(self):
+        from link_metadata import prepare_publication
+        early, later, details = self.independent_owner_scan()
+        directory, token, metadata = self.monitor_fixture(details)
+        prior = self.progress.snapshot(directory, CARD)
+        self.assertEqual(self.visible(prior), {self.link(STARTED)["url"]: "active", self.link(QUEUED)["url"]: "active"})
+        (self.project / "product.txt").write_text("new controller candidate during owner observation fixture\n")
+        candidate = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": candidate}, details, self.project, before=prior)
+        registry = self.registry.read()["revision"]
+        source = self.source.read_bytes()
+
+        class Held:
+            key = "batch-before-early-checkout-drift"
+            def poll(self, *args, **kwargs):
+                return held
+
+        with self.publications(directory) as emitted:
+            with self.switch_earlier_child_during_scan(early, later, later_observation=1):
+                held_result = self.heartbeat(directory, token, Held())
+            self.assertEqual(held_result["candidate"], prior["candidate"])
+            for _ in range(5):
+                self.heartbeat(directory, token, metadata)
+        current = [publication for publication in emitted if publication["candidate"] == candidate]
+        self.assertTrue(current)
+        for publication in current:
+            self.assert_reconciled_owner_scan(publication, early, later)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.retain_observations("work-links-owner-scan-heartbeat.json", {"prior": prior, "emitted": emitted})
+
+    def test_owner_drift_direct_after_own_validation(self):
+        early, later, details = self.independent_owner_scan()
+        directory, _, _ = self.monitor_fixture(details, via_reply=True)
+        prior = self.progress.snapshot(directory, CARD)
+        self.assertEqual(prior["tracked_flights"][early]["stage"], "Implement")
+        details["tracked_flights"][early]["stage"] = "Independent Code Review"
+        self.maintainer.write_json(self.source, details)
+        source = self.source.read_bytes()
+        registry = self.registry.read()["revision"]
+        state = self.maintainer.state_dir(self.project)
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=self.source, session=None,
+                               verdict=None, verdict_candidate=None)
+        with patch.object(self.maintainer, "task_dir", return_value=directory), patch.object(self.progress, "start_monitor"):
+            with self.switch_earlier_child_during_scan(early, later, later_observation=2):
+                with self.assertRaisesRegex(ValueError, "associations changed"):
+                    self.maintainer.show_card(self.project, state, args)
+            self.assertEqual(self.progress.snapshot(directory, CARD), prior)
+            self.maintainer.show_card(self.project, state, args)
+        current = self.progress.snapshot(directory, CARD)
+        self.assert_reconciled_owner_scan(current, early, later)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.retain_observations("work-links-owner-scan-direct.json", {"prior": prior, "retried": current})
+
+    def test_heartbeat_during_slow_owner_revalidation(self):
+        from link_metadata import prepare_publication
+        early, _, details = self.independent_owner_scan()
+        directory, token, _ = self.monitor_fixture(details, via_reply=True)
+        prior = self.progress.snapshot(directory, CARD)
+        (self.project / "product.txt").write_text("controller update held during slow checkout validation\n")
+        candidate = self.maintainer.candidate(self.project)
+        prepared = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": candidate}, details, self.project, before=prior)
+        first_checkout = self.workers[early][0]
+        real_observe = self.guard.observe
+        outstanding, release = threading.Event(), threading.Event()
+        visits = 0
+
+        def slow_reverse_read(path, *args, **kwargs):
+            nonlocal visits
+            if Path(path) == first_checkout:
+                visits += 1
+                if visits == 2:
+                    outstanding.set()
+                    release.wait(2 * self.progress.HEARTBEAT_SECONDS)
+            return real_observe(path, *args, **kwargs)
+
+        def wait_for(predicate, timeout):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                match = next((row for row in emitted if predicate(row)), None)
+                if match:
+                    return match
+                time.sleep(.05)
+            return None
+
+        arguments = ["progress.py", "monitor", "--directory", str(directory), "--token", token]
+        with self.publications(directory) as emitted, patch.object(sys, "argv", arguments), \
+                patch.object(self.progress.LinkPreparation, "poll", return_value=prepared), \
+                patch.object(self.guard, "observe", side_effect=slow_reverse_read):
+            thread = threading.Thread(target=self.progress.main, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(outstanding.wait(5), "Expected the slow reverse pass after a healthy forward pass")
+                anchored = self.progress.snapshot(directory, CARD)["freshness"]["publisher_heartbeat_at"]
+                heartbeat = wait_for(lambda row: row["freshness"]["publisher_heartbeat_at"] > anchored,
+                                     self.progress.HEARTBEAT_SECONDS + .25)
+                self.assertIsNotNone(heartbeat, "Publisher heartbeat did not advance while checkout validation was held")
+                self.assertEqual(heartbeat["candidate"], prior["candidate"])
+                self.assertEqual(self.visible(heartbeat), self.visible(prior))
+                self.assertFalse(any(row["candidate"] == candidate for row in emitted))
+                release.set()
+                updated = wait_for(lambda row: row["candidate"] == candidate, 8)
+                self.assertIsNotNone(updated, "Validated candidate did not publish after releasing the held checkout")
+                self.assertEqual(self.visible(updated), self.visible(prior))
+            finally:
+                release.set()
+                with self.progress.locked(directory):
+                    config = self.maintainer.read_json(directory / "monitor.json")
+                    config["token"] = "retired-test-monitor"
+                    self.maintainer.write_json(directory / "monitor.json", config)
+                thread.join(8)
+        self.assertFalse(thread.is_alive())
+        self.retain_observations("work-links-slow-checkout-heartbeat.json", {"prior": prior, "emitted": emitted})
+
+    def hold_publication_lock(self, directory, publish, change_checkout):
+        reached_lock = threading.Event()
+        real_flock = fcntl.flock
+        errors = []
+
+        def observe_attempt(lock, operation):
+            if operation & fcntl.LOCK_EX and threading.current_thread() is writer:
+                if operation & fcntl.LOCK_NB:
+                    try:
+                        return real_flock(lock, operation)
+                    finally:
+                        reached_lock.set()
+                reached_lock.set()
+            return real_flock(lock, operation)
+
+        def run_writer():
+            try:
+                publish()
+            except Exception as error:
+                errors.append(error)
+
+        writer = threading.Thread(target=run_writer, daemon=True)
+        with patch.object(fcntl, "flock", side_effect=observe_attempt):
+            with self.progress.locked(directory):
+                writer.start()
+                self.assertTrue(reached_lock.wait(10), "Writer did not reach commit after checkout validation")
+                change_checkout()
+            writer.join(10)
+        self.assertFalse(writer.is_alive())
+        return errors
+
+    def test_monitor_discards_checkout_observation_when_commit_lock_is_held(self):
+        from link_metadata import prepare_publication
+        early, _, details = self.independent_owner_scan()
+        directory, token, metadata = self.monitor_fixture(details)
+        prior = self.progress.snapshot(directory, CARD)
+        controller_file = self.project / "product.txt"
+        controller_file.write_text("controller candidate two\n")
+        superseded = self.maintainer.candidate(self.project)
+        held = prepare_publication(directory / "status.json",
+                {"mode": "flight", "task": CARD, "candidate": superseded}, details, self.project, before=prior)
+        source = self.source.read_bytes()
+        registry = self.registry.read()["revision"]
+
+        class Held:
+            key = "candidate-before-publication-lock"
+            def poll(self, *args, **kwargs):
+                return held
+
+        with self.publications(directory) as emitted:
+            errors = self.hold_publication_lock(
+                directory, lambda: self.heartbeat(directory, token, Held()),
+                lambda: controller_file.write_text("controller candidate three\n"))
+            self.assertEqual(errors, [])
+            self.assertEqual(self.progress.snapshot(directory, CARD)["candidate"], prior["candidate"])
+            current = self.maintainer.candidate(self.project)
+            for _ in range(5):
+                self.heartbeat(directory, token, metadata)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertFalse(any(row["candidate"] == superseded for row in emitted))
+        new_rows = [row for row in emitted if row["candidate"] == current]
+        self.assertTrue(new_rows)
+        self.assertEqual(self.visible(new_rows[0]), self.visible(prior))
+        self.assertEqual(new_rows[0]["tracked_flights"][early], prior["tracked_flights"][early])
+        self.retain_observations("work-links-lock-handoff-monitor.json", {"prior": prior, "emitted": emitted})
+
+    def test_direct_publisher_retries_after_checkout_drift_during_lock_wait(self):
+        early, later, details = self.independent_owner_scan()
+        directory, _, _ = self.monitor_fixture(details, via_reply=True)
+        prior = self.progress.snapshot(directory, CARD)
+        details["tracked_flights"][early]["stage"] = "Independent Code Review"
+        self.maintainer.write_json(self.source, details)
+        source = self.source.read_bytes()
+        registry = self.registry.read()["revision"]
+        child, = self.workers[early][1]
+        state = self.maintainer.state_dir(self.project)
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=self.source, session=None,
+                               verdict=None, verdict_candidate=None)
+
+        def publish():
+            self.maintainer.show_card(self.project, state, args)
+
+        with self.publications(directory) as emitted, \
+                patch.object(self.maintainer, "task_dir", return_value=directory), \
+                patch.object(self.progress, "start_monitor"):
+            errors = self.hold_publication_lock(
+                directory, publish, lambda: self.git(child, "switch", "-qc", "invalid-after-lock-wait"))
+            self.assertEqual(emitted, [], "A direct publication used checkout evidence that waited for the lock")
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], ValueError)
+            self.assertIn("publication is busy", str(errors[0]))
+            self.assertEqual(self.progress.snapshot(directory, CARD), prior)
+            publish()
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertTrue(emitted)
+        self.assert_reconciled_owner_scan(emitted[0], early, later)
+        self.retain_observations("work-links-lock-handoff-direct.json", {"prior": prior, "emitted": emitted})
+
+    def unbound_publication_fixture(self, *, via_reply=False):
+        controller = self.project / "product.txt"
+        original = controller.read_text()
+        controller.write_text("third legacy controller candidate\n")
+        current = self.maintainer.candidate(self.project)
+        controller.write_text(original)
+        details = self.details([self.link(STARTED)])
+        details["check_plan"] = ["legacy check"]
+        details.pop("checks_unavailable")
+        details["checks"] = [{"name": "legacy check", "candidate": self.maintainer.candidate(self.project),
+                              "state": "passed", "observed_at": self.progress.utc_time()}]
+        directory, token, metadata = self.monitor_fixture(details, via_reply=via_reply)
+        prior = self.progress.snapshot(directory, CARD)
+        self.assertTrue(prior["completeness"]["ready"])
+        self.assertTrue(self.item(prior, STARTED)["metadata"]["ready"])
+        self.assertNotIn("work_links_notice", prior)
+        self.assertNotIn("checkout_binding", details)
+        self.assertEqual(self.registry.read()["records"], [])
+        details["stages"].update({"Implement": "completed", "Cheap Tests": "current"})
+        details["checks"][0].update(candidate=current, observed_at=self.progress.utc_time())
+        self.maintainer.write_json(self.source, details)
+        controller.write_text("second legacy controller candidate\n")
+        superseded = self.maintainer.candidate(self.project)
+        return directory, token, metadata, controller, prior, superseded, current, details
+
+    def assert_unbound_publication_uses_current_candidate(self, prior, during, superseded, current, emitted):
+        self.assertEqual(during, prior, "Keep the ready legacy card during a contended commit")
+        self.assertFalse(any(row["candidate"] == superseded for row in emitted),
+                         "The candidate observed before waiting for the lock was superseded")
+        new = next(row for row in emitted if row["candidate"] != prior["candidate"])
+        self.assertEqual(new["candidate"], current)
+        self.assertTrue(new["completeness"]["ready"])
+        self.assertNotIn("work_links_notice", new)
+        self.assertEqual(new["stages"]["Cheap Tests"], "current")
+        self.assertEqual([(row["candidate"], row["state"]) for row in new["checks"] if not row["stale"]],
+                         [(current, "passed")])
+        self.assertEqual(self.item(new, STARTED)["metadata"]["candidate"], current)
+        self.assertTrue(self.item(new, STARTED)["metadata"]["ready"])
+
+    def test_unbound_monitor_retries_after_controller_drift_during_lock_wait(self):
+        directory, token, metadata, controller, prior, superseded, current, details = self.unbound_publication_fixture()
+        source = self.source.read_bytes()
+
+        def prepare_legacy_links(candidate):
+            metadata.poll(directory, str(self.project), CARD, candidate, details["links"],
+                          fetch=False, source=details, before=self.progress.snapshot(directory, CARD))
+            metadata.thread.join(8)
+            self.assertIsInstance(metadata.result, list, "Exercise the legacy monitor result, without automatic Work Links")
+
+        prepare_legacy_links(superseded)
+        with self.publications(directory) as emitted:
+            errors = self.hold_publication_lock(
+                directory, lambda: self.heartbeat(directory, token, metadata),
+                lambda: controller.write_text("third legacy controller candidate\n"))
+            during = self.progress.snapshot(directory, CARD)
+            prepare_legacy_links(current)
+            self.heartbeat(directory, token, metadata)
+        self.retain_observations("work-links-unbound-lock-monitor.json", {"prior": prior, "during": during, "emitted": emitted})
+        self.assertEqual(errors, [])
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assert_unbound_publication_uses_current_candidate(prior, during, superseded, current, emitted)
+
+    def test_unbound_direct_retries_after_controller_drift_during_lock_wait(self):
+        directory, _, _, controller, prior, superseded, current, _ = self.unbound_publication_fixture(via_reply=True)
+        state = self.maintainer.state_dir(self.project)
+        source = self.source.read_bytes()
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=self.source, session=None,
+                               verdict=None, verdict_candidate=None)
+
+        def publish():
+            self.maintainer.show_card(self.project, state, args)
+
+        with self.publications(directory) as emitted, \
+                patch.object(self.maintainer, "task_dir", return_value=directory), \
+                patch.object(self.progress, "start_monitor"):
+            errors = self.hold_publication_lock(
+                directory, publish, lambda: controller.write_text("third legacy controller candidate\n"))
+            during = self.progress.snapshot(directory, CARD)
+            publish()
+        self.retain_observations("work-links-unbound-lock-direct.json", {"prior": prior, "during": during, "emitted": emitted})
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assert_unbound_publication_uses_current_candidate(prior, during, superseded, current, emitted)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], ValueError)
+        self.assertIn("publication is busy", str(errors[0]))
+
+    def test_unbound_monitor_reuses_same_key_metadata_after_lock_miss(self):
+        details = self.details([self.link(STARTED)])
+        directory, token, metadata = self.monitor_fixture(details)
+        prior = self.progress.snapshot(directory, CARD)
+        candidate = prior["candidate"]
+        self.assertTrue(prior["completeness"]["ready"])
+        self.assertNotIn("work_links_notice", prior)
+        details["links"].append(self.link(QUEUED))
+        self.maintainer.write_json(self.source, details)
+        source = self.source.read_bytes()
+        registry = self.registry.read()["revision"]
+        corrected_title = "Prepared details from the same legacy input"
+        self.provider.rows[f"repos/{REPOSITORY}/issues/{QUEUED}"]["title"] = corrected_title
+        self.provider.save()
+        metadata.poll(directory, str(self.project), CARD, candidate, details["links"],
+                      fetch=True, source=details, before=prior)
+        metadata.thread.join(8)
+        self.assertIsInstance(metadata.result, list)
+        self.assertEqual(self.item({"links": metadata.result}, QUEUED)["title"], corrected_title)
+        key = metadata.key
+        provider_calls = self.provider.calls()
+        with self.publications(directory) as emitted:
+            errors = self.hold_publication_lock(
+                directory, lambda: self.heartbeat(directory, token, metadata), lambda: None)
+            during = self.progress.snapshot(directory, CARD)
+            for _ in range(4):
+                after = self.heartbeat(directory, token, metadata)
+        self.retain_observations("work-links-unbound-same-key-retry.json",
+                                 {"prior": prior, "during": during, "emitted": emitted, "after": after})
+        self.assertEqual(errors, [])
+        self.assertEqual(during, prior)
+        self.assertEqual(metadata.key, key)
+        self.assertEqual(self.maintainer.candidate(self.project), candidate)
+        self.assertEqual(self.source.read_bytes(), source)
+        self.assertEqual(self.registry.read()["revision"], registry)
+        self.assertEqual(self.provider.calls(), provider_calls)
+        self.assertTrue(emitted)
+        ready = self.item(emitted[0], QUEUED)
+        self.assertEqual(ready["title"], corrected_title)
+        self.assertEqual(ready["metadata"]["candidate"], candidate)
+        self.assertTrue(ready["metadata"]["ready"])
+        self.assertIsNone(metadata.result)

@@ -356,6 +356,7 @@ let refreshing = false;
 let wakePending = false;
 let observationGap = false;
 let freshnessNotice = "Update freshness unknown";
+let workLinksNotice = "";
 let progressLabel = "Last progress unknown";
 
 function freshness(data) {
@@ -413,7 +414,7 @@ function renderUpdateDetails() {
   setText("connection-status", `Connection: ${connectionState} · Updates: ${updateState}`);
   const age = receivedAt === undefined ? "unknown" : performance.now() - receivedAt < 1000
     ? "just now" : `${relativeAge((performance.now() - receivedAt) / 1000)} ago`;
-  setText("receipt-status", `Last received: ${age}${receiptMessage ? ` · ${receiptMessage}` : ""}`);
+  setText("receipt-status", [`Last received: ${age}`, receiptMessage, workLinksNotice].filter(Boolean).join(" · "));
 }
 
 function unverified(updates = "Unknown", message = observationGap ? "Resuming after gap" : "") {
@@ -478,6 +479,7 @@ async function refresh() {
     setText("verdict", current ? data.verdict : "Pending");
     byId("verdict").dataset.state = current ? "recorded" : "pending";
     renderDetails(data);
+    workLinksNotice = typeof data.work_links_notice === "string" ? data.work_links_notice : "";
     const settingsURL = settingsDestination(data.browser_settings_url);
     const settingsVisible = data.browser_settings_enabled !== false && Boolean(settingsURL);
     if (byId("settings-link")) {byId("settings-link").hidden = !settingsVisible; if (settingsVisible) byId("settings-link").href = settingsURL;}
