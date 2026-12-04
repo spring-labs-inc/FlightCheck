@@ -609,7 +609,7 @@ For future witnesses that depend on exact Unicode code points, prefer explicit P
 
 Retain a real independent Plan proposal through `challenges --review ORIGINAL_CAPTURE`, map cases to witnesses and qualify controls before implementation. Record checks using the generated request's exact command, fingerprint, scope and artifacts with `capture_check.py`. Run cheap checks, explain why early CODE applies (this trial exercises both roles), obtain CODE, run remaining gates, then obtain separate EVIDENCE on the validated `review` packet.
 
-Before every controller reply, use the installed `status-card/reply.py prepare` and `check` on its exact draft with complete stages/checks/links or explicit unavailable reasons. Proactively tell TUI users to open the browser card; retain one URL and its final footer through updates, approval pauses, blockers, repair/resume and final handoff. Observe ordinary chat/raw JSON remaining unaffected. Record host HTTP, browser reachability and actual browser rendering separately. Follow `.flightcheck/docs/status.md` for exact commands/schema, listener restoration and approved loopback forwarding with `--user-url`. An embedded browser is optional; a public listener is unnecessary.
+Before every controller reply, use the installed `status-card/reply.py prepare` and `check` on its exact draft with complete stages/checks/links or explicit unavailable reasons. Proactively tell TUI users to open the browser card; retain one private card route through updates, approval pauses, blockers, repair/resume and final handoff. Routine replies omit the automatic status footer. Observe ordinary chat/raw JSON remaining unaffected. Record host HTTP, browser reachability and actual browser rendering separately. Follow `.flightcheck/docs/status.md` for exact commands/schema, listener restoration and approved loopback forwarding with `--user-url`. An embedded browser is optional; a public listener is unnecessary.
 
 Exercise these failures with fixture provider writes disabled:
 
@@ -619,11 +619,11 @@ Exercise these failures with fixture provider writes disabled:
 | missing/inaccessible evidence | Readiness stays false. Restore original bytes/access and revalidate; never invent a receipt. |
 | failed required check | An older pass cannot authorize delivery. Repair and rerun through the recorder, preserving the failed attempt. |
 | stale candidate/verdict | Change the candidate after approval; the old verdict cannot authorize delivery. Refresh bookkeeping, affected gates and review. |
-| footer/listener failure | The exact-reply guard fails. Restore the same route, prepare current complete details and check the draft before replying. |
+| unavailable card route | Report the unavailable route separately from reply validity. Restore the same route through card recovery and keep genuine verdict reporting current. |
 
 Recompute with `fingerprint.py candidate --root "$PWD"`, then use `handoff.py refresh --task ... --evidence-dir ... --candidate ID`. Run `resume` and `next-action --target final` with the same task/evidence arguments, execute its run/reuse/reproduce actions and ask again. Preserve frozen criteria/gates/baseline/witnesses. Retain an actual reviewer request across a restart and demonstrate that omission cannot erase it. Repaired proof needs fresh review; editing metadata cannot refresh an approval.
 
-Capture native final messages with `capture_review.py --input ORIGINAL_FINAL_MESSAGE --evidence-dir EVIDENCE --kind review --validate`. Record actual requests, build `review`, obtain separate EVIDENCE and validate `verdict --review CAPTURE`. Structural validation is not approval. Preview is inapplicable to the non-UI product fixture, but its card is required. Stop at verified readiness without fixture provider writes.
+Capture native final messages with `capture_review.py --input ORIGINAL_FINAL_MESSAGE --evidence-dir EVIDENCE --kind review --validate`. Record applicable non-final requests, build `review`, obtain separate EVIDENCE and pass its original validated response directly to `verdict --review CAPTURE`. Structural validation is not approval. Preview is inapplicable to the non-UI product fixture, but its card is required. Stop at verified readiness without fixture provider writes.
 
 ### Observed host limitation
 

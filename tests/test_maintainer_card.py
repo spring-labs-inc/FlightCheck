@@ -86,7 +86,7 @@ class MaintainerCardTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_turn_requires_a_current_clickable_footer_only_for_implementation(self):
+    def test_implementation_turn_requires_a_prepared_card_and_current_verdict(self):
         self.readme.write_text("Pre-existing change\n")
         self.assertEqual(self.hook("UserPromptSubmit", "question"), {})
         self.assertEqual(self.hook("Stop", "question", "A read-only reply."), {})
@@ -102,11 +102,11 @@ class MaintainerCardTests(unittest.TestCase):
         self.assertEqual(self.hook("Stop", "implementation", "Edited.\n\n" + footer), {})
         self.assertEqual(self.hook("Stop", "implementation", footer + "\n\nVerdict: Pending")["decision"], "block")
         self.assertEqual(self.hook("Stop", "implementation", "```\n\n" + footer)["decision"], "block")
-        self.assertIn("systemMessage", self.hook("Stop", "implementation", "Missing again.", retried=True))
+        self.assertIn("systemMessage", self.hook("Stop", "implementation", "Verdict: APPROVE", retried=True))
 
         self.hook("UserPromptSubmit", "resume")
         self.assertEqual(self.card(), footer)
-        self.assertEqual(self.hook("Stop", "resume", "Awaiting approval.")["decision"], "block")
+        self.assertEqual(self.hook("Stop", "resume", "Awaiting approval."), {})
         self.assertEqual(self.hook("Stop", "resume", "Awaiting approval.\n\n" + footer), {})
         self.readme.write_text("Another edit\n")
         self.assertEqual(self.hook("Stop", "resume", footer)["decision"], "block")
