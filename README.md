@@ -70,8 +70,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    ```
 
    The published release (`pip install flightcheck==0.1.0` or the Homebrew
-   formula in the Setup guide) supplies the former `$develop-change` and
-   `/develop-change` entry points.
+   formula in the Setup guide) supplies the former `$develop-change` and `/develop-change` entry points.
    Use the reviewed source above for the branded skills in this guide.
 
 2. **Configure your project or worktree.**
