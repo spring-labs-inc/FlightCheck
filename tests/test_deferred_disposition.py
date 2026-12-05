@@ -98,6 +98,14 @@ class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
                     'initial_active', 'manual_active') else (('drift', 'unavailable', 'valid'),)
                 for defects in groups:
                     with self.world(kinds=('remote_branch',)):
+                        # This matrix exercises saved multi-ref cleanup contracts.
+                        # Current exact-source registrations are covered separately.
+                        record = self.registry.get('fixture')
+                        record['cleanup']['registration'].pop('require_remote_head_ref', None)
+                        legacy_registry = type(self.registry)(self.area / 'legacy-endpoint-registry')
+                        legacy_registry.save(record, expected_revision=legacy_registry.read()['revision'])
+                        self.registry = legacy_registry
+                        self.delivery.pop('head_ref', None)
                         first, second, result = self._endpoint_manual_fixture(retained=phase == 'initial_retained')
                         manual_before = phase.startswith('manual_')
                         if manual_before:
