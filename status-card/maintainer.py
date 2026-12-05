@@ -1,4 +1,4 @@
-"""Publish maintainer cards and check implementation reply footers."""
+"""Publish maintainer cards and check implementation replies."""
 
 import argparse
 import fcntl
@@ -20,6 +20,19 @@ from task_details import task_id
 from task_status import VERDICTS, chat_status, normalize, publish_locked, read_task, task_path, validate_task_url
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+QUOTE_PREFIX = re.compile(r" {0,3}> ?")
+LIST_PREFIX = re.compile(r" {0,3}(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?= |$)")
+THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})")
+HEADING_LINE = re.compile(r" {0,3}(?:#{1,6}(?: |$)|(?:-+|=+) *$)")
+COMMENT_BLOCK = re.compile(r" {0,3}<!--")
+INDENT = re.compile(r"[ \t]*")
+MARKDOWN_MARKER = re.compile(r">|(?:[-+*]|\d+[.)]|#{1,6})(?=[ \t])")
+STATUS_FOOTER = re.compile(r"^FlightCheck:[ \t]+(?:\[)?(?:&lt;|<)[ \t]*status[ \t]*/(?:&gt;|>)")
+EMPHASIS = r"(?:\*{1,3}|_{1,3})"
+VERDICT_LINE = re.compile(
+    rf"^{EMPHASIS}?Verdict{EMPHASIS}?[ \t]*:[ \t]*(?P<value>[^\r\n]*)",
+    re.I,
+)
 
 
 def git(cwd, *args):
@@ -383,25 +396,141 @@ class FooterHTML(HTMLParser):
         self.handle_starttag(tag, attrs)
 
 
+def continued_containers(line, containers, quote_indices):
+    """A quote needs its marker; a list item needs its content indentation."""
+    position = 0
+    quotes = 0
+    end = len(line.rstrip(" "))
+    for depth, indent in enumerate(containers):
+        if position >= end:
+            # Blank content continues list items until the next quote would
+            # require its marker. Do not walk or copy the remaining stack.
+            return (quote_indices[quotes] if quotes < len(quote_indices) else len(containers),
+                    quotes, position)
+        if indent == 0:
+            quote = QUOTE_PREFIX.match(line, position)
+            if quote is None:
+                return depth, quotes, position
+            position = quote.end()
+            quotes += 1
+        elif line.startswith(" " * indent, position):
+            position += indent
+        else:
+            return depth, quotes, position
+    return len(containers), quotes, position
+
+
+def open_containers(line, position, containers, quote_indices, heading_text):
+    checked_thematic_break = False
+    while True:
+        quote = QUOTE_PREFIX.match(line, position)
+        if quote:
+            quote_indices.append(len(containers))
+            containers.append(0)
+            position = quote.end()
+            heading_text = False
+            continue
+        item = LIST_PREFIX.match(line, position)
+        if not item:
+            return position, False
+        number = item["number"]
+        if heading_text and number is not None and int(number) != 1:
+            # An ordered list can interrupt a paragraph only when it starts at one.
+            return position, False
+        if not checked_thematic_break and THEMATIC_BREAK.fullmatch(line, position):
+            return position, False
+        checked_thematic_break = True
+        spaces = INDENT.match(line, item.end()).end()
+        if spaces == len(line):
+            # An empty item cannot interrupt paragraph text. A lone hyphen
+            # here may underline a setext heading.
+            if heading_text:
+                return position, False
+            containers.append(item.end() - position + 1)
+            return spaces, True
+        content = spaces if spaces - item.end() <= 4 else item.end() + 1
+        containers.append(content - position)
+        position = content
+        heading_text = False
+
+
+def unfenced_lines(lines, *, for_status=False):
+    """Keep raw HTML for footer placement and exclude completed status examples."""
+    fence = ""
+    fence_start = 0
+    containers = []
+    quote_indices = []
+    empty_item = False
+    heading_text = False
+    comment_start = None
+    for index, line in enumerate(lines):
+        expanded = line.expandtabs(4)
+        continued, quotes, position = continued_containers(expanded, containers, quote_indices)
+        if empty_item and continued == len(containers) and not expanded[position:].strip(" "):
+            continued -= 1
+        if fence:
+            if continued == len(containers):
+                # New container-looking prefixes inside a fence are literal.
+                match = FENCE.match(expanded[position:])
+                if match and match[1].startswith(fence) and not match[2].strip(" "):
+                    fence = ""
+                continue
+            if for_status:
+                for offset in range(fence_start + 1, index):
+                    yield offset, lines[offset]
+            fence = ""
+
+        if comment_start is not None:
+            if continued == len(containers):
+                if "-->" in expanded[position:]:
+                    comment_start = None
+                if not for_status:
+                    yield index, line
+                continue
+            if for_status:
+                for offset in range(comment_start, index):
+                    yield offset, lines[offset]
+            comment_start = None
+
+        heading_text = heading_text and continued == len(containers)
+        del containers[continued:]
+        del quote_indices[quotes:]
+        position, empty_item = open_containers(expanded, position, containers, quote_indices, heading_text)
+        content = expanded[position:]
+        comment = COMMENT_BLOCK.match(content)
+        if comment:
+            if "-->" not in content[comment.end():]:
+                comment_start = index
+            heading_text = False
+            if not for_status:
+                yield index, line
+            continue
+        match = FENCE.match(content)
+        if match:
+            marker, suffix = match.groups()
+            if marker.startswith("~") or "`" not in suffix:
+                fence = marker
+                fence_start = index
+                heading_text = False
+                continue
+        heading_text = (bool(content.strip(" ")) and not content.startswith("    ")
+                        and not HEADING_LINE.match(content) and not THEMATIC_BREAK.fullmatch(content))
+        yield index, line
+    if for_status:
+        open_start = fence_start + 1 if fence else comment_start
+        if open_start is not None:
+            for index in range(open_start, len(lines)):
+                yield index, lines[index]
+
+
 def has_footer(reply, footer):
     lines = reply.rstrip().splitlines()
     if not lines or lines[-1] != footer or (len(lines) > 1 and lines[-2].strip()):
         return False
-    fence = ""
-    outside = []
-    for line in lines[:-1]:
-        match = FENCE.match(line)
-        if match:
-            marker, suffix = match.groups()
-            if not fence:
-                fence = marker
-            elif marker.startswith(fence) and not suffix.strip():
-                fence = ""
-        elif not fence:
-            outside.append(line)
-    if fence:
+    outside = list(unfenced_lines(lines))
+    if not outside or outside[-1][0] != len(lines) - 1:
         return False
-    prefix = "\n".join(outside)
+    prefix = "\n".join(line for _, line in outside[:-1])
     # Backtick spans and autolinks display literal text rather than HTML.
     prefix = re.sub(r"(?<![\\`])(`+)(?!`)(.*?)(?<!`)\1(?!`)", "", prefix, flags=re.S)
     prefix = re.sub(r"<(?:https?://|mailto:)[^<>\s]+>", "", prefix)
@@ -409,6 +538,33 @@ def has_footer(reply, footer):
     html.feed(prefix)
     incomplete = re.match(r"<(?:!--|/?[A-Za-z]|![A-Za-z]|\?)", html.rawdata.lstrip())
     return not html.open_tags and not incomplete
+
+
+def markdown_lines(reply):
+    # An unfinished literal block must not conceal a misplaced footer or verdict.
+    for _, line in unfenced_lines(reply.splitlines(), for_status=True):
+        position = INDENT.match(line).end()
+        marker = MARKDOWN_MARKER.match(line, position)
+        # Each marker and its following indentation are consumed once.
+        while marker is not None:
+            position = INDENT.match(line, marker.end()).end()
+            marker = MARKDOWN_MARKER.match(line, position)
+        yield line[position:]
+
+
+def includes_status_footer(reply):
+    return any(STATUS_FOOTER.match(line) for line in markdown_lines(reply))
+
+
+def verdict_matches(reply, verdict):
+    for line in markdown_lines(reply):
+        match = VERDICT_LINE.match(line)
+        if match is None:
+            continue
+        value = re.sub(rf"^{EMPHASIS}[ \t]+", "", match["value"].strip())
+        if re.sub(rf"^{EMPHASIS}|{EMPHASIS}$", "", value).strip() != verdict:
+            return False
+    return True
 
 
 def check_turn(checkout, state, event):
@@ -428,31 +584,34 @@ def check_turn(checkout, state, event):
     current = candidate(Path(record["checkout"]) if task else checkout)
     if not task and current == record["baseline"]:
         return {}
-    if task:
-        port = read_json(task_dir(state, task) / "endpoint.json").get("port")
-        status = current_card(task, port, current) if port else None
-        route = read_json(task_dir(state, task) / "reply-route.json")
-        from reply import configured_route, execution_mode, route_context, route_caller_matches, usable_route
-        mode = execution_mode("auto")
-        selected = Path(record["checkout"])
-        route_ready = (route.get("execution") == mode and route.get("user_url")
-                       and route_caller_matches(route, route_context(selected, session), selected, task_dir(state, task),
-                                                incomplete=bool(status and status.get("completeness", {}).get("ready") is False))
-                       and usable_route(route, current, configured_route(
-                           route, route_context(selected, session), selected, task_dir(state, task))))
-        if status and status.get("completeness", {}).get("ready") and route_ready:
-            footer = chat_status({"task": task}, prepared_card_url(task_dir(state, task), task, port), "start")
-            if has_footer(event.get("last_assistant_message") or "", footer):
-                return {}
-
     reason = (
         "This turn contains FlightCheck implementation work. Run the maintainer card command "
-        "for the current task and put its exact clickable link on the last line of your reply."
-        " Initialize complete --details (nine stages, check_plan/current observations, known or unavailable issue/PR links); "
-        "HTTP availability alone is not flight readiness."
+        "for the current task. Initialize complete --details (nine stages, check_plan/current "
+        "observations, known or unavailable issue/PR links); HTTP availability alone is not flight readiness."
     )
+    if task:
+        directory = task_dir(state, task)
+        port = read_json(directory / "endpoint.json").get("port")
+        status = current_card(task, port, current) if port else None
+        route = read_json(directory / "reply-route.json")
+        from reply import configured_route, execution_mode, route_context, route_caller_matches, usable_route
+        selected = Path(record["checkout"])
+        context = route_context(selected, session)
+        if (status and status.get("completeness", {}).get("ready")
+                and route.get("execution") == execution_mode("auto")
+                and route_caller_matches(route, context, selected, directory)):
+            message = event.get("last_assistant_message") or ""
+            if not verdict_matches(message, status["verdict"]):
+                reason = "The reply verdict must match the current candidate's recorded verdict."
+            elif not includes_status_footer(message):
+                return {}
+            elif usable_route(route, current, configured_route(route, context, selected, directory)):
+                footer = chat_status({"task": task}, prepared_card_url(directory, task, port), "start")
+                if has_footer(message, footer):
+                    return {}
+                reason = "An included status footer must match the prepared card route."
     if event.get("stop_hook_active"):
-        return {"systemMessage": "FlightCheck could not verify the implementation footer after a retry."}
+        return {"systemMessage": "FlightCheck could not verify the implementation reply after a retry."}
     return {"decision": "block", "reason": reason}
 
 

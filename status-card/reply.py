@@ -478,10 +478,14 @@ def check(checkout, state, args):
     if not args.reply_file:
         raise ValueError("check requires --reply-file with the exact controller reply")
     text = args.reply_file.read_text(encoding="utf-8")
-    if not maintainer.has_footer(text, result["footer"]):
-        result.update(status="blocked", error="Put the exact task footer last, in its own paragraph outside fences; put verdicts above it")
-    elif any(value.strip() != result["verdict"] for value in re.findall(r"^Verdict:([^\n]+)$", text, re.M)):
+    legacy_footer = maintainer.includes_status_footer(text)
+    if legacy_footer and not maintainer.has_footer(text, result["footer"]):
+        result.update(status="blocked", error="An included status footer must match the prepared card route")
+    elif not maintainer.verdict_matches(text, result["verdict"]):
         result.update(status="blocked", error="The reply verdict must match the current candidate's recorded verdict")
+    result["reply_valid"] = result["status"] == "published" or (
+        result["status"] == "unavailable" and not legacy_footer
+    )
     result["phase"] = args.phase
     return result
 
@@ -575,6 +579,8 @@ def main():
                   "footer": footer(None), "known_url": known_url,
                   "publication": "unavailable", "browser_reachability": "unobserved", "browser_rendering": "unobserved"}
     print(json.dumps(result, indent=2))
+    if args.command == "check":
+        return 0 if result.get("reply_valid") else 1
     return 0 if result["status"] in ("published", "observed", "identified", "recovery-targets", "connection-rejected", "connection-superseded", "connection-confirmed") else 1
 
 

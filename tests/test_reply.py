@@ -162,22 +162,22 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual(invalid["status"], "unavailable")
         self.assertEqual(self.snapshot()["title"], "Explicit replacement")
 
-    def test_every_controller_phase_requires_exact_final_footer(self):
+    def test_every_controller_phase_accepts_a_footer_free_draft(self):
         prepared = self.api("prepare")
         footer = prepared["footer"]
         for phase in ("start", "update", "approval", "blocker", "repair", "resume", "end"):
             with self.subTest(phase=phase):
                 self.assertEqual(self.check("Controller update.\n\n" + footer, phase)["status"], "published")
-                self.assertEqual(self.check("Missing footer.", phase, 1)["status"], "blocked")
+                self.assertTrue(self.check("Controller update.", phase)["reply_valid"])
                 wrong = footer.replace("/test-change/", "/another-task/")
                 self.assertEqual(self.check("Update.\n\n" + wrong, phase, 1)["status"], "blocked")
         for text in ("```\n\n" + footer, "~~~\n\n" + footer, "Update.\n" + footer,
                      footer + "\n\nVerdict: APPROVE", footer + "\nExtra text"):
             self.assertEqual(self.check(text, expected=1)["status"], "blocked")
-        self.check("Verdict: Pending\n\n" + footer, "end")
+        self.check("Verdict: Pending", "end")
         self.assertEqual(self.check("Verdict: APPROVE\n\n" + footer, "end", 1)["status"], "blocked")
         self.api("prepare", "--verdict", "APPROVE", "--verdict-candidate", prepared["candidate"])
-        self.check("Verdict: APPROVE\n\n" + footer, "end")
+        self.check("Verdict: APPROVE", "end")
         # This boundary deliberately needs an unpublished edit. Stop only this
         # fixture's registered publisher; automatic publication is tested apart.
         directory = self.directory()
@@ -209,7 +209,7 @@ class ReplyTests(unittest.TestCase):
         self.readme.write_text("New candidate\n")
         self.assertEqual(self.check(footer, expected=1)["publication"], "unavailable")
         self.assertEqual(self.api("prepare")["footer"], footer)
-        self.assertEqual(self.check("Verdict: APPROVE\n\n" + footer, "repair", 1)["status"], "blocked")
+        self.assertEqual(self.check("Verdict: APPROVE", "repair", 1)["status"], "blocked")
         self.check(footer, "repair")
 
     def test_ordinary_and_reviewer_contexts_are_side_effect_free(self):
@@ -378,7 +378,8 @@ class ReplyTests(unittest.TestCase):
             cwd=self.checkout, env=env, text=True, timeout=15).strip()
         self.assertEqual(exact, prepared["footer"])
         self.assertEqual(hook("Stop", "initial", "Update.\n\n" + exact), {})
-        for invalid in ("Missing footer.", exact.replace("test-change", "wrong-task"),
+        self.assertEqual(hook("Stop", "initial", "Update."), {})
+        for invalid in ("Verdict: APPROVE", exact.replace("test-change", "wrong-task"),
                         "FlightCheck: [&lt; status /&gt;](" + prepared["host_url"] + ")"):
             self.assertEqual(hook("Stop", "initial", invalid)["decision"], "block")
         self.readme.write_text("Candidate changed before native Stop\n")
@@ -395,4 +396,4 @@ class ReplyTests(unittest.TestCase):
         # session; no second maintainer invocation should be necessary.
         self.assertEqual(self.api("prepare", "--execution", "remote", env=env)["footer"], exact)
         self.assertEqual(hook("Stop", "resume", exact), {})
-        self.assertEqual(hook("Stop", "resume", "Approval pause without footer.")["decision"], "block")
+        self.assertEqual(hook("Stop", "resume", "Awaiting approval."), {})

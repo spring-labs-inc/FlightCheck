@@ -319,11 +319,12 @@ class InstallationTests(unittest.TestCase):
             self.assertIn("regular browser", value["guidance"])
             self.assertIn(value["user_url"], value["guidance"])
             reply = self.root / "first-reply.txt"
-            reply.write_text("Open the card in your browser.\n\n" + value["footer"])
+            reply.write_text("Open the card in your browser.")
             checked = subprocess.run([sys.executable, "-B", str(entry), "check", "--task", "first-flight",
                                       "--phase", "start", "--reply-file", str(reply), "--execution", "local"],
                                      cwd=self.target, env=env, capture_output=True, text=True, timeout=20)
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertTrue(json.loads(checked.stdout)["reply_valid"])
         finally:
             for pid in listeners:
                 try:
