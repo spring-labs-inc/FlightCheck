@@ -505,7 +505,11 @@ def _normalize_delivery(value, source_base=None):
     head_ref = head.get("ref") if isinstance(head, dict) else value.get("head_ref")
     if head_ref is not None:
         _text(head_ref, "merged PR head ref")
-        result["head_ref"] = _ref(head_ref if head_ref.startswith("refs/heads/") else "refs/heads/" + head_ref)
+        # GitHub supplies a branch name, while a saved observation may use a full ref.
+        # Cleanup compares the result with the validated ref in its registered inventory.
+        if isinstance(head, dict) or not head_ref.startswith("refs/heads/"):
+            head_ref = "refs/heads/" + head_ref
+        result["head_ref"] = head_ref
     if not result["merged"] or not repository or head_repository != repository:
         raise LifecycleError("PR is not actually merged in the authorized head/base repository")
     for name in ["source_base", "head", "merge_commit"]:
