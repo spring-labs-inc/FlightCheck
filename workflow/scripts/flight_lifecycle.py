@@ -1121,14 +1121,19 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                 row["verification_blocked"] = True
             row["blockers"].append(str(error))
         report["artifacts"].append(row)
+    frozen = cleanup.get("frozen_binding")
+    bound_delivery = actual_delivery
+    if frozen and actual_delivery and "head_ref" not in (frozen.get("delivery") or {}):
+        # The artifact check uses the fresh ref. Preserve the original shape
+        # of the delivery bound into the frozen lease.
+        bound_delivery = {key: value for key, value in actual_delivery.items() if key != "head_ref"}
     binding = {"flight": flight, "repository": record["repository"], "inventory": cleanup["inventory"],
                "grant_sha256": cleanup["grant_sha256"], "configuration": record["configuration"]["revision"],
-               "source_head": head, "delivery": actual_delivery}
+               "source_head": head, "delivery": bound_delivery}
     if retention is not None and cleanup.get("registration", {}).get("retention_policy") is not None:
         binding["retention_policy_sha256"] = _hash(cleanup["registration"]["retention_policy"])
         report["retention_policy"] = copy.deepcopy(retention)
     report.update(binding=binding, plan_sha256=_hash(binding), delivery=actual_delivery)
-    frozen = cleanup.get("frozen_binding")
     if frozen is not None and frozen != binding:
         report["blockers"].append("Interrupted cleanup cannot refresh its frozen identities or leases")
     persistent_deferred = record["configuration"]["values"].get("cleanup_policy", {}).get("deferred_disposition")

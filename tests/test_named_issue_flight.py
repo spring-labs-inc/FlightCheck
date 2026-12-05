@@ -305,13 +305,32 @@ def test_remote_retention_and_guarded_deletion():
         fixture.registry = saved_registry
         fixture.delivery.pop("head_ref")
         legacy = fixture.plan()
-        assert fixture.row(legacy, "remote_branch")["state"] == "eligible"
-        result = fixture.apply(legacy)
-        assert result["complete"] is True, result
-        assert fixture.remote_tip() is None
-        closed = fixture.registry.get("fixture")["cleanup"]
-        assert closed["grant_sha256"] == old["cleanup"]["grant_sha256"]
-        assert closed["frozen_binding"] == legacy["binding"]
+        remote = fixture.row(legacy, "remote_branch")
+        assert remote["state"] == "eligible"
+        operation = "cleanup-" + fixture.life._hash({"plan": legacy["plan_sha256"], "artifact": remote["id"]})[:24]
+        intent = {"event": "intent", "artifact_id": remote["id"], "operation_id": operation,
+                  "expected_oid": fixture.head, "state": "started"}
+        fixture.life._persist(saved_registry, "fixture", legacy["binding"], intent, legacy["delivery"])
+        frozen = fixture.registry.get("fixture")["cleanup"]
+        assert "head_ref" not in frozen["frozen_delivery"]
+        assert "head_ref" not in frozen["frozen_binding"]["delivery"]
+        assert frozen["operations"] == [intent]
+        with patch.object(fixture.life, "_discover_delivery", side_effect=AssertionError("Reuse frozen delivery")):
+            default = fixture.life.plan(fixture.root, saved_registry, "fixture", policy=fixture.policy,
+                                        client_state=fixture.client_state)
+        assert default["binding"] == frozen["frozen_binding"]
+        fixture.delivery["head_ref"] = fixture.topic
+        refreshed = fixture.plan()
+        assert refreshed["binding"] == frozen["frozen_binding"]
+        assert not refreshed["global_blockers"], refreshed
+        assert fixture.row(refreshed, "remote_branch")["reason_code"] == "operation_unknown"
+        assert fixture.apply(refreshed)["complete"] is False
+        fixture.delivery["head_ref"] = "unrelated"
+        conflicting = fixture.plan()
+        assert fixture.row(conflicting, "remote_branch")["verification_blocked"] is True
+        assert fixture.apply(conflicting)["complete"] is False
+        assert fixture.remote_tip() == fixture.head
+        assert fixture.registry.get("fixture")["cleanup"] == frozen
 
 
 def test_four_step_readme_and_version_examples():
