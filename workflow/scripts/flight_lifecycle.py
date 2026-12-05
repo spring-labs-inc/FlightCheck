@@ -317,6 +317,31 @@ def _disposition_grant(record, reference, requested):
     return _grant(record, reference)
 
 
+def _maintenance_scope(record, retention, authorized):
+    if retention is None or "retain_for_maintenance" not in retention["allowed_reasons"]:
+        return set()
+    if "inventory" in retention:
+        rows = retention["inventory"]
+        if not isinstance(rows, list) or not rows:
+            raise LifecycleError("Scoped maintenance retention requires a concrete owner inventory")
+        expected = {_key(_artifact(row)) for row in rows}
+        if len(expected) != len(rows) or expected & authorized:
+            raise LifecycleError("Exact owner retention inventory has duplicate or conflicting artifact authority")
+        return expected
+    checkout = record["checkout"]
+    expected = {("worktree", checkout["path"], None)}
+    branch = checkout["branch"]
+    retain_remote = retention.get("include_remote_topic", False)
+    if type(retain_remote) is not bool or (retain_remote and not branch):
+        raise LifecycleError("Standing remote retention requires an explicit choice and an exact named topic")
+    if branch:
+        ref = _ref("refs/heads/" + branch)
+        expected.add(("local_branch", ref, None))
+        if retain_remote:
+            expected.add(("remote_branch", ref, "origin"))
+    return expected - authorized
+
+
 def _endpoint_repository(endpoint):
     """Canonical provider identity, never a branch prefix or fetch alias."""
     from urllib.parse import urlparse
@@ -385,6 +410,8 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
     by_key = {_key(row): row for row in authorized}
     record = initialize(record)
     retention = _approved_retention(record)
+    if {_key(row) for row in requested if row.get("retain")} != _maintenance_scope(record, retention, set(by_key)):
+        raise LifecycleError("Registration must account for exactly the artifacts in the owner maintenance scope")
     owned_refs = {"refs/heads/" + row["branch"] for row in [record["checkout"], *record["children"]] if row["branch"]}
     for item in requested:
         if item.get("retain"):
@@ -433,6 +460,8 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
     record["cleanup"].update(state="registered", inventory=requested, reference=reference,
                              grant_sha256=_hash(grant), registration={"requested": [_artifact(row) for row in inventory],
                                                                     "repository": record["repository"]})
+    if any(row["kind"] == "remote_branch" for row in requested):
+        record["cleanup"]["registration"]["require_remote_head_ref"] = True
     if retention is not None:
         record["cleanup"]["registration"].update(retention_policy=retention,
                                                   retention_policy_sha256=_hash(retention))
@@ -475,6 +504,7 @@ def _normalize_delivery(value, source_base=None):
               "pull_request": value.get("pull_request") or value.get("number")}
     head_ref = head.get("ref") if isinstance(head, dict) else value.get("head_ref")
     if head_ref is not None:
+        _text(head_ref, "merged PR head ref")
         result["head_ref"] = _ref(head_ref if head_ref.startswith("refs/heads/") else "refs/heads/" + head_ref)
     if not result["merged"] or not repository or head_repository != repository:
         raise LifecycleError("PR is not actually merged in the authorized head/base repository")
@@ -1058,7 +1088,8 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                 row["observed_oid"] = observed
                 if item["kind"] == "remote_branch" and actual_delivery:
                     merged_ref = actual_delivery.get("head_ref")
-                    if (merged_ref is not None or item.get("retain")) and merged_ref != item["identity"]:
+                    requires_ref = cleanup.get("registration", {}).get("require_remote_head_ref", False)
+                    if (requires_ref or merged_ref is not None or item.get("retain")) and merged_ref != item["identity"]:
                         raise _RequiredVerification("Actual merged PR does not identify this remote topic ref")
                 if observed is None:
                     if manual:

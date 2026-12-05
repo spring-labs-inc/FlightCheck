@@ -161,7 +161,7 @@ class LifecycleCases(CheckoutCases):
             self.git(self.root, "push", "--quiet", "origin", "refs/heads/trunk:refs/heads/trunk")
             self.git(self.root, "update-ref", "refs/remotes/origin/trunk", self.merge)
             self.delivery = {"repository": "fixture/repo", "merged": integrated, "source_base": self.base,
-                             "head": self.head, "merge_commit": self.merge, "target": "trunk",
+                             "head": self.head, "head_ref": self.topic, "merge_commit": self.merge, "target": "trunk",
                              "method": mode, "pull_request": 181}
             yield
 

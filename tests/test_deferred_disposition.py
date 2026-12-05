@@ -1091,7 +1091,7 @@ class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
                 # Fresh CLI provider lookup is served by fixture metadata, not
                 # by patching lifecycle delivery in the test's Python process.
                 delivery = {'repository': 'fixture/repo', 'merged': True, 'source_base': self.base,
-                    'head': self.head, 'merge_commit': self.merge, 'target': 'trunk',
+                    'head': self.head, 'head_ref': self.topic, 'merge_commit': self.merge, 'target': 'trunk',
                     'method': 'merge', 'pull_request': 181}
                 provider = json.loads(self.provider_control.read_text()); provider['delivery'] = delivery
                 self.provider_control.write_text(json.dumps(provider))

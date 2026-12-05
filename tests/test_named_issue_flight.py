@@ -2,7 +2,10 @@
 
 from contextlib import contextmanager
 from unittest.mock import patch
+import copy
+from pathlib import Path
 import re
+import subprocess
 import unittest
 
 import pytest
@@ -76,6 +79,18 @@ def fixture_instance(fixture_type):
 
 
 class MaintenanceFixture(DeferredDispositionCases, unittest.TestCase):
+    def record(self, path, **kwargs):
+        record = super().record(path, **kwargs)
+        if self.scoped:
+            policy = copy.deepcopy(self.deferred)
+            policy["inventory"] = self.maintenance_inventory()
+            record["grants"]["retention"] = policy
+        if self.owned_child:
+            child = self.worktree(self.area / "owned-child", "separate-child")
+            record["children"].append({"path": str(child), "kind": "disposable-temporary",
+                "management": "native", "branch": "separate-child", "commit": self.git(child, "rev-parse", "HEAD")})
+        return record
+
     def maintenance_inventory(self):
         return [dict(item, retain=True, owned_ignored_prefixes=[]) for item in self.inventory()]
 
@@ -96,8 +111,11 @@ class MaintenanceFixture(DeferredDispositionCases, unittest.TestCase):
         return inventory, reference
 
     @contextmanager
-    def maintenance(self, **options):
+    def maintenance(self, *, scoped=False, owned_child=False, **options):
+        self.scoped = scoped
+        self.owned_child = owned_child
         self.deferred = DeferredDispositionCases.policy()
+        self.deferred["include_remote_topic"] = True
         self.deferred["allowed_reasons"].update(
             retain_for_maintenance={"next_action": "Retain for later maintenance", "responsible": "Fixture owner"},
             unfinished_work={"next_action": "Review newer remote work separately", "responsible": "Fixture owner"},
@@ -110,12 +128,26 @@ class MaintenanceFixture(DeferredDispositionCases, unittest.TestCase):
             return self.guard.release(self.registry, "fixture", "Verified fixture integration and closeout",
                                       policy=self.policy, control_checkout=self.root, client_state=self.client_state)
 
+    def set_remote_target(self, oid):
+        self.git(self.root, "push", "--quiet", "--force", "origin", oid + ":refs/heads/trunk")
+
+    def add_ignored_files(self):
+        ignore = Path(self.git(self.source, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+        ignore.parent.mkdir(exist_ok=True)
+        paths = ("build-output.txt", "private-maintenance-note.txt")
+        with ignore.open("a") as exclusions:
+            exclusions.write("\n" + "\n".join(paths) + "\n")
+        for path in paths:
+            (self.source / path).write_text("Retained fixture " + path + "\n")
+        return {path: (self.source / path).read_bytes() for path in paths}
+
 
 def test_retained_local_artifacts_and_release():
     with fixture_instance(MaintenanceFixture) as fixture, fixture.maintenance():
         record = fixture.registry.get("fixture")
         assert record["grants"]["retention"] == fixture.deferred
         assert not record["grants"]["cleanup"]
+        ignored = fixture.add_ignored_files()
         fixture.install_retention()
         assert fixture.plan()["complete"] is False
         with pytest.raises(ValueError, match="disposition pending"):
@@ -124,30 +156,51 @@ def test_retained_local_artifacts_and_release():
 
         note = fixture.source / ".flightcheck/project.json"
         private_before = note.read_bytes()
-        fixture.client_state["handoff"] = fixture.handoff()
-        merged = fixture.delivery["merged"]
-        fixture.delivery["merged"] = False
-        assert fixture.plan()["complete"] is False
+        handoff = fixture.handoff()
+        fixture.client_state["handoff"] = {key: value for key, value in handoff.items() if key != "private_preservation"}
+        with pytest.raises(ValueError, match="disposition pending"):
+            fixture.release()
         assert fixture.registry.get("fixture")["lifecycle"]["state"] == "active"
-        fixture.delivery["merged"] = merged
+        fixture.client_state["handoff"] = handoff
+        fixture.set_remote_target(fixture.base)
+        assert fixture.plan()["complete"] is False
+        with pytest.raises(ValueError, match="disposition pending"):
+            fixture.release()
+        assert fixture.registry.get("fixture")["lifecycle"]["state"] == "active"
+        assert all((fixture.source / path).read_bytes() == contents for path, contents in ignored.items())
+        fixture.set_remote_target(fixture.merge)
         plan = fixture.plan()
         assert plan["status"] == "closed_with_retained_artifacts", plan
-        assert fixture.row(plan, "worktree")["retained_private_paths"] == [".flightcheck/project.json"]
+        assert set(fixture.row(plan, "worktree")["retained_private_paths"]) == {".flightcheck/project.json", *ignored}
         assert {row["disposition"] for row in plan["artifacts"]} == {"retained_accepted"}
         assert fixture.apply(plan)["complete"] is True
         closed = fixture.release()["record"]
         assert closed["lifecycle"] == {"state": "closed", "disposition": "closed with retained artifacts"}
         assert closed["cleanup"]["operations"] == []
         assert note.read_bytes() == private_before
+        assert all((fixture.source / path).read_bytes() == contents for path, contents in ignored.items())
         assert fixture.git(fixture.source, "symbolic-ref", "--short", "HEAD") == fixture.topic
         assert fixture.remote_tip() == fixture.head
 
 
 def test_retention_scope_and_frozen_override():
+    with fixture_instance(MaintenanceFixture) as fixture, fixture.maintenance(scoped=True, owned_child=True):
+        inventory = fixture.maintenance_inventory()
+        child = fixture.registry.get("fixture")["children"][0]
+        cases = [inventory[:-1], inventory + [{"kind": "worktree", "identity": child["path"], "retain": True}]]
+        for requested in cases:
+            with pytest.raises(ValueError, match="owner maintenance scope"):
+                fixture.life.register_cleanup(fixture.root, fixture.registry, "fixture", inventory=requested,
+                                              reference=fixture.deferred["reference"])
+            assert fixture.registry.get("fixture")["cleanup"]["inventory"] == []
+            with pytest.raises(ValueError, match="disposition pending"):
+                fixture.release()
+            assert fixture.registry.get("fixture")["lifecycle"]["state"] == "active"
+            assert fixture.remote_tip() == fixture.head
     with fixture_instance(MaintenanceFixture) as fixture, fixture.maintenance():
         inventory = fixture.maintenance_inventory()
         inventory[-1]["identity"] = "refs/heads/uncovered"
-        with pytest.raises(ValueError, match="exact flight-owned branch"):
+        with pytest.raises(ValueError, match="flight-owned branch|owner maintenance scope"):
             fixture.life.register_cleanup(fixture.root, fixture.registry, "fixture", inventory=inventory,
                                           reference=fixture.deferred["reference"])
         inventory, reference = fixture.install_retention(grant=True)
@@ -160,6 +213,34 @@ def test_retention_scope_and_frozen_override():
         fixture.client_state["handoff"] = fixture.handoff()
         assert fixture.row(fixture.plan(), "worktree")["disposition"] == "retained_accepted"
         assert fixture.row(fixture.plan(), "remote_branch")["state"] == "eligible"
+        planned = fixture.plan()
+        remote = fixture.row(planned, "remote_branch")
+        original_git = fixture.life._git
+
+        def refuse_push(root, *args, **kwargs):
+            if args[0] == "push":
+                return subprocess.CompletedProcess(args, 1, b"", b"Fixture provider refusal")
+            return original_git(root, *args, **kwargs)
+
+        with patch.object(fixture.life, "_git", side_effect=refuse_push):
+            planned = fixture.apply(planned)
+        assert planned["complete"] is False
+        frozen = fixture.registry.get("fixture")["cleanup"]
+        fixture.git(fixture.source, "push", "--quiet", "origin", fixture.merge + ":refs/heads/" + fixture.topic)
+        retention = {"schema": 1, "authority": "owner", "reference": "Exact fallback for the advanced topic",
+                     "allowed_reasons": {"unfinished_work": {"next_action": "Keep the new work", "responsible": "Fixture owner"}}}
+        decision = {"schema": 1, "authority": "owner", "kind": "deferred-disposition", "flight": "fixture",
+                    "reference": retention["reference"], "original_binding_sha256": planned["plan_sha256"],
+                    "source_head": fixture.head, "retention": retention, "handoff": fixture.client_state["handoff"],
+                    "artifacts": [{k: remote[k] for k in ("id", "identity", "endpoint", "expected_oid")}]}
+        fixture.life.amend_owner(fixture.root, fixture.registry, "fixture", decision)
+        after = fixture.plan()
+        assert after["complete"] is True, after
+        assert fixture.row(after, "remote_branch")["policy_reference"] == retention["reference"]
+        assert fixture.row(after, "worktree")["policy_reference"] == fixture.deferred["reference"]
+        current = fixture.registry.get("fixture")["cleanup"]
+        for key in ("inventory", "registration", "grant_sha256", "frozen_binding", "operations"):
+            assert current[key] == frozen[key]
 
 
 def test_remote_retention_and_guarded_deletion():
@@ -170,11 +251,23 @@ def test_remote_retention_and_guarded_deletion():
             fixture.git(fixture.source, "push", "--quiet", "origin", fixture.head + ":" + other)
             fixture.install_retention(grant=grant)
             fixture.client_state["handoff"] = fixture.handoff()
-            fixture.delivery["merged"] = merged
+            if not merged:
+                fixture.set_remote_target(fixture.base)
             if advance:
                 fixture.git(fixture.source, "push", "--quiet", "origin", fixture.merge + ":refs/heads/" + fixture.topic)
             original = fixture.remote_tip()
             if grant and merged and not advance:
+                actual = fixture.delivery
+                normalized_missing = {key: value for key, value in actual.items() if key != "head_ref"}
+                provider_missing = dict(normalized_missing, base={"ref": "trunk", "repo": {"full_name": "fixture/repo"}},
+                    head={"sha": fixture.head, "repo": {"full_name": "fixture/repo"}})
+                for missing in (normalized_missing, provider_missing):
+                    fixture.delivery = missing
+                    missing_plan = fixture.plan()
+                    assert fixture.row(missing_plan, "remote_branch").get("verification_blocked") is True
+                    assert not fixture.apply(missing_plan)["complete"]
+                    assert fixture.remote_tip() == original
+                fixture.delivery = actual
                 fixture.delivery["head_ref"] = other
                 blocked = fixture.plan()
                 assert blocked["complete"] is False
@@ -202,6 +295,23 @@ def test_remote_retention_and_guarded_deletion():
                 assert fixture.remote_tip() is None
                 assert remote["last_operation"]["state"] == "removed"
                 assert remote["last_operation"]["expected_oid"] == fixture.head
+    with fixture_instance(MaintenanceFixture) as fixture, fixture.maintenance():
+        fixture.install_retention(grant=True)
+        fixture.client_state["handoff"] = fixture.handoff()
+        old = fixture.registry.get("fixture")
+        old["cleanup"]["registration"].pop("require_remote_head_ref", None)
+        saved_registry = type(fixture.registry)(fixture.area / "imported-legacy-registry")
+        saved_registry.save(old, expected_revision=saved_registry.read()["revision"])
+        fixture.registry = saved_registry
+        fixture.delivery.pop("head_ref")
+        legacy = fixture.plan()
+        assert fixture.row(legacy, "remote_branch")["state"] == "eligible"
+        result = fixture.apply(legacy)
+        assert result["complete"] is True, result
+        assert fixture.remote_tip() is None
+        closed = fixture.registry.get("fixture")["cleanup"]
+        assert closed["grant_sha256"] == old["cleanup"]["grant_sha256"]
+        assert closed["frozen_binding"] == legacy["binding"]
 
 
 def test_four_step_readme_and_version_examples():
