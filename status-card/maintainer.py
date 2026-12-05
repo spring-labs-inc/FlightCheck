@@ -21,7 +21,7 @@ from task_status import VERDICTS, chat_status, normalize, publish_locked, read_t
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 QUOTE_PREFIX = re.compile(r" {0,3}> ?")
-LIST_PREFIX = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?= |$)")
+LIST_PREFIX = re.compile(r" {0,3}(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?= |$)")
 THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})")
 HEADING_LINE = re.compile(r" {0,3}(?:#{1,6}(?: |$)|(?:-+|=+) *$)")
 COMMENT_BLOCK = re.compile(r" {0,3}<!--")
@@ -432,6 +432,10 @@ def open_containers(line, position, containers, quote_indices, heading_text):
             continue
         item = LIST_PREFIX.match(line, position)
         if not item:
+            return position, False
+        number = item["number"]
+        if heading_text and number is not None and int(number) != 1:
+            # An ordered list can interrupt a paragraph only when it starts at one.
             return position, False
         if not checked_thematic_break and THEMATIC_BREAK.fullmatch(line, position):
             return position, False
