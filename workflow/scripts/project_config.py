@@ -12,7 +12,7 @@ import stat
 import subprocess
 from urllib.parse import urlsplit
 
-DISPOSITION_REASONS = {"deferred_primary", "client_protection", "native_unavailable", "native_failed", "native_unknown",
+DISPOSITION_REASONS = {"retain_for_maintenance", "deferred_primary", "client_protection", "native_unavailable", "native_failed", "native_unknown",
                        "checked_out", "protected", "unfinished_work", "active", "locked",
                        "private_preservation", "uncertain", "cleanup_failed", "operation_unknown"}
 CONFIG = ".flightcheck/project.json"

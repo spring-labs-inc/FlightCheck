@@ -57,41 +57,73 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Supported environments:** Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI.
 
-1. **Install FlightCheck.** Use pip (recommended):
+1. **Install the version for your first flight.** The examples below use a
+   clean, reviewed FlightCheck checkout that contains
+   `workflow/skills/flightcheck/SKILL.md`. Install it in a separate tool
+   environment and put that environment's executable on your PATH.
 
    ```sh
-   pip install flightcheck
+   python3 -m venv /path/to/flightcheck-tool
+   /path/to/flightcheck-tool/bin/python -m pip install /path/to/reviewed/FlightCheck
+   export PATH="/path/to/flightcheck-tool/bin:$PATH"
    flightcheck --version
    ```
 
-   Or Homebrew (macOS Apple silicon):
-
-   ```sh
-   brew tap spring-labs-inc/tap
-   brew cat spring-labs-inc/tap/flightcheck
-   brew trust --formula spring-labs-inc/tap/flightcheck
-   brew install spring-labs-inc/tap/flightcheck
-   flightcheck_command="$(brew --prefix)/bin/flightcheck"
-   "$flightcheck_command" --version
-   ```
+   The published release (`pip install flightcheck==0.1.0` or the Homebrew
+   formula in the Setup guide) supplies the former `$develop-change` and
+   `/develop-change` entry points.
+   Use the reviewed source above for the branded skills in this guide.
 
 2. **Configure your project or worktree.**
 
    ```sh
    cd /path/to/your/project
    flightcheck init . --agent claude
+   ```
+
+   Use `--agent codex` for Codex or `--agent both` for both clients. The
+   initializer lets you confirm the project interpreter, commands and policy,
+   then previews the project changes and installs the selected skills after
+   approval. For guided setup, use the [optional user-scope `flightcheck-init` bootstrap](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#before-a-project-is-configured).
+
+3. **Verify setup and open a fresh project chat.**
+
+   ```sh
    flightcheck doctor .
    ```
 
-   Installing the CLI does not configure a project. Setup confirms your choices, previews changes, and asks before applying them, preserving existing instructions, permissions, dependencies, and delivery policy. It also installs the project’s agent skills; no separate skill installation is needed afterward.
+   `ready_for_client_probe` means the configured files and local runtime checks
+   passed and the project is ready for a client discovery check. Open a fresh
+   chat in the configured project, then confirm its `flightcheck` skill appears
+   in the Codex picker or Claude slash-command menu.
 
-   Use `--agent codex` or `--agent both` for those clients.
+4. **Start a flight for an issue.** Replace `acme/widget#42` with your
+   repository-qualified issue. In Codex, invoke `$flightcheck` or select the
+   project skill, then enter the request. In Claude, use `/flightcheck`.
 
-3. **Start your first flight.** Open a fresh client session in the configured project. Use your client’s command below and request a small first flight. Open the printed status-card URL in your browser.
+   **Codex**
+
+   ```text
+   $flightcheck Start acme/widget#42. Use the issue’s scope and acceptance
+   criteria and run the flight through the project’s required checks,
+   independent review and authorized landing.
+   ```
+
+   **Claude**
+
+   ```text
+   /flightcheck Start acme/widget#42. Use the issue’s scope and acceptance
+   criteria and run the flight through the project’s required checks,
+   independent review and authorized landing.
+   ```
+
+   FlightCheck finds the live issue and resumes its verified flight if one is
+   active. Healthy configured cards open automatically. To reopen a card, use
+   `$flightcheck-card` in Codex or `/flightcheck-card` in Claude. With the normal
+   confirmed retention choice, closeout leaves the local worktree, its checked-out
+   branch, and private or ignored artifacts available for later maintenance.
 
 **Available skills**
-
-These names are available in current source. Published `0.1.0` uses the former development entry point; see [source setup and skill upgrades](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#branded-skills-discovery-and-upgrades).
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |
@@ -100,7 +132,7 @@ These names are available in current source. Published `0.1.0` uses the former d
 | `flightcheck-audit` | Save complete private HTML/JSON branch and worktree reports with ordered recommendations and coverage limits in one invocation. Read-only; it starts no flight and cleans nothing up. | `$flightcheck-audit` | `/flightcheck-audit` |
 | `flightcheck-card` | Open or recover an existing flight's status card. Starts no development flight. | `$flightcheck-card` | `/flightcheck-card` |
 
-Healthy configured cards open automatically. For on-demand recovery, invoke `flightcheck-card` in the worker session; if it names the browser machine as the next step, invoke the same skill in an actual local session on that machine. See [card recovery setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#card-recovery-on-the-browser-machine) for the installed helper and optional browser-machine skill.
+For remote card recovery, invoke `flightcheck-card` in the worker session. If it names the browser machine as the next step, invoke the same skill in a local session on that machine. See [card recovery setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#card-recovery-on-the-browser-machine).
 
 The [Setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) covers installation prerequisites, additional options, and configuration limits.
 

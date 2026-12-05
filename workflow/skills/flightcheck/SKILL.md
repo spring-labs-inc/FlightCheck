@@ -1,7 +1,47 @@
 ---
 name: flightcheck
-description: Run the repository's staged development workflow when the owner explicitly selects it for a bounded task or resumes that work.
+description: Act as PM/Overseer for a named issue or run the repository's staged development workflow for an explicitly bounded request.
 ---
+
+## Own the flight
+
+By default, act as PM/Overseer when the owner invokes FlightCheck. For a named
+issue, resolve the exact repository, the live issue and the authoritative
+project board where configured. Use the issue's scope and acceptance criteria.
+Check the Registry for an active flight before creating a checkout. Resume its
+verified checkout and private evidence when one exists. Honor explicit Plan-only,
+read-only and bounded non-issue requests. Read-only requests stay within
+inspection and Plan-only requests stop at the Plan boundary.
+
+For a full flight, coordinate implementation workers and separate independent
+reviewers where the workflow calls for them. Continue through routine handoffs,
+checks and in-scope repairs. A Plan summary and a worker handoff are milestones
+on a full flight. Honor opt-in repair checkpoints. When you need the owner to
+decide a required approval, material scope change, missing grant or external
+blocker, give the exact decision and continue authorized work that can proceed
+while it is pending.
+
+In Plan, record the delivery policy, target and actual authority. Carry out
+the ordinary PR and merge flow under the recorded grant once the final verdict
+and required approvals permit it. Ask only for missing authority. Update the
+linked issue and authoritative board at actual transitions when authorized.
+Verify integration and accepted closeout before marking the flight complete.
+Use the existing card lifecycle and `flightcheck-card` for recovery.
+
+In setup or Plan, surface the project's closeout policy. The normal choice is
+to retain the flight-owned local worktree, its checked-out local branch and
+private or ignored artifacts for later maintenance. Reuse a confirmed standing
+retention choice. Honor applicable project overrides and frozen grants. Surface
+uncovered or uncertain artifacts for an exact owner decision. In PR & Merge,
+verify integration, account for each artifact, and use the existing lifecycle
+to record `closed with retained artifacts` and release execution ownership once
+its checks pass.
+
+Remote topic deletion requires its own standing cleanup authority or scoped
+owner grant. Apply it only to the exact flight-owned remote ref at the merged
+PR head after integration and the guarded prerequisites pass. Otherwise preserve
+the ref under applicable retention authority and record the observed outcome.
+Closeout may proceed without deletion authority when retention covers the ref.
 
 Use the small first-flight guide when adopting the supplied evidence helpers. Capture the reviewer’s complete native final JSON through controller-owned capture; never replace it with an abridgment or give reviewers capture/write permissions. Start implementation from the prepared stage brief and applicable repository instructions. Confirm the project setup, scope, structured acceptance proof, checkout, and delivery boundary before editing. Declare native coverage baselines and a distinct retained test/fixture spec artifact before freezing; use the guide’s bootstrap/additive recipe for a new behavior. Export `handoff.py schema --kind challenge` or `review` for response types; use `challenge-review` to discuss ungrounded proposals before registration. Registered obligations still require the audited withdrawal process. Complete `handoff.py preflight` and the actual reviewer read-only boundary/access probes; keep the frozen acceptance contract across resumes. Consult the relevant section of the [project workflow](../../../workflow/docs/development-workflow.md) if the brief is missing or leaves an applicable rule or decision open.
 
