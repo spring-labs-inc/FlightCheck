@@ -215,6 +215,13 @@ def _artifact(value):
     if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", identifier):
         raise LifecycleError("Artifact id is invalid")
     result = dict(key, id=identifier, owned_ignored_prefixes=_prefixes(value.get("owned_ignored_prefixes", [])))
+    if "retain" in value:
+        if type(value["retain"]) is not bool:
+            raise LifecycleError("Retention intent must be a boolean")
+        if value["retain"]:
+            if kind == "native_operation" or result["owned_ignored_prefixes"] or "git_managed" in value:
+                raise LifecycleError("Maintenance retention requires an observed artifact with no removal claims")
+            result["retain"] = True
     if "git_managed" in value:
         if kind != "worktree" or type(value["git_managed"]) is not bool:
             raise LifecycleError("git_managed must explicitly classify a worktree")
@@ -301,6 +308,40 @@ def _grant(record, reference):
     return matches[0]
 
 
+def _disposition_grant(record, reference, requested):
+    if all(row.get("retain") for row in requested):
+        retention = _approved_retention(record)
+        if retention is None or retention["reference"] != reference:
+            raise LifecycleError("Retention-only inventory requires its recorded owner policy reference")
+        return None
+    return _grant(record, reference)
+
+
+def _maintenance_scope(record, retention, authorized):
+    if retention is None or "retain_for_maintenance" not in retention["allowed_reasons"]:
+        return set()
+    if "inventory" in retention:
+        rows = retention["inventory"]
+        if not isinstance(rows, list) or not rows:
+            raise LifecycleError("Scoped maintenance retention requires a concrete owner inventory")
+        expected = {_key(_artifact(row)) for row in rows}
+        if len(expected) != len(rows) or expected & authorized:
+            raise LifecycleError("Exact owner retention inventory has duplicate or conflicting artifact authority")
+        return expected
+    checkout = record["checkout"]
+    expected = {("worktree", checkout["path"], None)}
+    branch = checkout["branch"]
+    retain_remote = retention.get("include_remote_topic", False)
+    if type(retain_remote) is not bool or (retain_remote and not branch):
+        raise LifecycleError("Standing remote retention requires an explicit choice and an exact named topic")
+    if branch:
+        ref = _ref("refs/heads/" + branch)
+        expected.add(("local_branch", ref, None))
+        if retain_remote:
+            expected.add(("remote_branch", ref, "origin"))
+    return expected - authorized
+
+
 def _endpoint_repository(endpoint):
     """Canonical provider identity, never a branch prefix or fetch alias."""
     from urllib.parse import urlparse
@@ -352,30 +393,41 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
     root = _root(checkout, record)
     if record["lifecycle"]["state"] not in ("active", "review"):
         raise LifecycleError("Only this active flight may register its cleanup contract")
-    _text(reference, "owner cleanup reference")
-    grant = _grant(record, reference)
+    _text(reference, "owner disposition reference")
     if not isinstance(inventory, list) or not inventory:
         raise LifecycleError("Cleanup inventory must be concrete and nonempty")
-    requested, authorized = [_artifact(row) for row in inventory], [_artifact(row) for row in grant["inventory"]]
+    requested = [_artifact(row) for row in inventory]
+    existing = record.get("cleanup", {})
+    if existing.get("inventory") and (existing.get("registration", {}).get("requested") != requested
+                                      or existing["reference"] != reference):
+        raise LifecycleError("Registered cleanup scope is frozen; a later inventory requires an explicit separate decision")
+    grant = _disposition_grant(record, reference, requested)
+    authorized = [_artifact(row) for row in grant["inventory"]] if grant else []
     if (len({_key(row) for row in requested}) != len(requested)
             or len({row["id"] for row in requested}) != len(requested)
-            or {_key(row) for row in requested} != {_key(row) for row in authorized}):
+            or {_key(row) for row in requested if not row.get("retain")} != {_key(row) for row in authorized}):
         raise LifecycleError("Registration cannot add or omit the owner's concrete cleanup artifacts")
     by_key = {_key(row): row for row in authorized}
+    record = initialize(record)
+    retention = _approved_retention(record)
+    if {_key(row) for row in requested if row.get("retain")} != _maintenance_scope(record, retention, set(by_key)):
+        raise LifecycleError("Registration must account for exactly the artifacts in the owner maintenance scope")
+    owned_refs = {"refs/heads/" + row["branch"] for row in [record["checkout"], *record["children"]] if row["branch"]}
     for item in requested:
+        if item.get("retain"):
+            if retention is None or "retain_for_maintenance" not in retention["allowed_reasons"]:
+                raise LifecycleError("Maintenance retention needs the recorded owner policy")
+            if item["kind"] in ("local_branch", "remote_branch") and item["identity"] not in owned_refs:
+                raise LifecycleError("Maintenance retention requires an exact flight-owned branch")
+            continue
         if not set(item["owned_ignored_prefixes"]) <= set(by_key[_key(item)]["owned_ignored_prefixes"]):
             raise LifecycleError("Ignored-file ownership exceeds the explicit cleanup grant")
         if item.get("git_managed") != by_key[_key(item)].get("git_managed"):
             raise LifecycleError("Ordinary Git removal requires the exact explicit owner classification")
         if item["kind"] == "native_operation" and item != by_key[_key(item)]:
             raise LifecycleError("Unresolved native observations/reservations must match the owner inventory")
-    existing = record.get("cleanup", {})
     if existing.get("inventory"):
-        if existing.get("registration", {}).get("requested") != requested or existing["reference"] != reference:
-            raise LifecycleError("Registered cleanup scope is frozen; a later inventory requires an explicit separate decision")
         return {"schema": 1, "status": "registered", "flight": flight, "record": record, "idempotent": True}
-    record = initialize(record)
-    retention = _approved_retention(record)
     for item in requested:
         if item["kind"] == "worktree":
             owned = next((row for row in [record["checkout"], *record["children"]] if row["path"] == item["identity"]), None)
@@ -408,6 +460,8 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
     record["cleanup"].update(state="registered", inventory=requested, reference=reference,
                              grant_sha256=_hash(grant), registration={"requested": [_artifact(row) for row in inventory],
                                                                     "repository": record["repository"]})
+    if any(row["kind"] == "remote_branch" for row in requested):
+        record["cleanup"]["registration"]["require_remote_head_ref"] = True
     if retention is not None:
         record["cleanup"]["registration"].update(retention_policy=retention,
                                                   retention_policy_sha256=_hash(retention))
@@ -448,6 +502,14 @@ def _normalize_delivery(value, source_base=None):
               "merge_commit": value.get("merge_commit") or value.get("merge_commit_sha"),
               "target": target, "method": value.get("method", "provider-preservation"),
               "pull_request": value.get("pull_request") or value.get("number")}
+    head_ref = head.get("ref") if isinstance(head, dict) else value.get("head_ref")
+    if head_ref is not None:
+        _text(head_ref, "merged PR head ref")
+        # GitHub supplies a branch name, while a saved observation may use a full ref.
+        # Cleanup compares the result with the validated ref in its registered inventory.
+        if isinstance(head, dict) or not head_ref.startswith("refs/heads/"):
+            head_ref = "refs/heads/" + head_ref
+        result["head_ref"] = head_ref
     if not result["merged"] or not repository or head_repository != repository:
         raise LifecycleError("PR is not actually merged in the authorized head/base repository")
     for name in ["source_base", "head", "merge_commit"]:
@@ -805,7 +867,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
     if not cleanup.get("inventory") or not cleanup.get("reference"):
         report["blockers"].append("Concrete cleanup inventory/authorization is pending")
         return report
-    grant = _grant(record, cleanup["reference"])
+    grant = _disposition_grant(record, cleanup["reference"], cleanup["inventory"])
     if _hash(grant) != cleanup["grant_sha256"]:
         report["blockers"].append("Cleanup grant changed after registration; do not expand the existing plan")
         return report
@@ -962,6 +1024,12 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                         raise _Preserve("active", "Working branch is also checked out in another worktree")
                     if observed["dirty"] or observed["untracked"]:
                         raise _Preserve("unfinished_work", "Dirty/staged/untracked work must be preserved")
+                    if item.get("retain"):
+                        problem = _operation_problem(record, item, retention)
+                        if problem:
+                            raise problem
+                        row["retained_private_paths"] = _required_verification(_ignored, path)
+                        raise _Preserve("retain_for_maintenance", "Verified worktree and observed ignored paths retained in place")
                     try:
                         row["preservation"] = _preserved(record, item, _ignored(path), preservation)
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1013,15 +1081,20 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     if completed and observed is not None:
                         raise _Preserve("reappeared", "Branch reappeared after completed cleanup; a separate decision is required")
                     users = [x["path"] for x in worktrees if x.get("branch") == name]
-                    if any(path not in planned_paths for path in users):
+                    if not item.get("retain") and any(path not in planned_paths for path in users):
                         raise _Preserve("checked_out", "Branch is checked out in a preserved/other active worktree")
                     row["requires"] = users
-                    if retention is not None and users:
+                    if not item.get("retain") and retention is not None and users:
                         raise _Preserve("checked_out", "Branch remains checked out; retain it until that worktree is safely removed")
                 else:
                     endpoint = row["endpoint"]
                     observed = None if manual else _advertised(root, endpoint, item["identity"])
                 row["observed_oid"] = observed
+                if item["kind"] == "remote_branch" and actual_delivery:
+                    merged_ref = actual_delivery.get("head_ref")
+                    requires_ref = cleanup.get("registration", {}).get("require_remote_head_ref", False)
+                    if (requires_ref or merged_ref is not None or item.get("retain")) and merged_ref != item["identity"]:
+                        raise _RequiredVerification("Actual merged PR does not identify this remote topic ref")
                 if observed is None:
                     if manual:
                         row.update(method="owner_cli", manual_reconciliation=manual,
@@ -1032,6 +1105,12 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     row["state"] = "already_absent"
                 elif completed:
                     raise _Preserve("reappeared", "Branch reappeared after completed cleanup; a separate decision is required")
+                elif item.get("retain"):
+                    problem = _operation_problem(record, item, retention)
+                    if problem:
+                        raise problem
+                    row["matches_merged_head"] = observed == head
+                    raise _Preserve("retain_for_maintenance", "Observed branch retained under the recorded maintenance policy")
                 elif observed != head:
                     raise _Preserve("unfinished_work", "Branch advanced or differs from the frozen merged head")
                 else:
@@ -1046,20 +1125,26 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                 row["verification_blocked"] = True
             row["blockers"].append(str(error))
         report["artifacts"].append(row)
+    frozen = cleanup.get("frozen_binding")
+    bound_delivery = actual_delivery
+    if frozen and actual_delivery and "head_ref" not in (frozen.get("delivery") or {}):
+        # The artifact check uses the fresh ref. Preserve the original shape
+        # of the delivery bound into the frozen lease.
+        bound_delivery = {key: value for key, value in actual_delivery.items() if key != "head_ref"}
     binding = {"flight": flight, "repository": record["repository"], "inventory": cleanup["inventory"],
                "grant_sha256": cleanup["grant_sha256"], "configuration": record["configuration"]["revision"],
-               "source_head": head, "delivery": actual_delivery}
+               "source_head": head, "delivery": bound_delivery}
     if retention is not None and cleanup.get("registration", {}).get("retention_policy") is not None:
         binding["retention_policy_sha256"] = _hash(cleanup["registration"]["retention_policy"])
         report["retention_policy"] = copy.deepcopy(retention)
     report.update(binding=binding, plan_sha256=_hash(binding), delivery=actual_delivery)
-    frozen = cleanup.get("frozen_binding")
     if frozen is not None and frozen != binding:
         report["blockers"].append("Interrupted cleanup cannot refresh its frozen identities or leases")
     persistent_deferred = record["configuration"]["values"].get("cleanup_policy", {}).get("deferred_disposition")
     amended_deferred = next((x["decision"] for x in reversed(cleanup.get("owner_amendments", []))
                              if x.get("decision", {}).get("kind") == "deferred-disposition"), None)
-    if retention and (isinstance(persistent_deferred, dict) or amended_deferred):
+    if retention and (isinstance(persistent_deferred, dict) or amended_deferred
+                      or any(row.get("retain") for row in cleanup["inventory"])):
         try:
             manual_handoff = next((amendment["decision"].get("handoff")
                 for event in reversed(cleanup["operations"]) if event.get("event") == "owner_manual"
@@ -1109,7 +1194,7 @@ def _persist(registry, flight, binding, event=None, delivery=None):
     if _hash(binding) != _hash(cleanup.get("frozen_binding", binding)):
         raise LifecycleError("Cleanup scope/lease changed during interrupted operation")
     if (cleanup["grant_sha256"] != binding["grant_sha256"] or cleanup["inventory"] != binding["inventory"]
-            or _hash(_grant(record, cleanup["reference"])) != binding["grant_sha256"]):
+            or _hash(_disposition_grant(record, cleanup["reference"], cleanup["inventory"])) != binding["grant_sha256"]):
         raise LifecycleError("Cleanup grant/inventory changed during operation")
     cleanup.setdefault("frozen_binding", copy.deepcopy(binding))
     cleanup.setdefault("frozen_delivery", copy.deepcopy(delivery))
@@ -1154,6 +1239,8 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
             event["attempted"] = native_cleanup is not None or row.get("management") == "manual"
         _, _, record = _read(registry, flight)
         item = next(x for x in record["cleanup"]["inventory"] if x["id"] == row["id"])
+        if item.get("retain"):
+            continue
         existing = next((x for x in _events(record, row["id"])
                          if x.get("event") == "intent" and x.get("operation_id") == operation_id), None)
         if existing is None:
@@ -1240,7 +1327,7 @@ def acknowledge_native(control_checkout, registry, flight, plan, artifact_id, re
         raise LifecycleError("Native acknowledgement is outside worktree cleanup scope")
     intent = next((row for row in reversed(_events(record, artifact_id)) if row.get("event") == "intent"), None)
     blockers = []
-    if _hash(_grant(record, cleanup["reference"])) != cleanup["grant_sha256"]:
+    if _hash(_disposition_grant(record, cleanup["reference"], cleanup["inventory"])) != cleanup["grant_sha256"]:
         blockers.append("Cleanup authority changed during the native action")
     if not intent or not isinstance(result, dict):
         blockers.append("Actual native result/request is unavailable")
@@ -1316,7 +1403,7 @@ def _amendment_scope(record, decision):
             or decision.get("kind") not in ("manual-removal", "deferred-disposition")):
         raise LifecycleError("Owner amendment has wrong authority, flight, source or method")
     _text(decision.get("reference"), "explicit owner amendment decision")
-    if _hash(_grant(record, cleanup["reference"])) != cleanup["grant_sha256"]:
+    if _hash(_disposition_grant(record, cleanup["reference"], cleanup["inventory"])) != cleanup["grant_sha256"]:
         raise LifecycleError("Original cleanup grant changed; amendment cannot rewrite authority")
     rows = decision.get("artifacts")
     if (not isinstance(rows, list) or not rows or any(not isinstance(x, dict) for x in rows)

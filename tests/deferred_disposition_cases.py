@@ -209,7 +209,7 @@ class DeferredDispositionCases(LifecycleCases):
         self.git(self.root, 'push', '--quiet', 'origin', 'refs/heads/trunk:refs/heads/trunk')
         self.git(self.root, 'update-ref', 'refs/remotes/origin/trunk', merge)
         delivery = {'repository': 'fixture/repo', 'merged': True, 'source_base': source_base,
-                    'head': head, 'merge_commit': merge, 'target': 'trunk', 'method': 'merge', 'pull_request': 182}
+                    'head': head, 'head_ref': branch, 'merge_commit': merge, 'target': 'trunk', 'method': 'merge', 'pull_request': 182}
         record = self.record(self.source)
         for key in ('checkout_guard', 'cleanup'):
             record.pop(key, None)

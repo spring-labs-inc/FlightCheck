@@ -31,8 +31,8 @@ During setup, record a concrete cleanup inventory and the owner's existing scope
 cleanup grant separately from delivery. Identify exact worktree paths and Git
 administrative identity, local refs, actual remote/push endpoints and refs, owning
 flight/client, and preserved-existing versus disposable-temporary classification.
-Do not interpret a branch prefix, historical handoff, merged PR or audit report as
-a deletion grant. `lifecycle register` consumes a grant; it cannot create one.
+Only a separate standing cleanup policy or scoped owner grant can authorize
+deletion. `lifecycle register` consumes recorded authority.
 Unexpected artifacts require a separate decision instead of a broader inventory.
 
 Newly adopted flights carry required cleanup state. Missing authorization remains
@@ -64,6 +64,34 @@ Registration binds the policy and its digest alongside the exact cleanup scope.
 An absent policy keeps existing closeout behavior; it does not invent acceptance
 for legacy records. Retain original decisions and operation history. Silent policy
 widening or changing frozen authority/leases is prohibited.
+
+For normal maintenance retention, confirm the `retain_for_maintenance` reason
+during setup or Plan. Include a next action and responsible party. Mark each
+exact retained worktree, local branch and covered remote topic in the
+`lifecycle register` inventory with `"retain": true`. With only retained
+artifacts, pass the recorded retention policy's `--reference`. With a mixed
+inventory, pass the separate cleanup grant's `--reference`. The cleanup grant
+must cover exactly the entries intended for removal.
+
+The standing choice covers the primary worktree and its checked-out local
+branch. Set `"include_remote_topic": true` on that policy to include the exact
+corresponding topic on `origin`. A flight-specific owner decision can instead
+provide an exact `grants.retention.inventory` of worktree paths and branch refs,
+including the remote name where applicable. Include every artifact covered by
+that decision. A separate explicit cleanup grant can override the standing
+choice for its exact items before registration. Resolve a conflict with a
+flight-specific decision before registering the inventory.
+
+Maintenance closeout verifies the worktree and records its observed ignored
+paths in place. It still requires the verified external handoff, private
+preservation and accepted source evidence before execution ownership is
+released. For a retained remote topic, the current provider delivery must
+identify the exact PR head ref. The lifecycle records its observed tip and
+whether it matches the merged PR head. A retained row never enters removal.
+A newly registered removal also requires proof of the merged PR head ref and
+uses the exact merged head as its lease. Saved registrations keep their frozen
+bindings and recovery path. When a retention rule does not cover an observed
+outcome, resolve that specific artifact before closeout.
 
 An owner can approve the same policy persistently through the existing setup
 configuration, under `cleanup_policy.deferred_disposition`. Its value is the

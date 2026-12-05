@@ -98,6 +98,14 @@ class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
                     'initial_active', 'manual_active') else (('drift', 'unavailable', 'valid'),)
                 for defects in groups:
                     with self.world(kinds=('remote_branch',)):
+                        # This matrix exercises saved multi-ref cleanup contracts.
+                        # Current exact-source registrations are covered separately.
+                        record = self.registry.get('fixture')
+                        record['cleanup']['registration'].pop('require_remote_head_ref', None)
+                        legacy_registry = type(self.registry)(self.area / 'legacy-endpoint-registry')
+                        legacy_registry.save(record, expected_revision=legacy_registry.read()['revision'])
+                        self.registry = legacy_registry
+                        self.delivery.pop('head_ref', None)
                         first, second, result = self._endpoint_manual_fixture(retained=phase == 'initial_retained')
                         manual_before = phase.startswith('manual_')
                         if manual_before:
@@ -1091,7 +1099,7 @@ class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
                 # Fresh CLI provider lookup is served by fixture metadata, not
                 # by patching lifecycle delivery in the test's Python process.
                 delivery = {'repository': 'fixture/repo', 'merged': True, 'source_base': self.base,
-                    'head': self.head, 'merge_commit': self.merge, 'target': 'trunk',
+                    'head': self.head, 'head_ref': self.topic, 'merge_commit': self.merge, 'target': 'trunk',
                     'method': 'merge', 'pull_request': 181}
                 provider = json.loads(self.provider_control.read_text()); provider['delivery'] = delivery
                 self.provider_control.write_text(json.dumps(provider))

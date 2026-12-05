@@ -12,7 +12,7 @@ import stat
 import subprocess
 from urllib.parse import urlsplit
 
-DISPOSITION_REASONS = {"deferred_primary", "client_protection", "native_unavailable", "native_failed", "native_unknown",
+DISPOSITION_REASONS = {"retain_for_maintenance", "deferred_primary", "client_protection", "native_unavailable", "native_failed", "native_unknown",
                        "checked_out", "protected", "unfinished_work", "active", "locked",
                        "private_preservation", "uncertain", "cleanup_failed", "operation_unknown"}
 CONFIG = ".flightcheck/project.json"
@@ -104,6 +104,8 @@ def cleanup_policy(value):
                     or not isinstance(policy.get("allowed_reasons"), dict) or not policy["allowed_reasons"]):
                 raise ValueError("Deferred disposition requires explicit owner policy, or false to deny")
             text(policy.get("reference"), "deferred disposition owner decision")
+            if "include_remote_topic" in policy and type(policy["include_remote_topic"]) is not bool:
+                raise ValueError("Standing remote topic retention must be a boolean")
             for reason, rule in policy["allowed_reasons"].items():
                 text(reason, "deferred disposition reason")
                 if reason not in DISPOSITION_REASONS:
