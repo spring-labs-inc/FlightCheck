@@ -289,7 +289,7 @@ class InstallationTests(unittest.TestCase):
             self.assertIn("raw reviewer JSON", text)
         for client in (".agents", ".claude"):
             folder = self.target / client / "skills/flightcheck"
-            self.assertIn("every user-facing controller reply", (folder / "SKILL.md").read_text())
+            self.assertIn("prepare and check each controller reply", (folder / "SKILL.md").read_text())
             reference = (folder / "references/task-status.md").read_text()
             self.assertIn(".flightcheck/status-card/reply.py prepare", reference)
             self.assertIn(".flightcheck/status-card/reply.py check", reference)
