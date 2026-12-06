@@ -117,7 +117,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Available skills**
 
-These names apply to `0.2.0rc1` and current source. The stable `0.1.0` package uses the earlier `develop-change` entry point.
+These names apply to `0.2.0rc1` and current source. The stable `0.1.0` package uses the former `develop-change` entry point.
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |
