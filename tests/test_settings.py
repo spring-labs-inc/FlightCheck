@@ -23,6 +23,15 @@ from foundation_flight_cases import FlightCases
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1])).resolve()
 
 
+def prior_settings_archive(
+    prior_commit="a4d67a32e697015d6047cd561c0d917716925e6a",
+    archive_variable="FLIGHTCHECK_SETTINGS_PRIOR_ARCHIVE",
+):
+    if archive_variable in os.environ:
+        return Path(os.environ[archive_variable]).read_bytes()
+    return subprocess.check_output(["git", "archive", prior_commit], cwd=PRODUCT)
+
+
 class SettingsTests(unittest.TestCase):
     config_fixture = ConfigurationCases.config_fixture
     config_module = ConfigurationCases.config_module
@@ -78,7 +87,7 @@ class SettingsTests(unittest.TestCase):
                 ("a4d", "a4d67a32e697015d6047cd561c0d917716925e6a", "FLIGHTCHECK_SETTINGS_PRIOR_ARCHIVE"),
                 ("494", "494186816ca7021dab6bcac5e3e47e82cf1361cd", "FLIGHTCHECK_SETTINGS_PRIOR_ARCHIVE_494")]:
                 previous = area / ("prior-source-" + prior_tag); previous.mkdir()
-                raw = Path(os.environ[archive_variable]).read_bytes() if archive_variable in os.environ else subprocess.check_output(["git", "archive", prior_commit], cwd=PRODUCT)
+                raw = prior_settings_archive(prior_commit, archive_variable)
                 import tarfile
                 with tarfile.open(fileobj=io.BytesIO(raw)) as stream:
                     for member in stream.getmembers():
