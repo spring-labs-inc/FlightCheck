@@ -50,8 +50,6 @@ nav svg { width: 18px; height: 18px; }
 .hero-status-card { grid-area: card; min-width: 0; margin: 0; }
 .hero-status-card > a { display: block; border: 1px solid #31475b; border-radius: 10px; overflow: hidden; box-shadow: 0 14px 36px #0f1c2e1c; background: #050d11; }
 .hero-status-card img { display: block; width: 100%; height: auto; }
-.hero-status-card figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 16px; margin-top: 12px; font-size: .8125rem; color: var(--muted); }
-.hero-status-card figcaption a { text-decoration: underline; text-underline-offset: 3px; }
 .eyebrow { text-transform: uppercase; font-size: .875rem; font-weight: 650; letter-spacing: .08em; color: var(--steel); margin-bottom: 24px; }
 h1 { font-size: clamp(3rem, 4.8vw, 4.1rem); line-height: 1.04; letter-spacing: -.055em; }
 h1 span { box-shadow: inset 0 -.1em 0 var(--orange); }
@@ -74,19 +72,29 @@ section h2 { font-size: clamp(2rem, 3.1vw, 2.8rem); line-height: 1.15; }
 .step-icon { font-size: 1.5rem; color: var(--steel); line-height: 1.4; min-width: 26px; }
 .workflow-steps h3 { font-size: 1.25rem; letter-spacing: -.03em; margin-bottom: 10px; }
 .workflow-steps p { font-size: .9375rem; margin: 0; }
-.start { display: grid; grid-template-columns: 1fr 1fr; gap: 80px; }
-.start h2 { margin-bottom: 24px; }
-.start > div > p:not(.eyebrow) { max-width: 420px; }
-.start-steps { display: grid; gap: 24px; min-width: 0; }
-.setup-note { font-size: .875rem; margin-top: 18px; }
-.terminal { align-self: center; min-width: 0; border: 1px solid #3e5c76; background: var(--midnight); border-radius: 14px; overflow: hidden; }
-.terminal-header { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid #3e5c76; padding: 16px 24px; font-size: .875rem; color: #c3ced9; }
+.start h2 { margin-bottom: 36px; }
+.start-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, .75fr); grid-template-areas: "overview ." "steps intro"; column-gap: 64px; row-gap: 36px; align-items: start; }
+.start-intro { grid-area: intro; min-width: 0; }
+.start-steps { grid-area: steps; display: grid; gap: 36px; min-width: 0; }
+.setup-step { display: grid; gap: 16px; min-width: 0; }
+.setup-step h3 { font-size: 1.25rem; line-height: 1.3; letter-spacing: -.025em; }
+.setup-step p { margin: 0; font-size: 1rem; line-height: 1.65; }
+.setup-step p a { text-decoration: underline; text-underline-offset: 3px; }
+.setup-overview { grid-area: overview; display: grid; gap: 12px; }
+.setup-overview p { margin: 0; }
+.copy-tooltip { position: fixed; z-index: 20; padding: 7px 11px; border-radius: 6px; background: var(--midnight); color: #fff; box-shadow: 0 4px 12px #0f1c2e26; font: 500 .8125rem/1.4 var(--body); white-space: nowrap; pointer-events: none; animation: copy-tooltip-fade 1.8s ease both; }
+@keyframes copy-tooltip-fade { 0% { opacity: 0; transform: translateY(4px); } 12%, 72% { opacity: 1; transform: translateY(0); } 100% { opacity: 0; transform: translateY(-3px); } }
+.code-block { position: relative; min-width: 0; border: 1px solid #3e5c76; border-radius: 10px; overflow: hidden; background: var(--midnight); }
+.code-block pre { padding-top: 50px; }
+.copy-code { position: absolute; top: 10px; right: 16px; padding: 5px 10px; border: 1px solid #8497aa; border-radius: 5px; background: #1b3047; color: #fff; font: 500 .8125rem var(--body); cursor: pointer; }
+.copy-code:hover { background: #3e5c76; }
+.copy-code:focus-visible, .inline-copy:focus-visible { outline: 3px solid var(--orange); outline-offset: 3px; }
+.inline-copy { padding: 0 3px; border: 1px solid #61778d; border-radius: 3px; background: #1b3047; color: #fff; font: inherit; cursor: pointer; }
+.inline-copy:hover, .inline-copy.copied { background: #3e5c76; }
+.copy-feedback { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 pre { margin: 0; padding: 26px 24px 20px; overflow: auto; line-height: 1.85; font-size: .9375rem; color: #fafafa; }
 code { font-family: var(--mono); }
 .comment { color: #bdcbd8; }
-.terminal > p { color: #c3ced9; font-size: .875rem; border-top: 1px solid #3e5c76; margin: 0 24px; padding: 18px 0 22px; }
-.terminal > p code { color: #fff; }
-.terminal > p a { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
 footer.wrap { border-top: 1px solid var(--line); padding: 28px 56px; margin-bottom: 40px; display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
 footer .brand { font-size: 1.0625rem; gap: 13px; }
 footer .spring-logo { width: 112px; }
@@ -101,7 +109,8 @@ footer nav { gap: 22px; font-size: .875rem; }
   .brand { gap: 12px; font-size: 1.2rem; }
   .spring-logo { width: 126px; }
   nav { gap: 20px; }
-  .workflow, .start { gap: 44px; }
+  .workflow { gap: 44px; }
+  .start-layout { column-gap: 40px; }
   .benefits { gap: 26px; }
   footer.wrap { padding-inline: 36px; }
   footer p { display: none; }
@@ -122,12 +131,10 @@ footer nav { gap: 22px; font-size: .875rem; }
   .benefits { grid-template-columns: 1fr; gap: 26px; padding-block: 30px; }
   .benefits h2 { margin-bottom: 9px; }
   .section { padding-block: 56px; }
-  .workflow, .start { grid-template-columns: 1fr; gap: 32px; }
+  .workflow { grid-template-columns: 1fr; gap: 32px; }
+  .start-layout { grid-template-columns: 1fr; grid-template-areas: "overview" "intro" "steps"; gap: 32px; }
   .section-intro > p:last-child { margin-bottom: 0; }
-  .start h2 br, .section-intro h2 br { display: none; }
-  .start > div > p:not(.eyebrow) { max-width: 100%; }
-  .setup-note { margin-bottom: 0; }
-  .terminal { max-width: 600px; width: 100%; }
+  .section-intro h2 br { display: none; }
   footer.wrap { padding: 26px 28px; margin-bottom: 24px; }
 }
 @media (max-width: 520px) {
@@ -144,13 +151,13 @@ footer nav { gap: 22px; font-size: .875rem; }
   .actions { gap: 20px; }
   .compatibility span { margin-inline: 5px; }
   .compatibility { font-size: .8125rem; }
-  .terminal-header, pre { padding-inline: 16px; }
+  pre { padding-inline: 16px; }
   pre { font-size: .8125rem; }
-  .terminal > p { margin-inline: 16px; font-size: .8125rem; }
   footer.wrap { padding-inline: 20px; margin-bottom: 12px; }
   footer nav { flex-wrap: wrap; gap: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   * { transition: none !important; }
+  .copy-tooltip { animation: none; }
 }

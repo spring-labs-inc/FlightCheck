@@ -12,7 +12,7 @@
   <link rel="canonical" href="https://flight-check.io/">
   <title>FlightCheck — Clear your code to land.</title>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=card-hero-1">
+  <link rel="stylesheet" href="styles.css?v=readme-layout-dec6-5">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -28,7 +28,6 @@
         <a href="assets/status-card-455e89dca6df.png" aria-label="Open the full synthetic FlightCheck status card">
           <img src="assets/status-card-455e89dca6df.png" alt="Synthetic FlightCheck status card showing linked work, workflow stages, local checks, CI observations, and checkout identity." width="880" height="861" fetchpriority="high">
         </a>
-        <figcaption><span>Synthetic example · illustrative task data</span><a href="https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/status-card.md">Explore the status card</a></figcaption>
       </figure>
       <div class="hero-copy">
         <p class="eyebrow">See where the work stands</p>
@@ -45,38 +44,55 @@
       <div class="workflow-steps"><article><span class="step-icon" aria-hidden="true">⌁</span><div><h3>Plan the change</h3><p>Set scope, acceptance criteria, and reproducible checks. For UI work, preview the design before full implementation.</p></div></article><article><span class="step-icon" aria-hidden="true">⌘</span><div><h3>Build, test, and repair</h3><p>Start with focused checks, then run the project’s required gates. Preserve the evidence as the change evolves.</p></div></article><article><span class="step-icon" aria-hidden="true">✓</span><div><h3>Review before landing</h3><p>Independent review examines the change and its evidence. Resolve findings and renew affected checks before delivery.</p></div></article></div>
     </section>
     <section class="start wrap section" id="get-started" aria-labelledby="start-title">
-      <div>
-        <p class="eyebrow">Your next change starts here</p>
-        <h2 id="start-title">Give your agent<br>a better preflight.</h2>
-        <p>Install FlightCheck, configure your project, then start a small first flight in a fresh agent session.</p>
-        <a class="button" href="https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md">Read the setup guide</a>
-        <p class="setup-note">Setup previews changes and asks before applying them.</p>
-      </div>
-      <div class="start-steps">
-        <div class="terminal">
-          <div class="terminal-header"><span>Install &amp; configure</span><span class="mono">TERMINAL</span></div>
-          <pre><code><span class="comment"># Install FlightCheck</span>
-pip install flightcheck
-flightcheck --version
-
-<span class="comment"># In your project</span>
-cd /path/to/your/project
-flightcheck init . --agent claude
-flightcheck doctor .</code></pre>
-          <p>Use <code>--agent codex</code> or <code>--agent both</code> for those clients. Setup also installs the project’s agent skills.</p>
+      <h2 id="start-title">Give your agent a better preflight.</h2>
+      <div class="start-layout">
+          <div class="setup-overview">
+          <p class="eyebrow">Your next change starts here</p>
+          <p><strong>Supported environments:</strong> Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI.</p>
+          </div>
+        <div class="start-intro">
+          <p>Open your project, install FlightCheck in its own tool environment, then configure the project and start a flight in a fresh chat.</p>
+          <a class="button" href="https://github.com/spring-labs-inc/FlightCheck/blob/main/README.md#get-started">Get Started</a>
         </div>
-        <div class="terminal">
-          <div class="terminal-header"><span>Start a flight · after setup</span><span class="mono">AGENT CHAT</span></div>
-          <pre><code><span class="comment"># Codex</span>
-$flightcheck
-
-<span class="comment"># Claude</span>
-/flightcheck</code></pre>
-          <p>Open a fresh session in your configured project and request a small first flight. Open the printed status-card URL in your browser.</p>
+        <div class="start-steps">
+<article class="setup-step"><h3>1. Open your project.</h3>
+<p>In Codex Desktop or the Code tab in Claude Desktop, select your project’s top-level folder. Desktop users should open the built-in terminal; TUI users should cd to their project folder. Run this check:</p>
+<div class="code-block"><button type="button" class="copy-code" data-copy-target="setup-command-1" aria-label="Copy code block 1">Copy</button><pre><code id="setup-command-1">git rev-parse --show-toplevel &amp;&amp; git remote -v</code></pre></div>
+<p>The output should show the folder you opened and the GitHub repository you expect. Keep this terminal open for the next two steps.</p>
+<p>If you downloaded a ZIP and Git reports not a git repository, clone the repository from GitHub and open the folder Git creates.</p>
+</article>
+<article class="setup-step"><h3>2. Install FlightCheck.</h3>
+<p>Use Python 3.9 or later to install the CLI in a dedicated Python environment outside your project so you can use it across checkouts.</p>
+<div class="code-block"><button type="button" class="copy-code" data-copy-target="setup-command-2" aria-label="Copy code block 2">Copy</button><pre><code id="setup-command-2">python3 -m venv &quot;$HOME/.local/share/flightcheck/tool&quot;
+&quot;$HOME/.local/share/flightcheck/tool/bin/python&quot; -m pip install flightcheck</code></pre></div>
+<p>To try the release candidate, wait until <a href="https://pypi.org/project/flightcheck/0.2.0rc1/">0.2.0rc1 is listed on PyPI</a>. Then use this exact pin in a fresh tool environment:</p>
+<div class="code-block"><button type="button" class="copy-code" data-copy-target="setup-command-3" aria-label="Copy code block 3">Copy</button><pre><code id="setup-command-3">python3 -m venv &quot;$HOME/.local/share/flightcheck/venvs/0.2.0rc1&quot;
+&quot;$HOME/.local/share/flightcheck/venvs/0.2.0rc1/bin/python&quot; -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1</code></pre></div>
+<p>Add the tool environment you chose to PATH. For the stable install above:</p>
+<div class="code-block"><button type="button" class="copy-code" data-copy-target="setup-command-4" aria-label="Copy code block 4">Copy</button><pre><code id="setup-command-4">export PATH=&quot;$HOME/.local/share/flightcheck/tool/bin:$PATH&quot;</code></pre></div>
+<p>For the release candidate:</p>
+<div class="code-block"><button type="button" class="copy-code" data-copy-target="setup-command-5" aria-label="Copy code block 5">Copy</button><pre><code id="setup-command-5">export PATH=&quot;$HOME/.local/share/flightcheck/venvs/0.2.0rc1/bin:$PATH&quot;</code></pre></div>
+</article>
+<article class="setup-step"><h3>3. Set up your project.</h3>
+<p>In the same terminal, you should still be at your project&#x27;s top-level folder. Run:</p>
+<div class="code-block"><button type="button" class="copy-code" data-copy-target="setup-command-6" aria-label="Copy code block 6">Copy</button><pre><code id="setup-command-6">flightcheck init .</code></pre></div>
+<p>Choose Codex, Claude, or both. When prompted, enter your project’s existing non-mutating check command, then review and approve the setup preview.</p>
+<p>Continue when you see <code>Setup verified.</code></p>
+</article>
+<article class="setup-step"><h3>4. Open a fresh chat.</h3>
+<p>Start a fresh chat in the same project folder. Type <code>$</code> in Codex or <code>/</code> in Claude to confirm that the four FlightCheck skills appear.</p>
+<p>Use <button type="button" class="inline-copy" aria-label="Copy $flightcheck-init"><code>$flightcheck-init</code></button> in Codex or <button type="button" class="inline-copy" aria-label="Copy /flightcheck-init"><code>/flightcheck-init</code></button> in Claude to review the defaults and customize your project settings.</p>
+</article>
+<article class="setup-step"><h3>5. Start a flight.</h3>
+<p>Replace <code>#42</code> with your issue number. Use <button type="button" class="inline-copy" aria-label="Copy $flightcheck start #42"><code>$flightcheck start #42</code></button> in Codex or <button type="button" class="inline-copy" aria-label="Copy /flightcheck start #42"><code>/flightcheck start #42</code></button> in Claude to start a flight.</p>
+<p>See <a href="https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md">Setup</a> for additional information.</p>
+</article>
         </div>
       </div>
+      <p class="copy-feedback" role="status" aria-live="polite"></p>
     </section>
   </main>
   <footer class="wrap"><a class="brand" href="#" aria-label="FlightCheck home"><img class="spring-logo" src="assets/spring-logo.png" alt="Spring" width="1865" height="481"><span class="brand-divider" aria-hidden="true"></span><span>FlightCheck</span></a><p>Built for thoughtful AI-assisted development.</p><nav aria-label="Footer"><a href="https://github.com/spring-labs-inc/FlightCheck">GitHub</a><a href="https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/licensing.md">License</a><a href="https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md">Contributing</a></nav></footer>
+  <script src="site.js?v=copy-2" defer></script>
 </body>
 </html>

@@ -1,10 +1,12 @@
 # flight-check.io
 
-The FlightCheck landing page. Plain HTML and CSS, with no build step or JavaScript runtime.
+The FlightCheck landing page. Plain HTML and CSS with a small clipboard helper and no build step.
 
 ## Edit and preview
 
 - Edit `index.html` for content and `styles.css` for the responsive design.
+- Keep setup wording and code blocks identical to the current main-branch README’s Get started section. Do not paraphrase the instructions.
+- `site.js` copies code blocks and individual agent commands to the clipboard.
 - Keep images and the favicon in `assets/`.
 - Preview with `python3 -m http.server 4318 --bind 127.0.0.1` and open <http://127.0.0.1:4318/>.
 - Check desktop and mobile layouts, keyboard focus, navigation links, and `git diff --check` before submitting changes.
