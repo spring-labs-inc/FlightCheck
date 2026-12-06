@@ -1,7 +1,7 @@
 """Affected common seams: captured status authority and pinned helper selection."""
 import copy
 import hashlib
-import os
+import io
 from pathlib import Path
 import sys
 import tarfile
@@ -63,8 +63,7 @@ class SettingsSyncInterfaceTests(unittest.TestCase):
         with self.config_fixture() as (area, root, engine, installed, cli, supplied):
             registry, original = self.registry(area, root, engine)
             service = self.service(engine, root, registry.directory)
-            archive = Path(os.environ["FLIGHTCHECK_SETTINGS_PRIOR_ARCHIVE"])
-            with tarfile.open(archive) as stream:
+            with tarfile.open(fileobj=io.BytesIO(fixtures.prior_settings_archive())) as stream:
                 raw = stream.extractfile("workflow/scripts/flight_associations.py").read()
             old_file = area / "other-project-associations.py"; old_file.write_bytes(raw)
             ambient = cli.load_installer(old_file)
