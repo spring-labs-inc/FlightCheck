@@ -21,6 +21,18 @@ python3 -m venv "$flightcheck_tool"
 
 Activation ends with the subshell, so the tool environment does not replace your project's Python or remain on PATH. Keep this environment while using its command. Use `"$flightcheck_tool/bin/flightcheck"` wherever this guide shows `flightcheck`; no global PATH change is required. Select the adopting project's persistent Python during setup, never the disposable application environment.
 
+### Release candidate on PyPI
+
+Wait until [0.2.0rc1 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0rc1/), then install this exact version in a fresh tool environment outside the adopting project:
+
+```sh
+flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.2.0rc1"
+python3 -m venv "$flightcheck_tool"
+"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1
+```
+
+Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. The [release notes](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.0rc1/release/0.2.0rc1.md) describe the candidate's scope.
+
 ### Homebrew (macOS Apple silicon)
 
 The first-party, owner-maintained [tap](https://github.com/spring-labs-inc/homebrew-tap) installs the same verified `0.1.0` wheel as pip. The formula uses an isolated Homebrew Python 3.13 environment and macOS Git, links only the CLI, and retains FSL-1.1-MIT notices. It does not configure a project or install its dependencies. There is one formula, with no bottle, cask or homebrew/core submission.

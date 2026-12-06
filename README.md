@@ -75,9 +75,23 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install flightcheck
    ```
 
-   Add flightcheck to PATH:
+   To try the release candidate, wait until [0.2.0rc1 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0rc1/).
+   Then use this exact pin in a fresh tool environment:
+
+   ```sh
+   python3 -m venv "$HOME/.local/share/flightcheck/venvs/0.2.0rc1"
+   "$HOME/.local/share/flightcheck/venvs/0.2.0rc1/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1
+   ```
+
+   Add the tool environment you chose to PATH. For the stable install above:
    ```sh
    export PATH="$HOME/.local/share/flightcheck/tool/bin:$PATH"
+   ```
+
+   For the release candidate:
+
+   ```sh
+   export PATH="$HOME/.local/share/flightcheck/venvs/0.2.0rc1/bin:$PATH"
    ```
 
 
@@ -102,6 +116,8 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    See [Setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) for additional information.
 
 **Available skills**
+
+These names apply to `0.2.0rc1` and current source. The stable `0.1.0` package uses the earlier `develop-change` entry point.
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |

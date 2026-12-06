@@ -646,13 +646,13 @@ class ReleaseTests(unittest.TestCase):
 
     def test_preparation_candidate_version_consistency(self):
         metadata = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
-        self.assertEqual(metadata['version'], '0.1.0', 'The intended new stable target is independent of derived fixture values')
-        self.assertIn('Development Status :: 5 - Production/Stable', metadata['classifiers'])
+        self.assertEqual(metadata['version'], '0.2.0rc1', 'The intended release candidate is independent of derived fixture values')
+        self.assertIn('Development Status :: 4 - Beta', metadata['classifiers'])
         self.assertEqual(metadata['description'], 'FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.')
         self.assertEqual(metadata['name'], 'flightcheck')
         self.assertEqual(metadata['license'], 'FSL-1.1-MIT')
         workflow = self.workflow()
-        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['tag']['default'], 'v0.1.0')
+        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['tag']['default'], 'v0.2.0rc1')
         self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
         publish = workflow['jobs']['publish']
         self.assertEqual(publish['environment']['name'], 'pypi')
@@ -676,6 +676,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("pipx install 'flightcheck==0.1.0a2'", guide)
         self.assertIn('Never rebuild or republish a2', guide)
         self.assertIn('Keep it disabled during preparation.', guide)
+
+
+class ReleaseCandidateDocumentationTests(unittest.TestCase):
+    def test_candidate_pin_waits_for_public_pypi(self):
+        for guide in ('README.md', 'setup/README.md'):
+            with self.subTest(guide=guide):
+                text = (ROOT / guide).read_text()
+                availability = text.index('0.2.0rc1 is listed on PyPI')
+                pin = text.index('pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1')
+                self.assertLess(availability, pin)
+                self.assertIn('wait until', text[availability - 16:availability].lower())
+                self.assertIn('python3 -m venv', text[availability:pin])
+                self.assertIn('https://pypi.org/project/flightcheck/0.2.0rc1/', text[availability:pin])
+
+    def test_candidate_retains_approved_synthetic_image(self):
+        readme = (ROOT / 'README.md').read_text()
+        ref = 'https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/3af087f7891a3fca1651f1fa1730b5d6e864d9ba/docs/status-card-preview.png'
+        self.assertIn(f'src="{ref}"', readme)
+        self.assertEqual(hashlib.sha256((ROOT / 'docs/status-card-preview.png').read_bytes()).hexdigest(),
+                         '455e89dca6df3e3f12801064e8f3fec4374e0fe8273390fb3ed9379218908387')
 
 
 if __name__ == '__main__':
