@@ -56,7 +56,11 @@ def test_landing_with_verified_authority_and_closeout():
     opening = text.split("Use the small first-flight guide", 1)[0]
     assert "In Plan, record the delivery policy, target and actual authority" in opening
     assert "ordinary PR and merge flow under the recorded grant once the final verdict and required approvals permit it" in opening
-    assert "issue and authoritative board at actual transitions when authorized" in opening
+    assert (
+        "When work actually starts, run status-sync for the linked issue "
+        "using the project’s mapped in_progress status and the existing tracker-status grant."
+    ) in opening
+    assert "Update the linked GitHub issue when authorized." in opening
     assert "Verify integration and accepted closeout before marking the flight complete" in opening
 
 
