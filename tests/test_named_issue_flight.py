@@ -337,25 +337,25 @@ def test_remote_retention_and_guarded_deletion():
         assert fixture.registry.get("fixture")["cleanup"] == frozen
 
 
-def test_four_step_readme_and_version_examples():
-    readme = (PRODUCT / "README.md").read_text().split("## Get started", 1)[1].split("## Guides", 1)[0]
-    steps = re.split(r"^\d\. \*\*", readme, flags=re.MULTILINE)[1:]
-    assert len(steps) == 4
-    install, configure, verify, start = steps
-    assert "pip install /path/to/reviewed/FlightCheck" in install
-    assert "pip install flightcheck==0.1.0" in install
-    assert "`$develop-change`" in install and "`/develop-change`" in install
-    assert "flightcheck init ." in configure and "flightcheck-init" in configure
-    assert "flightcheck doctor ." in verify and "ready_for_client_probe" in verify
-    assert "fresh" in verify and "discovery check" in verify
-    examples, table = start.split("**Available skills**", 1)
-    for command in ("$flightcheck", "/flightcheck"):
-        assert command + " Start acme/widget#42." in examples
-        assert command + "-card" in examples
-        assert command in table
-    for contract in ("independent review", "authorized landing", "open automatically",
-                     "worktree", "checked-out", "private or ignored artifacts"):
-        assert contract in " ".join(examples.split())
+def test_readme_setup_and_named_issue_examples():
+    readme = (PRODUCT / "README.md").read_text()
+    get_started = readme.split("## Get started", 1)[1].split("## Guides", 1)[0]
+    quickstart, skills = get_started.split("**Available skills**", 1)
+    install_at = quickstart.index("pip install flightcheck")
+    init_at = quickstart.index("flightcheck init .", install_at)
+    verified = re.compile(r"`Setup verified\.?`").search(quickstart, init_at)
+    assert verified is not None
+    discovery = re.compile(r"\bfour (?:FlightCheck )?skills\b").search(quickstart, verified.end())
+    assert discovery is not None
+    assert "approve" in quickstart[init_at:verified.start()]
+    assert "fresh" in quickstart[verified.end():discovery.start()].lower()
+    assert "flightcheck doctor" not in quickstart
+    assert "setup/README.md#troubleshooting" in skills
+    for prefix in ("$", "/"):
+        init_skill_at = quickstart.index(f"`{prefix}flightcheck-init`", discovery.end())
+        issue_example = re.escape(f"`{prefix}flightcheck") + r" start #\d+`"
+        assert re.search(issue_example, quickstart[init_skill_at:], re.IGNORECASE)
+        assert prefix + "flightcheck-card" in skills
 
 
 def test_both_installations_detect_stale_guidance():

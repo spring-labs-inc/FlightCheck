@@ -74,14 +74,12 @@ After your chosen installation, enter an existing project and explicitly configu
 
 ```sh
 cd /path/to/your/project
-flightcheck inspect .
-flightcheck init . --agent claude
-flightcheck doctor .
+flightcheck init .
 ```
 
-Use `codex`, `claude`, or `both` explicitly. Installing the application only installs its tool environment and command; it does not configure a project. The CLI and its runtime helpers use Python's standard library. Build dependencies belong to the isolated tool/build environment. Project checks use the project's existing interpreter and dependencies: setup does not install or upgrade application dependencies, run native project checks, enable hooks, or grant provider/reviewer permissions.
+Choose `codex`, `claude`, or `both` when prompted, or pass the choice with `--agent`. Installing the application only installs its tool environment and command; it does not configure a project. The CLI and its runtime helpers use Python's standard library. Build dependencies belong to the isolated tool/build environment. Project checks use the project's existing interpreter and dependencies: setup does not install or upgrade application dependencies, run native project checks, enable hooks, or grant provider/reviewer permissions.
 
-`inspect` reads project policy and configuration hints without writing. In
+To inspect project policy and configuration hints without writing, run `flightcheck inspect .`. In
 interactive `init`, choose the client when omitted, confirm the project Python,
 type the actual default branch, and confirm the private evidence directory.
 The preview shows the effective defaults, including explicit opt-in and delivery
@@ -96,7 +94,7 @@ pending. You can finish later by rerunning `init`, using guided
 its phase. The complete plan and Apply approval follow the check. Setup records
 the command for use during a flight.
 
-The preview lists every create/update/unchanged operation and content digest, with text diffs for changed instruction files. The full hash-bound plan is saved outside the project under owner-only installer state. No target files change until you confirm application. Successful setup/doctor returns `ready_for_client_probe`, source identity, the complete component count, and real Python-tool/loopback checks. These are not native client qualification or browser-rendering proof.
+The preview lists every create/update/unchanged operation and content digest, with text diffs for changed instruction files. The full hash-bound plan is saved outside the project under owner-only installer state. No target files change until you confirm application. Successful `init` verifies the installation and reports `ready_for_client_probe` with source identity, the complete component count, and real Python-tool/loopback checks. Open a [fresh client session](#branded-skills-discovery-and-upgrades) to confirm discovery.
 
 ### Release records and earlier Git tool installs
 
@@ -247,7 +245,7 @@ Installation adds four project skills per selected client: `.agents/skills/<name
 
 | Skill | Codex | Claude | Purpose |
 | --- | --- | --- | --- |
-| `flightcheck-init` | `$flightcheck-init` | `/flightcheck-init` | Setup through the existing initializer. |
+| `flightcheck-init` | `$flightcheck-init` | `/flightcheck-init` | Set up FlightCheck or review and change existing project settings. |
 | `flightcheck` | `$flightcheck` | `/flightcheck` | Start or resume a flight. |
 | `flightcheck-audit` | `$flightcheck-audit` | `/flightcheck-audit` | One read-only investigation with complete private HTML/JSON reports, links and ordered actions. |
 | `flightcheck-card` | `$flightcheck-card` | `/flightcheck-card` | Open or recover an existing flight card. |
@@ -260,7 +258,7 @@ The terminal commands remain the alternatives: `flightcheck init`, `flightcheck 
 
 Healthy configured flights open their cards automatically. Use `$flightcheck-card` in Codex or `/flightcheck-card` in Claude when an existing card needs recovery. The skill calls the same `flightcheck card recover` helper used by activation/resume; it does not start another development flight, reset stages, run project checks or grant editing authority.
 
-For an SSH-backed flight, distinguish the two machines. The worker owns the project and card listener. The machine displaying the browser owns the connector and outbound SSH connection. In the supported airJoker → mac-mini example, an SSH-backed Codex Desktop chat executes on mac-mini. If recovery names airJoker as the next step, run the skill in an actual **local session on airJoker**, using `$flightcheck-card` or `/flightcheck-card`. There is no reverse-SSH requirement and no need to copy a source checkout or shuttle task IDs, paths, ports or URLs between sessions. Once both required invocations have run, they resume the confirmed connection.
+For an SSH-backed flight, distinguish the two machines. The worker owns the project and card listener. The browser machine owns the connector and opens the outbound SSH connection to the worker. An SSH-backed Codex Desktop chat runs on the worker. If recovery directs you to the browser machine, run the skill in a **local session on the browser machine**, using `$flightcheck-card` or `/flightcheck-card`. There is no reverse-SSH requirement and no need to copy a source checkout or shuttle task IDs, paths, ports or URLs between sessions. Once both required invocations have run, they resume the confirmed connection.
 
 The browser machine needs the installed FlightCheck CLI containing `card recover`, its existing `ssh` executable, and a configured authenticated SSH profile with trusted host identity for the worker. Confirm the reviewed tool/source version; published `0.1.0` predates this recovery entry point. Installation/update uses the existing package or reviewed-source procedures and requires the owner's normal setup decision. Recovery never installs packages, creates keys, accepts unknown host keys or changes SSH/client configuration.
 
@@ -283,10 +281,9 @@ A project adapter only exists after setup. To use `flightcheck-init` before then
 
 In the Codex picker, **Local file** is the optional user-scope bootstrap.
 Choose it for a fresh project and keep it for future fresh projects. After
-setup, open a fresh project chat and choose **Project**, the installed copy.
-It runs `flightcheck doctor` for configured projects. If **Project** is missing
-in the picker, run `flightcheck doctor /path/to/project` directly. Use
-FlightCheck Settings or `flightcheck config` to change project choices.
+setup, open a fresh project chat and choose **Project**, the installed copy,
+to review or change project settings or verify the installation. If **Project**
+is missing in the picker, run `flightcheck doctor /path/to/project` directly.
 
 Before guided Apply, the preview explains that the sandbox may block project
 or private installer-state writes, or the loopback bind used to verify setup.
@@ -361,6 +358,20 @@ git -C /path/to/FlightCheck status --porcelain=v1 --untracked-files=all
 Expected: a full immutable commit ID, a detached checkout and no status output. Record that ID with the setup. The source must stay clean. The installer records the commit, Git tree, manifest digest and each component's source/installed digest. New releases are adopted deliberately; installation does not permanently pin future adoptions to that version.
 
 Read the license accompanying that revision. Current FlightCheck uses FSL-1.1-MIT, permitting ordinary internal organizational commercial use without paid seats. Each version gains additional MIT rights after two years. Keep the version's license and notices with copied material; retain the adopting project's own license. Historical versions keep their historical terms.
+
+### Install the CLI from a reviewed checkout
+
+Start with a [clean, pinned checkout](#1-obtain-and-pin-the-source) that contains
+the branded skills. Choose an unused tool environment outside your project.
+
+```sh
+python3 -m venv /path/to/flightcheck-tool
+/path/to/flightcheck-tool/bin/python -m pip install /path/to/FlightCheck
+export PATH="/path/to/flightcheck-tool/bin:$PATH"
+flightcheck --version
+```
+
+Then run `flightcheck init .` from your project root and follow the prompts.
 
 ## 2. Inspect before changing the project
 
@@ -477,6 +488,7 @@ Record tested client/runtime versions, observed capabilities and outstanding blo
 - **Conflict:** inspect the reported file and existing installation record. Preserve owner edits and reconcile deliberately; there is no force-overwrite flag.
 - **Runtime or loopback failure:** use the selected project interpreter and a host that allows `127.0.0.1` binds. Run sibling-import scripts by path with `-B`, not `-I`. Verify again after correcting the environment.
 - **Missing default branch:** inspect the remote's actual default branch or ask the owner. Do not assume `main`.
+- **Project skills missing:** open a fresh chat in the configured project. If the skills still don't appear, run `flightcheck doctor .` from its root to check the installed files and runtime. Keep setup qualification pending until client discovery succeeds.
 - **Client probe fails:** keep setup qualification pending and record the actual boundary/discovery error. Fresh-session requirements and supported capabilities can vary by client version.
 
 ## Claude Code qualification procedure
