@@ -959,11 +959,17 @@ class AuditTests(Fixture):
         helper = "workflow/scripts/repository_audit.py"
         self.assertEqual((project / ".flightcheck/scripts/repository_audit.py").read_bytes(),
                          (source / helper).read_bytes(), "Both clients must use the actual shared backend")
-        canonical = (source / "workflow/skills/flightcheck-audit/SKILL.md").read_text()
+        source_skill = source / "workflow/skills/flightcheck-audit/SKILL.md"
+        canonical = source_skill.read_text()
+        source_guide = "../../../docs/flight-lifecycle.md"
+        installed_guide = "../../../.flightcheck/docs/flight-lifecycle.md"
+        self.assertIn(f"]({source_guide})", canonical)
+        expected_body = body(source_skill).replace(f"]({source_guide})", f"]({installed_guide})")
         for base in CLIENT_ROOTS.values():
             installed = project / base / "flightcheck-audit"
             text = (installed / "SKILL.md").read_text()
-            self.assertEqual(body(installed / "SKILL.md"), body(source / "workflow/skills/flightcheck-audit/SKILL.md"))
+            self.assertEqual(body(installed / "SKILL.md"), expected_body)
+            self.assertIn("## Optional on-demand audit", (installed / installed_guide).read_text())
             for required in ("HTML", "JSON", "report_files", "--offline"):
                 self.assertIn(required, text)
             self.assertNotIn("Offer to save", text)
