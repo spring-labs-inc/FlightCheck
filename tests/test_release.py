@@ -4,6 +4,7 @@ import copy
 import hashlib
 import importlib.util
 import io
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -563,8 +564,22 @@ class ReleaseTests(unittest.TestCase):
             destination.mkdir(parents=True)
             return destination
         shutil.copytree(self.artifacts, destination)
-        if variant in ('wheel-byte', 'sdist-byte'):
-            path = next((destination / 'dist').glob('*.whl' if variant == 'wheel-byte' else '*.tar.gz'))
+        if variant == 'wheel-byte':
+            path = next((destination / 'dist').glob('*.whl'))
+            original = path.read_bytes()
+            replacement = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(original)) as archive, zipfile.ZipFile(replacement, 'w') as altered:
+                altered.comment = archive.comment
+                for index, item in enumerate(archive.infolist()):
+                    entry = copy.copy(item)
+                    if index == 0:
+                        entry.date_time = (1981, 1, 1, 0, 0, 0)
+                    altered.writestr(entry, archive.read(item.filename))
+            self.assertEqual(len(replacement.getvalue()), len(original))
+            self.assertNotEqual(replacement.getvalue(), original)
+            path.write_bytes(replacement.getvalue())
+        elif variant == 'sdist-byte':
+            path = next((destination / 'dist').glob('*.tar.gz'))
             data = path.read_bytes()
             path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
         elif variant == 'extra':
@@ -632,17 +647,24 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory(dir=self.root) as area:
                 runner = Path(area)
                 destination = self.downloaded_fixture(workflow, 'publish', runner, variant)
+                upload = mock.Mock()
                 result = subprocess.run(['/bin/bash', '-e', '-c', bytecheck], cwd=self.source,
                                         env=self.workflow_environment(runner), capture_output=True, text=True)
+                if result.returncode == 0:
+                    upload(destination / 'dist')
                 if variant == 'valid':
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    upload.assert_called_once_with(runner / 'release' / 'dist')
                     self.assertEqual(destination, runner / 'release')
                     self.assertEqual({p.name for p in (runner / 'release/dist').iterdir()}, set(self.record['files']))
                     for name, expected in self.record['files'].items():
                         self.assertEqual(hashlib.sha256((runner / 'release/dist' / name).read_bytes()).hexdigest(), expected['sha256'])
                 else:
                     self.assertNotEqual(result.returncode, 0, variant)
-        # No publishing action or live provider approval is executed in this test.
+                    if variant == 'wheel-byte':
+                        self.assertIn('AssertionError', result.stderr)
+                    upload.assert_not_called()
+        # The spy models upload eligibility after the exact protected bytecheck.
 
     def test_preparation_candidate_version_consistency(self):
         metadata = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
@@ -684,7 +706,7 @@ class ReleaseCandidateDocumentationTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 text = (ROOT / guide).read_text()
                 availability = text.index('0.2.0rc1 is listed on PyPI')
-                pin = text.index('pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1')
+                pin = text.index('pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1\n')
                 self.assertLess(availability, pin)
                 self.assertIn('wait until', text[availability - 16:availability].lower())
                 self.assertIn('python3 -m venv', text[availability:pin])
@@ -693,7 +715,19 @@ class ReleaseCandidateDocumentationTests(unittest.TestCase):
     def test_candidate_retains_approved_synthetic_image(self):
         readme = (ROOT / 'README.md').read_text()
         ref = 'https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/3af087f7891a3fca1651f1fa1730b5d6e864d9ba/docs/status-card-preview.png'
-        self.assertIn(f'src="{ref}"', readme)
+        class CardImages(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.sources = []
+
+            def handle_starttag(self, tag, attrs):
+                source = dict(attrs).get('src') or ''
+                if tag == 'img' and source.endswith('/docs/status-card-preview.png'):
+                    self.sources.append(source)
+
+        images = CardImages()
+        images.feed(readme)
+        self.assertEqual(images.sources, [ref])
         self.assertEqual(hashlib.sha256((ROOT / 'docs/status-card-preview.png').read_bytes()).hexdigest(),
                          '455e89dca6df3e3f12801064e8f3fec4374e0fe8273390fb3ed9379218908387')
 
