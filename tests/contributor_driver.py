@@ -37,10 +37,9 @@ def editorial_docs(case, root):
     """Cheap required-content checks; no release artifact preparation."""
     readme = (root / 'README.md').read_text()
     quickstart = readme.split('## Get started', 1)[1].split('## Guides', 1)[0]
-    case.assertIn('pip install flightcheck', quickstart)
-    case.assertIn('python3 -m venv', (root / 'setup/README.md').read_text())
-    case.assertIn('flightcheck init . --agent claude', quickstart)
-    case.assertIn('flightcheck doctor .', quickstart)
+    case.assertRegex(quickstart, r'(?m)\bpip install flightcheck[ \t]*$')
+    case.assertIn('flightcheck init .', quickstart)
+    case.assertNotIn('flightcheck doctor', quickstart)
     case.assertNotIn('pipx install "git+https://github.com/spring-labs-inc/FlightCheck.git"', quickstart)
     rows = re.findall(r'^\| \[([^]]+)\]\(([^)]+)\)', readme, re.MULTILINE)
     required = {'Status Card': 'docs/status-card.md', 'Workflow': 'workflow/docs/development-workflow.md',
@@ -56,6 +55,9 @@ def editorial_docs(case, root):
     for phrase in ('Retained published a2 checkpoint', 'required human reviewers', 'same bytes', 'actual PyPI', 'simulated_registry_match', '#14'):
         case.assertIn(phrase, guide)
     shared = (root / 'setup/README.md').read_text()
+    case.assertIn('python3 -m venv', shared)
+    case.assertIn('pip install flightcheck==0.1.0', shared)
+    case.assertIn('flightcheck doctor .', shared.split('## Troubleshooting', 1)[1].split('\n## ', 1)[0])
     case.assertIn('pipx uninstall flightcheck-cli', shared)
     case.assertIn('Retained published PyPI checkpoint: `flightcheck`, version `0.1.0a2`', shared)
     case.assertIn('pipx install "git+https://github.com/spring-labs-inc/FlightCheck.git"', shared)

@@ -57,85 +57,60 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Supported environments:** Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI.
 
-1. **Install the version for your first flight.** The examples below use a
-   clean, reviewed FlightCheck checkout that contains
-   `workflow/skills/flightcheck/SKILL.md`. Install it in a separate tool
-   environment and put that environment's executable on your PATH.
+1. **Open your project.** In Codex Desktop or the Code tab in Claude Desktop, select your project’s top-level folder. Desktop users should open the built-in terminal; TUI users should cd to their project folder. Run this check:
 
    ```sh
-   python3 -m venv /path/to/flightcheck-tool
-   /path/to/flightcheck-tool/bin/python -m pip install /path/to/reviewed/FlightCheck
-   export PATH="/path/to/flightcheck-tool/bin:$PATH"
-   flightcheck --version
+   git rev-parse --show-toplevel && git remote -v
    ```
 
-   The published release (`pip install flightcheck==0.1.0` or the Homebrew
-   formula in the Setup guide) supplies the former `$develop-change` and `/develop-change` entry points.
-   Use the reviewed source above for the branded skills in this guide.
+   The output should show the folder you opened and the GitHub repository you expect. Keep this terminal open for the next two steps.
 
-2. **Configure your project or worktree.**
+   If you downloaded a ZIP and Git reports not a git repository, clone the repository from GitHub and open the folder Git creates.
+
+
+2. **Install FlightCheck.** Use Python 3.9 or later to install the CLI in a dedicated Python environment outside your project so you can use it across checkouts.
 
    ```sh
-   cd /path/to/your/project
-   flightcheck init . --agent claude
+   python3 -m venv "$HOME/.local/share/flightcheck/tool"
+   "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install flightcheck
    ```
 
-   Use `--agent codex` for Codex or `--agent both` for both clients. The
-   initializer lets you confirm the project interpreter, commands and policy,
-   then previews the project changes and installs the selected skills after
-   approval. For guided setup, use the [optional user-scope `flightcheck-init` bootstrap](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#before-a-project-is-configured).
+   Add flightcheck to PATH:
+   ```sh
+   export PATH="$HOME/.local/share/flightcheck/tool/bin:$PATH"
+   ```
 
-3. **Verify setup and open a fresh project chat.**
+
+3. **Set up your project.** In the same terminal, you should still be at your project's top-level folder. Run:
 
    ```sh
-   flightcheck doctor .
+   flightcheck init .
    ```
 
-   `ready_for_client_probe` means the configured files and local runtime checks
-   passed and the project is ready for a client discovery check. Open a fresh
-   chat in the configured project, then confirm its `flightcheck` skill appears
-   in the Codex picker or Claude slash-command menu.
+   Choose Codex, Claude, or both. When prompted, enter your project’s existing non-mutating check command, then review and approve the setup preview.
 
-4. **Start a flight for an issue.** Replace `acme/widget#42` with your
-   repository-qualified issue. In Codex, invoke `$flightcheck` or select the
-   project skill, then enter the request. In Claude, use `/flightcheck`.
+   Continue when you see `Setup verified.`
 
-   **Codex**
+4. **Open a fresh chat.** Start a fresh chat in the same project folder. Type `$` in Codex or `/` in Claude to confirm that the four FlightCheck skills appear.
 
-   ```text
-   $flightcheck Start acme/widget#42. Use the issue’s scope and acceptance
-   criteria and run the flight through the project’s required checks,
-   independent review and authorized landing.
-   ```
+   Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude to review the defaults and customize your project settings.
 
-   **Claude**
+5. **Start a flight.**
 
-   ```text
-   /flightcheck Start acme/widget#42. Use the issue’s scope and acceptance
-   criteria and run the flight through the project’s required checks,
-   independent review and authorized landing.
-   ```
+   Replace `#42` with your issue number. Use `$flightcheck start #42` in Codex or `/flightcheck start #42` in Claude to start a flight.
 
-   FlightCheck finds the live issue and resumes its verified flight if one is
-   active. Healthy configured cards open automatically. To reopen a card, use
-   `$flightcheck-card` in Codex or `/flightcheck-card` in Claude. With the normal
-   confirmed retention choice, closeout leaves the local worktree, its checked-out
-   branch, and private or ignored artifacts available for later maintenance.
+   See [Setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) for additional information.
 
 **Available skills**
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |
-| `flightcheck-init` | Optional guided project setup through the same initializer. Never starts a flight. | `$flightcheck-init` | `/flightcheck-init` |
-| `flightcheck` | Start or resume a bounded development flight through checks, reviews and authorized delivery. | `$flightcheck` | `/flightcheck` |
-| `flightcheck-audit` | Save complete private HTML/JSON branch and worktree reports with ordered recommendations and coverage limits in one invocation. Read-only; it starts no flight and cleans nothing up. | `$flightcheck-audit` | `/flightcheck-audit` |
-| `flightcheck-card` | Open or recover an existing flight's status card. Starts no development flight. | `$flightcheck-card` | `/flightcheck-card` |
+| `flightcheck-init` | Set up FlightCheck or review and change existing project settings. | `$flightcheck-init` | `/flightcheck-init` |
+| `flightcheck` | Start or resume a development flight through checks, review, and authorized delivery. | `$flightcheck` | `/flightcheck` |
+| `flightcheck-audit` | Inspect branches and worktrees and save private reports with recommendations. Read-only. | `$flightcheck-audit` | `/flightcheck-audit` |
+| `flightcheck-card` | Reopen or recover an existing flight's status card. | `$flightcheck-card` | `/flightcheck-card` |
 
-For remote card recovery, invoke `flightcheck-card` in the worker session. If it names the browser machine as the next step, invoke the same skill in a local session on that machine. See [card recovery setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#card-recovery-on-the-browser-machine).
-
-The [Setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) covers installation prerequisites, additional options, and configuration limits.
-
-The [optional user-scope `flightcheck-init` bootstrap](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#before-a-project-is-configured) appears as **Local file** in the Codex picker for fresh projects. After setup, use **Project** Init in a fresh chat to run doctor. If **Project** is missing, run `flightcheck doctor .` from the configured project. Use FlightCheck Settings or `flightcheck config` for edits.
+If the skills are missing, see [setup troubleshooting](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#troubleshooting).
 
 ## Guides
 
@@ -144,7 +119,7 @@ The [optional user-scope `flightcheck-init` bootstrap](https://github.com/spring
 | [Status Card](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/status-card.md) | Publish and view task progress and the current verdict. |
 | [Workflow](https://github.com/spring-labs-inc/FlightCheck/blob/main/workflow/docs/development-workflow.md) | Follow the stages, delivery rules, and [skills and reviewers](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/skills-and-reviewers.md). |
 | [Verdict](https://github.com/spring-labs-inc/FlightCheck/blob/main/workflow/docs/development-workflow.md#landing) | Understand verdicts and the rules for landing a change or returning for repair. |
-| [Lifecycle](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/flight-lifecycle.md) | Approve deferred primary-checkout handoff, reconcile verified owner cleanup and keep audit recommendations read-only. |
+| [Lifecycle](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/flight-lifecycle.md) | Understand checkout retention, handoff, and authorized cleanup. |
 | [Setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) | Configure Codex CLI, Codex Desktop, Claude Desktop, or Claude Code and verify the installation. |
 | [Benchmarks](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/benchmark.md) | Read results and reproduce the pinned trials. |
 | [Contributing](https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md) | Read the contribution policy and FlightCheck's fast, affected and comprehensive contributor checks. |
