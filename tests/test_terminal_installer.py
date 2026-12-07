@@ -346,18 +346,19 @@ class TerminalInstallerTests(unittest.TestCase):
 
         (self.project / "pytest.ini").write_text("[pytest]\n")
         self.git("add", "pytest.ini")
-        mixed = self.terminal([*answers, ""], *args)
+        pytest_answers = [sys.executable, *answers[1:]]
+        mixed = self.terminal([*pytest_answers, ""], *args)
         self.assertEqual(mixed.returncode, 1, mixed.stdout + mixed.stderr)
         self.assertNotIn("Detected project check", mixed.stdout)
         self.assertFalse(self.plan_path.exists())
 
         test_file.write_text("def test_smoke():\n    raise RuntimeError('setup must not run tests')\n")
-        result = self.terminal([*answers, "y", "n"], *args)
+        result = self.terminal([*pytest_answers, "y", "n"], *args)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Evidence: tracked pytest.ini and tests/test_*.py", result.stdout)
         plan = json.loads(self.plan_path.read_text())
-        self.assertEqual(plan["configuration"]["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "pytest"])
-        override = self.terminal([*answers, "n", "git diff --check", "n"], *args)
+        self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
+        override = self.terminal([*pytest_answers, "n", "git diff --check", "n"], *args)
         self.assertEqual(override.returncode, 0, override.stdout + override.stderr)
         plan = json.loads(self.plan_path.read_text())
         self.assertEqual(plan["configuration"]["checks"][0]["command"], ["git", "diff", "--check"])
@@ -365,11 +366,11 @@ class TerminalInstallerTests(unittest.TestCase):
             self.git("rm", "-f", "pytest.ini")
             (self.project / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
             self.git("add", "pyproject.toml")
-            result = self.terminal([*answers, "yes", "n"], *args)
+            result = self.terminal([*pytest_answers, "yes", "n"], *args)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('tracked pyproject.toml declares pytest testpaths = ["tests"]', result.stdout)
             plan = json.loads(self.plan_path.read_text())
-            self.assertEqual(plan["configuration"]["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "pytest"])
+            self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
 
     def test_terminal_rejects_nonrunnable_check_signals(self):
         tests = self.project / "tests"
@@ -391,7 +392,7 @@ class TerminalInstallerTests(unittest.TestCase):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(contents)
                 self.git("add", "--", *files)
-                result = self.terminal(["", "trunk", "", ""], *args)
+                result = self.terminal([sys.executable, "trunk", "", ""], *args)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertNotIn("Detected project check", result.stdout)
                 self.assertFalse(self.plan_path.exists())
@@ -408,7 +409,7 @@ class TerminalInstallerTests(unittest.TestCase):
         self.git("add", "pyproject.toml", "tests/test_smoke.py")
         shadow = self.project / "pytest.ini"
         shadow.write_text("[pytest]\npython_files = check_*.py\n")
-        answers = ["", "trunk", ""]
+        answers = [sys.executable, "trunk", ""]
         args = ("--agent", "codex", "--plan", self.plan_path)
 
         pending = self.terminal([*answers, ""], *args)
@@ -423,7 +424,7 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertEqual(suggested.returncode, 0, suggested.stdout + suggested.stderr)
         self.assertIn('tracked pyproject.toml declares pytest testpaths = ["tests"]', suggested.stdout)
         plan = json.loads(self.plan_path.read_text())
-        self.assertEqual(plan["configuration"]["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "pytest"])
+        self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
 
     def test_terminal_prompts_are_visible_before_each_answer(self):
         startup = [
@@ -442,6 +443,7 @@ class TerminalInstallerTests(unittest.TestCase):
         (self.project / "tests/test_smoke.py").write_text("def test_smoke():\n    raise RuntimeError('never run during setup')\n")
         (self.project / "pytest.ini").write_text("[pytest]\n")
         self.git("add", "pytest.ini", "tests/test_smoke.py")
+        startup[1] = (startup[1][0], sys.executable)
         confirm = "Use this project check? [y/N]: "
         code, output = self.terminal_at_prompts([*startup, (confirm, "Y"), apply])
         self.assertEqual(code, 0, output)
@@ -457,9 +459,9 @@ class TerminalInstallerTests(unittest.TestCase):
                     "raise RuntimeError('setup must not import this module')\ndef test_smoke(): pass\n")
                 (self.project / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
                 self.git("add", "pyproject.toml", "tests/test_smoke.py")
-                expected = [BASE_PYTHON, "-B", "-m", "pytest"]
+                expected = [sys.executable, "-B", "-m", "pytest"]
                 prompts = [
-                    ("Project Python (existing environment) [", ""),
+                    ("Project Python (existing environment) [", sys.executable),
                     ("Actual default branch (suggested: trunk) (type in the branch name): ", "trunk"),
                     ("Private evidence directory outside project [", ""),
                     ("Use this project check? [y/N]: ", response if response != "override" else "n"),
@@ -473,6 +475,65 @@ class TerminalInstallerTests(unittest.TestCase):
                 self.assertIn('tracked pyproject.toml declares pytest testpaths = ["tests"]', output)
                 confirmed = json.loads((self.project / ".flightcheck/project.json").read_text())
                 self.assertEqual(confirmed["checks"][0]["command"], expected)
+
+    def test_pytest_suggestion_requires_pytest_in_selected_python(self):
+        (self.project / "tests").mkdir()
+        (self.project / "tests/test_smoke.py").write_text("def test_smoke(): pass\n")
+        (self.project / "pytest.ini").write_text("[pytest]\n")
+        self.git("add", "pytest.ini", "tests/test_smoke.py")
+        environment = self.root / "python-without-pytest"
+        subprocess.run([BASE_PYTHON, "-B", "-m", "venv", "--without-pip", str(environment)],
+                       env=self.environ, check=True, capture_output=True)
+        missing = str(environment / "bin/python")
+        absent = subprocess.run(
+            [missing, "-I", "-B", "-c", "import importlib.util; assert importlib.util.find_spec('pytest') is None"],
+            env=self.environ, capture_output=True, text=True)
+        self.assertEqual(absent.returncode, 0, absent.stdout + absent.stderr)
+        manual = ("Existing non-mutating project check command", "")
+        confirm = ("Use this project check? [y/N]: ", "Y")
+        apply = ("Apply this complete installation? [y/N]: ", "Y")
+        rest = [("Actual default branch (suggested: trunk)", "trunk"),
+                ("Private evidence directory outside project [", "")]
+        python_prompt = "Project Python (existing environment) ["
+        options = ("--agent", "codex")
+
+        code, output = self.terminal_at_prompts([(python_prompt, missing), *rest, manual], options=options)
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("Detected project check", output)
+        self.assertFalse(self.plan_path.exists())
+        self.assertFalse((self.project / ".flightcheck").exists())
+
+        code, output = self.terminal_at_prompts(
+            [(python_prompt, sys.executable), *rest, confirm, apply], options=options)
+        self.assertEqual(code, 0, output)
+        confirmed = json.loads((self.project / ".flightcheck/project.json").read_text())
+        self.assertEqual(confirmed["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
+
+    def test_pytest_suggestion_ignores_module_that_opts_out(self):
+        (self.project / "tests").mkdir()
+        test_file = self.project / "tests/test_smoke.py"
+        smoke = "def test_smoke(): pass\n"
+        test_file.write_text("__test__ = False\n" + smoke)
+        (self.project / "pytest.ini").write_text("[pytest]\n")
+        self.git("add", "pytest.ini", "tests/test_smoke.py")
+        startup = [("Project Python (existing environment) [", sys.executable),
+                   ("Actual default branch (suggested: trunk)", "trunk"),
+                   ("Private evidence directory outside project [", "")]
+        options = ("--agent", "codex")
+        manual = ("Existing non-mutating project check command", "")
+        code, output = self.terminal_at_prompts([*startup, manual], options=options)
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("Detected project check", output)
+        self.assertFalse(self.plan_path.exists())
+        self.assertFalse((self.project / ".flightcheck").exists())
+
+        test_file.write_text(smoke)
+        confirm = ("Use this project check? [y/N]: ", "Y")
+        apply = ("Apply this complete installation? [y/N]: ", "n")
+        code, output = self.terminal_at_prompts([*startup, confirm, apply], options=options)
+        self.assertEqual(code, 0, output)
+        plan = json.loads(self.plan_path.read_text())
+        self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
 
     def test_terminal_pending_check_stays_unconfigured(self):
         for hints in ((), ("Makefile", "package.json")):

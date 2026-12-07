@@ -24,6 +24,22 @@ TERMINAL_BANNER = """██████  ██      ██████   ██
 ██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
 ██      ██████  ██████   █████  ██  ██    ██     █████  ██  ██  ██████   █████  ██  ██"""
 
+# Run with isolated startup and site initialization disabled. Inspect the
+# selected environment's normal package directories without importing pytest.
+PYTEST_PROBE = """
+from importlib.machinery import PathFinder
+from pathlib import Path
+import site
+import sys
+
+bin_dir = Path(sys.executable).parent
+prefix = next((path for path in (bin_dir, bin_dir.parent) if (path / "pyvenv.cfg").is_file()),
+              Path(sys.prefix))
+package = PathFinder.find_spec("pytest", site.getsitepackages([str(prefix)]))
+locations = package.submodule_search_locations if package else None
+sys.exit(0 if locations and PathFinder.find_spec("pytest.__main__", locations) else 1)
+"""
+
 PIN = ".flightcheck/distribution.json"
 ADAPTER_COMPONENTS = (
     "workflow/scripts/project_config.py", "workflow/scripts/status_sync_config.py", "workflow/scripts/flight_associations.py", "workflow/scripts/checkout_guard.py", "workflow/scripts/capture_check.py", "workflow/scripts/handoff.py", "workflow/scripts/flight_lifecycle.py", "setup/install.py",
@@ -147,12 +163,17 @@ def test_conventions(path):
         return False, False
     modules = set()
     cases = set()
+    pytest = any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_") for node in body)
     for node in body:
         if isinstance(node, ast.Import):
             modules.update(name.asname or name.name for name in node.names if name.name == "unittest")
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "unittest":
             cases.update(name.asname or name.name for name in node.names if name.name == "TestCase")
-    pytest = any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_") for node in body)
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store) and name.id == "__test__"
+                   for target in targets for name in ast.walk(target)):
+                pytest = False
     for node in body:
         if isinstance(node, ast.ClassDef):
             if not any(isinstance(method, ast.FunctionDef) and method.name.startswith("test")
@@ -229,8 +250,15 @@ def suggest_project_check(root, python, tracked):
     except (OSError, ValueError, AttributeError, configparser.Error):
         return None
     unittest_tests, pytest_tests = zip(*(test_conventions(path) for path in tests))
+    python = str(root / Path(python).expanduser())
     if pytest_evidence and all(pytest_tests) and not any(unittest_tests):
-        return [python, "-B", "-m", "pytest"], pytest_evidence
+        try:
+            probe = subprocess.run([python, "-I", "-S", "-B", "-c", PYTEST_PROBE], cwd=root,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if probe.returncode == 0:
+            return [python, "-B", "-m", "pytest"], pytest_evidence
     if not pytest_evidence and all(unittest_tests):
         return [python, "-B", "-m", "unittest", "discover", "-s", "tests"], "tracked unittest TestCase files in tests/"
     return None
