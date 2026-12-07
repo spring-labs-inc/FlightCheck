@@ -25,22 +25,27 @@ TERMINAL_BANNER = """██████  ██      ██████   ██
 ██      ██████  ██████   █████  ██  ██    ██     █████  ██  ██  ██████   █████  ██  ██"""
 
 # Run with isolated startup and site initialization disabled. Inspect the
-# selected environment's normal package directories without importing pytest.
-PYTEST_PROBE = """
+# selected environment's normal package directories without importing the runner.
+CHECK_RUNNER_PROBE = """
 from importlib.machinery import PathFinder
 from pathlib import Path
 import site
 import sys
 
 # The saved check starts in the project and would load a local module first.
-if any(PathFinder.find_spec(name, [str(Path.cwd())]) for name in ("pytest", "_pytest")):
+runner = sys.argv[1]
+names = ("pytest", "_pytest") if runner == "pytest" else ("unittest",)
+if any(PathFinder.find_spec(name, [str(Path.cwd())]) for name in names):
     sys.exit(1)
-bin_dir = Path(sys.executable).parent
-prefix = next((path for path in (bin_dir, bin_dir.parent) if (path / "pyvenv.cfg").is_file()),
-              Path(sys.prefix))
-package = PathFinder.find_spec("pytest", site.getsitepackages([str(prefix)]))
+search = sys.path
+if runner == "pytest":
+    bin_dir = Path(sys.executable).parent
+    prefix = next((path for path in (bin_dir, bin_dir.parent) if (path / "pyvenv.cfg").is_file()),
+                  Path(sys.prefix))
+    search = site.getsitepackages([str(prefix)])
+package = PathFinder.find_spec(runner, search)
 locations = package.submodule_search_locations if package else None
-sys.exit(0 if locations and PathFinder.find_spec("pytest.__main__", locations) else 1)
+sys.exit(0 if locations and PathFinder.find_spec(runner + ".__main__", locations) else 1)
 """
 
 PIN = ".flightcheck/distribution.json"
@@ -253,19 +258,26 @@ def suggest_project_check(root, python, tracked):
     except (OSError, ValueError, AttributeError, configparser.Error):
         return None
     unittest_tests, pytest_tests = zip(*(test_conventions(path) for path in tests))
-    python = str(root / Path(python).expanduser())
     if pytest_evidence and all(pytest_tests) and not any(unittest_tests):
-        if any(os.environ.get(name) for name in ("PYTHONHOME", "PYTHONPATH", "PYTEST_ADDOPTS", "PYTEST_PLUGINS")):
+        if any(os.environ.get(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")):
             return None
-        try:
-            probe = subprocess.run([python, "-I", "-S", "-B", "-c", PYTEST_PROBE], cwd=root,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if probe.returncode == 0:
-            return [python, "-B", "-m", "pytest"], pytest_evidence
-    if not pytest_evidence and all(unittest_tests):
-        return [python, "-B", "-m", "unittest", "discover", "-s", "tests"], "tracked unittest TestCase files in tests/"
+        arguments = ["pytest"]
+        evidence = pytest_evidence
+    elif not pytest_evidence and all(unittest_tests):
+        arguments = ["unittest", "discover", "-s", "tests"]
+        evidence = "tracked unittest TestCase files in tests/"
+    else:
+        return None
+    if any(os.environ.get(name) for name in ("PYTHONHOME", "PYTHONPATH")):
+        return None
+    python = str(root / Path(python).expanduser())
+    try:
+        probe = subprocess.run([python, "-I", "-S", "-B", "-c", CHECK_RUNNER_PROBE, arguments[0]], cwd=root,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if probe.returncode == 0:
+        return [python, "-B", "-m", *arguments], evidence
     return None
 
 

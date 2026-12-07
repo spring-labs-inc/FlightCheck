@@ -219,7 +219,7 @@ class TerminalInstallerTests(unittest.TestCase):
             "with patch.object(sys.stdin,'isatty',return_value=True), patch.object(subprocess,'Popen',observed):\n"
             "    raise SystemExit(main(sys.argv[1:]))\n"
         )
-        command = [str(self.tool / "bin/python"), "-Bu", "-c", code, "init", str(self.project),
+        command = [str(self.tool / "bin/python"), "-IBu", "-c", code, "init", str(self.project),
                    "--plan", str(self.plan_path), *options]
         before = self.files()
         transcript = bytearray()
@@ -562,6 +562,35 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         plan = json.loads(self.plan_path.read_text())
         self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
+        self.assertFalse(marker.exists())
+
+    def test_unittest_suggestion_rejects_a_project_module_that_shadows_unittest(self):
+        (self.project / "tests").mkdir()
+        (self.project / "tests/test_smoke.py").write_text(
+            "import unittest\nclass Smoke(unittest.TestCase):\n    def test_smoke(self): pass\n")
+        self.git("add", "tests/test_smoke.py")
+        shadow = self.project / "unittest.py"
+        marker = self.root / "project-unittest-imported"
+        shadow.write_text("from pathlib import Path\n" + f"Path({str(marker)!r}).touch()\n")
+        startup = [("Project Python (existing environment) [", BASE_PYTHON),
+                   ("Actual default branch (suggested: trunk)", "trunk"),
+                   ("Private evidence directory outside project [", "")]
+        options = ("--agent", "codex")
+        manual = ("Existing non-mutating project check command", "")
+        code, output = self.terminal_at_prompts([*startup, manual], options=options)
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("Detected project check", output)
+        self.assertFalse(self.plan_path.exists())
+        self.assertFalse((self.project / ".flightcheck").exists())
+        self.assertFalse(marker.exists())
+
+        shadow.unlink()
+        confirm = ("Use this project check? [y/N]: ", "Y")
+        apply = ("Apply this complete installation? [y/N]: ", "Y")
+        code, output = self.terminal_at_prompts([*startup, confirm, apply], options=options)
+        self.assertEqual(code, 0, output)
+        saved = json.loads((self.project / ".flightcheck/project.json").read_text())
+        self.assertEqual(saved["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "unittest", "discover", "-s", "tests"])
         self.assertFalse(marker.exists())
 
     def test_terminal_pending_check_stays_unconfigured(self):
