@@ -1184,6 +1184,38 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.assertEqual(same["user_url"], selected["user_url"])
             self.assertEqual(profile.read_bytes(), original)
 
+    def test_stale_discovery_distinguishes_a_locator_prefix_from_the_full_registry(self):
+        with self.flight("remote"):
+            browser, env, profile = self.stale_discovery_profile()
+            neighbor, second = self.second_live_flight()
+            original = profile.read_bytes()
+            root = Path(env["XDG_STATE_HOME"]) / "flightcheck"
+            first, = (path for path in root.glob("*/active-checkouts/*.json")
+                      if json.loads(path.read_text()).get("task") == self.task)
+            prefix = root / "000-fixture-prefix" / "active-checkouts"
+            prefix.mkdir(mode=0o700, parents=True)
+            lead = prefix / ("0-" + first.name)
+            lead.write_bytes(first.read_bytes())
+            lead.chmod(0o600)
+            for number in range(32):
+                dead = prefix / f"1-{number:02}.json"
+                dead.write_text(json.dumps({"checkout": str(self.area / f"missing-{number}"),
+                                            "checkout_binding": {"fixture": True}, "task": "missing"}))
+                dead.chmod(0o600)
+
+            code, choices = self.recover("browser", browser, env)
+            self.assertEqual((code, choices.get("failed_layer")), (1, "project-selection"), choices)
+            self.assertEqual({entry["task"] for entry in choices["choices"]}, {self.task, "flight-b"})
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+            self.assertEqual(profile.read_bytes(), original)
+            code, exact = self.recover("browser", browser, env,
+                                       ("--checkout", neighbor, "--task", "flight-b"))
+            self.assertEqual(code, 0, exact)
+            self.assertEqual((exact["task"], exact["candidate"]), ("flight-b", second["candidate"]))
+            self.wait_endpoint(exact["user_url"], exact["task"], exact["candidate"])
+            self.assertEqual(self.opened_urls(), [exact["user_url"]])
+            self.assertEqual(profile.read_bytes(), original)
+
     def opened_urls(self):
         return [json.loads(line)[0] for line in (self.area / "browser-requests.jsonl").read_text().splitlines()]
 

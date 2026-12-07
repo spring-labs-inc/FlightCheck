@@ -1420,32 +1420,45 @@ def bootstrap_discovery(args):
     This small standard-library read needs no FlightCheck source checkout on
     the browser machine and does not search the worker filesystem for projects.
     """
-    script = '''import json,os
+    script = '''import hashlib,json,os,stat,sys
 from pathlib import Path
 base=Path(os.environ.get("XDG_STATE_HOME") or Path.home()/".local/state")/"flightcheck"
-rows=[]
-if base.exists():
- for p in sorted(base.glob("*/active-checkouts/*.json"))[:32]:
-  try:
-   stat=p.stat()
-   if p.is_symlink() or stat.st_uid!=os.geteuid() or stat.st_mode&0o077 or stat.st_size>65536: continue
-   v=json.loads(p.read_text())
-  except (OSError,ValueError): continue
-  checkout=v.get("checkout") if isinstance(v,dict) else None
-  if (isinstance(checkout,str) and Path(checkout).is_absolute() and Path(checkout).is_dir()
-      and v.get("checkout_binding") and v.get("task") and checkout not in [r["checkout"] for r in rows]):
-   rows.append(v)
-print(json.dumps(rows))'''
-    run = subprocess.run([*ssh_command(args, verbose=True), shlex.join([args.remote_python, "-B", "-c", script])],
+checkout=str(Path(sys.argv[1]).resolve()) if sys.argv[1] else ""
+task=sys.argv[2]
+name=hashlib.sha256(os.fsencode(checkout)).hexdigest()+".json" if checkout else "*.json"
+fields=("checkout","task","state","card_dir","remote_python")
+rows={}
+truncated=False
+for count,p in enumerate(base.glob("*/active-checkouts/"+name)):
+ if count==1024:
+  truncated=True
+  break
+ try:
+  stat=p.stat()
+  if p.is_symlink() or stat.st_uid!=os.geteuid() or stat.st_mode&0o077 or stat.st_size>65536: continue
+  v=json.loads(p.read_text())
+ except (OSError,ValueError): continue
+ path=v.get("checkout") if isinstance(v,dict) else None
+ if (isinstance(path,str) and Path(path).is_absolute() and Path(path).is_dir()
+     and v.get("checkout_binding") and isinstance(v.get("task"),str) and v["task"]
+     and isinstance(v.get("state"),str) and v["state"]
+     and (not checkout or path==checkout) and (not task or v["task"]==task)):
+  key=(path,v["task"])
+  if key not in rows and len(rows)==32:
+   truncated=True
+   break
+  rows[key]={k:v.get(k) for k in fields}
+print(json.dumps({"rows":list(rows.values()),"truncated":truncated}))'''
+    command = [args.remote_python, "-B", "-c", script, args.checkout or "", args.task or ""]
+    run = subprocess.run([*ssh_command(args, verbose=True), shlex.join(command)],
                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
     if run.returncode:
         raise ssh_failure("Browser-machine existing SSH access", run.returncode, run.stderr)
-    rows = json.loads(run.stdout)
-    if not isinstance(rows, list) or not rows:
-        raise ValueError("No configured active project is registered on the worker. Run flightcheck-card in that worker's existing flight; if helpers are absent, use flightcheck-init's reviewed setup first.")
-    return [row for row in rows
-            if (not args.checkout or row.get("checkout") == args.checkout)
-            and (not args.task or row.get("task") == args.task)]
+    result = json.loads(run.stdout)
+    if (not isinstance(result, dict) or not isinstance(result.get("rows"), list)
+            or type(result.get("truncated")) is not bool):
+        raise ValueError("The worker returned an invalid project discovery result")
+    return result
 
 
 def select_discovery(args, row):
@@ -1484,15 +1497,19 @@ def has_owned_project_route(args, *, selected_checkout=None):
 
 
 def discover_registered_project(args, *, require_choice=False):
-    rows = bootstrap_discovery(args)
+    discovery = bootstrap_discovery(args)
+    rows = discovery["rows"]
     if (len(rows) == 1 and not (args.checkout or args.task)
             and getattr(args, "transport_projects", None)):
         require_choice = has_owned_project_route(args, selected_checkout=rows[0]["checkout"])
-    if len(rows) != 1 or require_choice:
+    if len(rows) != 1 or require_choice or discovery["truncated"]:
         choices = [{key: row[key] for key in ("checkout", "task")} for row in rows]
+        message = ("Choose the registered worker project to recover." if choices else
+                   "No matching configured worker project is registered. Resume its existing flight on the worker.")
+        if discovery["truncated"]:
+            message = "Project discovery exceeded its limit. Select the checkout from the worker handoff."
         return {"status": "blocked", "failed_layer": "project-selection", "choices": choices,
-                "error": ("Choose the registered worker project to recover." if choices else
-                          "No matching configured worker project is registered. Resume its existing flight on the worker."),
+                "choices_truncated": discovery["truncated"], "error": message,
                 "next_action": {"machine": socket.gethostname(), "context": "registered worker project selection",
                                 "action": "select-registered-project", "ssh": args.ssh,
                                 "reconcile_route": bool(getattr(args, "reconcile_route", False))},
