@@ -16,7 +16,9 @@ In Codex, **Local file** is the optional bootstrap for a fresh project and **Pro
 flightcheck inspect /path/to/project
 ```
 
-If the user explicitly asks only to verify setup, run `flightcheck doctor /path/to/project` instead of reinitializing. If this session cannot run it, give the exact command for a normal terminal using the confirmed executable and checkout. For readable existing settings, including incomplete setup, start the settings review below. If an interrupted transaction requires recovery or settings cannot be read, report the diagnostic and use the supported recovery path before editing.
+For an explicit verification-only request, run `flightcheck doctor /path/to/project` instead of reinitializing. Report the result and stop. If Doctor is blocked, give the exact command for a normal terminal using the confirmed executable and checkout, then stop. Skip the settings menu and all configuration previews in this mode.
+
+For a settings review, start the interview below when existing settings are readable, including when setup verification is incomplete. If an interrupted transaction requires recovery or settings cannot be read, report the diagnostic and use the supported recovery path before editing.
 
 ## Finish fresh setup
 
