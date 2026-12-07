@@ -379,6 +379,8 @@ class TerminalInstallerTests(unittest.TestCase):
         cases = [
             {"tests/test_smoke.py": "import unittest\nclass Empty(unittest.TestCase):\n    pass\n"},
             {"tests/test_smoke.py": "def test_smoke():\n    pass\n", "pytest.ini": "invalid config\n"},
+            {"tests/test_smoke.py": "def test_smoke():\n    pass\n",
+             "pytest.ini": "[pytest]\npython_files = check_*.py\n"},
             {"subproject_a/pytest.ini": "[pytest]\n", "subproject_a/tests/test_smoke.py": "def test_a(): pass\n",
              "subproject_b/pytest.ini": "[pytest]\n", "subproject_b/tests/test_smoke.py": "def test_b(): pass\n"},
         ]
@@ -437,8 +439,8 @@ class TerminalInstallerTests(unittest.TestCase):
                     ("Use this project check? [y/N]: ", response if response != "override" else "n"),
                 ]
                 if response == "override":
-                    prompts.append(("Existing non-mutating project check command", "git diff --check"))
-                    expected = ["git", "diff", "--check"]
+                    prompts.append(("Existing non-mutating project check command", "python -m pytest -q"))
+                    expected = ["python", "-m", "pytest", "-q"]
                 prompts.append(("Apply this complete installation? [y/N]: ", "Y"))
                 code, output = self.terminal_at_prompts(prompts, options=("--agent", "codex"))
                 self.assertEqual(code, 0, output)

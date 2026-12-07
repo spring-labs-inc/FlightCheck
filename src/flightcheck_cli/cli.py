@@ -189,6 +189,9 @@ def pytest_convention(root, tracked):
         settings.read_string(content.decode("utf-8"))
         if not settings.has_section("pytest"):
             raise ValueError("Missing pytest configuration section.")
+        options = settings["pytest"]
+        if set(options) - {"testpaths"} or options.get("testpaths", "tests").split() != ["tests"]:
+            raise ValueError("Custom pytest settings need a manually confirmed check.")
         return "tracked pytest.ini and tests/test_*.py"
     config = root / "pyproject.toml"
     if "pyproject.toml" not in tracked or not config.is_file() or config.is_symlink():
@@ -197,16 +200,16 @@ def pytest_convention(root, tracked):
         import tomllib
     except ImportError:
         return None
-    try:
-        with config.open("rb") as stream:
-            content = stream.read(65_537)
-        if len(content) > 65_536:
-            return None
-        values = tomllib.loads(content.decode())
-        if values.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("testpaths") == ["tests"]:
-            return "tracked pyproject.toml declares pytest testpaths = [\"tests\"]"
-    except (OSError, ValueError, AttributeError):
-        return None
+    with config.open("rb") as stream:
+        content = stream.read(65_537)
+    if len(content) > 65_536:
+        raise ValueError("Pytest configuration exceeds the inspection limit.")
+    values = tomllib.loads(content.decode())
+    options = values.get("tool", {}).get("pytest", {}).get("ini_options", {})
+    if options == {"testpaths": ["tests"]}:
+        return "tracked pyproject.toml declares pytest testpaths = [\"tests\"]"
+    if options:
+        raise ValueError("Custom pytest settings need a manually confirmed check.")
     return None
 
 
@@ -214,12 +217,16 @@ def suggest_project_check(root, python, tracked):
     """Recognize bounded tracked Python conventions without executing them."""
     if (root / "tests").is_symlink():
         return None
+    competing = (".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg",
+                 "conftest.py", "tests/conftest.py")
+    if any(os.path.lexists(root / name) for name in competing):
+        return None
     tests = [root / name for name in tracked if name.startswith("tests/")]
     if not 0 < len(tests) <= 32 or any(path.is_symlink() or not path.is_file() for path in tests):
         return None
     try:
         pytest_evidence = pytest_convention(root, tracked)
-    except (OSError, ValueError, configparser.Error):
+    except (OSError, ValueError, AttributeError, configparser.Error):
         return None
     unittest_tests, pytest_tests = zip(*(test_conventions(path) for path in tests))
     if pytest_evidence and all(pytest_tests) and not any(unittest_tests):
