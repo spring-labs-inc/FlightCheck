@@ -763,8 +763,7 @@ with installer() as (_,root,*rest):
         quickstart = readme.split("## Get started", 1)[1].split("**Available skills**", 1)[0]
         self.assertNotIn("Install FlightCheck from https://github.com", readme)
         self.assertIn("   flightcheck init .\n", quickstart)
-        self.assertIn("flightcheck doctor .", quickstart)
-        self.assertIn("ready_for_client_probe", quickstart)
+        self.assertIn("Setup verified", quickstart)
         self.assertNotIn("[PyPI distribution]", readme)
         self.assertLess(readme.index("## Get started"), readme.index("## Guides"))
         self.assertTrue(readme.rstrip().endswith("[bug reports and feature requests are welcome](https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md)."))
@@ -773,6 +772,7 @@ with installer() as (_,root,*rest):
         self.assertIn("pip install /path/to/FlightCheck", reviewed_install)
         troubleshooting = guide.split("## Troubleshooting", 1)[1].split("\n## ", 1)[0]
         self.assertIn("flightcheck doctor .", troubleshooting)
+        self.assertIn("ready_for_client_probe", guide)
         self.assertIn("flightcheck recover", guide)
         self.assertIn("--apply", guide)
         self.assertIn("#14", guide)

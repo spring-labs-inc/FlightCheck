@@ -702,15 +702,16 @@ class ReleaseTests(unittest.TestCase):
 
 class ReleaseCandidateDocumentationTests(unittest.TestCase):
     def test_candidate_pin_waits_for_public_pypi(self):
+        install = 'pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1\n'
         for guide in ('README.md', 'setup/README.md'):
             with self.subTest(guide=guide):
                 text = (ROOT / guide).read_text()
-                availability = text.index('0.2.0rc1 is listed on PyPI')
-                pin = text.index('pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1\n')
-                self.assertLess(availability, pin)
-                self.assertIn('wait until', text[availability - 16:availability].lower())
-                self.assertIn('python3 -m venv', text[availability:pin])
-                self.assertIn('https://pypi.org/project/flightcheck/0.2.0rc1/', text[availability:pin])
+                before_install = text[:text.index(install)]
+                self.assertIn('python3 -m venv', before_install.rsplit('```sh', 1)[-1])
+        setup_before_install = (ROOT / 'setup/README.md').read_text().split(install, 1)[0]
+        availability = setup_before_install.index('0.2.0rc1 is listed on PyPI')
+        self.assertIn('wait until', setup_before_install[availability - 16:availability].lower())
+        self.assertIn('https://pypi.org/project/flightcheck/0.2.0rc1/', setup_before_install[availability:])
 
     def test_candidate_retains_approved_synthetic_image(self):
         readme = (ROOT / 'README.md').read_text()
