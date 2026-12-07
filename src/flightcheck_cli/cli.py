@@ -178,8 +178,8 @@ def tracked_check_files(module, root):
 
 def pytest_convention(root, tracked):
     config = root / "pytest.ini"
-    if "pytest.ini" in tracked:
-        if not config.is_file() or config.is_symlink():
+    if "pytest.ini" in tracked or os.path.lexists(config):
+        if "pytest.ini" not in tracked or not config.is_file() or config.is_symlink():
             raise ValueError("Pytest configuration is unavailable.")
         with config.open("rb") as stream:
             content = stream.read(65_537)

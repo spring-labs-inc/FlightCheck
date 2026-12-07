@@ -399,6 +399,32 @@ class TerminalInstallerTests(unittest.TestCase):
                 self.git("rm", "-f", "--", *files)
         self.assertFalse(smoke.exists())
 
+    @unittest.skipUnless(sys.version_info >= (3, 11), "pytest pyproject detection uses tomllib")
+    def test_untracked_pytest_ini_overrides_tracked_pyproject_evidence(self):
+        (self.project / "tests").mkdir()
+        (self.project / "tests/test_smoke.py").write_text(
+            "raise RuntimeError('setup must not import tests')\ndef test_smoke(): pass\n")
+        (self.project / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+        self.git("add", "pyproject.toml", "tests/test_smoke.py")
+        shadow = self.project / "pytest.ini"
+        shadow.write_text("[pytest]\npython_files = check_*.py\n")
+        answers = ["", "trunk", ""]
+        args = ("--agent", "codex", "--plan", self.plan_path)
+
+        pending = self.terminal([*answers, ""], *args)
+        self.assertEqual(pending.returncode, 1, pending.stdout + pending.stderr)
+        self.assertIn("Existing non-mutating project check command", pending.stdout)
+        self.assertNotIn("Detected project check", pending.stdout)
+        self.assertFalse(self.plan_path.exists())
+        self.assertFalse((self.project / ".flightcheck").exists())
+
+        shadow.unlink()
+        suggested = self.terminal([*answers, "Y", "n"], *args)
+        self.assertEqual(suggested.returncode, 0, suggested.stdout + suggested.stderr)
+        self.assertIn('tracked pyproject.toml declares pytest testpaths = ["tests"]', suggested.stdout)
+        plan = json.loads(self.plan_path.read_text())
+        self.assertEqual(plan["configuration"]["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "pytest"])
+
     def test_terminal_prompts_are_visible_before_each_answer(self):
         startup = [
             ("Client (codex, claude, or both): ", "codex"),
