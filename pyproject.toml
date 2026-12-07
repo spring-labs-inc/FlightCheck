@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "flightcheck"
-version = "0.2.0rc1"
+version = "0.2.0rc2"
 description = "FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing."
 readme = "README.md"
 requires-python = ">=3.9"

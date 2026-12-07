@@ -38,7 +38,7 @@ def editorial_docs(case, root):
     readme = (root / 'README.md').read_text()
     quickstart = readme.split('## Get started', 1)[1].split('## Guides', 1)[0]
     case.assertRegex(quickstart, r'(?m)\bpip install flightcheck[ \t]*$')
-    case.assertIn('flightcheck==0.2.0rc1', quickstart)
+    case.assertIn('flightcheck==0.2.0rc2', quickstart)
     case.assertRegex(quickstart, r'(?s)flightcheck init \..*Setup verified'
                      r'.*4\. \*\*[^\n]+\*\*.*fresh chat.*\$flightcheck-init.*/flightcheck-init'
                      r'.*5\. \*\*[^\n]+\*\*.*fresh chat.*four skills'

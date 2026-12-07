@@ -23,15 +23,15 @@ Activation ends with the subshell, so the tool environment does not replace your
 
 ### Release candidate on PyPI
 
-Wait until [0.2.0rc1 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0rc1/), then install this exact version in a fresh tool environment outside the adopting project:
+Wait until [0.2.0rc2 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0rc2/), then install this exact version in a fresh tool environment outside the adopting project:
 
 ```sh
-flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.2.0rc1"
+flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.2.0rc2"
 python3 -m venv "$flightcheck_tool"
-"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1
+"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc2
 ```
 
-Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. The [release notes](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.0rc1/release/0.2.0rc1.md) describe the candidate's scope.
+Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. The [release notes](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.0rc2/release/0.2.0rc2.md) describe the candidate's scope.
 
 ### Homebrew (macOS Apple silicon)
 

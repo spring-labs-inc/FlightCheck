@@ -10,7 +10,7 @@ name: Release FlightCheck (manual)
       tag:
         description: Exact version tag, at the workflow dispatch commit
         required: true
-        default: v0.2.0rc1
+        default: v0.2.0rc2
       reviewed_run_id:
         description: Successful prepare run ID (publish only)
       reviewed_artifact_id:
