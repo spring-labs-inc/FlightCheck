@@ -177,6 +177,8 @@ def test_conventions(path):
             bindings.add(node.name)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             bindings.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr == "__test__":
+            bindings.add(node.attr)
         elif isinstance(node, ast.alias):
             bindings.add(node.asname or node.name.split(".", 1)[0])
     # Explicit collection customizations require a manually confirmed check.
