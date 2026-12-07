@@ -502,6 +502,8 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.assertEqual(blocked["failed_layer"], "browser-machine-execution")
             self.assertEqual(blocked["next_action"]["codex"], "$flightcheck-card")
             self.assertEqual(blocked["next_action"]["claude"], "/flightcheck-card")
+            self.assertEqual(blocked["next_action"]["selection"],
+                             {"checkout": str(self.checkout), "task": self.task})
             self.assertEqual(self.protected_flight_state(), before)
 
     def test_machine_roles(self):
@@ -1109,6 +1111,82 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             finally:
                 server.shutdown(); server.server_close(); thread.join(2)
 
+    def stale_discovery_profile(self):
+        browser, env = self.browser_fixture()
+        root = Path(env["FLIGHTCHECK_STATE_DIR"])
+        root.mkdir(mode=0o700)
+        path = root / "connection-profiles" / ("f" * 24 + ".json")
+        path.parent.mkdir(mode=0o700)
+        checkout = self.area / "deleted-SpringDev"
+        discovery = {"checkout": str(checkout), "card_dir": "status-card",
+                     "remote_python": str(checkout / "missing-runtime"), "remote_state_dir": None}
+        profile = {"schema": 1, "browser_host": socket.gethostname(),
+                   "context": {"host": socket.gethostname(), "repository": str(checkout / ".git")},
+                   "settings": {"ssh": "fixture-worker", **{k: v for k, v in discovery.items() if k != "checkout"}},
+                   "discovery": discovery,
+                   "ssh_profile": {"hostname": "fixture-worker", "user": "fixture-user", "port": 2222,
+                                   "authentication": "verified", "host_trust": "verified",
+                                   "host_key_fingerprint": "SHA256:FixtureTrustedHost"}}
+        path.write_text(json.dumps(profile))
+        path.chmod(0o600)
+        return browser, env, path
+
+    def test_stale_discovery_profile_recovers_unique_registered_project(self):
+        with self.flight("remote"):
+            browser, env, profile = self.stale_discovery_profile()
+            original = profile.read_bytes()
+            protected = self.protected_flight_state()
+            # The stale profile is only a discovery hint. It never owned a route
+            # and neither its old helper nor its interpreter exists.
+            code, card = self.recover("browser", browser, env)
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(profile.read_bytes(), original)
+            self.assertEqual(self.protected_flight_state(), protected)
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+            # A legacy multiplexed connection may not have logged its key,
+            # even though it used the same trusted SSH transport.
+            current, = (path for path in profile.parent.glob("*.json") if path != profile)
+            recorded = json.loads(current.read_text())
+            recorded["ssh_profile"]["host_key_fingerprint"] = "unavailable"
+            current.write_text(json.dumps(recorded))
+            code, again = self.recover("browser", browser, env)
+            self.assertEqual(code, 0, again)
+            self.assertEqual((again["task"], again["candidate"], again["user_url"]),
+                             (card["task"], card["candidate"], card["user_url"]))
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+            self.assertEqual(profile.read_bytes(), original)
+
+    def test_stale_profile_offers_registered_projects_before_opening(self):
+        with self.flight("remote"):
+            browser, env, profile = self.stale_discovery_profile()
+            neighbor, second = self.second_live_flight()
+            original = profile.read_bytes()
+            code, result = self.recover("browser", browser, env)
+            self.assertEqual((code, result["failed_layer"]), (1, "project-selection"), result)
+            self.assertEqual({(row["checkout"], row["task"]) for row in result["choices"]},
+                             {(str(self.checkout), self.task), (str(neighbor), "flight-b")})
+            self.assertEqual(result["next_action"]["action"], "select-registered-project")
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+            self.assertNotIn("http", result["footer"])
+            # Selecting the registered project via the same confirmed
+            # transport must override the profile's stale discovery context.
+            code, selected = self.recover("browser", browser, env,
+                                         ("--ssh", result["next_action"]["ssh"], "--checkout", neighbor, "--task", "flight-b"))
+            self.assertEqual(code, 0, selected)
+            self.assertEqual((selected["task"], selected["candidate"]), ("flight-b", second["candidate"]))
+            self.wait_endpoint(selected["user_url"], "flight-b", second["candidate"])
+            code, same = self.recover("browser", browser, env,
+                                     ("--profile", profile.stem, "--checkout", neighbor, "--task", "flight-b"))
+            self.assertEqual(code, 0, same)
+            self.assertEqual(same["user_url"], selected["user_url"])
+            self.assertEqual(profile.read_bytes(), original)
+
+    def opened_urls(self):
+        return [json.loads(line)[0] for line in (self.area / "browser-requests.jsonl").read_text().splitlines()]
+
     def test_unavailable_recorded_flight_with_live_neighbor(self):
         with self.flight("remote"):
             browser, env, first = self.connected_browser()
@@ -1145,6 +1223,23 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                                  (second_connection["pid"], second_connection["supervisor_pid"], second_connection["user_url"]))
                 os.kill(current["pid"], 0); os.kill(current["supervisor_pid"], 0)
                 self.wait_endpoint(current["user_url"], "flight-b", second["candidate"])
+
+                # Combining two profiles on the authenticated transport must
+                # retain the ownership of the unavailable recorded flight.
+                stale = json.loads(profile_bytes)
+                deleted = self.area / "another-deleted-project"
+                stale["context"]["repository"] = str(deleted / ".git")
+                stale["discovery"]["checkout"] = str(deleted)
+                other_profile = profile.with_name("f" * 24 + ".json")
+                other_profile.write_text(json.dumps(stale))
+                other_profile.chmod(0o600)
+                requests = (self.area / "browser-requests.jsonl").read_bytes()
+                code, blocked = self.recover("browser", browser, env)
+                self.assertEqual((code, blocked["failed_layer"]), (1, "project-selection"), blocked)
+                self.assertEqual(blocked["choices"], [{"checkout": str(neighbor), "task": "flight-b"}])
+                self.assertNotIn("http", blocked["footer"])
+                self.assertEqual((self.area / "browser-requests.jsonl").read_bytes(), requests)
+                self.assertEqual(profile.read_bytes(), profile_bytes)
             finally:
                 unavailable.rename(old_checkout)
             self.assertEqual(self.protected_flight_state(), protected)

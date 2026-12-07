@@ -241,8 +241,13 @@ def resolve_profile(args):
         if len(renamed) != 1:
             raise ConnectionUnavailable("browser-host-identity", "More than one saved connection has an earlier browser-machine name; choose the existing profile once before reconciliation")
         selected, staged = renamed, True
-    explicit = getattr(args, "ssh", None) and getattr(args, "checkout", None) and not name
-    if explicit and not staged:
+    checkout = getattr(args, "checkout", None)
+    if recovery and checkout and not name:
+        matching = [row for row in selected if row[1].get("discovery", {}).get("checkout") == checkout]
+        if matching:
+            selected = matching
+    explicit = getattr(args, "ssh", None) and checkout and not name
+    if explicit and not staged and (not recovery or getattr(args, "remote_state_dir", None)):
         if not selected or not any(row[1].get("browser_host_reconciliations") for row in selected):
             return args
         # Reuse still permits a distinct recorded flight checkout. The remote
@@ -252,22 +257,36 @@ def resolve_profile(args):
             raise ConnectionUnavailable("browser-host-identity", "Choose the existing connection once before direct connect after a browser-machine name reconciliation")
     if recovery and getattr(args, "ssh", None) and not selected:
         return args  # Existing first setup: discover the configured worker project.
+    if recovery and len(selected) > 1 and not name and not staged:
+        projects = [row[1] for row in selected]
+        transports = [transport_identity(project) for project in projects]
+        known_keys = {item[-1] for item in transports if item and item[-1] not in (None, "unavailable")}
+        if (transports[0] and all(item and item[:-1] == transports[0][:-1] for item in transports)
+                and len(known_keys) <= 1):
+            profile = projects[0]
+            args.ssh = profile["settings"]["ssh"]
+            args.expected_ssh_profile = dict(profile["ssh_profile"])
+            if known_keys:
+                args.expected_ssh_profile["host_key_fingerprint"] = next(iter(known_keys))
+            args.profile_context = {"host": profile["context"]["host"]}
+            args.transport_projects = [{"context": project["context"],
+                                        "checkout": project.get("discovery", {}).get("checkout")}
+                                       for project in projects]
+            return args
     if len(selected) != 1:
         raise ValueError("No unique compatible connection profile; run connect once on the browser machine with --ssh EXISTING_ALIAS and --checkout, or select --profile ID. No URL is needed.")
     ident, value, digest = selected[0]
-    for key, setting in value["settings"].items():
-        if key in ("ssh", "card_dir", "remote_python", "remote_state_dir") and getattr(args, key, None) is None:
-            setattr(args, key, setting)
+    discovery = value.get("discovery", {})
+    other_project = recovery and checkout and checkout != discovery.get("checkout")
+    fields = ("ssh",) if other_project else ("ssh", "card_dir", "remote_python", "remote_state_dir")
+    for key in fields:
+        if getattr(args, key, None) is None and key in value["settings"]:
+            setattr(args, key, value["settings"][key])
     args.profile = ident
     args.profile_context = value["context"]
     args.expected_ssh_profile = value.get("ssh_profile")
     args.browser_host_reconciliations = value.get("browser_host_reconciliations", [])
-    discovery = value.get("discovery", {})
-    if recovery and not getattr(args, "checkout", None):
-        args.checkout = discovery.get("checkout")
-        if not args.checkout:
-            raise ValueError("This older connection has no confirmed project discovery binding; select its configured project once on the browser machine")
-    args.discovery = discovery
+    args.discovery = {} if other_project else discovery
     if staged:
         expected = args.expected_ssh_profile
         if (not isinstance(value.get("browser_host"), str) or not value["browser_host"]
@@ -278,6 +297,18 @@ def resolve_profile(args):
         args.pending_browser_host_reconciliation = {"profile": ident, "digest": digest,
             "from": value["browser_host"], "to": socket.gethostname(), "context": value["context"]}
     return args
+
+
+def transport_identity(profile):
+    """Compare verified transport independently of a profile's project."""
+    ssh = profile.get("ssh_profile")
+    host = profile["context"].get("host")
+    alias = profile["settings"].get("ssh")
+    if (not host or not alias or not isinstance(ssh, dict)
+            or ssh.get("authentication") != "verified" or ssh.get("host_trust") != "verified"
+            or any(not ssh.get(key) for key in ("hostname", "user", "port"))):
+        return None
+    return alias, host, ssh["hostname"], ssh["user"], ssh["port"], ssh.get("host_key_fingerprint")
 
 
 def reconcile_browser_host(args):
@@ -1274,8 +1305,9 @@ def bind_helpers(directory):
         return target
 
 
-def connect(args):
-    args = resolve_profile(args)
+def connect(args, *, resolved=False):
+    if not resolved:
+        args = resolve_profile(args)
     args.card_dir = args.card_dir or ".flightcheck/status-card"
     args.remote_python = args.remote_python or "python3"
     if getattr(args, "settings", False):
@@ -1346,9 +1378,13 @@ def remote_targets(args, timeout=8):
                str(PurePosixPath(discovery.get("card_dir") or args.card_dir) / "reply.py"), "recovery-targets"]
     if discovery.get("remote_state_dir"):
         command = ["env", "FLIGHTCHECK_STATE_DIR=" + discovery["remote_state_dir"], *command]
-    script = "cd " + shlex.quote(discovery["checkout"]) + " && " + shlex.join(command)
+    checkout = shlex.quote(remote_path(discovery["checkout"]))
+    script = ("if [ ! -d " + checkout + " ]; then printf '%s\\n' flightcheck-checkout-missing; exit 44; fi; cd "
+              + checkout + " && " + shlex.join(command))
     run = subprocess.run([*ssh_command(args, verbose=True), script], stdin=subprocess.DEVNULL,
                          capture_output=True, text=True, timeout=timeout)
+    if run.returncode == 44 and run.stdout.strip() == "flightcheck-checkout-missing":
+        raise ConnectionUnavailable("worker-checkout", "The saved discovery checkout is unavailable on the SSH worker")
     if run.returncode:
         if (run.returncode == 2 and re.search(
                 r"(?m)^reply\.py: error: argument command: invalid choice: ['\"]recovery-targets['\"](?:\s|$)", run.stderr)):
@@ -1362,13 +1398,19 @@ def remote_targets(args, timeout=8):
     if value.get("status") != "recovery-targets" or not isinstance(value.get("targets"), list):
         raise ValueError("The worker helper cannot discover registered cards; use flightcheck-init's reviewed helper update on that worker")
     expected = getattr(args, "profile_context", None)
-    if expected and any(value.get("context", {}).get(key) != expected.get(key) for key in ("host", "repository")):
+    if expected and any(value.get("context", {}).get(key) != expected[key]
+                        for key in ("host", "repository") if key in expected):
         raise ConnectionUnavailable("worker-identity", "The authenticated SSH destination is a different worker/project; no connection was started")
     if getattr(args, "ssh_profile", None) is not None:
         args.ssh_profile.update(authentication="verified", host_trust="verified")
         match = re.search(r"Server host key: [^\s]+ (SHA256:[A-Za-z0-9+/=]+)", run.stderr)
         if match:
             args.ssh_profile["host_key_fingerprint"] = match.group(1)
+        elif previous := getattr(args, "expected_ssh_profile", None):
+            # OpenSSH multiplexing can authenticate through an existing
+            # master without repeating its verbose server-key line.
+            if all(previous.get(key) == args.ssh_profile[key] for key in ("hostname", "user", "port")):
+                args.ssh_profile["host_key_fingerprint"] = previous.get("host_key_fingerprint", "unavailable")
     return value
 
 
@@ -1384,9 +1426,15 @@ base=Path(os.environ.get("XDG_STATE_HOME") or Path.home()/".local/state")/"fligh
 rows=[]
 if base.exists():
  for p in sorted(base.glob("*/active-checkouts/*.json"))[:32]:
-  if p.is_symlink() or p.stat().st_uid!=os.geteuid() or p.stat().st_mode&0o077: continue
-  v=json.loads(p.read_text())
-  if isinstance(v,dict) and v.get("checkout_binding") and v.get("checkout") not in [r["checkout"] for r in rows]: rows.append(v)
+  try:
+   stat=p.stat()
+   if p.is_symlink() or stat.st_uid!=os.geteuid() or stat.st_mode&0o077 or stat.st_size>65536: continue
+   v=json.loads(p.read_text())
+  except (OSError,ValueError): continue
+  checkout=v.get("checkout") if isinstance(v,dict) else None
+  if (isinstance(checkout,str) and Path(checkout).is_absolute() and Path(checkout).is_dir()
+      and v.get("checkout_binding") and v.get("task") and checkout not in [r["checkout"] for r in rows]):
+   rows.append(v)
 print(json.dumps(rows))'''
     run = subprocess.run([*ssh_command(args, verbose=True), shlex.join([args.remote_python, "-B", "-c", script])],
                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
@@ -1395,11 +1443,12 @@ print(json.dumps(rows))'''
     rows = json.loads(run.stdout)
     if not isinstance(rows, list) or not rows:
         raise ValueError("No configured active project is registered on the worker. Run flightcheck-card in that worker's existing flight; if helpers are absent, use flightcheck-init's reviewed setup first.")
-    if args.checkout:
-        rows = [row for row in rows if row.get("checkout") == args.checkout]
-    if len(rows) != 1:
-        return rows
-    row = rows[0]
+    return [row for row in rows
+            if (not args.checkout or row.get("checkout") == args.checkout)
+            and (not args.task or row.get("task") == args.task)]
+
+
+def select_discovery(args, row):
     args.checkout = row["checkout"]
     # Installed projects publish their actual helper path in their request;
     # try the recorded source form only after resolving this exact project.
@@ -1408,7 +1457,48 @@ print(json.dumps(rows))'''
     args.remote_python = row.get("remote_python") or args.remote_python
     args.discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
                       "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
-    return rows
+    validate(args)
+
+
+def has_owned_project_route(args, *, selected_checkout=None):
+    """Retain an unavailable recorded flight instead of selecting its neighbor."""
+    projects = getattr(args, "transport_projects", None) or [
+        {"context": getattr(args, "profile_context", None) or {}, "checkout": None}]
+    contexts = [project["context"] for project in projects if project["context"].get("repository")
+                and (selected_checkout is None or project["checkout"] != selected_checkout)]
+    if not contexts:
+        return False
+    paths = sorted((connection_state() / "connections").glob("*/connection.json"))
+    if len(paths) > 32:
+        return True
+    for path in paths:
+        if path.is_symlink() or path.parent.is_symlink():
+            continue
+        saved = maintainer.read_json(path)
+        confirmation = saved.get("confirmation")
+        context = confirmation.get("context") if isinstance(confirmation, dict) else None
+        if context and any(all(context.get(key) == expected.get(key) for key in ("host", "repository"))
+                           for expected in contexts):
+            return True
+    return False
+
+
+def discover_registered_project(args, *, require_choice=False):
+    rows = bootstrap_discovery(args)
+    if (len(rows) == 1 and not (args.checkout or args.task)
+            and getattr(args, "transport_projects", None)):
+        require_choice = has_owned_project_route(args, selected_checkout=rows[0]["checkout"])
+    if len(rows) != 1 or require_choice:
+        choices = [{key: row[key] for key in ("checkout", "task")} for row in rows]
+        return {"status": "blocked", "failed_layer": "project-selection", "choices": choices,
+                "error": ("Choose the registered worker project to recover." if choices else
+                          "No matching configured worker project is registered. Resume its existing flight on the worker."),
+                "next_action": {"machine": socket.gethostname(), "context": "registered worker project selection",
+                                "action": "select-registered-project", "ssh": args.ssh,
+                                "reconcile_route": bool(getattr(args, "reconcile_route", False))},
+                "footer": "FlightCheck: &lt; status /&gt;"}
+    select_discovery(args, rows[0])
+    return None
 
 
 def open_card(args, directory, result):
@@ -1577,6 +1667,7 @@ def recover_browser(args):
                 "error": "On " + socket.gethostname() + ", choose the existing SSH connection to the worker once. The skill will discover its registered project/card; no URLs, ports or private paths are needed.",
                 "next_action": {"machine": socket.gethostname(), "context": "local existing SSH connection selection"},
                 "footer": "FlightCheck: &lt; status /&gt;"}
+    registered_selection = not args.card_dir and not args.remote_state_dir
     args.card_dir = args.card_dir or ".flightcheck/status-card"
     args.remote_python = args.remote_python or "python3"
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]*", args.ssh):
@@ -1589,19 +1680,36 @@ def recover_browser(args):
     if (isinstance(previous_profile, dict) and any(previous_profile.get(key) != args.ssh_profile[key]
             for key in ("hostname", "user", "port")) and not args.reconcile_route):
         raise ValueError("The browser machine's effective SSH destination/user/port changed; reconcile this recorded connection explicitly")
-    if not getattr(args, "discovery", None):
-        if args.checkout:
-            args.discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
-                              "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
-        else:
-            rows = bootstrap_discovery(args)
-            if len(rows) != 1:
-                return {"status": "blocked", "failed_layer": "project-selection", "choices": rows,
-                        "error": "Choose the configured worker project once; no URL or flight identifiers are needed.",
-                        "footer": "FlightCheck: &lt; status /&gt;"}
-    observed = remote_targets(args)
+    previous_context = getattr(args, "profile_context", None)
+    from_index = not getattr(args, "discovery", None) and (
+        not args.checkout or registered_selection)
+    if not from_index and not getattr(args, "discovery", None):
+        args.discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
+                          "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
+    if not from_index:
+        try:
+            observed = remote_targets(args)
+        except ConnectionUnavailable as error:
+            if error.layer != "worker-checkout" or not previous_context:
+                raise
+            from_index = True
+    if from_index:
+        chosen = bool(args.checkout or args.task)
+        previous_checkout = getattr(args, "discovery", {}).get("checkout")
+        require_choice = not chosen and has_owned_project_route(args)
+        # The stale runtime was scoped to its checkout. A host-level index
+        # probe uses the worker's standard Python; its locator supplies the
+        # confirmed interpreter for the selected project.
+        args.remote_python = "python3"
+        blocked = discover_registered_project(args, require_choice=require_choice)
+        if blocked:
+            return blocked
+        if previous_context and args.checkout != previous_checkout:
+            args.profile_context = {"host": previous_context["host"]}
+        observed = remote_targets(args)
     args.profile_context = {key: observed["context"].get(key) for key in ("host", "repository")}
-    choices = [row for row in observed["targets"] if not args.task or row["task"] == args.task]
+    choices = [row for row in observed["targets"] if (not args.task or row["task"] == args.task)
+               and (not args.checkout or row["checkout"] == args.checkout)]
     if len(choices) != 1:
         return {"status": "blocked", "failed_layer": "flight-selection", "choices": choices,
                 "error": "Choose the existing flight to recover." if choices else "Run flightcheck-card in the worker's existing flight first; no eligible card request is currently registered.",
@@ -1612,8 +1720,14 @@ def recover_browser(args):
                 "error": "The existing flight's producer lease ended. Resume that flight on " + str(observed["context"].get("host")) + "; then invoke flightcheck-card there and on this browser machine.",
                 "next_action": {"machine": observed["context"].get("host"), "context": "existing worker flight", "codex": "$flightcheck-card", "claude": "/flightcheck-card"},
                 "footer": "FlightCheck: &lt; status /&gt;"}
+    if previous_context and previous_context.get("repository") not in (None, args.profile_context["repository"]):
+        # Create a separate verified binding; the new project cannot prove
+        # that the old project's browser-host reconciliation was completed.
+        selected.profile = None
+        selected.pending_browser_host_reconciliation = None
+        selected.browser_host_reconciliations = []
     reconcile_browser_host(selected)
-    result = connect(selected)
+    result = connect(selected, resolved=True)
     result["ssh_profile"] = selected.ssh_profile
     result["machine"] = "browser"
     result["execution_host"] = socket.gethostname()

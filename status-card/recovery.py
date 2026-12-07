@@ -173,6 +173,8 @@ def automatic(checkout, state, args, result):
     if result.get("status") != "published" and result.get("publication") == "verified":
         result["next_action"] = {"machine": "machine displaying the browser", "context": "local execution",
                                  "codex": "$flightcheck-card", "claude": "/flightcheck-card"}
+        if indexed and selected:
+            result["next_action"]["selection"] = {"checkout": request["checkout"], "task": request["task"]}
         diagnostic = result.get("native_diagnostic") or (result.get("guidance") if result.get("status") == "incomplete" else None)
         next_step = ("Card published on " + socket.gethostname() + ". Attempt supported native preview opening independently of browser inspection. "
                      "If the browser-machine connector is stopped, run $flightcheck-card in Codex or /flightcheck-card in Claude "
