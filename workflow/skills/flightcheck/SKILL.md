@@ -1,6 +1,6 @@
 ---
 name: flightcheck
-description: start a flight — e.g. flightcheck issue \#101
+description: "start a flight — e.g. flightcheck issue #42"
 ---
 
 ## Own the flight

@@ -1,5 +1,7 @@
 """Explicit terminal setup; no package-install/import-time project mutations."""
 import argparse
+import ast
+import configparser
 import difflib
 import json
 import os
@@ -19,7 +21,32 @@ TERMINAL_BANNER = """██████  ██      ██████   ██
 ██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ████
 █████   ██        ██    ██ ███  ██████    ██    ██      ██████  █████   ██      ███
 ██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ████
-██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██"""
+██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
+██      ██████  ██████   █████  ██  ██    ██     █████  ██  ██  ██████   █████  ██  ██"""
+
+# Run with isolated startup and site initialization disabled. Inspect the
+# selected environment's normal package directories without importing the runner.
+CHECK_RUNNER_PROBE = """
+from importlib.machinery import PathFinder
+from pathlib import Path
+import site
+import sys
+
+# The saved check starts in the project and would load a local module first.
+runner = sys.argv[1]
+names = ("pytest", "_pytest") if runner == "pytest" else ("unittest",)
+if any(PathFinder.find_spec(name, [str(Path.cwd())]) for name in names):
+    sys.exit(1)
+search = sys.path
+if runner == "pytest":
+    bin_dir = Path(sys.executable).parent
+    prefix = next((path for path in (bin_dir, bin_dir.parent) if (path / "pyvenv.cfg").is_file()),
+                  Path(sys.prefix))
+    search = site.getsitepackages([str(prefix)])
+package = PathFinder.find_spec(runner, search)
+locations = package.submodule_search_locations if package else None
+sys.exit(0 if locations and PathFinder.find_spec(runner + ".__main__", locations) else 1)
+"""
 
 PIN = ".flightcheck/distribution.json"
 ADAPTER_COMPONENTS = (
@@ -116,17 +143,170 @@ def read_plan(path):
     return value
 
 
+def terminal_input(prompt):
+    return input("\n\n" + prompt)
+
+
 def ask(label, default=None, *, hint=None):
     prompt = label
     if default is not None:
         prompt += " [" + str(default) + "]"
     if hint:
         prompt += " (" + hint + ")"
-    response = input(prompt + ": ").strip()
+    response = terminal_input(prompt + ": ").strip()
     value = response or default
     if not value:
         raise ValueError("A value is required for " + label)
     return value
+
+
+def is_pytest_fixture(decorator, pytest_modules, fixture_names):
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Name):
+        return target.id in fixture_names
+    return (isinstance(target, ast.Attribute) and target.attr == "fixture"
+            and isinstance(target.value, ast.Name) and target.value.id in pytest_modules)
+
+
+def test_conventions(path):
+    try:
+        with path.open("rb") as stream:
+            source = stream.read(65_537)
+        if len(source) > 65_536:
+            return False, False
+        module = ast.parse(source)
+    except (OSError, SyntaxError, ValueError):
+        return False, False
+    modules = set()
+    cases = set()
+    pytest_modules = set()
+    fixture_names = set()
+    for node in module.body:
+        if isinstance(node, ast.Import):
+            modules.update(name.asname or name.name for name in node.names if name.name == "unittest")
+            pytest_modules.update(name.asname or name.name for name in node.names if name.name == "pytest")
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "unittest":
+                cases.update(name.asname or name.name for name in node.names if name.name == "TestCase")
+            if node.module == "pytest":
+                fixture_names.update(name.asname or name.name for name in node.names if name.name == "fixture")
+    bindings = set()
+    for node in ast.walk(module):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr == "__test__":
+            bindings.add(node.attr)
+        elif isinstance(node, ast.alias):
+            bindings.add(node.asname or node.name.split(".", 1)[0])
+    # Explicit collection customizations require a manually confirmed check.
+    pytest = (
+        not bindings.intersection(("__test__", "pytest_plugins", "__getattr__"))
+        and any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+                and not any(is_pytest_fixture(decorator, pytest_modules, fixture_names)
+                            for decorator in node.decorator_list)
+                for node in module.body)
+    )
+    if bindings.intersection(("load_tests", "__getattr__")):
+        return False, pytest
+    for node in module.body:
+        if isinstance(node, ast.ClassDef):
+            if not any(isinstance(method, ast.FunctionDef) and method.name.startswith("test")
+                       for method in node.body):
+                continue
+            for base in node.bases:
+                if isinstance(base, ast.Name) and base.id in cases:
+                    return True, pytest
+                if (isinstance(base, ast.Attribute) and base.attr == "TestCase"
+                        and isinstance(base.value, ast.Name) and base.value.id in modules):
+                    return True, pytest
+    return False, pytest
+
+
+def tracked_check_files(module, root):
+    try:
+        files = module.git(root, "-c", "core.fsmonitor=false", "ls-files", "-z", "--",
+                           "pytest.ini", "pyproject.toml", ":(glob)tests/test_*.py")
+    except module.SetupError:
+        return set()
+    return set(files.split("\0")) - {""}
+
+
+def pytest_convention(root, tracked):
+    config = root / "pytest.ini"
+    if "pytest.ini" in tracked or os.path.lexists(config):
+        if "pytest.ini" not in tracked or not config.is_file() or config.is_symlink():
+            raise ValueError("Pytest configuration is unavailable.")
+        with config.open("rb") as stream:
+            content = stream.read(65_537)
+        if len(content) > 65_536:
+            raise ValueError("Pytest configuration exceeds the inspection limit.")
+        settings = configparser.ConfigParser(interpolation=None)
+        settings.read_string(content.decode("utf-8"))
+        if not settings.has_section("pytest"):
+            raise ValueError("Missing pytest configuration section.")
+        options = settings["pytest"]
+        if set(options) - {"testpaths"} or options.get("testpaths", "tests").split() != ["tests"]:
+            raise ValueError("Custom pytest settings need a manually confirmed check.")
+        return "tracked pytest.ini and tests/test_*.py"
+    config = root / "pyproject.toml"
+    if "pyproject.toml" not in tracked or not config.is_file() or config.is_symlink():
+        return None
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    with config.open("rb") as stream:
+        content = stream.read(65_537)
+    if len(content) > 65_536:
+        raise ValueError("Pytest configuration exceeds the inspection limit.")
+    values = tomllib.loads(content.decode())
+    options = values.get("tool", {}).get("pytest", {}).get("ini_options", {})
+    if options == {"testpaths": ["tests"]}:
+        return "tracked pyproject.toml declares pytest testpaths = [\"tests\"]"
+    if options:
+        raise ValueError("Custom pytest settings need a manually confirmed check.")
+    return None
+
+
+def suggest_project_check(root, python, tracked):
+    """Recognize bounded tracked Python conventions without executing them."""
+    if (root / "tests").is_symlink():
+        return None
+    competing = (".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg",
+                 "conftest.py", "tests/conftest.py")
+    if any(os.path.lexists(root / name) for name in competing):
+        return None
+    tests = [root / name for name in tracked if name.startswith("tests/")]
+    if not 0 < len(tests) <= 32 or any(path.is_symlink() or not path.is_file() for path in tests):
+        return None
+    try:
+        pytest_evidence = pytest_convention(root, tracked)
+    except (OSError, ValueError, AttributeError, configparser.Error):
+        return None
+    unittest_tests, pytest_tests = zip(*(test_conventions(path) for path in tests))
+    if pytest_evidence and all(pytest_tests) and not any(unittest_tests):
+        if any(os.environ.get(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")):
+            return None
+        arguments = ["pytest"]
+        evidence = pytest_evidence
+    elif not pytest_evidence and all(unittest_tests):
+        arguments = ["unittest", "discover", "-s", "tests"]
+        evidence = "tracked unittest TestCase files in tests/"
+    else:
+        return None
+    if any(os.environ.get(name) for name in ("PYTHONHOME", "PYTHONPATH")):
+        return None
+    python = str(root / Path(python).expanduser())
+    try:
+        probe = subprocess.run([python, "-I", "-S", "-B", "-c", CHECK_RUNNER_PROBE, arguments[0]], cwd=root,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if probe.returncode == 0:
+        return [python, "-B", "-m", *arguments], evidence
+    return None
 
 
 def choices(module, root, agent, path, *, interactive):
@@ -161,10 +341,19 @@ def choices(module, root, agent, path, *, interactive):
         "policy_reference": "Existing project instructions and owner-confirmed terminal setup",
         "reviewer_access": "Pending native read-only probe; no automatic grants",
     }
-    # inspect reports tool/configuration hints, which cannot establish a safe project command.
     preview_configuration(agent, config)
     print("Project check: pending. Setup is incomplete.")
-    command = shlex.split(input("Existing non-mutating project check command (enter to leave setup pending): "))
+    suggested = suggest_project_check(root, config["python"], tracked_check_files(module, root))
+    command = []
+    if suggested:
+        argv, evidence = suggested
+        print("\nDetected project check")
+        print("  " + shlex.join(argv))
+        print("  Evidence: " + evidence)
+        if terminal_input("Use this project check? [y/N]: ").strip().lower() in ("y", "yes"):
+            command = argv
+    if not command:
+        command = shlex.split(terminal_input("Existing non-mutating project check command (enter to leave setup pending): "))
     if not command:
         raise ValueError("To finish setup, rerun init with the project's real check, use guided flightcheck-init, "
                          "or pass a private --config file with the check and phase")
@@ -756,7 +945,7 @@ def main(argv=None):
             if not args.json:
                 print("Saved plan: " + str(path))
                 print("Apply: flightcheck init " + shlex.quote(str(root)) + " --apply " + shlex.quote(str(path)))
-            if interactive and input("Apply this complete installation? [y/N]: ").strip().lower() in ("y", "yes"):
+            if interactive and terminal_input("Apply this complete installation? [y/N]: ").strip().lower() in ("y", "yes"):
                 return execute(root, path, False)
             return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

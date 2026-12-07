@@ -439,6 +439,10 @@ class RenameAndRenderTests(Fixture):
             self.assertEqual(sources, {"workflow/skills/flightcheck/" + relative})
         codex, claude = (project / base / "flightcheck" for base in CLIENT_ROOTS.values())
         self.assertEqual(body(codex / "SKILL.md"), body(claude / "SKILL.md"))
+        self.assertIn("flightcheck start #42", (PRODUCT / "README.md").read_text())
+        for folder in (codex, claude):
+            self.assertEqual(frontmatter(folder / "SKILL.md")["description"],
+                             "start a flight — e.g. flightcheck issue #42")
         self.assertEqual((codex / "references/task-status.md").read_bytes(), (claude / "references/task-status.md").read_bytes())
         self.assertFalse((PRODUCT / "workflow/skills" / LEGACY).exists(), "no legacy canonical skill remains")
         original = original_root()

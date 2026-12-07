@@ -68,56 +68,41 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    If you downloaded a ZIP and Git reports not a git repository, clone the repository from GitHub and open the folder Git creates.
 
 
-2. **Install FlightCheck.** Use Python 3.9 or later to install the CLI in a dedicated Python environment outside your project so you can use it across checkouts.
+2. **Install FlightCheck.** Use Python 3.9 or later. Choose one install below.
 
+   **Stable release**
    ```sh
    python3 -m venv "$HOME/.local/share/flightcheck/tool"
    "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install flightcheck
-   ```
-
-   To try the release candidate, wait until [0.2.0rc1 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0rc1/).
-   Then use this exact pin in a fresh tool environment:
-
-   ```sh
-   python3 -m venv "$HOME/.local/share/flightcheck/venvs/0.2.0rc1"
-   "$HOME/.local/share/flightcheck/venvs/0.2.0rc1/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc1
-   ```
-
-   Add the tool environment you chose to PATH. For the stable install above:
-   ```sh
    export PATH="$HOME/.local/share/flightcheck/tool/bin:$PATH"
    ```
 
-   For the release candidate:
-
+   **0.2.0rc2 Release candidate**
    ```sh
-   export PATH="$HOME/.local/share/flightcheck/venvs/0.2.0rc1/bin:$PATH"
+   python3 -m venv "$HOME/.local/share/flightcheck/venvs/0.2.0rc2"
+   "$HOME/.local/share/flightcheck/venvs/0.2.0rc2/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc2
+   export PATH="$HOME/.local/share/flightcheck/venvs/0.2.0rc2/bin:$PATH"
    ```
 
-
-3. **Set up your project.** In the same terminal, you should still be at your project's top-level folder. Run:
+3. **Set up your project.** Run this from your project’s top-level folder.
 
    ```sh
    flightcheck init .
    ```
 
-   Choose Codex, Claude, or both. When prompted, enter your project’s existing non-mutating check command, then review and approve the setup preview.
+   Choose Codex, Claude, or both. Press `Y` to accept a suggested project check, or enter your project’s existing non-mutating check command. Review and approve the setup preview. Wait for `Setup verified`.
 
-   Continue when you see `Setup verified.`
+4. **Review your settings.** Open a fresh chat in the same project. Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude to review your settings and make any changes.
 
-4. **Open a fresh chat.** Start a fresh chat in the same project folder. Type `$` in Codex or `/` in Claude to confirm that the four FlightCheck skills appear.
+5. **Start your first flight.** After reviewing your settings, open a fresh chat in the same project. Type `$` in Codex or `/` in Claude to check that the four skills below appear.
 
-   Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude to review the defaults and customize your project settings.
-
-5. **Start a flight.**
-
-   Replace `#42` with your issue number. Use `$flightcheck start #42` in Codex or `/flightcheck start #42` in Claude to start a flight.
+   Use `$flightcheck start #42` in Codex or `/flightcheck start #42` in Claude. Replace `#42` with your issue number.
 
    See [Setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) for additional information.
 
 **Available skills**
 
-These names apply to `0.2.0rc1` and current source. The stable `0.1.0` package uses the former `develop-change` entry point.
+These names apply to `0.2.0rc2` and current source. The stable `0.1.0` package uses the former `develop-change` entry point.
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |
