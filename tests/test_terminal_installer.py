@@ -564,6 +564,36 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
         self.assertFalse(imported.exists())
 
+    def test_pytest_suggestion_ignores_fixture_named_like_a_test(self):
+        (self.project / "tests").mkdir()
+        test_file = self.project / "tests/test_smoke.py"
+        imported = self.root / "test-smoke-imported"
+        prefix = "import pytest\nfrom pathlib import Path\n" + f"Path({str(imported)!r}).touch()\n"
+        smoke = "def test_smoke(): pass\n"
+        test_file.write_text(prefix + "@pytest.fixture\n" + smoke)
+        (self.project / "pytest.ini").write_text("[pytest]\n")
+        self.git("add", "pytest.ini", "tests/test_smoke.py")
+        startup = [("Project Python (existing environment) [", sys.executable),
+                   ("Actual default branch (suggested: trunk)", "trunk"),
+                   ("Private evidence directory outside project [", "")]
+        options = ("--agent", "codex")
+        manual = ("Existing non-mutating project check command", "")
+        code, output = self.terminal_at_prompts([*startup, manual], options=options)
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("Detected project check", output)
+        self.assertFalse(self.plan_path.exists())
+        self.assertFalse((self.project / ".flightcheck").exists())
+        self.assertFalse(imported.exists())
+
+        test_file.write_text(prefix + smoke)
+        confirm = ("Use this project check? [y/N]: ", "Y")
+        apply = ("Apply this complete installation? [y/N]: ", "n")
+        code, output = self.terminal_at_prompts([*startup, confirm, apply], options=options)
+        self.assertEqual(code, 0, output)
+        plan = json.loads(self.plan_path.read_text())
+        self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
+        self.assertFalse(imported.exists())
+
     def test_pytest_suggestion_rejects_a_project_module_that_shadows_pytest(self):
         (self.project / "tests").mkdir()
         (self.project / "tests/test_smoke.py").write_text("def test_smoke(): pass\n")

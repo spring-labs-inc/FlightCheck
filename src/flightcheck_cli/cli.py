@@ -160,6 +160,14 @@ def ask(label, default=None, *, hint=None):
     return value
 
 
+def is_pytest_fixture(decorator, pytest_modules, fixture_names):
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Name):
+        return target.id in fixture_names
+    return (isinstance(target, ast.Attribute) and target.attr == "fixture"
+            and isinstance(target.value, ast.Name) and target.value.id in pytest_modules)
+
+
 def test_conventions(path):
     try:
         with path.open("rb") as stream:
@@ -171,6 +179,17 @@ def test_conventions(path):
         return False, False
     modules = set()
     cases = set()
+    pytest_modules = set()
+    fixture_names = set()
+    for node in module.body:
+        if isinstance(node, ast.Import):
+            modules.update(name.asname or name.name for name in node.names if name.name == "unittest")
+            pytest_modules.update(name.asname or name.name for name in node.names if name.name == "pytest")
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "unittest":
+                cases.update(name.asname or name.name for name in node.names if name.name == "TestCase")
+            if node.module == "pytest":
+                fixture_names.update(name.asname or name.name for name in node.names if name.name == "fixture")
     bindings = set()
     for node in ast.walk(module):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -184,15 +203,13 @@ def test_conventions(path):
     # Explicit collection customizations require a manually confirmed check.
     pytest = (
         not bindings.intersection(("__test__", "pytest_plugins", "__getattr__"))
-        and any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_") for node in module.body)
+        and any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+                and not any(is_pytest_fixture(decorator, pytest_modules, fixture_names)
+                            for decorator in node.decorator_list)
+                for node in module.body)
     )
     if bindings.intersection(("load_tests", "__getattr__")):
         return False, pytest
-    for node in module.body:
-        if isinstance(node, ast.Import):
-            modules.update(name.asname or name.name for name in node.names if name.name == "unittest")
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "unittest":
-            cases.update(name.asname or name.name for name in node.names if name.name == "TestCase")
     for node in module.body:
         if isinstance(node, ast.ClassDef):
             if not any(isinstance(method, ast.FunctionDef) and method.name.startswith("test")
