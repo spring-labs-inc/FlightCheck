@@ -32,6 +32,9 @@ from pathlib import Path
 import site
 import sys
 
+# The saved check starts in the project and would load a local module first.
+if any(PathFinder.find_spec(name, [str(Path.cwd())]) for name in ("pytest", "_pytest")):
+    sys.exit(1)
 bin_dir = Path(sys.executable).parent
 prefix = next((path for path in (bin_dir, bin_dir.parent) if (path / "pyvenv.cfg").is_file()),
               Path(sys.prefix))
@@ -252,6 +255,8 @@ def suggest_project_check(root, python, tracked):
     unittest_tests, pytest_tests = zip(*(test_conventions(path) for path in tests))
     python = str(root / Path(python).expanduser())
     if pytest_evidence and all(pytest_tests) and not any(unittest_tests):
+        if any(os.environ.get(name) for name in ("PYTHONHOME", "PYTHONPATH", "PYTEST_ADDOPTS", "PYTEST_PLUGINS")):
+            return None
         try:
             probe = subprocess.run([python, "-I", "-S", "-B", "-c", PYTEST_PROBE], cwd=root,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
