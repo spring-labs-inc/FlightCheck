@@ -90,9 +90,15 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    flightcheck init .
    ```
 
-   Choose Codex, Claude, or both. Press `Y` to accept a suggested project check, or enter your project’s existing non-mutating check command. Review and approve the setup preview. Wait for `Setup verified`.
+   Choose Codex, Claude, or both. Press `Y` to accept a suggested project check, or enter your project’s existing non-mutating check command. Review and approve the setup preview. Once you see `Setup verified`, run:
 
-4. **Review your settings.** Open a fresh chat in the same project. Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude to review your settings and make any changes.
+   ```sh
+   flightcheck doctor .
+   ```
+
+   Check for `ready_for_client_probe`.
+
+4. **Review your settings.** Open a fresh chat in the same project. Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude. Choose a setting to review or update, then select **EXIT** when finished.
 
 5. **Start your first flight.** After reviewing your settings, open a fresh chat in the same project. Type `$` in Codex or `/` in Claude to check that the four skills below appear.
 
