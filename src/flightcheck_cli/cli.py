@@ -166,23 +166,32 @@ def test_conventions(path):
             source = stream.read(65_537)
         if len(source) > 65_536:
             return False, False
-        body = ast.parse(source).body
+        module = ast.parse(source)
     except (OSError, SyntaxError, ValueError):
         return False, False
     modules = set()
     cases = set()
-    pytest = any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_") for node in body)
-    for node in body:
+    bindings = set()
+    for node in ast.walk(module):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings.add(node.id)
+        elif isinstance(node, ast.alias):
+            bindings.add(node.asname or node.name.split(".", 1)[0])
+    # Explicit collection customizations require a manually confirmed check.
+    pytest = (
+        not bindings.intersection(("__test__", "pytest_plugins", "__getattr__"))
+        and any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_") for node in module.body)
+    )
+    if bindings.intersection(("load_tests", "__getattr__")):
+        return False, pytest
+    for node in module.body:
         if isinstance(node, ast.Import):
             modules.update(name.asname or name.name for name in node.names if name.name == "unittest")
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "unittest":
             cases.update(name.asname or name.name for name in node.names if name.name == "TestCase")
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store) and name.id == "__test__"
-                   for target in targets for name in ast.walk(target)):
-                pytest = False
-    for node in body:
+    for node in module.body:
         if isinstance(node, ast.ClassDef):
             if not any(isinstance(method, ast.FunctionDef) and method.name.startswith("test")
                        for method in node.body):

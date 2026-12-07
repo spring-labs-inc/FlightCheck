@@ -593,6 +593,31 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertEqual(saved["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "unittest", "discover", "-s", "tests"])
         self.assertFalse(marker.exists())
 
+    def test_unittest_suggestion_leaves_custom_discovery_pending(self):
+        (self.project / "tests").mkdir()
+        test_file = self.project / "tests/test_smoke.py"
+        smoke = "import unittest\nclass Smoke(unittest.TestCase):\n    def test_smoke(self): pass\n"
+        test_file.write_text(smoke + "\ndef load_tests(loader, tests, pattern):\n    return unittest.TestSuite()\n")
+        self.git("add", "tests/test_smoke.py")
+        startup = [("Project Python (existing environment) [", BASE_PYTHON),
+                   ("Actual default branch (suggested: trunk)", "trunk"),
+                   ("Private evidence directory outside project [", "")]
+        options = ("--agent", "codex")
+        manual = ("Existing non-mutating project check command", "")
+        code, output = self.terminal_at_prompts([*startup, manual], options=options)
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("Detected project check", output)
+        self.assertFalse(self.plan_path.exists())
+        self.assertFalse((self.project / ".flightcheck").exists())
+
+        test_file.write_text(smoke)
+        confirm = ("Use this project check? [y/N]: ", "Y")
+        apply = ("Apply this complete installation? [y/N]: ", "Y")
+        code, output = self.terminal_at_prompts([*startup, confirm, apply], options=options)
+        self.assertEqual(code, 0, output)
+        saved = json.loads((self.project / ".flightcheck/project.json").read_text())
+        self.assertEqual(saved["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "unittest", "discover", "-s", "tests"])
+
     def test_terminal_pending_check_stays_unconfigured(self):
         for hints in ((), ("Makefile", "package.json")):
             with self.subTest(hints=hints):
