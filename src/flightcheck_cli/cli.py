@@ -1,5 +1,6 @@
 """Explicit terminal setup; no package-install/import-time project mutations."""
 import argparse
+import ast
 import difflib
 import json
 import os
@@ -19,7 +20,8 @@ TERMINAL_BANNER = """██████  ██      ██████   ██
 ██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ████
 █████   ██        ██    ██ ███  ██████    ██    ██      ██████  █████   ██      ███
 ██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ████
-██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██"""
+██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
+██      ██████  ██████   █████  ██  ██    ██     █████  ██  ██  ██████   █████  ██  ██"""
 
 PIN = ".flightcheck/distribution.json"
 ADAPTER_COMPONENTS = (
@@ -116,17 +118,97 @@ def read_plan(path):
     return value
 
 
+def terminal_input(prompt):
+    return input("\n\n" + prompt)
+
+
 def ask(label, default=None, *, hint=None):
     prompt = label
     if default is not None:
         prompt += " [" + str(default) + "]"
     if hint:
         prompt += " (" + hint + ")"
-    response = input(prompt + ": ").strip()
+    response = terminal_input(prompt + ": ").strip()
     value = response or default
     if not value:
         raise ValueError("A value is required for " + label)
     return value
+
+
+def uses_unittest(path):
+    try:
+        with path.open("rb") as stream:
+            source = stream.read(65_537)
+        if len(source) > 65_536:
+            return False
+        body = ast.parse(source).body
+    except (OSError, SyntaxError, ValueError):
+        return False
+    modules = set()
+    cases = set()
+    for node in body:
+        if isinstance(node, ast.Import):
+            modules.update(name.asname or name.name for name in node.names if name.name == "unittest")
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "unittest":
+            cases.update(name.asname or name.name for name in node.names if name.name == "TestCase")
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                if isinstance(base, ast.Name) and base.id in cases:
+                    return True
+                if (isinstance(base, ast.Attribute) and base.attr == "TestCase"
+                        and isinstance(base.value, ast.Name) and base.value.id in modules):
+                    return True
+    return False
+
+
+def tracked_check_files(module, root):
+    try:
+        files = module.git(root, "-c", "core.fsmonitor=false", "ls-files", "-z", "--",
+                           "pytest.ini", "pyproject.toml", ":(glob)tests/test_*.py")
+    except module.SetupError:
+        return set()
+    return set(files.split("\0")) - {""}
+
+
+def pytest_convention(root, tracked):
+    config = root / "pytest.ini"
+    if "pytest.ini" in tracked and config.is_file() and not config.is_symlink():
+        return "tracked pytest.ini and tests/test_*.py"
+    config = root / "pyproject.toml"
+    if "pyproject.toml" not in tracked or not config.is_file() or config.is_symlink():
+        return None
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    try:
+        with config.open("rb") as stream:
+            content = stream.read(65_537)
+        if len(content) > 65_536:
+            return None
+        values = tomllib.loads(content.decode())
+        if values.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("testpaths") == ["tests"]:
+            return "tracked pyproject.toml declares pytest testpaths = [\"tests\"]"
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def suggest_project_check(root, python, tracked):
+    """Recognize bounded tracked Python conventions without executing them."""
+    if (root / "tests").is_symlink():
+        return None
+    tests = [root / name for name in tracked if name.startswith("tests/")]
+    if not 0 < len(tests) <= 32 or any(path.is_symlink() or not path.is_file() for path in tests):
+        return None
+    pytest_evidence = pytest_convention(root, tracked)
+    unittest_tests = [uses_unittest(path) for path in tests]
+    if pytest_evidence and not any(unittest_tests):
+        return [python, "-B", "-m", "pytest"], pytest_evidence
+    if not pytest_evidence and all(unittest_tests):
+        return [python, "-B", "-m", "unittest", "discover", "-s", "tests"], "tracked unittest TestCase files in tests/"
+    return None
 
 
 def choices(module, root, agent, path, *, interactive):
@@ -161,10 +243,19 @@ def choices(module, root, agent, path, *, interactive):
         "policy_reference": "Existing project instructions and owner-confirmed terminal setup",
         "reviewer_access": "Pending native read-only probe; no automatic grants",
     }
-    # inspect reports tool/configuration hints, which cannot establish a safe project command.
     preview_configuration(agent, config)
     print("Project check: pending. Setup is incomplete.")
-    command = shlex.split(input("Existing non-mutating project check command (enter to leave setup pending): "))
+    suggested = suggest_project_check(root, config["python"], tracked_check_files(module, root))
+    command = []
+    if suggested:
+        argv, evidence = suggested
+        print("\nDetected project check")
+        print("  " + shlex.join(argv))
+        print("  Evidence: " + evidence)
+        if terminal_input("Use this project check? [y/N]: ").strip().lower() in ("y", "yes"):
+            command = argv
+    if not command:
+        command = shlex.split(terminal_input("Existing non-mutating project check command (enter to leave setup pending): "))
     if not command:
         raise ValueError("To finish setup, rerun init with the project's real check, use guided flightcheck-init, "
                          "or pass a private --config file with the check and phase")
@@ -756,7 +847,7 @@ def main(argv=None):
             if not args.json:
                 print("Saved plan: " + str(path))
                 print("Apply: flightcheck init " + shlex.quote(str(root)) + " --apply " + shlex.quote(str(path)))
-            if interactive and input("Apply this complete installation? [y/N]: ").strip().lower() in ("y", "yes"):
+            if interactive and terminal_input("Apply this complete installation? [y/N]: ").strip().lower() in ("y", "yes"):
                 return execute(root, path, False)
             return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

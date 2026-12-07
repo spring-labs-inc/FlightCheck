@@ -210,7 +210,7 @@ class TerminalInstallerTests(unittest.TestCase):
 
     def test_fresh_terminal_interview_previews_defaults_and_apply(self):
         check = "git diff --check"
-        banner = "\n".join((PRODUCT / "README.md").read_text().splitlines()[1:7])
+        banner = "\n".join((PRODUCT / "README.md").read_text().splitlines()[1:8])
         for approval in ("", "n"):
             with self.subTest(approval=approval):
                 denied = self.terminal(["claude", "", "trunk", "", check, approval],
@@ -218,10 +218,12 @@ class TerminalInstallerTests(unittest.TestCase):
                 self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
                 self.assertTrue(denied.stdout.startswith(
                     banner + "\n\n\nThanks for starting FlightCheck configuration! Crew boards first, let's get started:"))
-                for fragment in ("Client (codex, claude, or both): ",
-                                 "Project Python (existing environment) [" + BASE_PYTHON + "] (enter to accept): ",
-                                 "Actual default branch (suggested: trunk) (type in the branch name): ",
-                                 "Private evidence directory outside project [",
+                for fragment in ("\n\nClient (codex, claude, or both): ",
+                                 "\n\nProject Python (existing environment) [" + BASE_PYTHON + "] (enter to accept): ",
+                                 "\n\nActual default branch (suggested: trunk) (type in the branch name): ",
+                                 "\n\nPrivate evidence directory outside project [",
+                                 "\n\nExisting non-mutating project check command",
+                                 "\n\nApply this complete installation? [y/N]: ",
                                  "(enter to accept): ",
                                  "Activation: opt-in", "Delivery: No provider writes without owner approval",
                                  "Minor follow-ups: Inherit the main tracker when configured",
@@ -249,6 +251,59 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertFalse((self.project / ".agents").exists(), "Explicit Claude selection must not install Codex")
         saved = json.loads(self.plan_path.read_text())
         self.assertEqual(saved["configuration"]["checks"], project["checks"])
+
+    def test_terminal_check_suggestion_requires_confirmation(self):
+        tests = self.project / "tests"
+        tests.mkdir()
+        test_file = tests / "test_smoke.py"
+        test_file.write_text("import unittest\nraise RuntimeError('setup must not run tests')\n"
+                             "class Smoke(unittest.TestCase):\n    pass\n")
+        self.git("add", "tests/test_smoke.py")
+        answers = ["", "trunk", ""]
+        args = ("--agent", "codex", "--plan", self.plan_path)
+        for response in ("Y", "yes"):
+            result = self.terminal([*answers, response, "n"], *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Evidence: tracked unittest TestCase files in tests/", result.stdout)
+            self.assertIn("\n\nUse this project check? [y/N]: ", result.stdout)
+            plan = json.loads(self.plan_path.read_text())
+            self.assertEqual(plan["configuration"]["checks"][0]["command"],
+                             [BASE_PYTHON, "-B", "-m", "unittest", "discover", "-s", "tests"])
+        self.plan_path.unlink()
+        for response in ("", "n"):
+            with self.subTest(response=response):
+                empty = self.terminal([*answers, response, ""], *args)
+                self.assertEqual(empty.returncode, 1, empty.stdout + empty.stderr)
+                self.assertIn("leave setup pending", empty.stdout)
+                self.assertFalse(self.plan_path.exists())
+                self.assertFalse((self.project / ".flightcheck").exists())
+
+        (self.project / "pytest.ini").write_text("[pytest]\n")
+        self.git("add", "pytest.ini")
+        mixed = self.terminal([*answers, ""], *args)
+        self.assertEqual(mixed.returncode, 1, mixed.stdout + mixed.stderr)
+        self.assertNotIn("Detected project check", mixed.stdout)
+        self.assertFalse(self.plan_path.exists())
+
+        test_file.write_text("def test_smoke():\n    raise RuntimeError('setup must not run tests')\n")
+        result = self.terminal([*answers, "y", "n"], *args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Evidence: tracked pytest.ini and tests/test_*.py", result.stdout)
+        plan = json.loads(self.plan_path.read_text())
+        self.assertEqual(plan["configuration"]["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "pytest"])
+        override = self.terminal([*answers, "n", "git diff --check", "n"], *args)
+        self.assertEqual(override.returncode, 0, override.stdout + override.stderr)
+        plan = json.loads(self.plan_path.read_text())
+        self.assertEqual(plan["configuration"]["checks"][0]["command"], ["git", "diff", "--check"])
+        if sys.version_info >= (3, 11):
+            self.git("rm", "pytest.ini")
+            (self.project / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+            self.git("add", "pyproject.toml")
+            result = self.terminal([*answers, "yes", "n"], *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('tracked pyproject.toml declares pytest testpaths = ["tests"]', result.stdout)
+            plan = json.loads(self.plan_path.read_text())
+            self.assertEqual(plan["configuration"]["checks"][0]["command"], [BASE_PYTHON, "-B", "-m", "pytest"])
 
     def test_terminal_pending_check_stays_unconfigured(self):
         for hints in ((), ("Makefile", "package.json")):
@@ -539,7 +594,8 @@ with installer() as (_,root,*rest):
         quickstart = readme.split("## Get started", 1)[1].split("**Available skills**", 1)[0]
         self.assertNotIn("Install FlightCheck from https://github.com", readme)
         self.assertIn("   flightcheck init .\n", quickstart)
-        self.assertNotIn("flightcheck doctor", quickstart)
+        self.assertIn("flightcheck doctor .", quickstart)
+        self.assertIn("ready_for_client_probe", quickstart)
         self.assertNotIn("[PyPI distribution]", readme)
         self.assertLess(readme.index("## Get started"), readme.index("## Guides"))
         self.assertTrue(readme.rstrip().endswith("[bug reports and feature requests are welcome](https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md)."))

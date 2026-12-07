@@ -101,15 +101,13 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    flightcheck init .
    ```
 
-   Choose Codex, Claude, or both. When prompted, enter your project’s existing non-mutating check command, then review and approve the setup preview.
+   Choose Codex, Claude, or both. If setup suggests a project check, review the command and press `Y` to use it. You can also enter your project’s existing non-mutating check command. Review and approve the complete setup preview.
 
-   Continue when you see `Setup verified.`
+   You can also use the optional user-scope `flightcheck-init` skill to guide setup in chat. Before project setup, this bootstrap is the only FlightCheck skill you may see. See [how to install the setup skill](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#before-a-project-is-configured).
 
-4. **Open a fresh chat.** Start a fresh chat in the same project folder. Type `$` in Codex or `/` in Claude to confirm that the four FlightCheck skills appear.
+4. **Verify setup.** After terminal or guided Apply succeeds, run `flightcheck doctor .` from the project root. Continue when it reports `ready_for_client_probe`.
 
-   Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude to review the defaults and customize your project settings.
-
-5. **Start a flight.**
+5. **Start your first flight in a fresh chat.** Open a new chat rooted in the configured project. Type `$` in Codex or `/` in Claude to verify that the four project skills below appear. In Codex, the optional bootstrap may also appear as **Local file**. Use the **Project** entry for the project's `flightcheck-init`.
 
    Replace `#42` with your issue number. Use `$flightcheck start #42` in Codex or `/flightcheck start #42` in Claude to start a flight.
 

@@ -98,10 +98,15 @@ The preview shows the effective defaults, including explicit opt-in and delivery
 requiring owner approval for provider writes. A project interpreter inside the
 disposable FlightCheck tool environment is refused.
 
-Setup requires the project's real non-mutating check. When the check is
-pending, enter the existing command to finish the preview. A check entered this
-way uses the `authoritative` phase. Press Enter at that prompt to leave setup
-pending. You can finish later by rerunning `init`, using guided
+Setup requires the project's real non-mutating check. In interactive setup, the
+CLI can suggest a command using tracked Python tests in `tests/` with a clear
+`unittest` or `pytest` convention. Pytest detection uses `pytest.ini` or,
+on Python 3.11+, a `pyproject.toml` that specifies `testpaths = ["tests"]`.
+The suggestion shows the command and
+what was detected. Press `Y` to use it, or enter the existing command when
+prompted. Unclear layouts go directly to manual entry. Either choice uses the
+`authoritative` phase. Press Enter at the manual prompt to leave setup pending.
+You can finish later by rerunning `init`, using guided
 `flightcheck-init`, or supplying a private `--config` file with the check and
 its phase. The complete plan and Apply approval follow the check. Setup records
 the command for use during a flight.
@@ -253,7 +258,7 @@ The [qualification record](https://github.com/spring-labs-inc/FlightCheck/blob/m
 
 ## Branded skills, discovery and upgrades
 
-Installation adds four project skills per selected client: `.agents/skills/<name>/` for Codex and `.claude/skills/<name>/` for Claude.
+Successful Apply adds four project skills per selected client: `.agents/skills/<name>/` for Codex and `.claude/skills/<name>/` for Claude. Before project Apply, the optional user-scope `flightcheck-init` bootstrap may be the only FlightCheck skill available.
 
 | Skill | Codex | Claude | Purpose |
 | --- | --- | --- | --- |
@@ -262,7 +267,7 @@ Installation adds four project skills per selected client: `.agents/skills/<name
 | `flightcheck-audit` | `$flightcheck-audit` | `/flightcheck-audit` | One read-only investigation with complete private HTML/JSON reports, links and ordered actions. |
 | `flightcheck-card` | `$flightcheck-card` | `/flightcheck-card` | Open or recover an existing flight card. |
 
-Start a fresh session after installation. Type `$` (Codex) or `/` (Claude) and confirm that all four appear, or invoke one by name. `flightcheck` keeps the configured activation. Init, audit and card recovery are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
+After Apply succeeds and `flightcheck doctor .` reports `ready_for_client_probe`, start a fresh chat rooted at the configured project. Type `$` (Codex) or `/` (Claude) and verify the four project skills before starting the first flight. `flightcheck` keeps the configured activation. Init, audit and card recovery are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
 
 The terminal commands remain the alternatives: `flightcheck init`, `flightcheck doctor`, `flightcheck recover` for an interrupted installation, `flightcheck audit`, `flightcheck card recover` for an existing card, and the Settings audit action. `flightcheck init` is a terminal command, not an automatically registered slash command.
 
@@ -294,8 +299,12 @@ A project adapter only exists after setup. To use `flightcheck-init` before then
 In the Codex picker, **Local file** is the optional user-scope bootstrap.
 Choose it for a fresh project and keep it for future fresh projects. After
 setup, open a fresh project chat and choose **Project**, the installed copy,
-to review or change project settings or verify the installation. If **Project**
-is missing in the picker, run `flightcheck doctor /path/to/project` directly.
+to review or change project settings or verify the installation. The user-scope
+bootstrap can retain older wording even when the project copy is current.
+If **Project** is missing in the picker, verify the actual Git root and run
+`flightcheck doctor .` there. Compare the project's
+`.agents/skills/flightcheck-init/SKILL.md` with the user-scope copy, then restart
+Codex if the project file is current and discovery still needs to refresh.
 
 Before guided Apply, the preview explains that the sandbox may block project
 or private installer-state writes, or the loopback bind used to verify setup.
