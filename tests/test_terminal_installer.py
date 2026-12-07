@@ -296,7 +296,7 @@ class TerminalInstallerTests(unittest.TestCase):
         plan = json.loads(self.plan_path.read_text())
         self.assertEqual(plan["configuration"]["checks"][0]["command"], ["git", "diff", "--check"])
         if sys.version_info >= (3, 11):
-            self.git("rm", "pytest.ini")
+            self.git("rm", "-f", "pytest.ini")
             (self.project / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
             self.git("add", "pyproject.toml")
             result = self.terminal([*answers, "yes", "n"], *args)
