@@ -1,6 +1,7 @@
 """Explicit terminal setup; no package-install/import-time project mutations."""
 import argparse
 import ast
+import configparser
 import difflib
 import json
 import os
@@ -135,15 +136,15 @@ def ask(label, default=None, *, hint=None):
     return value
 
 
-def uses_unittest(path):
+def test_conventions(path):
     try:
         with path.open("rb") as stream:
             source = stream.read(65_537)
         if len(source) > 65_536:
-            return False
+            return False, False
         body = ast.parse(source).body
     except (OSError, SyntaxError, ValueError):
-        return False
+        return False, False
     modules = set()
     cases = set()
     for node in body:
@@ -151,15 +152,19 @@ def uses_unittest(path):
             modules.update(name.asname or name.name for name in node.names if name.name == "unittest")
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "unittest":
             cases.update(name.asname or name.name for name in node.names if name.name == "TestCase")
+    pytest = any(isinstance(node, ast.FunctionDef) and node.name.startswith("test_") for node in body)
     for node in body:
         if isinstance(node, ast.ClassDef):
+            if not any(isinstance(method, ast.FunctionDef) and method.name.startswith("test")
+                       for method in node.body):
+                continue
             for base in node.bases:
                 if isinstance(base, ast.Name) and base.id in cases:
-                    return True
+                    return True, pytest
                 if (isinstance(base, ast.Attribute) and base.attr == "TestCase"
                         and isinstance(base.value, ast.Name) and base.value.id in modules):
-                    return True
-    return False
+                    return True, pytest
+    return False, pytest
 
 
 def tracked_check_files(module, root):
@@ -173,7 +178,17 @@ def tracked_check_files(module, root):
 
 def pytest_convention(root, tracked):
     config = root / "pytest.ini"
-    if "pytest.ini" in tracked and config.is_file() and not config.is_symlink():
+    if "pytest.ini" in tracked:
+        if not config.is_file() or config.is_symlink():
+            raise ValueError("Pytest configuration is unavailable.")
+        with config.open("rb") as stream:
+            content = stream.read(65_537)
+        if len(content) > 65_536:
+            raise ValueError("Pytest configuration exceeds the inspection limit.")
+        settings = configparser.ConfigParser(interpolation=None)
+        settings.read_string(content.decode("utf-8"))
+        if not settings.has_section("pytest"):
+            raise ValueError("Missing pytest configuration section.")
         return "tracked pytest.ini and tests/test_*.py"
     config = root / "pyproject.toml"
     if "pyproject.toml" not in tracked or not config.is_file() or config.is_symlink():
@@ -202,9 +217,12 @@ def suggest_project_check(root, python, tracked):
     tests = [root / name for name in tracked if name.startswith("tests/")]
     if not 0 < len(tests) <= 32 or any(path.is_symlink() or not path.is_file() for path in tests):
         return None
-    pytest_evidence = pytest_convention(root, tracked)
-    unittest_tests = [uses_unittest(path) for path in tests]
-    if pytest_evidence and not any(unittest_tests):
+    try:
+        pytest_evidence = pytest_convention(root, tracked)
+    except (OSError, ValueError, configparser.Error):
+        return None
+    unittest_tests, pytest_tests = zip(*(test_conventions(path) for path in tests))
+    if pytest_evidence and all(pytest_tests) and not any(unittest_tests):
         return [python, "-B", "-m", "pytest"], pytest_evidence
     if not pytest_evidence and all(unittest_tests):
         return [python, "-B", "-m", "unittest", "discover", "-s", "tests"], "tracked unittest TestCase files in tests/"
