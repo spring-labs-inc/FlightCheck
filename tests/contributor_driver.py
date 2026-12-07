@@ -38,19 +38,11 @@ def editorial_docs(case, root):
     readme = (root / 'README.md').read_text()
     quickstart = readme.split('## Get started', 1)[1].split('## Guides', 1)[0]
     case.assertRegex(quickstart, r'(?m)\bpip install flightcheck[ \t]*$')
-    case.assertIn('flightcheck init .', quickstart)
-    apply_step = quickstart.index('After terminal or guided Apply succeeds')
-    doctor = quickstart.index('flightcheck doctor .')
-    fresh_chat = quickstart.index('Open a new chat rooted in the configured project')
-    skill_check = quickstart.index('verify that the four project skills')
-    first_flight = quickstart.index('$flightcheck start #42')
-    case.assertLess(apply_step, doctor)
-    case.assertLess(doctor, fresh_chat)
-    case.assertLess(fresh_chat, skill_check)
-    case.assertLess(skill_check, first_flight)
-    case.assertIn('optional user-scope `flightcheck-init`', quickstart)
-    case.assertIn('**Local file**', quickstart)
-    case.assertIn('**Project** entry', quickstart)
+    case.assertIn('flightcheck==0.2.0rc1', quickstart)
+    case.assertRegex(quickstart, r'(?s)flightcheck init \..*Setup verified'
+                     r'.*4\. \*\*[^\n]+\*\*.*fresh chat.*\$flightcheck-init.*/flightcheck-init'
+                     r'.*5\. \*\*[^\n]+\*\*.*fresh chat.*four skills'
+                     r'.*\$flightcheck start #42.*/flightcheck start #42')
     case.assertNotIn('pipx install "git+https://github.com/spring-labs-inc/FlightCheck.git"', quickstart)
     rows = re.findall(r'^\| \[([^]]+)\]\(([^)]+)\)', readme, re.MULTILINE)
     required = {'Status Card': 'docs/status-card.md', 'Workflow': 'workflow/docs/development-workflow.md',
@@ -66,6 +58,12 @@ def editorial_docs(case, root):
     for phrase in ('Retained published a2 checkpoint', 'required human reviewers', 'same bytes', 'actual PyPI', 'simulated_registry_match', '#14'):
         case.assertIn(phrase, guide)
     shared = (root / 'setup/README.md').read_text()
+    bootstrap = shared.split('### Before a project is configured', 1)[1].split('\n## ', 1)[0]
+    case.assertIn('**Local file** is the optional user-scope bootstrap', bootstrap)
+    case.assertIn('**Project**, the installed copy', bootstrap)
+    discovery = shared.split('## Branded skills, discovery and upgrades', 1)[1].split('\n### ', 1)[0]
+    case.assertRegex(discovery, r'(?s)After Apply succeeds.*flightcheck doctor \..*ready_for_client_probe'
+                     r'.*fresh chat.*four project skills before starting the first flight')
     case.assertIn('python3 -m venv', shared)
     case.assertIn('pip install flightcheck==0.1.0', shared)
     case.assertIn('flightcheck doctor .', shared.split('## Troubleshooting', 1)[1].split('\n## ', 1)[0])
