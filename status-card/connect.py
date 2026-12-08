@@ -1664,6 +1664,7 @@ def recover_browser(args):
                 "next_action": {"context": "browser-machine local execution", "codex": "$flightcheck-card", "claude": "/flightcheck-card"},
                 "footer": "FlightCheck: &lt; status /&gt;"}
     # A caller can name an exact checkout and runtime without a host index.
+    explicit_checkout = bool(args.ssh and args.checkout)
     explicit_runtime = bool(args.checkout and args.remote_python)
     args = argparse.Namespace(**dict(vars(args), recovery=True, settings=False, open_settings=False,
                                      title=None, details=None, settings_local_port=None))
@@ -1702,9 +1703,10 @@ def recover_browser(args):
     previous_context = getattr(args, "profile_context", None)
     from_index = not getattr(args, "discovery", None) and (
         not args.checkout or registered_selection)
+    direct_discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
+                        "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
     if not from_index and not getattr(args, "discovery", None):
-        args.discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
-                          "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
+        args.discovery = direct_discovery
     if not from_index:
         try:
             observed = remote_targets(args)
@@ -1722,7 +1724,11 @@ def recover_browser(args):
         args.remote_python = "python3"
         blocked = discover_registered_project(args, require_choice=require_choice)
         if blocked:
-            return blocked
+            if not explicit_checkout or blocked["choices"] or blocked["choices_truncated"]:
+                return blocked
+            # An exact caller can still query its checkout after an empty,
+            # complete index result. Discovery without a checkout stays indexed.
+            args.discovery = direct_discovery
         if previous_context and args.checkout != previous_checkout:
             args.profile_context = {"host": previous_context["host"]}
         observed = remote_targets(args)
