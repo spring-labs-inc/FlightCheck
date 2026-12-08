@@ -1675,7 +1675,9 @@ def recover_browser(args):
                 "footer": "FlightCheck: &lt; status /&gt;"}
     # A caller can name an exact checkout and runtime without a host index.
     explicit_checkout = bool(args.ssh and args.checkout)
-    explicit_runtime = bool(args.checkout and args.remote_python)
+    direct_options = {key: getattr(args, key) for key in ("card_dir", "remote_python", "remote_state_dir")
+                      if getattr(args, key)}
+    explicit_runtime = bool(args.checkout and "remote_python" in direct_options)
     args = argparse.Namespace(**dict(vars(args), recovery=True, settings=False, open_settings=False,
                                      title=None, details=None, settings_local_port=None))
     try:
@@ -1697,6 +1699,10 @@ def recover_browser(args):
                 "error": "On " + socket.gethostname() + ", choose the existing SSH connection to the worker once. The skill will discover its registered project/card; no URLs, ports or private paths are needed.",
                 "next_action": {"machine": socket.gethostname(), "context": "local existing SSH connection selection"},
                 "footer": "FlightCheck: &lt; status /&gt;"}
+    if args.checkout and direct_options and getattr(args, "discovery", None):
+        # The saved profile still supplies the worker identity. Respect the
+        # exact caller’s helper options for that checkout.
+        args.discovery = dict(args.discovery, **direct_options)
     registered_selection = not (args.card_dir or args.remote_state_dir or explicit_runtime)
     args.card_dir = args.card_dir or ".flightcheck/status-card"
     args.remote_python = args.remote_python or "python3"

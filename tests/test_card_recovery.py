@@ -30,7 +30,7 @@ from checkout_guard_cases import CheckoutCases, PRODUCT
 class CardRecoveryTests(CheckoutCases, unittest.TestCase):
     @contextlib.contextmanager
     def flight(self, execution="local", prepare=True, legacy_helper=False, installed_settings=False,
-               settings_enabled=True):
+               settings_enabled=True, work_links=True):
         with self.fixture():
             # Every fixture owns its clone index, Registry, state and services.
             # No test reads or changes the contributor's private default index.
@@ -65,6 +65,8 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
                 self.task = "flight-a"
                 record = self.record(self.checkout, self.task)
                 record.update(task=self.task, card=self.task)
+                if not work_links:
+                    record.update(issues=[], pull_requests=[])
                 self.adopt(self.checkout, record)
                 # Source-development flights retain their confirmed private
                 # snapshot in the Registry; they are not copied installations.
@@ -1132,7 +1134,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
         return browser, env, path
 
     def test_explicit_checkout_recovery_uses_supplied_python_without_default_locator(self):
-        with self.flight("remote", installed_settings=True):
+        with self.flight("remote", installed_settings=True, work_links=False):
             browser, env = self.browser_fixture()
             default_index = self.area / "xdg" / "flightcheck"
             locator, = default_index.glob("*/active-checkouts/*.json")
@@ -1167,7 +1169,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.assertEqual(self.opened_urls(), [card["user_url"]])
 
     def test_explicit_checkout_without_locator_uses_default_python_for_exact_task(self):
-        with self.flight("remote", installed_settings=True):
+        with self.flight("remote", installed_settings=True, work_links=False):
             browser, env = self.browser_fixture()
             default_index = self.area / "xdg" / "flightcheck"
             locator, = default_index.glob("*/active-checkouts/*.json")
@@ -1195,7 +1197,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
 
     def test_explicit_checkout_alias_matches_canonical_worker_path(self):
         for use_default in (True, False):
-            with self.subTest(default_python=use_default), self.flight("remote", installed_settings=True):
+            with self.subTest(default_python=use_default), self.flight("remote", installed_settings=True, work_links=False):
                 browser, env = self.browser_fixture()
                 index = self.area / "xdg" / "flightcheck"
                 locator, = index.glob("*/active-checkouts/*.json")
@@ -1223,6 +1225,32 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                                  (self.task, self.prepared["candidate"]))
                 self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
                 self.assertEqual(self.opened_urls(), [card["user_url"]])
+
+    def test_explicit_runtime_overrides_matching_profile_discovery(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env, profile = self.stale_discovery_profile()
+            value = json.loads(profile.read_text())
+            location = {"checkout": str(self.checkout), "card_dir": ".flightcheck/status-card",
+                        "remote_state_dir": str(self.state_root)}
+            value["context"] = {"host": self.prepared["context"]["host"],
+                                "repository": self.prepared["context"]["repository"]}
+            value["settings"].update(location, remote_python=sys.executable)
+            value["discovery"] = dict(location, remote_python=str(self.area / "missing-python"))
+            profile.write_text(json.dumps(value))
+
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout,
+                      "--remote-python", sys.executable)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertEqual(unmatched["choices"], [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
 
     def test_stale_discovery_profile_recovers_unique_registered_project(self):
         with self.flight("remote"):
