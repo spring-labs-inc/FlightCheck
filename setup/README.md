@@ -20,9 +20,9 @@ Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the pro
 
 ### Homebrew (macOS Apple silicon)
 
-The first-party, owner-maintained [tap](https://github.com/spring-labs-inc/homebrew-tap) installs the verified `0.1.0` wheel. Use the PyPI instructions above to install `0.2.0`. The formula uses an isolated Homebrew Python 3.13 environment and macOS Git, links only the CLI, and retains FSL-1.1-MIT notices. It does not configure a project or install its dependencies. There is one formula, with no bottle, cask or homebrew/core submission.
+The first-party, owner-maintained [tap](https://github.com/spring-labs-inc/homebrew-tap) installs the verified `0.2.0` wheel from the [immutable GitHub release](https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.0). The formula uses an isolated Homebrew Python 3.13 environment and macOS Git, links only the CLI, and retains FSL-1.1-MIT notices. It does not configure a project or install its dependencies. There is one formula, with no bottle, cask or homebrew/core submission.
 
-Install Homebrew separately and ensure Command Line Tools provide working Git. The verified initial target is macOS 27.2.1 on Apple silicon, Homebrew 7.0.13 and Python 3.13.18. Intel, Linux and other platform/version combinations are not qualified by these checks. The formula is restricted to macOS/arm64; these records do not extend the separate supported-client qualification.
+Install Homebrew separately and ensure Command Line Tools provide working Git. Clean install and upgrade were verified on macOS 27.2.1 on Apple silicon, Homebrew 7.0.13 and Python 3.13.18 in isolated Homebrew prefixes using existing runtime dependencies. Intel, Linux and other platform/version combinations are not qualified by these checks. The formula is restricted to macOS/arm64; these records do not extend the separate supported-client qualification.
 
 Homebrew 7 requires explicit formula trust. Read the formula from the canonical tap before approving that formula, then install:
 
@@ -35,7 +35,7 @@ flightcheck_command="$(brew --prefix)/bin/flightcheck"
 "$flightcheck_command" --version
 ```
 
-Check that the formula names `0.1.0`, the versioned GitHub release wheel and SHA-256 `3cc62c2ba5360d761aa532b614045cd5369e69cad9f8dba7c032f4e8124bfe54`. Approve only this formula through Homebrew's normal trust command; do not disable trust globally. A checksum or trust failure must stop installation rather than lead to a different artifact or local formula path.
+Check that the formula names `0.2.0`, the versioned GitHub release wheel and SHA-256 `4ed198aee9722e2b05395245d0b305fa05f3e8a9821821dea12b398327e3ff95`. Approve only this formula through Homebrew's normal trust command; do not disable trust globally. A checksum or trust failure must stop installation rather than lead to a different artifact or local formula path.
 
 If `flightcheck` is not on PATH, use `"$(brew --prefix)/bin/flightcheck"`, or follow the shell configuration printed by `brew shellenv`. A conflicting existing executable or package must be reconciled before installing; do not overwrite it. Choose your project's existing persistent Python during the shared setup below, never `flightcheck`'s `libexec` interpreter. Keep that project runtime installed independently of the global tool; replacing it changes its recorded pin and requires explicit reconciliation.
 
@@ -48,7 +48,7 @@ brew reinstall spring-labs-inc/tap/flightcheck
 brew uninstall spring-labs-inc/tap/flightcheck
 ```
 
-The `0.1.0` upgrade invocation is a same-version no-op, not cross-version upgrade qualification. Tool maintenance does not migrate or remove an existing project's pinned workflow/runtime/evidence. Project migrations remain unsupported; preserve project files and the selected Python. Future formula updates require a separately verified immutable release, synchronized version/URL/SHA-256 and notices, scoped checks/review and explicit publication authority; never move a published tag or replace release assets.
+The verified upgrade from `0.1.0` to `0.2.0` preserved the configured test project’s files and recorded FlightCheck version. Tool maintenance does not migrate or remove an existing project's pinned workflow/runtime/evidence. Project migrations remain unsupported; preserve project files and the selected Python. Future formula updates require a separately verified immutable release, synchronized version/URL/SHA-256 and notices, scoped checks/review and explicit publication authority; never move a published tag or replace release assets.
 
 ### Other terminal installation methods
 
