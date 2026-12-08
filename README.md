@@ -57,7 +57,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Supported environments:** Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI.
 
-1. **Open your project.** In Codex Desktop or the Code tab in Claude Desktop, select your project’s top-level folder. Desktop users should open the built-in terminal; TUI users should cd to their project folder. Run this check:
+1. **Check your GitHub connection.** In a standalone terminal, change directory to your project’s top-level folder. Run this check:
 
    ```sh
    git rev-parse --show-toplevel && git remote -v
@@ -65,23 +65,15 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
    The output should show the folder you opened and the GitHub repository you expect. Keep this terminal open for the next two steps.
 
-   If you downloaded a ZIP and Git reports not a git repository, clone the repository from GitHub and open the folder Git creates.
+   If you downloaded a ZIP and Git reports not a git repository, clone the repository from GitHub and change into the folder Git creates.
 
 
-2. **Install FlightCheck.** Use Python 3.9 or later. Choose one install below.
+2. **Install FlightCheck.** Use Python 3.9 or later. Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/), run:
 
-   **Stable release**
    ```sh
    python3 -m venv "$HOME/.local/share/flightcheck/tool"
-   "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install flightcheck
+   "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0
    export PATH="$HOME/.local/share/flightcheck/tool/bin:$PATH"
-   ```
-
-   **0.2.0rc3 Release candidate**
-   ```sh
-   python3 -m venv "$HOME/.local/share/flightcheck/venvs/0.2.0rc3"
-   "$HOME/.local/share/flightcheck/venvs/0.2.0rc3/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc3
-   export PATH="$HOME/.local/share/flightcheck/venvs/0.2.0rc3/bin:$PATH"
    ```
 
 3. **Set up your project.** Run this from your project’s top-level folder.
@@ -98,7 +90,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
    Check for `ready_for_client_probe`.
 
-4. **Review your settings.** Open a fresh chat in the same project. Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude. Choose a setting to review or update, then select **EXIT** when finished.
+4. **Review your settings.** Open your project in Codex or Claude Code and start a fresh chat. Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude. Choose a setting to review or update, then select **EXIT** when finished.
 
 5. **Start your first flight.** After reviewing your settings, open a fresh chat in the same project. Type `$` in Codex or `/` in Claude to check that the four skills below appear.
 
@@ -107,8 +99,6 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    See [Setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) for additional information.
 
 **Available skills**
-
-These names apply to `0.2.0rc3` and current source. The stable `0.1.0` package uses the former `develop-change` entry point.
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |

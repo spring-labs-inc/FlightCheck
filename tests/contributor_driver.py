@@ -37,8 +37,11 @@ def editorial_docs(case, root):
     """Cheap required-content checks; no release artifact preparation."""
     readme = (root / 'README.md').read_text()
     quickstart = readme.split('## Get started', 1)[1].split('## Guides', 1)[0]
-    case.assertRegex(quickstart, r'(?m)\bpip install flightcheck[ \t]*$')
-    case.assertIn('flightcheck==0.2.0rc3', quickstart)
+    case.assertIn('flightcheck==0.2.0', quickstart)
+    case.assertNotIn('0.2.0rc3', quickstart)
+    case.assertRegex(quickstart, r'(?s)1\. \*\*Check your GitHub connection\.\*\*.*standalone terminal'
+                     r'.*flightcheck init \..*flightcheck doctor \.'
+                     r'.*4\. \*\*Review your settings\.\*\* Open your project in Codex or Claude Code and start a fresh chat')
     case.assertRegex(quickstart, r'(?s)flightcheck init \..*Setup verified'
                      r'.*4\. \*\*[^\n]+\*\*.*fresh chat.*\$flightcheck-init.*/flightcheck-init'
                      r'.*5\. \*\*[^\n]+\*\*.*fresh chat.*four skills'
@@ -65,7 +68,7 @@ def editorial_docs(case, root):
     case.assertRegex(discovery, r'(?s)After Apply succeeds.*flightcheck doctor \..*ready_for_client_probe'
                      r'.*fresh chat.*four project skills before starting the first flight')
     case.assertIn('python3 -m venv', shared)
-    case.assertIn('pip install flightcheck==0.1.0', shared)
+    case.assertIn('pip install --index-url https://pypi.org/simple flightcheck==0.2.0', shared)
     case.assertIn('flightcheck doctor .', shared.split('## Troubleshooting', 1)[1].split('\n## ', 1)[0])
     case.assertIn('pipx uninstall flightcheck-cli', shared)
     case.assertIn('Retained published PyPI checkpoint: `flightcheck`, version `0.1.0a2`', shared)
@@ -74,4 +77,4 @@ def editorial_docs(case, root):
     uv_blocks = [block.split('```', 1)[0] for block in shared.split('```sh\n')[1:] if block.lstrip().startswith('uv tool install ')]
     case.assertEqual(len(uv_blocks), 1, 'Expected one persistent uv installation alternative')
     uv_command = ' '.join(uv_blocks[0].replace('\\\n', ' ').split())
-    case.assertEqual(uv_command, 'uv tool install --python /absolute/path/to/python3 --no-python-downloads --no-config --default-index https://pypi.org/simple flightcheck==0.1.0')
+    case.assertEqual(uv_command, 'uv tool install --python /absolute/path/to/python3 --no-python-downloads --no-config --default-index https://pypi.org/simple flightcheck==0.2.0')
