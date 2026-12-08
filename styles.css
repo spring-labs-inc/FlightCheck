@@ -13,9 +13,8 @@ code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.9e
 .wrap { width:min(1112px,calc(100% - 112px)); margin-inline:auto; }
 .site-header { border-bottom:1px solid var(--line); padding-block:24px; }
 .header-inner { display:flex; align-items:center; justify-content:space-between; gap:28px; min-height:52px; }
-.brand { display:inline-flex; align-items:center; gap:16px; color:var(--midnight); font-size:1.3rem; font-weight:650; letter-spacing:-.04em; flex-shrink:0; }
-.spring-logo { display:block; width:136px; height:auto; }
-.brand-divider { width:1px; height:28px; background:var(--line); }
+.brand { display:inline-flex; max-width:100%; flex-shrink:0; }
+.flightcheck-wordmark { display:block; width:220px; max-width:100%; height:auto; }
 nav > a { display:inline-flex; align-items:center; min-height:44px; }
 nav { display:flex; flex-wrap:wrap; align-items:center; gap:25px; font-size:.875rem; font-weight:600; }
 .button { display:inline-flex; align-items:center; justify-content:center; min-height:52px; padding:12px 24px; border:1px solid var(--midnight); border-radius:10px; background:var(--midnight); color:#fff; font-size:.9375rem; font-weight:650; transition:background .15s; }
@@ -100,17 +99,13 @@ tbody td:last-child { color:var(--midnight); background:#e7edf280; }
 .closing > p:not(.eyebrow) { max-width:570px; margin:0 auto 28px; }
 .closing .closing-compatibility { margin-top:20px!important; margin-bottom:0!important; font-size:.875rem; }
 .site-footer { display:flex; align-items:center; justify-content:space-between; gap:24px; flex-wrap:wrap; padding-block:28px; border-top:1px solid var(--line); }
-.site-footer .brand { font-size:1.0625rem; gap:12px; }
-.site-footer .spring-logo { width:110px; }
-.site-footer .brand-divider { height:23px; }
+.site-footer .flightcheck-wordmark { width:180px; }
 .site-footer nav { gap:22px; }
 .skip-link { position:absolute; top:10px; left:10px; z-index:10; padding:10px; background:#fff; color:var(--midnight); transform:translateY(-200%); }
 .skip-link:focus { transform:translateY(0); }
 @media(max-width:1120px) {
   .wrap { width:calc(100% - 72px); }
   .header-inner { gap:20px; }
-  .brand { gap:12px; font-size:1.15rem; }
-  .spring-logo { width:118px; }
   nav { gap:18px; }
   .hero { gap:32px; }
   .difference-layout { grid-template-columns:1fr; gap:32px; }
