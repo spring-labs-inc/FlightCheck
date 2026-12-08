@@ -8,34 +8,19 @@ The installer uses only Python's standard library and Git. Receipt and card tool
 
 Run setup in a normal terminal on the machine holding the project. Claude's command sandbox protects `.claude/skills` and `.claude/agents`; adding a write allow rule does not lift those protections. Do not omit adapters, install hooks, or disable global sandbox settings to work around a failed AI-side install. The terminal installer uses the same shared engine as the source commands below.
 
-Install version `0.1.0` with pip in a dedicated tool environment outside the adopting project. Choose an unused directory and an existing Python 3.9+ interpreter:
+Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/), install it in a fresh tool environment outside your project:
 
 ```sh
-flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.1.0"
+flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.2.0"
 python3 -m venv "$flightcheck_tool"
-(
-  . "$flightcheck_tool/bin/activate"
-  python3 -m pip install flightcheck==0.1.0
-)
+"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0
 ```
 
-Activation ends with the subshell, so the tool environment does not replace your project's Python or remain on PATH. Keep this environment while using its command. Use `"$flightcheck_tool/bin/flightcheck"` wherever this guide shows `flightcheck`; no global PATH change is required. Select the adopting project's persistent Python during setup, never the disposable application environment.
-
-### Release candidate on PyPI
-
-Wait until [0.2.0rc3 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0rc3/), then install this exact version in a fresh tool environment outside the adopting project:
-
-```sh
-flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.2.0rc3"
-python3 -m venv "$flightcheck_tool"
-"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc3
-```
-
-Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. The [release notes](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.0rc3/release/0.2.0rc3.md) describe the candidate's scope.
+Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. See the [0.2.0 release notes](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.0/release/0.2.0.md).
 
 ### Homebrew (macOS Apple silicon)
 
-The first-party, owner-maintained [tap](https://github.com/spring-labs-inc/homebrew-tap) installs the same verified `0.1.0` wheel as pip. The formula uses an isolated Homebrew Python 3.13 environment and macOS Git, links only the CLI, and retains FSL-1.1-MIT notices. It does not configure a project or install its dependencies. There is one formula, with no bottle, cask or homebrew/core submission.
+The first-party, owner-maintained [tap](https://github.com/spring-labs-inc/homebrew-tap) installs the verified `0.1.0` wheel. Use the PyPI instructions above to install `0.2.0`. The formula uses an isolated Homebrew Python 3.13 environment and macOS Git, links only the CLI, and retains FSL-1.1-MIT notices. It does not configure a project or install its dependencies. There is one formula, with no bottle, cask or homebrew/core submission.
 
 Install Homebrew separately and ensure Command Line Tools provide working Git. The verified initial target is macOS 27.2.1 on Apple silicon, Homebrew 7.0.13 and Python 3.13.18. Intel, Linux and other platform/version combinations are not qualified by these checks. The formula is restricted to macOS/arm64; these records do not extend the separate supported-client qualification.
 
@@ -67,17 +52,19 @@ The `0.1.0` upgrade invocation is a same-version no-op, not cross-version upgrad
 
 ### Other terminal installation methods
 
+These commands also use the published PyPI version linked above.
+
 For an isolated `flightcheck` command on PATH, [install pipx and configure its executable directory](https://pipx.pypa.io/stable/how-to/install-pipx.html), then open a fresh shell:
 
 ```sh
-pipx install flightcheck==0.1.0
+pipx install flightcheck==0.2.0
 ```
 
 Alternatively, install the persistent command with uv (install uv separately):
 
 ```sh
 uv tool install --python /absolute/path/to/python3 --no-python-downloads \
-  --no-config --default-index https://pypi.org/simple flightcheck==0.1.0
+  --no-config --default-index https://pypi.org/simple flightcheck==0.2.0
 ```
 
 Replace the Python path with an existing persistent Python 3.9+ executable on POSIX. Put uv's tool executable directory on PATH using its printed shell-update guidance, then open a fresh shell. These are installation frontends for the same distribution, not project dependencies. The retained public a2 observations used uv 0.13.9 and Python 3.13.18; those records do not qualify another release or every supported Python/platform combination.
