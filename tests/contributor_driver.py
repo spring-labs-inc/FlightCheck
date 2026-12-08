@@ -37,7 +37,8 @@ def editorial_docs(case, root):
     """Cheap required-content checks; no release artifact preparation."""
     readme = (root / 'README.md').read_text()
     quickstart = readme.split('## Get started', 1)[1].split('## Guides', 1)[0]
-    case.assertIn('flightcheck==0.2.0', quickstart)
+    case.assertIn('"$HOME/.local/share/flightcheck/tool/bin/python" -m pip install flightcheck\n',
+                  quickstart)
     case.assertNotIn('0.2.0rc3', quickstart)
     case.assertRegex(quickstart, r'(?s)1\. \*\*Check your GitHub connection\.\*\*.*standalone terminal'
                      r'.*flightcheck init \..*flightcheck doctor \.'
