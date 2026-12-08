@@ -715,19 +715,16 @@ class ReleaseTests(unittest.TestCase):
 
 
 class ReleaseCandidateDocumentationTests(unittest.TestCase):
-    def test_candidate_pin_waits_for_public_pypi(self):
+    def test_pinned_setup_and_release_notes(self):
         condition = 'Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/)'
         pip_install = 'pip install --index-url https://pypi.org/simple flightcheck==0.2.0'
-        for guide in ('README.md', 'setup/README.md'):
-            with self.subTest(guide=guide):
-                text = (ROOT / guide).read_text()
-                before_install = text[:text.index(pip_install)]
-                before_block, delimiter, setup_commands = before_install.rpartition('```sh\n')
-                self.assertTrue(delimiter)
-                self.assertIn('python3 -m venv', setup_commands)
-                self.assertIn(condition, before_block.rstrip().rsplit('\n\n', 1)[-1])
-
         setup = (ROOT / 'setup/README.md').read_text()
+        before_install = setup[:setup.index(pip_install)]
+        before_block, delimiter, setup_commands = before_install.rpartition('```sh\n')
+        self.assertTrue(delimiter)
+        self.assertIn('python3 -m venv', setup_commands)
+        self.assertIn(condition, before_block.rstrip().rsplit('\n\n', 1)[-1])
+
         self.assertIn('/blob/v0.2.0/release/0.2.0.md)', setup)
         methods = setup.split('### Other terminal installation methods\n\n', 1)[1]
         methods = methods.split('After your chosen installation', 1)[0]

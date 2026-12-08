@@ -57,6 +57,10 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Supported environments:** Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI.
 
+[Latest stable release](https://github.com/spring-labs-inc/FlightCheck/releases/latest)
+
+**Windows.** FlightCheck requires a POSIX environment. WSL 2 is an experimental option for Windows users.
+
 1. **Check your GitHub connection.** In a standalone terminal, change directory to your project’s top-level folder. Run this check:
 
    ```sh
@@ -68,13 +72,26 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    If you downloaded a ZIP and Git reports not a git repository, clone the repository from GitHub and change into the folder Git creates.
 
 
-2. **Install FlightCheck.** Use Python 3.9 or later. Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/), run:
+2. **Install FlightCheck.** Choose one installation method.
+
+   **PyPI (recommended).** Use Python 3.9 or later.
 
    ```sh
    python3 -m venv "$HOME/.local/share/flightcheck/tool"
-   "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0
+   "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install flightcheck
    export PATH="$HOME/.local/share/flightcheck/tool/bin:$PATH"
    ```
+
+   **Homebrew (macOS on Apple silicon).** Use the first-party tap. [Homebrew prerequisites and setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#homebrew-macos-apple-silicon)
+
+   ```sh
+   brew tap spring-labs-inc/tap
+   brew trust --formula spring-labs-inc/tap/flightcheck
+   brew info spring-labs-inc/tap/flightcheck
+   brew install spring-labs-inc/tap/flightcheck
+   ```
+
+   Run `flightcheck --version` to confirm the command is available before continuing.
 
 3. **Set up your project.** Run this from your project’s top-level folder.
 
