@@ -79,6 +79,19 @@ class ContributorDocsTests(unittest.TestCase):
         self.assertIn(f'replace the pip argument with `./{sdist}`', ' '.join(section.split()))
         self.assertNotIn('0.1.0', section)
 
+    def test_homebrew_release_download_contract(self):
+        setup = (ROOT / 'setup/README.md').read_text()
+        homebrew = setup.split('### Homebrew (macOS Apple silicon)\n', 1)[1]
+        homebrew = homebrew.split('### Other terminal installation methods\n', 1)[0]
+        self.assertIn('installs the verified `0.2.0` wheel', homebrew)
+        self.assertIn('https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.0)', homebrew)
+        self.assertIn('4ed198aee9722e2b05395245d0b305fa05f3e8a9821821dea12b398327e3ff95', homebrew)
+        self.assertIn('brew upgrade spring-labs-inc/tap/flightcheck', homebrew)
+        self.assertIn('macOS 27.2.1 on Apple silicon, Homebrew 7.0.13 and Python 3.13.18', homebrew)
+        self.assertIn('upgrade from `0.1.0` to `0.2.0` preserved the configured test project’s '
+                      'files and recorded FlightCheck version', homebrew)
+        self.assertIn('Project migrations remain unsupported', homebrew)
+
     def test_required_content_and_release_holds(self):
         self.test_editorial_docs_and_publication_guard()
         guide = (ROOT / 'CONTRIBUTING.md').read_text()
