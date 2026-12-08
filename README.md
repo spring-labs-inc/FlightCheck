@@ -77,11 +77,11 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    export PATH="$HOME/.local/share/flightcheck/tool/bin:$PATH"
    ```
 
-   **0.2.0rc2 Release candidate**
+   **0.2.0rc3 Release candidate**
    ```sh
-   python3 -m venv "$HOME/.local/share/flightcheck/venvs/0.2.0rc2"
-   "$HOME/.local/share/flightcheck/venvs/0.2.0rc2/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc2
-   export PATH="$HOME/.local/share/flightcheck/venvs/0.2.0rc2/bin:$PATH"
+   python3 -m venv "$HOME/.local/share/flightcheck/venvs/0.2.0rc3"
+   "$HOME/.local/share/flightcheck/venvs/0.2.0rc3/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc3
+   export PATH="$HOME/.local/share/flightcheck/venvs/0.2.0rc3/bin:$PATH"
    ```
 
 3. **Set up your project.** Run this from your project’s top-level folder.
@@ -108,7 +108,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Available skills**
 
-These names apply to `0.2.0rc2` and current source. The stable `0.1.0` package uses the former `develop-change` entry point.
+These names apply to `0.2.0rc3` and current source. The stable `0.1.0` package uses the former `develop-change` entry point.
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |

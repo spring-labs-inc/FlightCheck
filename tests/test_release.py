@@ -668,13 +668,13 @@ class ReleaseTests(unittest.TestCase):
 
     def test_preparation_candidate_version_consistency(self):
         metadata = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
-        self.assertEqual(metadata['version'], '0.2.0rc2', 'The intended release candidate is independent of derived fixture values')
+        self.assertEqual(metadata['version'], '0.2.0rc3', 'The intended release candidate is independent of derived fixture values')
         self.assertIn('Development Status :: 4 - Beta', metadata['classifiers'])
         self.assertEqual(metadata['description'], 'FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.')
         self.assertEqual(metadata['name'], 'flightcheck')
         self.assertEqual(metadata['license'], 'FSL-1.1-MIT')
         workflow = self.workflow()
-        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['tag']['default'], 'v0.2.0rc2')
+        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['tag']['default'], 'v0.2.0rc3')
         self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
         publish = workflow['jobs']['publish']
         self.assertEqual(publish['environment']['name'], 'pypi')
@@ -702,22 +702,22 @@ class ReleaseTests(unittest.TestCase):
 
 class ReleaseCandidateDocumentationTests(unittest.TestCase):
     def test_candidate_pin_waits_for_public_pypi(self):
-        install = 'pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc2\n'
+        install = 'pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc3\n'
         for guide in ('README.md', 'setup/README.md'):
             with self.subTest(guide=guide):
                 text = (ROOT / guide).read_text()
                 before_install = text[:text.index(install)]
                 self.assertIn('python3 -m venv', before_install.rsplit('```sh', 1)[-1])
         setup_before_install = (ROOT / 'setup/README.md').read_text().split(install, 1)[0]
-        availability = setup_before_install.index('0.2.0rc2 is listed on PyPI')
+        availability = setup_before_install.index('0.2.0rc3 is listed on PyPI')
         self.assertIn('wait until', setup_before_install[availability - 16:availability].lower())
-        self.assertIn('https://pypi.org/project/flightcheck/0.2.0rc2/', setup_before_install[availability:])
+        self.assertIn('https://pypi.org/project/flightcheck/0.2.0rc3/', setup_before_install[availability:])
         setup = (ROOT / 'setup/README.md').read_text()
-        self.assertIn('/blob/v0.2.0rc2/release/0.2.0rc2.md)', setup)
-        notes = (ROOT / 'release/0.2.0rc2.md').read_text()
-        self.assertTrue(notes.startswith('# FlightCheck 0.2.0rc2\n'))
-        self.assertIn('flightcheck==0.2.0rc2', notes)
-        self.assertIn('https://pypi.org/project/flightcheck/0.2.0rc2/', notes)
+        self.assertIn('/blob/v0.2.0rc3/release/0.2.0rc3.md)', setup)
+        notes = (ROOT / 'release/0.2.0rc3.md').read_text()
+        self.assertTrue(notes.startswith('# FlightCheck 0.2.0rc3\n'))
+        self.assertIn('flightcheck==0.2.0rc3', notes)
+        self.assertIn('https://pypi.org/project/flightcheck/0.2.0rc3/', notes)
 
     def test_candidate_retains_approved_synthetic_image(self):
         readme = (ROOT / 'README.md').read_text()
