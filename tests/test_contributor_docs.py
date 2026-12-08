@@ -41,6 +41,24 @@ class ContributorDocsTests(unittest.TestCase):
         self.assertFalse(any('build ' in step.get('run', '') or 'release.py' in step.get('run', '')
                              for step in publish['steps']))
 
+    def test_setup_quickstart_and_settings_menu(self):
+        readme = (ROOT / 'README.md').read_text()
+        setup_step = readme.split('3. **Set up your project.**', 1)[1].split(
+            '4. **Review your settings.**', 1
+        )[0]
+        commands = re.findall(r'^ +flightcheck .+$', setup_step, re.MULTILINE)
+        self.assertEqual([command.strip() for command in commands],
+                         ['flightcheck init .', 'flightcheck doctor .'])
+
+        skill = (ROOT / 'workflow/skills/flightcheck-init/SKILL.md').read_text()
+        review = skill.split('## Review or change an existing setup', 1)[1].split(
+            '## Approve, apply and verify', 1
+        )[0]
+        options = re.findall(r'^\d+\. (.+)$', review, re.MULTILINE)
+        self.assertGreater(len(options), 1)
+        self.assertEqual(options[-1], 'EXIT')
+        self.assertNotIn('EXIT', options[:-1])
+
     def test_required_content_and_release_holds(self):
         self.test_editorial_docs_and_publication_guard()
         guide = (ROOT / 'CONTRIBUTING.md').read_text()

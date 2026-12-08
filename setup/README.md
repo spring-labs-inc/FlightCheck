@@ -23,15 +23,15 @@ Activation ends with the subshell, so the tool environment does not replace your
 
 ### Release candidate on PyPI
 
-Wait until [0.2.0rc2 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0rc2/), then install this exact version in a fresh tool environment outside the adopting project:
+Wait until [0.2.0rc3 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0rc3/), then install this exact version in a fresh tool environment outside the adopting project:
 
 ```sh
-flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.2.0rc2"
+flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.2.0rc3"
 python3 -m venv "$flightcheck_tool"
-"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc2
+"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc3
 ```
 
-Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. The [release notes](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.0rc2/release/0.2.0rc2.md) describe the candidate's scope.
+Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. The [release notes](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.0rc3/release/0.2.0rc3.md) describe the candidate's scope.
 
 ### Homebrew (macOS Apple silicon)
 
@@ -88,6 +88,8 @@ After your chosen installation, enter an existing project and explicitly configu
 cd /path/to/your/project
 flightcheck init .
 ```
+
+For the release candidate, once Apply succeeds and you see `Setup verified`, run `flightcheck doctor .` in the project root. Check for `ready_for_client_probe` before opening a fresh project chat. Use the same full tool path for Doctor if you used it for init.
 
 Choose `codex`, `claude`, or `both` when prompted, or pass the choice with `--agent`. Installing the application only installs its tool environment and command; it does not configure a project. The CLI and its runtime helpers use Python's standard library. Build dependencies belong to the isolated tool/build environment. Project checks use the project's existing interpreter and dependencies: setup does not install or upgrade application dependencies, run native project checks, enable hooks, or grant provider/reviewer permissions.
 
@@ -269,6 +271,8 @@ Successful Apply adds four project skills per selected client: `.agents/skills/<
 
 After Apply succeeds and `flightcheck doctor .` reports `ready_for_client_probe`, start a fresh chat rooted at the configured project. Type `$` (Codex) or `/` (Claude) and verify the four project skills before starting the first flight. `flightcheck` keeps the configured activation. Init, audit and card recovery are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
 
+In that fresh chat, invoke `flightcheck-init` and choose a setting from the menu to review or update it. Each review returns to the menu. Choose **EXIT** when finished, then open a fresh chat for the first flight.
+
 The terminal commands remain the alternatives: `flightcheck init`, `flightcheck doctor`, `flightcheck recover` for an interrupted installation, `flightcheck audit`, `flightcheck card recover` for an existing card, and the Settings audit action. `flightcheck init` is a terminal command, not an automatically registered slash command.
 
 ### Card recovery on the browser machine
@@ -279,7 +283,7 @@ For an SSH-backed flight, distinguish the two machines. The worker owns the proj
 
 The browser machine needs the installed FlightCheck CLI containing `card recover`, its existing `ssh` executable, and a configured authenticated SSH profile with trusted host identity for the worker. Confirm the reviewed tool/source version; published `0.1.0` predates this recovery entry point. Installation/update uses the existing package or reviewed-source procedures and requires the owner's normal setup decision. Recovery never installs packages, creates keys, accepts unknown host keys or changes SSH/client configuration.
 
-The agent uses `flightcheck card recover --json --machine browser` in that browser-machine session. The worker uses `flightcheck card recover --json --project . --machine worker` from the confirmed execution checkout. A compatible saved profile supplies known transport settings; first setup may require one short choice of an existing worker profile/project. A configured project with only installed helpers can use its configured Python and `.flightcheck/status-card/recovery.py` instead of the CLI. The browser-machine CLI needs no local project installation or FlightCheck source checkout.
+The agent uses `flightcheck card recover --json --machine browser` in that browser-machine session. The worker uses `flightcheck card recover --json --project . --machine worker` from the confirmed execution checkout. A compatible saved profile supplies known transport settings. Recovery uses the worker’s registered project and can reconnect an unowned route when exactly one current project matches. If multiple projects match, select the intended one. If a route already belongs to a project, recovery preserves that binding and reports when the project is unavailable. A configured project with only installed helpers can use its configured Python and `.flightcheck/status-card/recovery.py` instead of the CLI. The browser-machine CLI needs no local project installation or FlightCheck source checkout.
 
 To make the skill available before any project is configured on the browser machine, explicitly install only `workflow/skills/flightcheck-card` at user scope through the native skill mechanism. With GitHub CLI, select the reviewed commit containing this skill and use one of:
 

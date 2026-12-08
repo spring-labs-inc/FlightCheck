@@ -16,7 +16,9 @@ In Codex, **Local file** is the optional bootstrap for a fresh project and **Pro
 flightcheck inspect /path/to/project
 ```
 
-If setup already exists, go to **Review or change an existing setup**. If the user only wants verification, run `flightcheck doctor /path/to/project` instead of reinitializing. Route configuration changes to `flightcheck config` or `flightcheck settings`; use the guided configuration path below.
+For an explicit verification-only request, run `flightcheck doctor /path/to/project` instead of reinitializing. Report the result and stop. If Doctor is blocked, give the exact command for a normal terminal using the confirmed executable and checkout, then stop. Skip the settings menu and all configuration previews in this mode.
+
+For a settings review, start the interview below when existing settings are readable, including when setup verification is incomplete. If an interrupted transaction requires recovery or settings cannot be read, report the diagnostic and use the supported recovery path before editing.
 
 ## Finish fresh setup
 
@@ -34,7 +36,22 @@ flightcheck init /path/to/project --agent CLIENT --config /private/choices.json 
 flightcheck config read /path/to/project --json
 ```
 
-Show which relevant values are saved, defaulted or pending. Ask about the changes the user wants, such as check phases, tracker or board, checkout policy or activation. Prepare only those changes in a private JSON file so the user can stay in the conversation. Use the exact revision from Read and the actual owner request as the reference.
+Start with this settings menu. Show a short current-value or pending-status summary beside each applicable option. Use selectable choices if the client supports them, or a numbered list the user can answer by name or number. End the menu with **EXIT**.
+
+1. Project checks
+2. Workflow activation
+3. Project Python and default branch
+4. Tracker, project board, and resources
+5. Checkout and cleanup policy
+6. Private evidence location
+7. Reviewer and delivery settings
+8. EXIT
+
+When the user selects an option, show its relevant saved, defaulted or pending settings. Let them select a specific setting when needed. Ask a focused question about its current value and supported choices, with a Keep option. Surface a missing required value as pending. Return to the menu after Keep, cancellation, or a completed approved update. Refresh saved values after applying changes. On EXIT, end the interview without applying anything else or asking another question.
+
+Start this interview after configuration Read succeeds even if runtime verification is unavailable. If doctor is blocked, report its status separately and give the exact normal-terminal command. Continue reviewing readable settings.
+
+Route configuration changes to `flightcheck config` or `flightcheck settings`. Use `flightcheck config` for updates in this interview. Open browser Settings only if the user requests it. Prepare only the selected changes in a private JSON file. Use the exact revision from Read and the actual owner request as the reference.
 
 ```sh
 flightcheck config preview /path/to/project --changes /private/changes.json \

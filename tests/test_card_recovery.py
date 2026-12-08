@@ -30,7 +30,7 @@ from checkout_guard_cases import CheckoutCases, PRODUCT
 class CardRecoveryTests(CheckoutCases, unittest.TestCase):
     @contextlib.contextmanager
     def flight(self, execution="local", prepare=True, legacy_helper=False, installed_settings=False,
-               settings_enabled=True):
+               settings_enabled=True, work_links=True):
         with self.fixture():
             # Every fixture owns its clone index, Registry, state and services.
             # No test reads or changes the contributor's private default index.
@@ -65,6 +65,8 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
                 self.task = "flight-a"
                 record = self.record(self.checkout, self.task)
                 record.update(task=self.task, card=self.task)
+                if not work_links:
+                    record.update(issues=[], pull_requests=[])
                 self.adopt(self.checkout, record)
                 # Source-development flights retain their confirmed private
                 # snapshot in the Registry; they are not copied installations.
@@ -502,6 +504,8 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.assertEqual(blocked["failed_layer"], "browser-machine-execution")
             self.assertEqual(blocked["next_action"]["codex"], "$flightcheck-card")
             self.assertEqual(blocked["next_action"]["claude"], "/flightcheck-card")
+            self.assertEqual(blocked["next_action"]["selection"],
+                             {"checkout": str(self.checkout), "task": self.task})
             self.assertEqual(self.protected_flight_state(), before)
 
     def test_machine_roles(self):
@@ -1109,6 +1113,327 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             finally:
                 server.shutdown(); server.server_close(); thread.join(2)
 
+    def stale_discovery_profile(self):
+        browser, env = self.browser_fixture()
+        root = Path(env["FLIGHTCHECK_STATE_DIR"])
+        root.mkdir(mode=0o700)
+        path = root / "connection-profiles" / ("f" * 24 + ".json")
+        path.parent.mkdir(mode=0o700)
+        checkout = self.area / "deleted-SpringDev"
+        discovery = {"checkout": str(checkout), "card_dir": "status-card",
+                     "remote_python": str(checkout / "missing-runtime"), "remote_state_dir": None}
+        profile = {"schema": 1, "browser_host": socket.gethostname(),
+                   "context": {"host": socket.gethostname(), "repository": str(checkout / ".git")},
+                   "settings": {"ssh": "fixture-worker", **{k: v for k, v in discovery.items() if k != "checkout"}},
+                   "discovery": discovery,
+                   "ssh_profile": {"hostname": "fixture-worker", "user": "fixture-user", "port": 2222,
+                                   "authentication": "verified", "host_trust": "verified",
+                                   "host_key_fingerprint": "SHA256:FixtureTrustedHost"}}
+        path.write_text(json.dumps(profile))
+        path.chmod(0o600)
+        return browser, env, path
+
+    def test_explicit_checkout_recovery_uses_supplied_python_without_default_locator(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env = self.browser_fixture()
+            default_index = self.area / "xdg" / "flightcheck"
+            locator, = default_index.glob("*/active-checkouts/*.json")
+            locator.rename(locator.with_suffix(".disabled"))
+            self.assertEqual(list(default_index.glob("*/active-checkouts/*.json")), [])
+
+            binary = self.area / "browser-bin"
+            unavailable = binary / "python3"
+            unavailable.write_text("#!/bin/sh\nexit 127\n")
+            unavailable.chmod(0o700)
+            runtime = binary / "project-python"
+            runtime.write_text(
+                "#!" + sys.executable + "\nimport os, sys\n"
+                "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+            )
+            runtime.chmod(0o700)
+
+            code, card = self.recover("browser", browser, env,
+                                      ("--ssh", "fixture-worker", "--checkout", self.checkout,
+                                       "--task", self.task, "--remote-python", runtime))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            remote_commands = [json.loads(line)["args"][-1]
+                               for line in self.ssh_records.read_text().splitlines()]
+            probes = [line for line in remote_commands if "reply.py recovery-targets" in line]
+            self.assertTrue(probes, remote_commands)
+            self.assertIn(str(self.checkout), probes[0])
+            self.assertIn(str(runtime), probes[0])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+
+    def test_explicit_checkout_without_locator_uses_default_python_for_exact_task(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env = self.browser_fixture()
+            default_index = self.area / "xdg" / "flightcheck"
+            locator, = default_index.glob("*/active-checkouts/*.json")
+            locator.rename(locator.with_suffix(".disabled"))
+            self.assertEqual(list(default_index.glob("*/active-checkouts/*.json")), [])
+
+            runtime = self.area / "browser-bin" / "python3"
+            runtime.write_text(
+                "#!" + sys.executable + "\nimport os, sys\n"
+                "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+            )
+            runtime.chmod(0o700)
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+
+    def test_explicit_checkout_alias_matches_canonical_worker_path(self):
+        for use_default in (True, False):
+            with self.subTest(default_python=use_default), self.flight("remote", installed_settings=True, work_links=False):
+                browser, env = self.browser_fixture()
+                index = self.area / "xdg" / "flightcheck"
+                locator, = index.glob("*/active-checkouts/*.json")
+                locator.rename(locator.with_suffix(".disabled"))
+                alias = self.area / "alias to worker checkout"
+                alias.symlink_to(self.checkout, target_is_directory=True)
+                runtime = self.area / "browser-bin" / ("python3" if use_default else "project-python")
+                runtime.write_text(
+                    "#!" + sys.executable + "\nimport os, sys\n"
+                    "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                    "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+                )
+                runtime.chmod(0o700)
+                direct = ("--ssh", "fixture-worker", "--checkout", alias)
+                if not use_default:
+                    direct += ("--remote-python", runtime)
+                code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+                self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+                self.assertEqual(unmatched["choices"], [])
+                self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+                code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+                self.assertEqual(code, 0, card)
+                self.assertEqual((card["task"], card["candidate"]),
+                                 (self.task, self.prepared["candidate"]))
+                self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+                self.assertEqual(self.opened_urls(), [card["user_url"]])
+
+    def test_explicit_runtime_overrides_matching_profile_discovery(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env, profile = self.stale_discovery_profile()
+            value = json.loads(profile.read_text())
+            location = {"checkout": str(self.checkout), "card_dir": ".flightcheck/status-card",
+                        "remote_state_dir": str(self.state_root)}
+            value["context"] = {"host": self.prepared["context"]["host"],
+                                "repository": self.prepared["context"]["repository"]}
+            value["settings"].update(location, remote_python=sys.executable)
+            value["discovery"] = dict(location, remote_python=str(self.area / "missing-python"))
+            profile.write_text(json.dumps(value))
+
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout,
+                      "--remote-python", sys.executable)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertEqual(unmatched["choices"], [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+
+    def test_explicit_checkout_uses_trusted_transport_without_saved_repository(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env, profile = self.stale_discovery_profile()
+            other = self.area / "saved-project"
+            self.git(self.area, "init", "-q", str(other))
+            index = self.area / "xdg" / "flightcheck"
+            locator, = index.glob("*/active-checkouts/*.json")
+            locator.rename(locator.with_suffix(".disabled"))
+            runtime = self.area / "browser-bin" / "project-python"
+            runtime.write_text(
+                "#!" + sys.executable + "\nimport os, sys\n"
+                "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+            )
+            runtime.chmod(0o700)
+            value = json.loads(profile.read_text())
+            value["context"]["repository"] = str(other / ".git")
+            value["settings"]["remote_python"] = str(runtime)
+            value["discovery"]["checkout"] = str(other)
+            value["discovery"]["remote_python"] = str(runtime)
+            profile.write_text(json.dumps(value))
+            original = profile.read_bytes()
+
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout, "--remote-python", runtime)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertEqual(unmatched["choices"], [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.assertEqual(card["ssh_profile"]["host_key_fingerprint"], "SHA256:FixtureTrustedHost")
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+            self.assertEqual(profile.read_bytes(), original)
+
+    def test_explicit_default_runtime_ignores_stale_locator_interpreter(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env = self.browser_fixture()
+            index = self.area / "xdg" / "flightcheck"
+            locator, = index.glob("*/active-checkouts/*.json")
+            value = json.loads(locator.read_text())
+            value["remote_python"] = str(self.area / "missing-locator-python")
+            locator.write_text(json.dumps(value))
+            runtime = self.area / "browser-bin" / "python3"
+            runtime.write_text(
+                "#!" + sys.executable + "\nimport os, sys\n"
+                "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+            )
+            runtime.chmod(0o700)
+
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertEqual(unmatched["choices"], [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+
+    def test_explicit_checkout_recovers_from_locator_after_empty_default_state(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env = self.browser_fixture()
+            index = self.area / "xdg" / "flightcheck"
+            locator, = index.glob("*/active-checkouts/*.json")
+            alternate = index / "other-worker-namespace" / "active-checkouts"
+            alternate.mkdir(mode=0o700, parents=True)
+            locator.rename(alternate / locator.name)
+            self.assertNotEqual(Path(env["FLIGHTCHECK_STATE_DIR"]), self.state_root)
+
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertEqual(unmatched["choices"], [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+            rows = [json.loads(line) for line in (self.area / "ssh-results.jsonl").read_text().splitlines()
+                    if "recovery-targets" in json.loads(line)["args"][-1]]
+            self.assertEqual(json.loads(rows[0]["stdout"])["targets"], [])
+            self.assertTrue(any(str(self.state_root) in row["args"][-1] for row in rows))
+
+    def test_stale_discovery_profile_recovers_unique_registered_project(self):
+        with self.flight("remote"):
+            browser, env, profile = self.stale_discovery_profile()
+            original = profile.read_bytes()
+            protected = self.protected_flight_state()
+            # The stale profile is only a discovery hint. It never owned a route
+            # and neither its old helper nor its interpreter exists.
+            code, card = self.recover("browser", browser, env)
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(profile.read_bytes(), original)
+            self.assertEqual(self.protected_flight_state(), protected)
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+            # A legacy multiplexed connection may not have logged its key,
+            # even though it used the same trusted SSH transport.
+            current, = (path for path in profile.parent.glob("*.json") if path != profile)
+            recorded = json.loads(current.read_text())
+            recorded["ssh_profile"]["host_key_fingerprint"] = "unavailable"
+            current.write_text(json.dumps(recorded))
+            code, again = self.recover("browser", browser, env)
+            self.assertEqual(code, 0, again)
+            self.assertEqual((again["task"], again["candidate"], again["user_url"]),
+                             (card["task"], card["candidate"], card["user_url"]))
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+            self.assertEqual(profile.read_bytes(), original)
+
+    def test_stale_profile_offers_registered_projects_before_opening(self):
+        with self.flight("remote"):
+            browser, env, profile = self.stale_discovery_profile()
+            neighbor, second = self.second_live_flight()
+            original = profile.read_bytes()
+            code, result = self.recover("browser", browser, env)
+            self.assertEqual((code, result["failed_layer"]), (1, "project-selection"), result)
+            self.assertEqual({(row["checkout"], row["task"]) for row in result["choices"]},
+                             {(str(self.checkout), self.task), (str(neighbor), "flight-b")})
+            self.assertEqual(result["next_action"]["action"], "select-registered-project")
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+            self.assertNotIn("http", result["footer"])
+            # Selecting the registered project via the same confirmed
+            # transport must override the profile's stale discovery context.
+            code, selected = self.recover("browser", browser, env,
+                                         ("--ssh", result["next_action"]["ssh"], "--checkout", neighbor, "--task", "flight-b"))
+            self.assertEqual(code, 0, selected)
+            self.assertEqual((selected["task"], selected["candidate"]), ("flight-b", second["candidate"]))
+            self.wait_endpoint(selected["user_url"], "flight-b", second["candidate"])
+            code, same = self.recover("browser", browser, env,
+                                     ("--profile", profile.stem, "--checkout", neighbor, "--task", "flight-b"))
+            self.assertEqual(code, 0, same)
+            self.assertEqual(same["user_url"], selected["user_url"])
+            self.assertEqual(profile.read_bytes(), original)
+
+    def test_stale_discovery_distinguishes_a_locator_prefix_from_the_full_registry(self):
+        with self.flight("remote"):
+            browser, env, profile = self.stale_discovery_profile()
+            neighbor, second = self.second_live_flight()
+            original = profile.read_bytes()
+            root = Path(env["XDG_STATE_HOME"]) / "flightcheck"
+            first, = (path for path in root.glob("*/active-checkouts/*.json")
+                      if json.loads(path.read_text()).get("task") == self.task)
+            prefix = root / "000-fixture-prefix" / "active-checkouts"
+            prefix.mkdir(mode=0o700, parents=True)
+            lead = prefix / ("0-" + first.name)
+            lead.write_bytes(first.read_bytes())
+            lead.chmod(0o600)
+            for number in range(32):
+                dead = prefix / f"1-{number:02}.json"
+                dead.write_text(json.dumps({"checkout": str(self.area / f"missing-{number}"),
+                                            "checkout_binding": {"fixture": True}, "task": "missing"}))
+                dead.chmod(0o600)
+
+            code, choices = self.recover("browser", browser, env)
+            self.assertEqual((code, choices.get("failed_layer")), (1, "project-selection"), choices)
+            self.assertEqual({entry["task"] for entry in choices["choices"]}, {self.task, "flight-b"})
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+            self.assertEqual(profile.read_bytes(), original)
+            code, exact = self.recover("browser", browser, env,
+                                       ("--checkout", neighbor, "--task", "flight-b"))
+            self.assertEqual(code, 0, exact)
+            self.assertEqual((exact["task"], exact["candidate"]), ("flight-b", second["candidate"]))
+            self.wait_endpoint(exact["user_url"], exact["task"], exact["candidate"])
+            self.assertEqual(self.opened_urls(), [exact["user_url"]])
+            self.assertEqual(profile.read_bytes(), original)
+
+    def opened_urls(self):
+        return [json.loads(line)[0] for line in (self.area / "browser-requests.jsonl").read_text().splitlines()]
+
     def test_unavailable_recorded_flight_with_live_neighbor(self):
         with self.flight("remote"):
             browser, env, first = self.connected_browser()
@@ -1145,6 +1470,23 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                                  (second_connection["pid"], second_connection["supervisor_pid"], second_connection["user_url"]))
                 os.kill(current["pid"], 0); os.kill(current["supervisor_pid"], 0)
                 self.wait_endpoint(current["user_url"], "flight-b", second["candidate"])
+
+                # Combining two profiles on the authenticated transport must
+                # retain the ownership of the unavailable recorded flight.
+                stale = json.loads(profile_bytes)
+                deleted = self.area / "another-deleted-project"
+                stale["context"]["repository"] = str(deleted / ".git")
+                stale["discovery"]["checkout"] = str(deleted)
+                other_profile = profile.with_name("f" * 24 + ".json")
+                other_profile.write_text(json.dumps(stale))
+                other_profile.chmod(0o600)
+                requests = (self.area / "browser-requests.jsonl").read_bytes()
+                code, blocked = self.recover("browser", browser, env)
+                self.assertEqual((code, blocked["failed_layer"]), (1, "project-selection"), blocked)
+                self.assertEqual(blocked["choices"], [{"checkout": str(neighbor), "task": "flight-b"}])
+                self.assertNotIn("http", blocked["footer"])
+                self.assertEqual((self.area / "browser-requests.jsonl").read_bytes(), requests)
+                self.assertEqual(profile.read_bytes(), profile_bytes)
             finally:
                 unavailable.rename(old_checkout)
             self.assertEqual(self.protected_flight_state(), protected)

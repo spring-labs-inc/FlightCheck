@@ -26,7 +26,9 @@ On a worker without the CLI, use the configured Python with `.flightcheck/status
 
 ## Continue the existing recovery
 
-Let the helper resolve the recorded task, checkout and compatible connection. Follow its machine-specific next action. Ask only for a missing setup choice or genuine ambiguity. Repeat the same entry point to resume pending work and preserve existing forwards and listeners.
+When the worker handoff includes a confirmed `next_action.selection`, pass its `--checkout` and `--task` to browser recovery. Otherwise let the helper resolve the registered project and compatible connection. Follow its machine-specific next action. Ask only for a missing setup choice or genuine ambiguity. Repeat the same entry point to resume pending work and preserve existing forwards and listeners.
+
+If `project-selection` reports registered choices, use the checkout and task already confirmed by the worker handoff if exactly one choice matches. Otherwise ask the user to choose from the reported projects. Run the same browser recovery command with the returned SSH alias and selected `--checkout` and `--task`. Carry forward `--reconcile-route` only for an already confirmed same-machine reconciliation. Use the returned values directly. If no project matches, resume the existing worker flight to refresh its registration.
 
 If `browser-host-identity` blocks recovery, confirm it is the same physical machine before repeating the local browser command with `--reconcile-route`. A different machine needs its own confirmed connection. See the [route reconciliation guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/status-card.md#automatic-route-discovery-and-connection-reuse).
 

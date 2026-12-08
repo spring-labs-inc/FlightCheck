@@ -77,11 +77,11 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    export PATH="$HOME/.local/share/flightcheck/tool/bin:$PATH"
    ```
 
-   **0.2.0rc2 Release candidate**
+   **0.2.0rc3 Release candidate**
    ```sh
-   python3 -m venv "$HOME/.local/share/flightcheck/venvs/0.2.0rc2"
-   "$HOME/.local/share/flightcheck/venvs/0.2.0rc2/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc2
-   export PATH="$HOME/.local/share/flightcheck/venvs/0.2.0rc2/bin:$PATH"
+   python3 -m venv "$HOME/.local/share/flightcheck/venvs/0.2.0rc3"
+   "$HOME/.local/share/flightcheck/venvs/0.2.0rc3/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0rc3
+   export PATH="$HOME/.local/share/flightcheck/venvs/0.2.0rc3/bin:$PATH"
    ```
 
 3. **Set up your project.** Run this from your project’s top-level folder.
@@ -90,9 +90,15 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    flightcheck init .
    ```
 
-   Choose Codex, Claude, or both. Press `Y` to accept a suggested project check, or enter your project’s existing non-mutating check command. Review and approve the setup preview. Wait for `Setup verified`.
+   Choose Codex, Claude, or both. Press `Y` to accept a suggested project check, or enter your project’s existing non-mutating check command. Review and approve the setup preview. Once you see `Setup verified`, run:
 
-4. **Review your settings.** Open a fresh chat in the same project. Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude to review your settings and make any changes.
+   ```sh
+   flightcheck doctor .
+   ```
+
+   Check for `ready_for_client_probe`.
+
+4. **Review your settings.** Open a fresh chat in the same project. Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude. Choose a setting to review or update, then select **EXIT** when finished.
 
 5. **Start your first flight.** After reviewing your settings, open a fresh chat in the same project. Type `$` in Codex or `/` in Claude to check that the four skills below appear.
 
@@ -102,7 +108,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 **Available skills**
 
-These names apply to `0.2.0rc2` and current source. The stable `0.1.0` package uses the former `develop-change` entry point.
+These names apply to `0.2.0rc3` and current source. The stable `0.1.0` package uses the former `develop-change` entry point.
 
 | Skill | Use | Codex | Claude |
 | --- | --- | --- | --- |
