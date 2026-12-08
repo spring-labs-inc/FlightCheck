@@ -55,11 +55,11 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 ## Get started
 
-**Supported environments:** Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI.
+**Supported environments:** Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI. Windows WSL use is experimental; the guide below starts with Linux CLI clients.
 
 [Latest stable release](https://github.com/spring-labs-inc/FlightCheck/releases/latest)
 
-**Windows.** FlightCheck requires a POSIX environment. WSL 2 is an experimental option for Windows users.
+**Windows.** FlightCheck requires a POSIX environment. WSL 2 is an experimental option for Windows users; see the [experimental WSL setup guide](docs/wsl-setup.md).
 
 1. **Check your GitHub connection.** In a standalone terminal, change directory to your project’s top-level folder. Run this check:
 
