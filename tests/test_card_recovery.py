@@ -1193,6 +1193,37 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
             self.assertEqual(self.opened_urls(), [card["user_url"]])
 
+    def test_explicit_checkout_alias_matches_canonical_worker_path(self):
+        for use_default in (True, False):
+            with self.subTest(default_python=use_default), self.flight("remote", installed_settings=True):
+                browser, env = self.browser_fixture()
+                index = self.area / "xdg" / "flightcheck"
+                locator, = index.glob("*/active-checkouts/*.json")
+                locator.rename(locator.with_suffix(".disabled"))
+                alias = self.area / "alias to worker checkout"
+                alias.symlink_to(self.checkout, target_is_directory=True)
+                runtime = self.area / "browser-bin" / ("python3" if use_default else "project-python")
+                runtime.write_text(
+                    "#!" + sys.executable + "\nimport os, sys\n"
+                    "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                    "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+                )
+                runtime.chmod(0o700)
+                direct = ("--ssh", "fixture-worker", "--checkout", alias)
+                if not use_default:
+                    direct += ("--remote-python", runtime)
+                code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+                self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+                self.assertEqual(unmatched["choices"], [])
+                self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+                code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+                self.assertEqual(code, 0, card)
+                self.assertEqual((card["task"], card["candidate"]),
+                                 (self.task, self.prepared["candidate"]))
+                self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+                self.assertEqual(self.opened_urls(), [card["user_url"]])
+
     def test_stale_discovery_profile_recovers_unique_registered_project(self):
         with self.flight("remote"):
             browser, env, profile = self.stale_discovery_profile()

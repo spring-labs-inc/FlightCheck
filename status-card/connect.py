@@ -1369,7 +1369,7 @@ def internal_main():
     return None
 
 
-def remote_targets(args, timeout=8):
+def remote_targets(args, timeout=8, *, resolve_checkout=False):
     """Read confirmed registered requests through the established SSH direction."""
     discovery = getattr(args, "discovery", None) or {
         "checkout": args.checkout, "card_dir": args.card_dir,
@@ -1380,7 +1380,11 @@ def remote_targets(args, timeout=8):
         command = ["env", "FLIGHTCHECK_STATE_DIR=" + discovery["remote_state_dir"], *command]
     checkout = shlex.quote(remote_path(discovery["checkout"]))
     script = ("if [ ! -d " + checkout + " ]; then printf '%s\\n' flightcheck-checkout-missing; exit 44; fi; cd "
-              + checkout + " && " + shlex.join(command))
+              + checkout + " && ")
+    if resolve_checkout:
+        script += ('physical_checkout=$(pwd -P) && '
+                   'printf "flightcheck-physical-checkout:%s\\n" "$physical_checkout" >&2 && ')
+    script += shlex.join(command)
     run = subprocess.run([*ssh_command(args, verbose=True), script], stdin=subprocess.DEVNULL,
                          capture_output=True, text=True, timeout=timeout)
     if run.returncode == 44 and run.stdout.strip() == "flightcheck-checkout-missing":
@@ -1401,6 +1405,12 @@ def remote_targets(args, timeout=8):
     if expected and any(value.get("context", {}).get(key) != expected[key]
                         for key in ("host", "repository") if key in expected):
         raise ConnectionUnavailable("worker-identity", "The authenticated SSH destination is a different worker/project; no connection was started")
+    if resolve_checkout:
+        paths = re.findall(r"(?m)^flightcheck-physical-checkout:(.+)$", run.stderr)
+        if len(paths) != 1:
+            raise ConnectionUnavailable("worker-identity", "The worker did not confirm the explicit checkout path")
+        args.checkout = remote_path(paths[0])
+        args.discovery = dict(discovery, checkout=args.checkout)
     if getattr(args, "ssh_profile", None) is not None:
         args.ssh_profile.update(authentication="verified", host_trust="verified")
         match = re.search(r"Server host key: [^\s]+ (SHA256:[A-Za-z0-9+/=]+)", run.stderr)
@@ -1709,7 +1719,7 @@ def recover_browser(args):
         args.discovery = direct_discovery
     if not from_index:
         try:
-            observed = remote_targets(args)
+            observed = remote_targets(args, resolve_checkout=bool(args.checkout))
         except ConnectionUnavailable as error:
             if error.layer != "worker-checkout" or not previous_context:
                 raise
@@ -1731,7 +1741,7 @@ def recover_browser(args):
             args.discovery = direct_discovery
         if previous_context and args.checkout != previous_checkout:
             args.profile_context = {"host": previous_context["host"]}
-        observed = remote_targets(args)
+        observed = remote_targets(args, resolve_checkout=bool(blocked))
     args.profile_context = {key: observed["context"].get(key) for key in ("host", "repository")}
     choices = [row for row in observed["targets"] if (not args.task or row["task"] == args.task)
                and (not args.checkout or row["checkout"] == args.checkout)]
