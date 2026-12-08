@@ -7,7 +7,7 @@ The FlightCheck landing page. Plain HTML and CSS with no JavaScript or build ste
 - Edit `index.html` for content and `styles.css` for the responsive design.
 - Keep installation instructions on GitHub. All Get started calls to action link to the current main-branch README’s `#get-started` section.
 - Verify product claims against current repository documentation; do not invent savings, guarantees, or testimonials.
-- Keep images and the favicon in `assets/`.
+- Keep images and the favicon in `assets/`. Outline icons use the self-hosted `assets/icons.svg` sprite (Lucide 0.468.0); retain `assets/lucide-LICENSE.txt`.
 - Preview with `python3 -m http.server 4318 --bind 127.0.0.1` and open <http://127.0.0.1:4318/>.
 - Check desktop and mobile layouts, keyboard focus, navigation links, and `git diff --check` before submitting changes.
 
