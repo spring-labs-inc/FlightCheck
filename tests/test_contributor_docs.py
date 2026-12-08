@@ -59,6 +59,26 @@ class ContributorDocsTests(unittest.TestCase):
         self.assertEqual(options[-1], 'EXIT')
         self.assertNotIn('EXIT', options[:-1])
 
+    def test_github_release_asset_download_contract(self):
+        setup = (ROOT / 'setup/README.md').read_text()
+        section = setup.split('### Version-pinned GitHub release assets\n', 1)[1]
+        section = section.split('### Reviewed configuration and headless setup\n', 1)[0]
+        availability = section.strip().split('\n\n', 1)[0]
+        self.assertTrue(availability.startswith(
+            'Use this route only after the corresponding GitHub release has been published\n'
+            'and its public assets and installations verified.'))
+        version = '0.2.0'
+        wheel = f'flightcheck-{version}-py3-none-any.whl'
+        sdist = f'flightcheck-{version}.tar.gz'
+        self.assertIn(f'https://github.com/spring-labs-inc/FlightCheck/releases/tag/v{version})', section)
+        self.assertIn(f'https://pypi.org/pypi/flightcheck/{version}/json)', section)
+        for asset in (wheel, sdist, 'release.json', 'SHA256SUMS'):
+            self.assertIn(f'`{asset}`', section)
+        self.assertIn('shasum -a 256 -c SHA256SUMS', section)
+        self.assertIn(f'-m pip install ./{wheel}\n', section)
+        self.assertIn(f'replace the pip argument with `./{sdist}`', ' '.join(section.split()))
+        self.assertNotIn('0.1.0', section)
+
     def test_required_content_and_release_holds(self):
         self.test_editorial_docs_and_publication_guard()
         guide = (ROOT / 'CONTRIBUTING.md').read_text()

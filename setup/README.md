@@ -114,13 +114,13 @@ Use this route only after the corresponding GitHub release has been published
 and its public assets and installations verified. Private preparation does not
 make the channel available. PyPI/pip above remains the recommended route.
 
-For `0.1.0`, download all four named assets from the versioned `v0.1.0` release:
-`flightcheck-0.1.0-py3-none-any.whl`, `flightcheck-0.1.0.tar.gz`, `release.json`
+Download all four named assets from the [FlightCheck v0.2.0 GitHub release](https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.0):
+`flightcheck-0.2.0-py3-none-any.whl`, `flightcheck-0.2.0.tar.gz`, `release.json`
 and `SHA256SUMS`. GitHub's automatically generated source-code archives are
 not the published sdist. Put the four files together in a fresh download
 directory outside your project. Compare the version and immutable source/tag
 with your retained approval. Cross-check both distribution SHA-256 digests
-against [PyPI's published file digests for `0.1.0`](https://pypi.org/pypi/flightcheck/0.1.0/json)
+against [PyPI's published file digests for `0.2.0`](https://pypi.org/pypi/flightcheck/0.2.0/json)
 or a separately retained trusted release approval. GitHub release notes and
 `SHA256SUMS` are same-host information, not independent trust anchors. Then,
 in that directory, run:
@@ -137,15 +137,15 @@ sdist and original `release.json`, without a self-entry. Use the exact local
 wheel in a new dedicated tool environment:
 
 ```sh
-flightcheck_asset_tool="$HOME/.local/share/flightcheck/venvs/github-0.1.0"
+flightcheck_asset_tool="$HOME/.local/share/flightcheck/venvs/github-0.2.0"
 python3 -m venv "$flightcheck_asset_tool"
-"$flightcheck_asset_tool/bin/python" -m pip install ./flightcheck-0.1.0-py3-none-any.whl
+"$flightcheck_asset_tool/bin/python" -m pip install ./flightcheck-0.2.0-py3-none-any.whl
 "$flightcheck_asset_tool/bin/flightcheck" --version
 ```
 
 Choose an unused environment path and an existing Python 3.9+ on POSIX. To
 install the sdist instead, use a separate fresh tool environment and replace
-the pip argument with `./flightcheck-0.1.0.tar.gz`. Its build requires the
+the pip argument with `./flightcheck-0.2.0.tar.gz`. Its build requires the
 declared `[build-system].requires`: `setuptools==80.9.0`, `wheel==0.45.1` and
 `packaging==26.3`. Pip may obtain these online in an isolated build environment;
 this is not a verified fully offline route.
