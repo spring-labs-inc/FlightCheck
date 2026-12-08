@@ -716,22 +716,34 @@ class ReleaseTests(unittest.TestCase):
 
 class ReleaseCandidateDocumentationTests(unittest.TestCase):
     def test_candidate_pin_waits_for_public_pypi(self):
-        install = 'pip install --index-url https://pypi.org/simple flightcheck==0.2.0\n'
+        condition = 'Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/)'
+        pip_install = 'pip install --index-url https://pypi.org/simple flightcheck==0.2.0'
         for guide in ('README.md', 'setup/README.md'):
             with self.subTest(guide=guide):
                 text = (ROOT / guide).read_text()
-                before_install = text[:text.index(install)]
-                self.assertIn('python3 -m venv', before_install.rsplit('```sh', 1)[-1])
-                self.assertIn(
-                    'Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/)',
-                    before_install,
-                )
+                before_install = text[:text.index(pip_install)]
+                before_block, delimiter, setup_commands = before_install.rpartition('```sh\n')
+                self.assertTrue(delimiter)
+                self.assertIn('python3 -m venv', setup_commands)
+                self.assertIn(condition, before_block.rstrip().rsplit('\n\n', 1)[-1])
+
         setup = (ROOT / 'setup/README.md').read_text()
         self.assertIn('/blob/v0.2.0/release/0.2.0.md)', setup)
+        methods = setup.split('### Other terminal installation methods\n\n', 1)[1]
+        methods = methods.split('After your chosen installation', 1)[0]
+        self.assertEqual(methods.split('\n\n', 1)[0],
+                         f'{condition}, choose one of these alternative install commands.')
+        self.assertIn('```sh\npipx install flightcheck==0.2.0\n```', methods)
+        self.assertRegex(methods, r'uv tool install [^\n]+\n  --no-config --default-index '
+                                  r'https://pypi\.org/simple flightcheck==0\.2\.0\n```')
+
         notes = (ROOT / 'release/0.2.0.md').read_text()
         self.assertTrue(notes.startswith('# FlightCheck 0.2.0\n'))
-        self.assertIn('flightcheck==0.2.0', notes)
-        self.assertIn('https://pypi.org/project/flightcheck/0.2.0/', notes)
+        install_notes = [block for block in notes.split('\n\n')
+                         if 'install `flightcheck==0.2.0`' in block]
+        self.assertEqual(len(install_notes), 1)
+        self.assertTrue(install_notes[0].startswith(f'{condition}, '))
+        self.assertIn('[Setup guide](../setup/README.md)', install_notes[0])
 
     def test_candidate_retains_approved_synthetic_image(self):
         readme = (ROOT / 'README.md').read_text()

@@ -52,7 +52,7 @@ The `0.1.0` upgrade invocation is a same-version no-op, not cross-version upgrad
 
 ### Other terminal installation methods
 
-These commands also use the published PyPI version linked above.
+Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/), choose one of these alternative install commands.
 
 For an isolated `flightcheck` command on PATH, [install pipx and configure its executable directory](https://pipx.pypa.io/stable/how-to/install-pipx.html), then open a fresh shell:
 
@@ -76,7 +76,7 @@ cd /path/to/your/project
 flightcheck init .
 ```
 
-For the release candidate, once Apply succeeds and you see `Setup verified`, run `flightcheck doctor .` in the project root. Check for `ready_for_client_probe` before opening a fresh project chat. Use the same full tool path for Doctor if you used it for init.
+Once Apply succeeds and you see `Setup verified`, run `flightcheck doctor .` in the project root. Check for `ready_for_client_probe` before opening a fresh project chat. Use the same full tool path for Doctor if you used it for init.
 
 Choose `codex`, `claude`, or `both` when prompted, or pass the choice with `--agent`. Installing the application only installs its tool environment and command; it does not configure a project. The CLI and its runtime helpers use Python's standard library. Build dependencies belong to the isolated tool/build environment. Project checks use the project's existing interpreter and dependencies: setup does not install or upgrade application dependencies, run native project checks, enable hooks, or grant provider/reviewer permissions.
 
