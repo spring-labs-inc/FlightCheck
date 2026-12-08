@@ -1319,6 +1319,33 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
             self.assertEqual(self.opened_urls(), [card["user_url"]])
 
+    def test_explicit_checkout_recovers_from_locator_after_empty_default_state(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env = self.browser_fixture()
+            index = self.area / "xdg" / "flightcheck"
+            locator, = index.glob("*/active-checkouts/*.json")
+            alternate = index / "other-worker-namespace" / "active-checkouts"
+            alternate.mkdir(mode=0o700, parents=True)
+            locator.rename(alternate / locator.name)
+            self.assertNotEqual(Path(env["FLIGHTCHECK_STATE_DIR"]), self.state_root)
+
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertEqual(unmatched["choices"], [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+            rows = [json.loads(line) for line in (self.area / "ssh-results.jsonl").read_text().splitlines()
+                    if "recovery-targets" in json.loads(line)["args"][-1]]
+            self.assertEqual(json.loads(rows[0]["stdout"])["targets"], [])
+            self.assertTrue(any(str(self.state_root) in row["args"][-1] for row in rows))
+
     def test_stale_discovery_profile_recovers_unique_registered_project(self):
         with self.flight("remote"):
             browser, env, profile = self.stale_discovery_profile()

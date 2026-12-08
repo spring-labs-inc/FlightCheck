@@ -1665,6 +1665,11 @@ def target_args(args, target, watch=True):
     return argparse.Namespace(**values)
 
 
+def recovery_choices(args, targets):
+    return [row for row in targets if (not args.task or row["task"] == args.task)
+            and (not args.checkout or row["checkout"] == args.checkout)]
+
+
 def recover_browser(args):
     # A remote execution context cannot become a browser machine by changing a
     # role flag. Native remote desktop clients must invoke their local skill.
@@ -1722,6 +1727,8 @@ def recover_browser(args):
         raise ValueError("The browser machine's effective SSH destination/user/port changed; reconcile this recorded connection explicitly")
     previous_context = getattr(args, "profile_context", None)
     from_index = not getattr(args, "discovery", None) and not args.checkout
+    allow_locator_fallback = bool(args.checkout and not direct_options)
+    direct_without_match = False
     direct_discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
                         "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
     if not from_index and not getattr(args, "discovery", None):
@@ -1735,11 +1742,17 @@ def recover_browser(args):
             observed = remote_targets(args, resolve_checkout=bool(args.checkout))
         except ConnectionUnavailable as error:
             moved_checkout = error.layer == "worker-checkout" and previous_context
-            missing_default_helper = (args.checkout and not direct_options
+            missing_default_helper = (allow_locator_fallback
                                       and error.layer == "worker-helper" and not error.next_action)
             if not (moved_checkout or missing_default_helper):
                 raise
             from_index = True
+        else:
+            # An exact locator can know a private state directory that
+            # the default checkout helper did not see.
+            direct_without_match = (allow_locator_fallback
+                                    and not recovery_choices(args, observed["targets"]))
+            from_index = direct_without_match
     if from_index:
         chosen = bool(args.checkout or args.task)
         previous_checkout = (saved_discovery or {}).get("checkout")
@@ -1750,13 +1763,14 @@ def recover_browser(args):
         args.remote_python = "python3"
         blocked = discover_registered_project(args, require_choice=require_choice)
         if blocked:
-            return blocked
-        if previous_context and args.checkout != previous_checkout:
-            args.profile_context = {"host": previous_context["host"]}
-        observed = remote_targets(args)
+            if not direct_without_match or blocked["choices"] or blocked["choices_truncated"]:
+                return blocked
+        else:
+            if previous_context and args.checkout != previous_checkout:
+                args.profile_context = {"host": previous_context["host"]}
+            observed = remote_targets(args)
     args.profile_context = {key: observed["context"].get(key) for key in ("host", "repository")}
-    choices = [row for row in observed["targets"] if (not args.task or row["task"] == args.task)
-               and (not args.checkout or row["checkout"] == args.checkout)]
+    choices = recovery_choices(args, observed["targets"])
     if len(choices) != 1:
         return {"status": "blocked", "failed_layer": "flight-selection", "choices": choices,
                 "error": "Choose the existing flight to recover." if choices else "Run flightcheck-card in the worker's existing flight first; no eligible card request is currently registered.",
