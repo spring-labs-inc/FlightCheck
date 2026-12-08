@@ -29,11 +29,13 @@ h1 { font-size:clamp(2.5rem,4.2vw,3.6rem); line-height:1.07; letter-spacing:-.05
 h1 span { color:var(--steel); }
 .lead { margin-top:26px; font-size:1.0625rem; line-height:1.7; }
 .actions { display:flex; align-items:center; flex-wrap:wrap; gap:24px; margin-top:28px; }
-.compatibility { font-size:.8125rem; margin:22px 0 0; }
-.supported-agents { display:flex; flex-wrap:wrap; gap:8px 20px; margin:0; color:var(--midnight); font-size:.875rem; }
+.compatibility { font-size:.875rem; margin:22px 0 0; padding:20px; border:1px solid var(--line); border-radius:12px; }
+.supported-agents { display:flex; flex-wrap:wrap; gap:12px 24px; list-style:none; margin:0; padding:0; color:var(--midnight); font-size:1rem; }
+.supported-agents li { display:flex; align-items:center; gap:10px; }
+.supported-agents .icon { width:18px; height:18px; color:var(--muted); }
 .supported-agents strong { font-weight:650; white-space:nowrap; }
-.compatibility-details { margin:6px 0 0; }
-.compatibility-details span { margin-inline:5px; }
+.compatibility-details { margin:14px 0 0; }
+.compatibility-details span { margin-inline:3px; }
 .tagline { margin:12px 0 0; color:var(--midnight); font-size:.875rem; font-weight:600; }
 .hero-status-card { grid-area:card; margin:0; min-width:0; }
 .hero-status-card > a { display:block; overflow:hidden; border:1px solid #31475b; border-radius:10px; background:#050d11; box-shadow:0 16px 36px #0f1c2e1c; }
