@@ -1252,6 +1252,44 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
             self.assertEqual(self.opened_urls(), [card["user_url"]])
 
+    def test_explicit_checkout_uses_trusted_transport_without_saved_repository(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env, profile = self.stale_discovery_profile()
+            other = self.area / "saved-project"
+            self.git(self.area, "init", "-q", str(other))
+            index = self.area / "xdg" / "flightcheck"
+            locator, = index.glob("*/active-checkouts/*.json")
+            locator.rename(locator.with_suffix(".disabled"))
+            runtime = self.area / "browser-bin" / "project-python"
+            runtime.write_text(
+                "#!" + sys.executable + "\nimport os, sys\n"
+                "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+            )
+            runtime.chmod(0o700)
+            value = json.loads(profile.read_text())
+            value["context"]["repository"] = str(other / ".git")
+            value["settings"]["remote_python"] = str(runtime)
+            value["discovery"]["checkout"] = str(other)
+            value["discovery"]["remote_python"] = str(runtime)
+            profile.write_text(json.dumps(value))
+            original = profile.read_bytes()
+
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout, "--remote-python", runtime)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertEqual(unmatched["choices"], [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.assertEqual(card["ssh_profile"]["host_key_fingerprint"], "SHA256:FixtureTrustedHost")
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+            self.assertEqual(profile.read_bytes(), original)
+
     def test_stale_discovery_profile_recovers_unique_registered_project(self):
         with self.flight("remote"):
             browser, env, profile = self.stale_discovery_profile()

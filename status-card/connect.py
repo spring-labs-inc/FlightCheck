@@ -1723,6 +1723,10 @@ def recover_browser(args):
                         "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
     if not from_index and not getattr(args, "discovery", None):
         args.discovery = direct_discovery
+        if previous_context and not getattr(args, "pending_browser_host_reconciliation", None):
+            # The explicitly selected checkout gets its own repository
+            # binding on the authenticated worker. Keep the saved one intact.
+            args.profile_context = {"host": previous_context["host"]}
     if not from_index:
         try:
             observed = remote_targets(args, resolve_checkout=bool(args.checkout))
