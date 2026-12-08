@@ -18,7 +18,7 @@
   <link rel="canonical" href="https://flight-check.io/">
   <title>FlightCheck | A Development Harness for AI Coding Agents</title>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=review-polish-dec7-1">
+  <link rel="stylesheet" href="styles.css?v=review-polish-dec7-3">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -42,7 +42,13 @@
           <p class="lead">FlightCheck brings engineering discipline to AI-assisted software development through structured workflows, efficient testing, independent review, and human oversight.</p>
           <p class="hero-promise">Build with confidence. Spend resources wisely. Stay in control.</p>
           <div class="actions"><a class="button" href="https://github.com/spring-labs-inc/FlightCheck/blob/main/README.md#get-started">Get started</a><a class="text-link" href="https://github.com/spring-labs-inc/FlightCheck">Explore on GitHub</a></div>
-          <p class="compatibility">Codex &amp; Claude Code <span aria-hidden="true">/</span> Desktop &amp; terminal</p>
+          <ul class="adoption-facts" aria-label="Adoption at a glance">
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#coins"></use></svg><span>Free for personal and internal business use</span></li>
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#user-check"></use></svg><span>No FlightCheck account or subscription</span></li>
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#cpu"></use></svg><span>Runs in your environment</span></li>
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#lock-keyhole"></use></svg><span>No additional model API key</span></li>
+          </ul>
+          <p class="compatibility">Source available <span aria-hidden="true">/</span> Codex &amp; Claude Code <span aria-hidden="true">/</span> Desktop &amp; terminal</p>
           <p class="tagline">Clear your code to land.</p>
         </div>
         <figure class="hero-status-card">
@@ -78,12 +84,14 @@
           <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#list-checks"></use></svg><h3>Stay organized</h3><p>Keep scope, linked issues, implementation progress, and validation evidence connected.</p></article>
           <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#user-check"></use></svg><h3>Stay in control</h3><p>Decide what agents can do independently and when your approval is required.</p></article>
           <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#repeat-2"></use></svg><h3>Make quality repeatable</h3><p>Apply consistent development standards across supported coding agents.</p></article>
+          <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#eye"></use></svg><h3>Approve the design early</h3><p>Review an interactive prototype as early as possible, before full implementation. Catch visual and interaction issues early to reduce avoidable coding iterations.</p></article>
+          <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#flask-conical"></use></svg><h3>Keep testing with the agent</h3><p>Your agent scripts and runs every repeatable check, including smoke tests. You approve the experience; the agent verifies the behavior.</p></article>
         </div>
       </section>
 
       <section class="section soft" aria-labelledby="difference-title">
         <div class="wrap difference-layout">
-          <div class="section-heading"><p class="eyebrow">Beyond prompting</p><h2 id="difference-title">Go beyond prompting.</h2><p>Instructions tell agents what to do. FlightCheck tracks whether it was done.</p><p>Your <code>AGENTS.md</code> or <code>CLAUDE.md</code> remains valuable. FlightCheck adds a structured workflow and evidence tied to the change.</p></div>
+          <div class="section-heading"><p class="eyebrow">Beyond prompting</p><h2 id="difference-title">Go beyond prompting.</h2><p>Instructions tell agents what to do. FlightCheck tracks whether it was done.</p><div class="evidence-binding"><strong>When the code changes, FlightCheck checks whether the evidence is still valid.</strong><p>Test results and reviews are tied to the code they evaluated. Changes invalidate affected evidence, requiring renewed validation before delivery.</p></div></div>
           <div class="comparison-scroll" role="region" aria-label="Repository instructions and FlightCheck comparison" tabindex="0">
             <table>
               <caption>What FlightCheck adds to repository instructions</caption>
@@ -104,8 +112,8 @@
       <section class="section wrap" id="how-it-works" aria-labelledby="workflow-title">
         <div class="section-heading"><p class="eyebrow">How it works</p><h2 id="workflow-title">From idea to delivery.</h2><p>Your existing coding agent. A more deliberate development workflow.</p></div>
         <ol class="workflow-stages">
-          <li><span class="stage-node" aria-hidden="true"></span><h3>Plan</h3><p>Agree on scope, acceptance criteria, checks, and limits. Preview UI work before full implementation.</p></li>
-          <li><span class="stage-node" aria-hidden="true"></span><h3>Build</h3><p>Implement the change, run focused checks, and repair issues while keeping the evidence.</p></li>
+          <li><span class="stage-node" aria-hidden="true"></span><h3>Plan</h3><p>Agree on scope, acceptance criteria, checks, and limits. Get visual approval on an interactive prototype early, before full implementation.</p></li>
+          <li><span class="stage-node" aria-hidden="true"></span><h3>Build</h3><p>Implement the change, script and run repeatable checks, and repair issues while keeping the evidence.</p></li>
           <li><span class="stage-node" aria-hidden="true"></span><h3>Verify</h3><p>Run the required project gates and independently review the current code and its evidence.</p></li>
           <li><span class="stage-node" aria-hidden="true"></span><h3>Deliver</h3><p>Use the final verdict and your project’s delivery rules to land, return for repair, or seek a decision.</p></li>
         </ol>
@@ -114,12 +122,17 @@
 
       <section class="action-example section soft" aria-labelledby="example-title">
         <div class="wrap">
-          <div class="section-heading"><p class="eyebrow">FlightCheck in action · Illustrative example</p><h2 id="example-title">One feature request. <br>Two development experiences.</h2></div>
+          <div class="section-heading"><p class="eyebrow">FlightCheck in action · Illustrative example</p><h2 id="example-title">When “done” isn’t quite done.</h2></div>
           <div class="developer-request"><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#message-circle"></use></svg><div><h3>Developer request</h3><p>Add a password reset feature to my application.</p></div></div>
-          <div class="experience-grid">
-            <article><h3>Without FlightCheck</h3><ol role="list"><li>Agent implements the feature.</li><li>Agent runs selected tests.</li><li>Agent reports completion.</li><li>Developer asks what was tested.</li><li>Additional review and repair follow.</li></ol><p>The developer must coordinate the remaining work.</p></article>
-            <article><h3>With FlightCheck</h3><ol role="list"><li>Scope and acceptance criteria are established.</li><li>Agent implements and runs focused checks.</li><li>Independent review identifies findings.</li><li>Agent repairs and renews affected validation.</li><li>Current evidence informs the delivery decision.</li></ol><p>A structured workflow coordinates the work.</p></article>
-          </div>
+          <p class="example-handoff">A handoff such as “click here and confirm it works” leaves verification with you. With FlightCheck, the agent scripts and runs the repeatable checks. Your visual approval is for the design and experience.</p>
+          <ol class="case-timeline" role="list">
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#eye"></use></svg><div><h3>Early interactive approval</h3><p>You review and approve an interactive password-reset prototype before full implementation.</p></div></li>
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#flask-conical"></use></svg><div><h3>Implementation and scripted checks</h3><p>The agent implements the flow, scripts the repeatable checks, and runs them. Its initial tests pass.</p></div></li>
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#eye"></use></svg><div><h3>Independent review</h3><p>The reviewer discovers that reset tokens can be reused after a successful password change.</p><span class="finding-label">Blocking finding</span></div></li>
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#repeat-2"></use></svg><div><h3>Repair and revalidation</h3><p>The agent corrects the implementation, adds a regression test, and reruns affected checks.</p></div></li>
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#shield-check"></use></svg><div><h3>Final review</h3><p>The repaired change and current evidence are independently evaluated.</p></div></li>
+            <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#user-check"></use></svg><div><h3>Ready for delivery</h3><p>Delivery proceeds according to the project’s authorization policy.</p><span class="verdict-label">Illustrative verdict: APPROVE</span></div></li>
+          </ol>
         </div>
       </section>
 
@@ -127,17 +140,22 @@
         <div class="wrap">
           <div class="section-heading"><p class="eyebrow">Built for efficiency</p><h2 id="efficiency-title">Make every token count.</h2><p>Manage the total cost of delivering an accepted change: model context, testing, CI, and your attention.</p></div>
           <div class="resource-grid">
-            <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#cpu"></use></svg><h3>AI tokens</h3><p>Focus context and avoid unnecessary review cycles.</p></article>
-            <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#flask-conical"></use></svg><h3>Testing resources</h3><p>Run focused checks before expensive validation.</p></article>
-            <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#git-branch"></use></svg><h3>CI resources</h3><p>Renew affected validation and keep CI results tied to the change.</p></article>
-            <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#clock-3"></use></svg><h3>Your time</h3><p>Establish budgets and focus human involvement on meaningful decisions.</p></article>
+            <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#cpu"></use></svg><h3>AI tokens</h3><p>Keep context focused and bound review and repair cycles.</p></article>
+            <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#flask-conical"></use></svg><h3>Testing resources</h3><p>Run inexpensive checks first and avoid repeating still-valid validation.</p></article>
+            <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#git-branch"></use></svg><h3>CI resources</h3><p>Catch failures locally before using CI capacity.</p></article>
+            <article><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#clock-3"></use></svg><h3>Your time</h3><p>Let agents work within defined boundaries and involve you when meaningful decisions are needed.</p></article>
           </div>
           <p class="efficiency-note">Actual resource consumption varies by task, checks, and review findings.</p>
         </div>
       </section>
 
+      <aside class="evidence-strip wrap" aria-labelledby="evidence-title">
+        <div><p class="eyebrow">Transparent by design</p><h2 id="evidence-title">Don’t take our word for it.</h2><p>Explore FlightCheck’s published benchmarks, methodology, development outcomes, and limitations. Evaluate the evidence and decide for yourself.</p></div>
+        <a class="text-link" href="https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/benchmark.md">Explore the benchmark results</a>
+      </aside>
+
       <section class="section wrap trust-layout" aria-labelledby="trust-title">
-        <div class="section-heading"><p class="eyebrow">Your project. Your rules.</p><h2 id="trust-title">Delegate the work. <br>Keep the authority.</h2><p>You choose how your software is developed, validated, and delivered. FlightCheck brings those decisions into the workflow.</p><p>It operates alongside your coding agent and its existing permissions.</p></div>
+        <div class="section-heading"><p class="eyebrow">Your project. Your rules.</p><h2 id="trust-title">Delegate the work. <br>Keep the authority.</h2><p>Your project sets the standards, required checks, and delivery authority. FlightCheck operates within your agent’s existing permissions.</p></div>
         <ul class="trust-list">
           <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#target"></use></svg><strong>Repository-specific standards</strong><span>Your project defines the checks and delivery policy.</span></li>
           <li><svg class="icon" aria-hidden="true" focusable="false"><use href="assets/icons.svg#layers"></use></svg><strong>Evidence tied to the change</strong><span>Review the candidate and the results that belong to it.</span></li>
@@ -146,21 +164,20 @@
         </ul>
       </section>
 
-      <aside class="evidence-strip wrap" aria-labelledby="evidence-title">
-        <div><p class="eyebrow">Transparent by design</p><h2 id="evidence-title">Don’t take our word for it.</h2><p>Explore FlightCheck’s published benchmarks, methodology, development outcomes, and limitations. Evaluate the evidence and decide for yourself.</p></div>
-        <a class="text-link" href="https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/benchmark.md">Explore the benchmark results</a>
-      </aside>
+
 
       <section class="faq section wrap" aria-labelledby="faq-title">
         <div class="section-heading"><p class="eyebrow">Before your first flight</p><h2 id="faq-title">A few practical questions.</h2></div>
         <div class="faq-list">
           <details><summary>Is FlightCheck free?</summary><p>Personal and internal organizational use, including commercial work, is free. No FlightCheck account, subscription, or license key is required for permitted use.</p></details>
           <details><summary>Is FlightCheck open source?</summary><p>FlightCheck is source available under the Functional Source License 1.1 with MIT as its future license. Each version becomes available under MIT two years after publication. Competing commercial uses during that period require separate permission. <a href="https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/licensing.md">Read the licensing guide.</a></p></details>
-          <details><summary>Does it require a cloud service?</summary><p>The CLI, workflow helpers, and status-card server run on your project host. No separate FlightCheck cloud service is required. Your coding agent and GitHub keep their normal service requirements.</p></details>
-          <details><summary>Does it require additional API keys?</summary><p>FlightCheck’s CLI and helpers do not require a separate model API key. Your coding agent continues to use its own configured provider and access.</p></details>
-          <details><summary>Does it work with existing projects?</summary><p>Yes. Setup configures your existing project, previews the proposed changes, and asks before applying them. Start with the <a href="https://github.com/spring-labs-inc/FlightCheck/blob/main/README.md#get-started">Get started instructions.</a></p></details>
+          <details><summary>Does it require a cloud service?</summary><p>The CLI, helpers, and status-card server run on your project host. No separate FlightCheck cloud service is required.</p></details>
+          <details><summary>Does it require additional API keys?</summary><p>FlightCheck requires no separate model API key. Your coding agent and reviewers use their existing provider configuration.</p></details>
+          <details><summary>Does it work with existing projects?</summary><p>Yes. Setup configures your existing project, previews its changes, and asks before applying them. Follow the <a href="https://github.com/spring-labs-inc/FlightCheck/blob/main/README.md#get-started">Get started instructions.</a></p></details>
+          <details><summary>Does FlightCheck send my source code to another service?</summary><p>FlightCheck does not require uploading source code to a separate FlightCheck service. Your coding agent, reviewers, GitHub, and CI may process data under their own provider configuration and permissions.</p></details>
+          <details><summary>Can I use FlightCheck with my existing CI/CD pipeline?</summary><p>Yes. FlightCheck works with your project’s existing tests, pull request requirements, and CI workflows. Your repository continues to define the checks and approvals required for delivery.</p></details>
           <details><summary>Does it replace my AGENTS.md or CLAUDE.md?</summary><p>Setup preserves your existing project instructions and policy while adding the FlightCheck workflow and the selected client adapter. You review the proposed changes before they are applied.</p></details>
-          <details><summary>Can it modify or merge code without my approval?</summary><p>Delivery follows the authority recorded for the flight and your project’s rules. You can authorize actions in advance or require a human decision before delivery. FlightCheck does not expand your agent’s host or repository permissions.</p></details>
+          <details><summary>Can FlightCheck commit, push, or merge without my approval?</summary><p>Delivery follows the authority recorded for the flight and your project’s rules. You can authorize actions in advance or require a human decision before delivery. FlightCheck does not expand your agent’s host or repository permissions.</p></details>
           <details><summary>Won’t independent review consume more tokens?</summary><p>Independent review uses tokens. FlightCheck is designed to manage the total cost of an accepted change through focused checks, reusable valid evidence, and renewal of affected validation. Actual resource use depends on the task and what review finds.</p></details>
         </div>
       </section>
