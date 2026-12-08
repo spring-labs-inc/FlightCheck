@@ -58,6 +58,13 @@ const fs = require("fs"), vm = require("vm"), readline = require("readline"), as
   const auditArrow=disclosure.children.find(x=>x.tagName==="A");assert.equal(auditArrow.href,"https://example.invalid/audit/report");assert.equal(auditArrow.target,"_blank");assert.equal(auditArrow.rel,"noopener noreferrer");
   assert.match(doc.getElementById("audit-report").textContent,/javascript/);sandbox.fetch=actualFetch;
 
+  await doc.getElementById("audit").emit("click");
+  const report = JSON.parse(doc.getElementById("audit-report").textContent);
+  assert.equal(report.read_only, true);
+  assert.equal(report.cleanup_authorized, false);
+  assert(Object.keys(report.coverage).length);
+  assert(report.artifacts.some(item => item.recommendation?.action));
+
   const item=path=>descendants(doc.getElementById("browse-list")).find(e=>e.dataset.path===path);
   async function browse(key){await doc.getElementById("browse-resource-"+key).emit("click");assert.equal(doc.getElementById("resource-browser").open,true);}
   assert.equal(doc.getElementById("field-resource-style_guide").value,"docs/style.md");
@@ -175,7 +182,10 @@ class SettingsUIEventsTests(unittest.TestCase):
         with self.config_fixture() as (area, root, engine, installed, cli, supplied):
             from flightcheck_cli.settings import Handler
             surface = Surface(); surface.feed((fixtures.PRODUCT / 'status-card/settings.html').read_text())
-            service = self.service(engine, root)
+            self.config_git(root, "remote", "add", "origin", "https://github.com/fixture-owner/fixture-repo.git")
+            registry = area / "audit-registry"
+            registry.mkdir(mode=0o700)
+            service = self.service(engine, root, registry)
             docs = root / "docs"; docs.mkdir(); (docs / "style.md").write_text("Synthetic style guide"); (docs / "runbook.md").write_text("Synthetic runbook")
             self.save(service, {"resources": {"style_guide":"docs/style.md", "runbook":"docs/runbook.md"}})
             class Provider:

@@ -18,7 +18,7 @@ import sys
 import time
 from urllib.parse import unquote, urlsplit
 
-from flight_associations import AssociationError, Registry, retained_artifacts, reservation_conflicts
+from flight_associations import AssociationError, Registry, retained_artifacts, reservation_conflicts, validate_record
 from project_config import PRIVATE_FILES
 
 COMMAND_SECONDS = 10
@@ -802,7 +802,6 @@ def _known_dependencies(paths, repository, common, limits, records, worktrees):
     Their authority/closure semantics remain observations, never new grants.
     """
     import stat
-    from flight_associations import validate_record
     dependencies, roots, sources = [], [], []
     selected = [x for x in records if x['repository']['id'] == repository
                 and x['repository']['git_common_dir'] == common]
