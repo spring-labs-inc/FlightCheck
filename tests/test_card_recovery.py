@@ -1131,6 +1131,41 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
         path.chmod(0o600)
         return browser, env, path
 
+    def test_explicit_checkout_recovery_uses_supplied_python_without_default_locator(self):
+        with self.flight("remote", installed_settings=True):
+            browser, env = self.browser_fixture()
+            default_index = self.area / "xdg" / "flightcheck"
+            locator, = default_index.glob("*/active-checkouts/*.json")
+            locator.rename(locator.with_suffix(".disabled"))
+            self.assertEqual(list(default_index.glob("*/active-checkouts/*.json")), [])
+
+            binary = self.area / "browser-bin"
+            unavailable = binary / "python3"
+            unavailable.write_text("#!/bin/sh\nexit 127\n")
+            unavailable.chmod(0o700)
+            runtime = binary / "project-python"
+            runtime.write_text(
+                "#!" + sys.executable + "\nimport os, sys\n"
+                "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+            )
+            runtime.chmod(0o700)
+
+            code, card = self.recover("browser", browser, env,
+                                      ("--ssh", "fixture-worker", "--checkout", self.checkout,
+                                       "--task", self.task, "--remote-python", runtime))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            remote_commands = [json.loads(line)["args"][-1]
+                               for line in self.ssh_records.read_text().splitlines()]
+            probes = [line for line in remote_commands if "reply.py recovery-targets" in line]
+            self.assertTrue(probes, remote_commands)
+            self.assertIn(str(self.checkout), probes[0])
+            self.assertIn(str(runtime), probes[0])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+
     def test_stale_discovery_profile_recovers_unique_registered_project(self):
         with self.flight("remote"):
             browser, env, profile = self.stale_discovery_profile()

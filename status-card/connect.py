@@ -1663,6 +1663,8 @@ def recover_browser(args):
                 "error": "This session executes on the SSH worker. Run flightcheck-card in a local session on the machine displaying the browser.",
                 "next_action": {"context": "browser-machine local execution", "codex": "$flightcheck-card", "claude": "/flightcheck-card"},
                 "footer": "FlightCheck: &lt; status /&gt;"}
+    # A caller can name an exact checkout and runtime without a host index.
+    explicit_runtime = bool(args.checkout and args.remote_python)
     args = argparse.Namespace(**dict(vars(args), recovery=True, settings=False, open_settings=False,
                                      title=None, details=None, settings_local_port=None))
     try:
@@ -1684,7 +1686,7 @@ def recover_browser(args):
                 "error": "On " + socket.gethostname() + ", choose the existing SSH connection to the worker once. The skill will discover its registered project/card; no URLs, ports or private paths are needed.",
                 "next_action": {"machine": socket.gethostname(), "context": "local existing SSH connection selection"},
                 "footer": "FlightCheck: &lt; status /&gt;"}
-    registered_selection = not args.card_dir and not args.remote_state_dir
+    registered_selection = not (args.card_dir or args.remote_state_dir or explicit_runtime)
     args.card_dir = args.card_dir or ".flightcheck/status-card"
     args.remote_python = args.remote_python or "python3"
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]*", args.ssh):

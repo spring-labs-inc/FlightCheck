@@ -496,6 +496,20 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE((project / 'CLAUDE.md').stat().st_mode), 0o600)
                 self.assertTrue((project / '.claude/skills/flightcheck/SKILL.md').is_file())
                 self.assertTrue((project / '.agents/skills/flightcheck/SKILL.md').is_file())
+                installed_payloads = {
+                    'workflow/skills/flightcheck-init/SKILL.md': '.agents/skills/flightcheck-init/SKILL.md',
+                    'workflow/skills/flightcheck-card/SKILL.md': '.agents/skills/flightcheck-card/SKILL.md',
+                    'status-card/connect.py': '.flightcheck/status-card/connect.py',
+                    'status-card/recovery.py': '.flightcheck/status-card/recovery.py',
+                }
+                for source, destination in installed_payloads.items():
+                    self.assertEqual((project / destination).read_bytes(), (self.source / source).read_bytes(), destination)
+                recovery = subprocess.run(
+                    [str(tool / 'bin/flightcheck'), 'card', 'recover', '--machine', 'browser', '--help'],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(recovery.returncode, 0, recovery.stderr)
+                self.assertIn('flightcheck card recover', recovery.stdout)
                 shutil.rmtree(tool)
                 result = subprocess.run([BASE, '-B', str(project / '.flightcheck/install.py'), 'verify', '--target', str(project)], env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
