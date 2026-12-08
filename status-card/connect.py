@@ -1674,10 +1674,9 @@ def recover_browser(args):
                 "next_action": {"context": "browser-machine local execution", "codex": "$flightcheck-card", "claude": "/flightcheck-card"},
                 "footer": "FlightCheck: &lt; status /&gt;"}
     # A caller can name an exact checkout and runtime without a host index.
-    explicit_checkout = bool(args.ssh and args.checkout)
-    direct_options = {key: getattr(args, key) for key in ("card_dir", "remote_python", "remote_state_dir")
-                      if getattr(args, key)}
-    explicit_runtime = bool(args.checkout and "remote_python" in direct_options)
+    explicit_checkout = bool(args.ssh and args.checkout and not args.profile)
+    helper_keys = ("card_dir", "remote_python", "remote_state_dir")
+    direct_options = {key: getattr(args, key) for key in helper_keys if getattr(args, key)}
     args = argparse.Namespace(**dict(vars(args), recovery=True, settings=False, open_settings=False,
                                      title=None, details=None, settings_local_port=None))
     try:
@@ -1699,11 +1698,16 @@ def recover_browser(args):
                 "error": "On " + socket.gethostname() + ", choose the existing SSH connection to the worker once. The skill will discover its registered project/card; no URLs, ports or private paths are needed.",
                 "next_action": {"machine": socket.gethostname(), "context": "local existing SSH connection selection"},
                 "footer": "FlightCheck: &lt; status /&gt;"}
-    if args.checkout and direct_options and getattr(args, "discovery", None):
-        # The saved profile still supplies the worker identity. Respect the
-        # exact caller’s helper options for that checkout.
-        args.discovery = dict(args.discovery, **direct_options)
-    registered_selection = not (args.card_dir or args.remote_state_dir or explicit_runtime)
+    saved_discovery = getattr(args, "discovery", None)
+    pending_reconciliation = getattr(args, "pending_browser_host_reconciliation", None)
+    if explicit_checkout and not (pending_reconciliation or getattr(args, "browser_host_reconciliations", None)):
+        # Keep saved SSH identity checks while trying the exact caller’s
+        # helper options and conventional defaults before discovery.
+        args.discovery = {}
+        for key in helper_keys:
+            setattr(args, key, direct_options.get(key))
+    elif args.checkout and direct_options and saved_discovery:
+        args.discovery = dict(saved_discovery, **direct_options)
     args.card_dir = args.card_dir or ".flightcheck/status-card"
     args.remote_python = args.remote_python or "python3"
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]*", args.ssh):
@@ -1717,13 +1721,12 @@ def recover_browser(args):
             for key in ("hostname", "user", "port")) and not args.reconcile_route):
         raise ValueError("The browser machine's effective SSH destination/user/port changed; reconcile this recorded connection explicitly")
     previous_context = getattr(args, "profile_context", None)
-    from_index = not getattr(args, "discovery", None) and (
-        not args.checkout or registered_selection)
+    from_index = not getattr(args, "discovery", None) and not args.checkout
     direct_discovery = {"checkout": args.checkout, "card_dir": args.card_dir,
                         "remote_python": args.remote_python, "remote_state_dir": args.remote_state_dir}
     if not from_index and not getattr(args, "discovery", None):
         args.discovery = direct_discovery
-        if previous_context and not getattr(args, "pending_browser_host_reconciliation", None):
+        if previous_context and not saved_discovery and not pending_reconciliation:
             # The explicitly selected checkout gets its own repository
             # binding on the authenticated worker. Keep the saved one intact.
             args.profile_context = {"host": previous_context["host"]}
@@ -1731,12 +1734,15 @@ def recover_browser(args):
         try:
             observed = remote_targets(args, resolve_checkout=bool(args.checkout))
         except ConnectionUnavailable as error:
-            if error.layer != "worker-checkout" or not previous_context:
+            moved_checkout = error.layer == "worker-checkout" and previous_context
+            missing_default_helper = (args.checkout and not direct_options
+                                      and error.layer == "worker-helper" and not error.next_action)
+            if not (moved_checkout or missing_default_helper):
                 raise
             from_index = True
     if from_index:
         chosen = bool(args.checkout or args.task)
-        previous_checkout = getattr(args, "discovery", {}).get("checkout")
+        previous_checkout = (saved_discovery or {}).get("checkout")
         require_choice = not chosen and has_owned_project_route(args)
         # The stale runtime was scoped to its checkout. A host-level index
         # probe uses the worker's standard Python; its locator supplies the
@@ -1744,14 +1750,10 @@ def recover_browser(args):
         args.remote_python = "python3"
         blocked = discover_registered_project(args, require_choice=require_choice)
         if blocked:
-            if not explicit_checkout or blocked["choices"] or blocked["choices_truncated"]:
-                return blocked
-            # An exact caller can still query its checkout after an empty,
-            # complete index result. Discovery without a checkout stays indexed.
-            args.discovery = direct_discovery
+            return blocked
         if previous_context and args.checkout != previous_checkout:
             args.profile_context = {"host": previous_context["host"]}
-        observed = remote_targets(args, resolve_checkout=bool(blocked))
+        observed = remote_targets(args)
     args.profile_context = {key: observed["context"].get(key) for key in ("host", "repository")}
     choices = [row for row in observed["targets"] if (not args.task or row["task"] == args.task)
                and (not args.checkout or row["checkout"] == args.checkout)]

@@ -1290,6 +1290,35 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.assertEqual(self.opened_urls(), [card["user_url"]])
             self.assertEqual(profile.read_bytes(), original)
 
+    def test_explicit_default_runtime_ignores_stale_locator_interpreter(self):
+        with self.flight("remote", installed_settings=True, work_links=False):
+            browser, env = self.browser_fixture()
+            index = self.area / "xdg" / "flightcheck"
+            locator, = index.glob("*/active-checkouts/*.json")
+            value = json.loads(locator.read_text())
+            value["remote_python"] = str(self.area / "missing-locator-python")
+            locator.write_text(json.dumps(value))
+            runtime = self.area / "browser-bin" / "python3"
+            runtime.write_text(
+                "#!" + sys.executable + "\nimport os, sys\n"
+                "os.environ['FLIGHTCHECK_STATE_DIR'] = " + repr(str(self.state_root)) + "\n"
+                "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+            )
+            runtime.chmod(0o700)
+
+            direct = ("--ssh", "fixture-worker", "--checkout", self.checkout)
+            code, unmatched = self.recover("browser", browser, env, (*direct, "--task", "unmatched"))
+            self.assertEqual((code, unmatched["failed_layer"]), (1, "flight-selection"), unmatched)
+            self.assertEqual(unmatched["choices"], [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+
+            code, card = self.recover("browser", browser, env, (*direct, "--task", self.task))
+            self.assertEqual(code, 0, card)
+            self.assertEqual((card["task"], card["candidate"]),
+                             (self.task, self.prepared["candidate"]))
+            self.wait_endpoint(card["user_url"], self.task, self.prepared["candidate"])
+            self.assertEqual(self.opened_urls(), [card["user_url"]])
+
     def test_stale_discovery_profile_recovers_unique_registered_project(self):
         with self.flight("remote"):
             browser, env, profile = self.stale_discovery_profile()
