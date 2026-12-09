@@ -54,7 +54,7 @@ ADAPTER_COMPONENTS = (
     "src/flightcheck_cli/__init__.py", "src/flightcheck_cli/cli.py", "src/flightcheck_cli/transaction.py",
     "src/flightcheck_cli/source.py", "src/flightcheck_cli/settings.py",
     "status-card/settings_opener.py", "status-card/connect.py", "status-card/reply.py", "status-card/serve.py", "status-card/settings.html", "status-card/settings.js", "status-card/settings.css", "status-card/card.css", "status-card/shared.css", "status-card/task.html", "status-card/task.js",
-    "docs/settings.md", "docs/settings-external-links.json",
+    "docs/settings.md", "docs/settings-external-links.json", "docs/flightcheck-wordmark-tm-dark.svg",
 )
 
 
