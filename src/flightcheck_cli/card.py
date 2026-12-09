@@ -40,7 +40,7 @@ def execute(action, project, arguments):
         if not state or ".flightcheck/status-card/connect.py" not in state["files"]:
             raise ValueError("This project needs an installation with the shared status-card startup helpers")
         for name, record in state["files"].items():
-            if name.startswith(".flightcheck/status-card/") or name == module.CONFIG:
+            if name.startswith(".flightcheck/status-card/") or name in (module.CONFIG, ".flightcheck/docs/flightcheck-wordmark-tm-dark.svg"):
                 if sha(module.safe_path(root, name).read_bytes()) != record["sha256"]:
                     raise ValueError("Modified required status-card component: " + name)
         config = json.loads(module.safe_path(root, module.CONFIG).read_text())

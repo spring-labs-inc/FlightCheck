@@ -132,6 +132,8 @@ class SettingsTests(unittest.TestCase):
                 protected = {p: (adopter / p).read_bytes() for p in before_state["files"] if p not in {op["path"] for op in plan["operations"]}}
                 applied = cli.configuration_adapter_apply(adapter_engine, adopter, plan)
                 self.assertEqual(applied["status"], "configuration_adapter_updated")
+                logo = Path("docs/flightcheck-wordmark-tm-dark.svg")
+                self.assertEqual((adopter / ".flightcheck" / logo).read_bytes(), (PRODUCT / logo).read_bytes())
                 self.assertEqual((adopter / cli.PIN).read_bytes(), pin)
                 self.assertEqual((adopter / old.CONFIG).read_bytes(), canonical)
                 after = json.loads((adopter / old.STATE).read_bytes())

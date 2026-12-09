@@ -15,6 +15,13 @@ import zipfile
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1])).resolve()
 BASE_PYTHON = str(Path(getattr(sys, "_base_executable", sys.executable)).resolve())
+EXPECTED_TERMINAL_BANNER = """██████  ██      ██████   █████  ██  ██  ██████   █████  ██  ██  ██████   █████  ██  ██
+██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
+██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ████
+█████   ██        ██    ██ ███  ██████    ██    ██      ██████  █████   ██      ███
+██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ████
+██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
+██      ██████  ██████   █████  ██  ██    ██     █████  ██  ██  ██████   █████  ██  ██"""
 
 
 class TerminalInstallerTests(unittest.TestCase):
@@ -276,14 +283,13 @@ class TerminalInstallerTests(unittest.TestCase):
 
     def test_fresh_terminal_interview_previews_defaults_and_apply(self):
         check = "git diff --check"
-        banner = "\n".join((PRODUCT / "README.md").read_text().splitlines()[1:8])
         for approval in ("", "n"):
             with self.subTest(approval=approval):
                 denied = self.terminal(["claude", "", "trunk", "", check, approval],
                                        "--plan", self.plan_path)
                 self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
                 self.assertTrue(denied.stdout.startswith(
-                    banner + "\n\n\nThanks for starting FlightCheck configuration! Crew boards first, let's get started:"))
+                    EXPECTED_TERMINAL_BANNER + "\n\n\nThanks for starting FlightCheck configuration! Crew boards first, let's get started:"))
                 for fragment in ("\n\nClient (codex, claude, or both): ",
                                  "\n\nProject Python (existing environment) [" + BASE_PYTHON + "] (enter to accept): ",
                                  "\n\nActual default branch (suggested: trunk) (type in the branch name): ",
@@ -437,8 +443,7 @@ class TerminalInstallerTests(unittest.TestCase):
         apply = ("Apply this complete installation? [y/N]: ", "n")
         code, output = self.terminal_at_prompts([*startup, manual, apply])
         self.assertEqual(code, 0, output)
-        banner = "\n".join((PRODUCT / "README.md").read_text().splitlines()[1:8])
-        self.assertTrue(output.startswith(banner + "\n"))
+        self.assertTrue(output.startswith(EXPECTED_TERMINAL_BANNER + "\n"))
         (self.project / "tests").mkdir()
         (self.project / "tests/test_smoke.py").write_text("def test_smoke():\n    raise RuntimeError('never run during setup')\n")
         (self.project / "pytest.ini").write_text("[pytest]\n")
