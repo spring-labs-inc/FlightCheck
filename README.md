@@ -11,7 +11,7 @@ The FlightCheck landing page. Plain HTML and CSS with no JavaScript or build ste
 - Preview with `python3 -m http.server 4318 --bind 127.0.0.1` and open <http://127.0.0.1:4318/>.
 - Check desktop and mobile layouts, keyboard focus, navigation links, and `git diff --check` before submitting changes.
 
-The status-card screenshot is the approved synthetic example from the FlightCheck repository; it represents illustrative task data, not a live task or review approval. The visual theme follows https://www.springfinance.io/: midnight and steel blue, white surfaces, orange accents, and system typography. The header and footer use the supplied `assets/flightcheck-wordmark.png`. Preserve its proportions. The favicon is the unmodified public Spring coil from that site. The page loads all assets locally and uses no third-party fonts.
+The status-card screenshot is the approved synthetic example from the FlightCheck repository; it represents illustrative task data, not a live task or review approval. The visual theme follows https://www.springfinance.io/: midnight and steel blue, white surfaces, orange accents, and system typography. The header and footer use the supplied trademark wordmark `assets/flightcheck-wordmark-tm.png`. Preserve its proportions. The favicon is the unmodified public Spring coil from that site. The page loads all assets locally and uses no third-party fonts.
 
 ## Delivery
 
