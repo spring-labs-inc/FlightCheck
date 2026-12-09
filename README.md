@@ -1,13 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flightcheck-wordmark-tm-dark.svg">
+  <img src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/5ddad56976bff3286ba8495fbc52b9db7ba69d63/assets/flightcheck-wordmark-tm.png" width="440" alt="FlightCheck™">
+</picture>
+
 ```text
-██████  ██      ██████   █████  ██  ██  ██████   █████  ██  ██  ██████   █████  ██  ██
-██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
-██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ████
-█████   ██        ██    ██ ███  ██████    ██    ██      ██████  █████   ██      ███
-██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ████
-██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
-██      ██████  ██████   █████  ██  ██    ██     █████  ██  ██  ██████   █████  ██  ██
-
-
     01 PLAN
     02 UI APPROVAL
     03 IMPLEMENT
@@ -125,6 +121,25 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 | `flightcheck-card` | Reopen or recover an existing flight's status card. | `$flightcheck-card` | `/flightcheck-card` |
 
 If the skills are missing, see [setup troubleshooting](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#troubleshooting).
+
+## Update FlightCheck
+
+Update the CLI using the same method you used to install it.
+
+**PyPI** — use the Python from your FlightCheck tool environment.
+
+```sh
+"$HOME/.local/share/flightcheck/tool/bin/python" -m pip install --upgrade flightcheck
+```
+
+**Homebrew**
+
+```sh
+brew update
+brew upgrade spring-labs-inc/tap/flightcheck
+```
+
+Run `flightcheck --version` to confirm the CLI version.
 
 ## Guides
 
