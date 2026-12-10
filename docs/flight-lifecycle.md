@@ -299,6 +299,104 @@ identity, protection, activity, preservation and old-OID checks needed for the
 selected action. A real new implementation change still uses the normal nine
 stages. No new cleanup skill, Registry or worktree manager is introduced.
 
+### Retrospective closeout when cleanup history is incomplete
+
+Use `lifecycle retrospective` when a flight has an existing registered cleanup
+inventory but an original removal intent or result is missing. Run it from a
+stable checkout in the same clone. The preview and decision route both read
+current artifacts and perform no deletion. The decision records the owner's
+acceptance of the exact observed disposition in the existing Registry. Original
+cleanup grants, leases, and operation history stay in the record.
+
+```sh
+python3 -B setup/install.py lifecycle retrospective --checkout "$control" \
+  --registry "$registry" --flight "$flight" --result "$evidence"
+```
+
+Use a private JSON object for `--result`. Include `handoff` with the existing
+accountable source acceptance, helper runtime, card history, and private
+preservation receipts described above. Give each reference an absolute path to
+its actual private external location and its SHA-256 digest. Optionally set
+`tracked_source_archive` to such a pointer for a tar archive whose member bytes,
+Git types, and executable modes match the accepted tracked tree. This evidence
+covers tracked source. Worktree state and private files need worktree evidence.
+
+To reference an independent original-worktree snapshot, set
+`worktree_preservation` to a map from the registered worktree artifact ID to an
+external receipt pointer. The receipt names `schema: 1`, `kind:
+"original-worktree"`, `flight`, `artifact_id`, `source_head`, `path`, `git_dir`,
+`observed_before_removal: true`, the `capture_reference`, and external `archive`
+and `manifest` pointers. The source-bound manifest must account for the original
+files, modes, symlinks, and `.git` pointer. The command checks it against the
+archive and independently verifies the accepted tracked source. Give only
+records that actually establish the original worktree before its removal.
+
+An existing worktree intent's known output obligations still require their
+producer receipt and copied bytes and modes. To use an equivalent copy at a
+different location, set `output_copies` to a map from the registered worktree
+artifact ID to an object mapping the recorded output's relative path to its
+absolute private external copy path. When multiple recorded attempts bind the
+same output path, use an object keyed by the reported output `binding_id`, with
+each value giving that binding's absolute private copy path. Each binding keeps
+its original producer, bytes, and mode. The latest binding includes the current
+path observation. The disposition report identifies each unverified historical
+copy and the proof needed to retry.
+
+Read `artifacts`, `gaps`, and `global_blockers` in the preview. It verifies the
+worktree path and Git administrative entry independently, observes the actual
+remote endpoint, and identifies current output states where observable. A prior
+verified operation plus fresh readback can establish removal. Absence without
+that history is reported as `currently_absent`. Unavailable observations remain
+unknown. Changed and reappearing identities block the decision and need their
+own resolution. A recycled administrative entry is occupied by its current
+checkout and must be handled by that checkout's owner through its authorized
+lifecycle. Leave it in place while that different flight is active.
+
+Once the only open facts are the preview's `acknowledgeable_gaps`, get the
+owner's explicit decision in a private JSON object:
+
+```json
+{
+  "schema": 1,
+  "authority": "owner",
+  "reference": "Exact owner decision reference",
+  "scope": "Copy the complete decision_scope object from the preview here",
+  "acknowledge": ["Copy the exact acknowledgeable_gaps IDs in their reported order"]
+}
+```
+
+Submit the decision and same evidence, then use the usual execution release
+from stable control after the result reports complete disposition:
+
+```sh
+python3 -B setup/install.py lifecycle retrospective --checkout "$control" \
+  --registry "$registry" --flight "$flight" --result "$evidence" --decision "$decision"
+python3 -B setup/install.py lifecycle status --checkout "$control" \
+  --registry "$registry" --flight "$flight"
+python3 -B setup/install.py checkout release --control-checkout "$control" \
+  --registry "$registry" --flight "$flight" --reference "$release_reference"
+```
+
+The saved decision binds the accepted source, registered inventory, current
+observations, and evidence references. `status` and `checkout release` recheck
+those facts. Repeat the same decision under the same reference for an idempotent
+retry. If facts have changed, preview again and obtain a fresh scoped decision
+before execution release. Closeout with acknowledged historical gaps keeps the
+corresponding reservations and records retained disposition. It grants no cleanup
+authority and records no new removal, preservation, or native archive success.
+
+For the historical WSL setup guide flight, use `wsl-guide-20261208` in its
+original private Registry from same-clone stable control. Use the retained
+post-removal tracked-source archive as `tracked_source_archive` for the accepted
+PR #190 head, alongside an accountable handoff grounded in the surviving source,
+review, card, runtime, and private preservation evidence. The archive does not
+substitute for the original worktree snapshot. Preview the missing worktree
+intent and the local-ref intent without a result as separate gaps. A prior
+remote-ref outcome can count as verified removal only with current endpoint
+readback. Resolve any occupied Git administrative entry or unavailable provider
+observation before obtaining retrospective owner approval and releasing the
+flight. A WSL reconciliation requires its own owner decision.
+
 ## Optional on-demand audit
 
 The full audit is an explicit user/agent trigger, separate from lightweight launch.

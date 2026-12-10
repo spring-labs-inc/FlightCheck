@@ -112,6 +112,8 @@ def _resolved_artifact(cleanup, row):
         if (event.get("artifact_id") != row.get("id") or event.get("event") not in ("outcome", "native_ack", "owner_manual")
                 or event.get("state") not in ("removed", "already_absent") or not event.get("operation_id")):
             continue
+        if row.get("method") == "owner_retrospective" and event["state"] == "already_absent":
+            continue  # A later absence observation cannot resolve a historical removal gap.
         intent = next((item for item in events if item.get("event") == "intent"
                        and item.get("artifact_id") == row.get("id")
                        and item.get("operation_id") == event["operation_id"]), None)
