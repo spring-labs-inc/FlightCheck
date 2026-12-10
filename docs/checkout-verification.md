@@ -1,8 +1,8 @@
-# Verified native flight checkouts
+# Verified flight checkouts
 
-FlightCheck verifies the checkout selected by the coding client. It does not
-create a second worktree manager. The shared configuration, private Registry and
-related-work detector remain the sources of policy and ownership.
+FlightCheck verifies the checkout selected by the coding client or created by the
+explicit Git launch. The shared configuration, private Registry and related-work
+detector establish policy and ownership.
 
 ## Select and bind before editing
 
@@ -15,10 +15,10 @@ Use the client's native creation, adoption or recovery mechanism when available.
 `native-choice` is the default confirmed checkout policy. A safe dedicated branch
 in an existing checkout and a suitable linked worktree are both valid. No special
 branch-only opt-in is needed. Explicit `worktree-required` policy requires a
-separate flight worktree and must not silently degrade. Standard Git creation is
-a fallback only when native mechanisms are unavailable and the confirmed policy
-and recorded decision permit it. FlightCheck's helper never creates or switches
-checkouts itself.
+separate flight worktree and must not silently degrade. For adopting projects,
+standard Git creation is a fallback only when native mechanisms are unavailable
+and the confirmed policy and recorded decision permit it. FlightCheck
+contributors use the [source execution policy](#flightcheck-source-execution).
 
 The controller records the actual repository, pinned base, confirmed configuration
 snapshot, native operation/capability observation and one main execution checkout
@@ -31,11 +31,53 @@ python3 -B setup/install.py checkout --help
 python3 -B workflow/scripts/checkout_guard.py --help
 ```
 
-Use the helper's `adopt`, `verify`, `reconcile` and `release` operations with the
-private flight record and actual selected checkout. The confirmed configuration
-comes from the common model. Source development may supply its controller's
-explicit private configuration snapshot without installing into the repository.
-This is a retained flight binding, not a second project defaults store.
+Use the helper's `launch`, `adopt`, `verify`, `reconcile` and `release` operations
+with the private flight record. The confirmed configuration comes from the common
+model. Source development may supply its controller's explicit private
+configuration snapshot without installing into the repository. This snapshot
+retains the flight's confirmed configuration.
+
+## FlightCheck source execution
+
+For a new FlightCheck contributor flight, run `checkout launch` from a retained
+control checkout. The command creates a dedicated linked worker in the same
+clone using `git worktree add` at the pinned base, even when a client offers
+native worktree creation. Choose an unused path outside client-managed
+directories, including Codex's `~/.codex/worktrees`. An operator-owned sibling
+directory can hold the worker. Keep the Registry and evidence in private storage
+outside the worker.
+
+Use the existing private association record format. Supply one new, active
+checkout with an absolute path, a dedicated unused branch, the pinned commit,
+`disposable-temporary` kind and `manual` management. In the confirmed checkout
+policy, use `worktree-required`, set `git_fallback` to `true` and give
+`fallback_reference` the recorded, scoped decision to use ordinary Git. Supply
+the actual client, session and observed capabilities in the observation JSON.
+The command records the actual manual selection and the verified Git
+administrative identity in the Registry.
+
+```sh
+python3 -B setup/install.py checkout launch --checkout "$control" --registry "$registry" \
+  --record "$proposal" --base "$pinned_oid" --client-observation "$observation"
+```
+
+An exact retry verifies and returns the already-recorded worker. If Git creates
+the path and ref but adoption fails, preserve them and inspect the Registry.
+After verifying the exact worker and resolving the blocker, use the existing
+`checkout adopt` path with its actual manual observation or explicitly reconcile
+an existing binding. If the environment only permits client-managed placement,
+record that ordinary Git placement is unavailable.
+
+Existing flights resume through `checkout verify` in their recorded checkout,
+with explicit reconciliation for identity or management changes. Preserve their
+ownership and verify the supported native route for any later native cleanup.
+
+After verified landing, safely leave the worker and run [lifecycle disposition](flight-lifecycle.md#verified-disposition-inside-pr--merge)
+from stable control. The owner must separately authorize the exact worktree with
+`git_managed: true`, each branch ref and any ignored output covered by the
+request. Follow the worktree, administrative entry, local ref and actual remote
+ref checks before releasing execution ownership. Keep the closeout and required
+preservation evidence outside the worker.
 
 ## What verification establishes
 
@@ -109,8 +151,11 @@ Preserve an existing repository checkout used for branch-only work. Keep the PM
 in stable same-clone control and bind a delegated implementation worker as the
 actual main source checkout. Separately authorized ordinary Git-managed workers
 outside client-managed directories retain explicit manual provenance and cleanup
-authority; never use that authority to remove client-managed artifacts. Temporary
-worktrees are merely eligible for later verified disposition. A merged PR alone
+authority. For a manually created worktree subsequently managed by the owning
+client, follow the exact native management observation contract in
+[Verified disposition](flight-lifecycle.md#verified-disposition-inside-pr--merge).
+The owning client must establish current management of the exact registration.
+Temporary worktrees are merely eligible for later verified disposition. A merged PR alone
 does not prove required disposition complete. Closed cards can retain historical
 identity without claiming the checkout still exists.
 

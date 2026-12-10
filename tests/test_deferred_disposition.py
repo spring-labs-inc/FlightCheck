@@ -1250,7 +1250,7 @@ print(json.dumps({'configuration':snapshot,'registry':registry}))
                     self.assertEqual(events[0]['operation_state'], 'failed')
                     self.assertEqual(events[0]['result']['caller_session'], 'attached-task')
                     self.assertEqual(self.life._local_ref(self.root, 'refs/heads/' + self.topic), self.head)
-                    self.assertEqual(self.remote_tip(), self.head)
+                    self.assertIsNone(self.remote_tip(), 'Native ownership protection leaves independent remote cleanup eligible')
                     self.assertEqual(self.guard.verify(self.source, self.registry, 'fixture', policy=self.policy)['flight'], 'fixture')
                 else:
                     self.assertEqual(removals, [str(self.source)])

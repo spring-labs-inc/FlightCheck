@@ -46,13 +46,15 @@ For each already-raised observation, record the affected acceptance claim, evide
 
 ## Verified execution checkout
 
-Before editing a selected flight, run the existing related-work detector and use
-the underlying client's native checkout choice/adoption. Bind one actual main
-checkout and explicit editing children through the shared Registry and confirmed
-configuration. Native choice accepts safe branch-only or worktree execution;
-explicit worktree-required policy does not silently fall back. Discover actual
-default/protected branches and pin the intended base. Isolated native detached
-work remains permitted until delivery needs a branch.
+Before editing a selected flight, run the existing related-work detector. Start
+new FlightCheck contributor flights with the [normal Git launch](../../docs/checkout-verification.md#flightcheck-source-execution).
+Adopting projects follow their confirmed checkout policy and available native
+capabilities. Bind one actual main checkout and explicit editing children
+through the shared Registry and confirmed configuration. Native choice accepts
+safe branch-only or worktree execution. Explicit worktree-required policy
+requires a linked checkout. Discover actual default and protected branches and
+pin the intended base. Isolated native detached work remains permitted until
+delivery needs a branch.
 
 Use the [checkout contract](../../docs/checkout-verification.md) and source
 `setup/install.py checkout` entry point. Retain the registry/flight locator as

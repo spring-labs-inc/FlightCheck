@@ -46,7 +46,13 @@ exact file hashes/modes and verified external copies within the authorized ignor
 scope. A prefix alone never proves ownership or preservation. Confirm the native
 client's actual recovery coverage rather than assuming archive preserves every
 kind of file. Keep private evidence, task-card history and necessary helper/card
-runtime assets outside every disposable worktree.
+runtime assets outside every disposable worktree. The existing producer JSON may
+also include a `retained_outputs` list of exact absolute paths outside the
+disposable worktrees. Apply reports these paths as outside scope and identifies
+paths within another active flight's recorded checkout. Those entries describe
+the producer's declared paths and Registry associations. The external Registry
+keeps the verified per-file digests and copy locations
+in the cleanup intent, and the worktree disposition reports their source state.
 
 ## Setup-approved retention policy
 
@@ -144,8 +150,16 @@ before removal. Use the supported client operation for a client-managed worktree
 returns a bound native-action request rather than deleting its directory. Retain
 the actual native result and acknowledge it through `ack-native`; client identity
 and observed absence of both the path and Git administrative entry are necessary.
-A success flag alone cannot establish successful cleanup. Separately authorized
-Git-managed workers can use ordinary `git worktree remove` without force only
+A success flag alone cannot establish successful cleanup. A manually created worktree
+can use the native route when the owning client independently confirms current
+management of that exact registration. Supply the usual matching client,
+availability and safe-leave observations in `--client-state`. Add
+`native_management` with `managed: true`, the exact `flight`, `client`, `session`,
+`path`, `git_dir` and a `reference` to the observation. The session must belong
+to the flight. The owning client must establish current management independently
+of the directory location or chat attachment. An affirmative client protection
+flag holds the worktree while the owning client resolves the protection, including
+when its reference is missing. Separately authorized Git-managed workers can use ordinary `git worktree remove` without force only
 when their recorded manual provenance, explicit `git_managed` grant and all
 current checks permit it. This is not a fallback for a client-managed worktree;
 never manually remove a Codex-managed artifact. A retained control checkout in
@@ -166,7 +180,28 @@ Attempt every independently eligible authorized action. A blocked worktree must
 not prevent safe remote-ref cleanup. A branch still checked out in a preserved
 worktree remains retained. Global authority, actual merge and integration failures
 still prevent unsafe mutation; all other current preservation checks remain in
-force.
+force. Apply returns all scoped dispositions, including the actual remote ref,
+the worktree path and its Git administrative entry. An undispatched request can
+be returned again with its original operation ID and preservation proof.
+Rejected acknowledgements for another client, path or operation are recorded
+as audit evidence for a pending request. The caller tracks external invocation
+state and supplies the actual result through `ack-native`. If that result is
+lost, reconcile it with the owning client before invoking removal again.
+A refusal or recorded unknown dispatch outcome remains in the record
+and blocks another native attempt. After verified success, conflicting late
+acknowledgements are recorded as rejected. Repeated success still checks current
+absence and the external preservation proof without recording another outcome.
+For a partial removal, the bound pre-action receipt keeps the original output
+inventory visible. Each output's current state comes from the verified checkout
+or an observation that its path is gone. An ambiguous path stays unknown.
+An eligible ordinary Git retry records its refreshed preservation receipt under
+the same authorized operation before dispatch. The report uses the latest proof
+for changed files and still accounts for verified outputs from earlier attempts.
+Older Git intents without a recorded route require the original frozen operation,
+explicit ordinary Git authority, and verified management before retry.
+When only the Git administration remains, resolve the exact registration from
+stable control through the owning client or the separately scoped owner
+reconciliation route below.
 
 The required close gate belongs to **PR & Merge**, not a tenth stage. Its outcomes
 are **closed—cleanup complete** or **closed with retained artifacts**. Every scoped
