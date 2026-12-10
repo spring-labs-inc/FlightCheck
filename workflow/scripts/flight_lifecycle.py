@@ -6,6 +6,7 @@ Read-only planning/integration helpers never fetch or prune repository state.
 """
 
 import argparse
+from contextlib import ExitStack
 import copy
 import hashlib
 import json
@@ -440,15 +441,10 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
                         management=owned["management"], classification=owned["kind"], initial_oid=owned["commit"],
                         branch=owned["branch"], client=record["client"]["name"])
             if item.get("git_managed"):
-                fallback = record["configuration"]["values"].get("checkout_policy", {})
-                managed_root = Path.home() / ".codex/worktrees"
-                target = Path(item["identity"])
                 known_native = any(other["flight"] != flight and any(
                     entry["path"] == item["identity"] and entry["management"] == "native"
                     for entry in [other["checkout"], *other["children"]]) for other in state["records"])
-                if (owned["management"] != "manual" or fallback.get("git_fallback") is not True
-                        or not fallback.get("fallback_reference") or target == managed_root
-                        or managed_root in target.parents or known_native):
+                if not _ordinary_git_authorized(record, item) or known_native:
                     raise LifecycleError("Git-managed removal requires scoped manual provenance outside Codex-managed directories")
         elif item["kind"] == "local_branch":
             item["initial_oid"] = _local_ref(root, item["identity"])
@@ -655,17 +651,22 @@ def _preserved(record, item, files, preservation):
     receipt = receipts[0]
     if receipt.get("flight") != record["flight"]:
         raise LifecycleError("Preservation receipt belongs to another flight")
-    producer = receipt.get("producer", {})
+    producer = receipt.get("producer")
+    if not isinstance(producer, dict) or not isinstance(producer.get("reference"), str):
+        raise LifecycleError("Ignored/private files need an exact producer reference")
     producer_path = _private_file(producer.get("reference", ""), roots)
     if _file_hash(producer_path) != producer.get("sha256"):
         raise LifecycleError("Producer provenance digest differs")
     original = json.loads(producer_path.read_bytes())
-    if (original.get("schema") != 1 or original.get("kind") != "generated-private-assets"
+    if (not isinstance(original, dict) or original.get("schema") != 1 or original.get("kind") != "generated-private-assets"
             or original.get("flight") != record["flight"] or original.get("checkout") != item["identity"]
             or not original.get("source") or not original.get("reference")):
         raise LifecycleError("Producer provenance does not establish this flight's generated assets")
     rows = receipt.get("files")
-    if not isinstance(rows, list) or {row.get("path") for row in rows} != set(files) or len(rows) != len(files):
+    if (not isinstance(rows, list) or len(rows) != len(files)
+            or any(not isinstance(row, dict) or not isinstance(row.get("path"), str)
+                   or not isinstance(row.get("copy"), str) for row in rows)
+            or {row["path"] for row in rows} != set(files)):
         raise LifecycleError("Unknown ignored/private files are not covered by producer preservation")
     expected = [{key: row.get(key) for key in ("path", "sha256", "mode")} for row in rows]
     if original.get("files") != expected:
@@ -685,7 +686,32 @@ def _preserved(record, item, files, preservation):
                 or stat.S_IMODE(target.stat().st_mode) != row.get("mode")):
             raise LifecycleError("Generated private source/copy bytes or modes changed: " + name)
         observed.append({"path": name, "sha256": row["sha256"], "mode": row["mode"], "copy": str(target)})
-    return {"verified": True, "producer": producer, "files": observed, "receipt_sha256": _hash(receipt)}
+    proof = {"verified": True, "producer": producer, "files": observed, "receipt_sha256": _hash(receipt)}
+    external = original.get("retained_outputs", [])
+    if not isinstance(external, list) or len(external) > MAX_FILES:
+        raise LifecycleError("Retained output inventory must be a bounded list")
+    for name in external:
+        path = Path(_text(name, "retained output path"))
+        # This manifest is accounting only. Never resolve or inspect external outputs.
+        if (not path.is_absolute() or ".." in path.parts
+                or any(path == root or root in path.parents for root in roots)):
+            raise LifecycleError("Retained output must name an exact path outside disposable worktrees")
+    if external:
+        proof["retained_outputs"] = sorted(set(external))
+    return proof
+
+
+def _verify_saved_copies(proof, files, roots):
+    if not (files or proof.get("retained_outputs")):
+        return
+    producer = proof["producer"]
+    path = _private_file(producer["reference"], roots)
+    if _file_hash(path) != producer["sha256"]:
+        raise LifecycleError("Retained producer proof changed after removal")
+    for row in files:
+        target = _private_file(row["copy"], roots)
+        if _file_hash(target) != row["sha256"] or stat.S_IMODE(target.stat().st_mode) != row["mode"]:
+            raise LifecycleError("Retained private copy changed after removal: " + row["path"])
 
 
 def _saved_preservation(record, item, *, allow_retained=False):
@@ -708,17 +734,53 @@ def _saved_preservation(record, item, *, allow_retained=False):
     if not proof.get("verified"):
         raise LifecycleError("Private preservation was not verified before native removal")
     roots = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "worktree"]
-    files = proof.get("files", [])
-    if files:
-        producer = proof["producer"]
-        path = _private_file(producer["reference"], roots)
-        if _file_hash(path) != producer["sha256"]:
-            raise LifecycleError("Retained producer proof changed after removal")
-        for row in files:
-            target = _private_file(row["copy"], roots)
-            if _file_hash(target) != row["sha256"] or stat.S_IMODE(target.stat().st_mode) != row["mode"]:
-                raise LifecycleError("Retained private copy changed after removal: " + row["path"])
+    _verify_saved_copies(proof, proof.get("files", []), roots)
     return proof
+
+
+def _saved_output_inventory(record, item, latest):
+    """Account for earlier Git outputs separately from the exact retry receipt."""
+    files = list(latest.get("files", []))
+    retained = set(latest.get("retained_outputs", []))
+    intents = [event for event in _events(record, item["id"]) if event.get("event") == "intent"]
+    if len(intents) > 1 and _git_cleanup_intent(record, item, intents[-1]):
+        operation = intents[-1]["operation_id"]
+        known_paths = {entry["path"] for entry in files}
+        roots = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "worktree"]
+        for attempt in reversed(intents[:-1]):
+            if attempt.get("operation_id") != operation or not _git_cleanup_intent(record, item, attempt):
+                continue
+            proof = attempt["preservation"]
+            older_files = [entry for entry in proof.get("files", []) if entry["path"] not in known_paths]
+            older_retained = set(proof.get("retained_outputs", [])) - retained
+            if older_files or older_retained:
+                _verify_saved_copies(proof, older_files, roots)
+                files.extend(older_files)
+                known_paths.update(entry["path"] for entry in older_files)
+                retained.update(older_retained)
+    return files, sorted(retained)
+
+
+def _output_state(path, checkout_stat, name):
+    """Observe a bound output without traversing links or a replaced checkout."""
+    parts = PurePosixPath(_relative(name)).parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        with ExitStack() as opened:
+            directory = os.open(path, flags)
+            opened.callback(os.close, directory)
+            if not os.path.samestat(checkout_stat, os.fstat(directory)):
+                return "unknown"
+            try:
+                for component in parts[:-1]:
+                    directory = os.open(component, flags, dir_fd=directory)
+                    opened.callback(os.close, directory)
+                entry = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return "absent"
+            return "retained" if stat.S_ISREG(entry.st_mode) else "unknown"
+    except OSError:
+        return "unknown"
 
 
 def _current_policy(root, record, supplied):
@@ -756,9 +818,19 @@ def _events(record, artifact_id):
     return [row for row in record.get("cleanup", {}).get("operations", []) if row.get("artifact_id") == artifact_id]
 
 
-def _native_done(record, item):
-    return next((row for row in reversed(_events(record, item["id"]))
-                 if row.get("event") == "native_ack" and row.get("state") in ("removed", "already_absent")), None)
+def _native_done(events, operation_id=None):
+    return next((row for row in reversed(events)
+                 if row.get("event") == "native_ack" and row.get("state") in ("removed", "already_absent")
+                 and (operation_id is None or row.get("operation_id") == operation_id)), None)
+
+
+def _effective_outcome(outcomes):
+    last = outcomes[-1] if outcomes else None
+    if (last and last.get("event") in ("native_ack", "outcome")
+            and last.get("state") in ("failed", "unknown") and last.get("operation_id")):
+        # A refusal or lost response can be recorded after verified success.
+        return _native_done(outcomes, last["operation_id"]) or last
+    return last
 
 
 def _conflicting_reservations(records, record, item):
@@ -786,13 +858,61 @@ def _conflicting_reservations(records, record, item):
     return conflicts
 
 
+def _native_management(record, item, observation):
+    if (isinstance(observation, dict) and observation.get("managed") is True
+            and isinstance(observation.get("reference"), str) and observation["reference"].strip()
+            and observation.get("flight") == record["flight"] and observation.get("client") == item["client"]
+            and observation.get("path") == item["identity"] and observation.get("git_dir") == item["git_dir"]
+            and observation.get("session") in record["client"]["sessions"]):
+        return {key: observation[key] for key in ("managed", "flight", "client", "path", "git_dir", "session", "reference")}
+    return None
+
+
+def _has_native_route(record, item):
+    return item.get("management") == "native" or any(
+        event.get("event") == "intent" and event.get("route") == "native"
+        for event in _events(record, item["id"]))
+
+
+def _ordinary_git_authorized(record, item):
+    fallback = record["configuration"]["values"].get("checkout_policy", {})
+    path = Path(item["identity"])
+    managed_root = Path.home() / ".codex/worktrees"
+    return (item.get("management") == "manual" and item.get("git_managed") is True
+            and fallback.get("git_fallback") is True and bool(fallback.get("fallback_reference"))
+            and path != managed_root and managed_root not in path.parents)
+
+
+def _git_cleanup_intent(record, item, intent):
+    if intent.get("route") == "git":
+        return True
+    # Earlier clients omitted the route and marked an authorized Git attempt.
+    if ("route" in intent or intent.get("attempted") is not True
+            or not _ordinary_git_authorized(record, item) or _has_native_route(record, item)):
+        return False
+    if any(event.get("event") in ("dispatch", "native_ack", "native_ack_rejected")
+           or "native_management" in event for event in _events(record, item["id"])):
+        return False
+    binding = record["cleanup"].get("frozen_binding")
+    if not binding or intent.get("expected_oid") != binding.get("source_head"):
+        return False
+    operation = "cleanup-" + _hash({"plan": _hash(binding), "artifact": item["id"]})[:24]
+    return intent.get("operation_id") == operation
+
+
+def _native_dispatched(events, intent):
+    return intent.get("attempted") is True or any(
+        event.get("event") == "dispatch" and event.get("operation_id") == intent["operation_id"]
+        for event in events)
+
+
 def _operation_problem(record, item, retention):
-    if retention is None:
-        return None  # Existing registered contracts retain their recovery behavior.
+    native = _has_native_route(record, item)
+    if retention is None and not native:
+        return None  # Preserve existing Git/ref interruption recovery.
     events = _events(record, item["id"])
     outcomes = [x for x in events if x.get("event") in ("outcome", "native_ack", "owner_manual")]
-    last = outcomes[-1] if outcomes else None
-    native = item.get("management") == "native"
+    last = _effective_outcome(outcomes)
     if last and last.get("state") in ("failed", "unknown"):
         actual = last.get("operation_state", last["state"])
         if actual not in ("failed", "unknown"):
@@ -806,9 +926,7 @@ def _operation_problem(record, item, retention):
         intent = intents[-1]
         resolved = last and events.index(last) > events.index(intent)
         if not resolved:
-            attempted = intent.get("attempted") is True or any(
-                x.get("event") == "dispatch" and x.get("operation_id") == intent["operation_id"] for x in events)
-            if native and not attempted:
+            if native and not _native_dispatched(events, intent):
                 return _Preserve("native_pending", "Native cleanup request awaits an actual invocation/result", "pending")
             return _Preserve("native_unknown" if native else "operation_unknown",
                              "Prior operation has no reconciled outcome; conflicting mutation is prohibited", "unknown")
@@ -855,7 +973,8 @@ def _dispositions(report, retention):
     return report
 
 
-def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, client_state=None, preservation=None):
+def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, client_state=None,
+                preservation=None, after_apply=False):
     registry, state, record = _read(registry, flight)
     root = _root(checkout, record)
     cleanup = record.get("cleanup")
@@ -925,13 +1044,17 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                    owner={"flight": flight, "client": record["client"]["name"]})
         previous_outcomes = [event for event in _events(record, item["id"])
                              if event.get("event") in ("outcome", "native_ack", "owner_manual")]
-        if previous_outcomes:
-            row["last_operation"] = copy.deepcopy(previous_outcomes[-1])
-            if previous_outcomes[-1].get("event") == "owner_manual":
+        last_operation = _effective_outcome(previous_outcomes)
+        if last_operation:
+            row["last_operation"] = copy.deepcopy(last_operation)
+            if last_operation.get("event") == "owner_manual":
                 row.update(method="owner_cli", native_archive_success=False,
                            native_archive_coverage="Not established by owner manual removal")
         if item["kind"] == "worktree":
             row.update({key: copy.deepcopy(item.get(key)) for key in ("management", "git_dir", "client", "branch")})
+        saved_preservation = None
+        saved_outputs = None
+        output_root = None
         try:
             # Finish required recorded proof before any per-artifact observer or
             # retention route. Reuse the verified manual absence below instead
@@ -950,11 +1073,12 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     row["endpoint"] = manual_endpoints[item["id"]]
                 else:
                     row["endpoint"] = _required_remote_endpoint(root, record, item)
-            saved_preservation = None
             if (item["kind"] == "worktree" and manual is None
                     and any(event.get("event") == "intent" for event in _events(record, item["id"]))):
-                unknown = previous_outcomes and previous_outcomes[-1].get("operation_state", previous_outcomes[-1].get("state")) == "unknown"
+                unknown = last_operation and last_operation.get("operation_state", last_operation.get("state")) == "unknown"
                 saved_preservation = _required_verification(_saved_preservation, record, item,
+                    operation_state="unknown" if unknown else "blocked")
+                saved_outputs = _required_verification(_saved_output_inventory, record, item, saved_preservation,
                     operation_state="unknown" if unknown else "blocked")
             if item["kind"] == "native_operation":
                 row.update(reservations=copy.deepcopy(item["reservations"]), existence="unknown",
@@ -984,11 +1108,16 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             if item["kind"] == "worktree":
                 path = Path(item["identity"])
                 admin = worktree_by_path.get(item["identity"])
-                if manual or (not _lexists(path) and not admin and not _lexists(item["git_dir"])):
+                row["git_worktree_registered"] = False if manual else admin is not None
+                row["path_exists"] = False if manual else _lexists(path)
+                row["git_admin_exists"] = False if manual else _lexists(item["git_dir"])
+                if not any(row[key] for key in ("path_exists", "git_admin_exists", "git_worktree_registered")):
                     row["existence"] = "absent"
-                    if item["management"] == "native" and not _native_done(record, item) and not manual:
+                    if _has_native_route(record, item) and not _native_done(previous_outcomes) and not manual:
                         if saved_preservation is not None:
                             row["preservation"] = saved_preservation
+                        row["next_action"] = "From stable control, reconcile the exact native result with ack-native."
+                        # A prior refusal cannot explain a later disappearance.
                         raise _Preserve("native_unknown", "Missing native worktree needs observed native request/ack reconciliation", "unknown")
                     row["preservation"] = (manual["preservation"] if manual else saved_preservation
                                            if saved_preservation is not None else _required_verification(_saved_preservation, record, item))
@@ -996,12 +1125,23 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                         row.update(method="owner_cli", manual_reconciliation=manual, native_archive_coverage="Not established by owner manual removal")
                     row["state"] = "already_absent"
                 else:
-                    row["existence"] = "present" if _lexists(path) else "unknown"
+                    row["existence"] = "present" if row["path_exists"] else "unknown"
+                    if not row["path_exists"]:
+                        row["next_action"] = ("From stable control, ask the owning client to reconcile the exact stale Git "
+                                              "registration. Resolve any native request before recording a separately "
+                                              "authorized and independently verified owner removal.")
+                        if saved_preservation is not None:
+                            row["preservation"] = saved_preservation
+                        raise _RequiredVerification("Worktree path is absent but its Git administration remains",
+                                                    "unknown", reason_code="uncertain")
                     if completed:
                         raise _Preserve("reappeared", "Worktree reappeared after completed cleanup; a separate decision is required")
-                    if not path.is_dir() or not admin:
+                    checkout_stat = path.lstat()
+                    if not stat.S_ISDIR(checkout_stat.st_mode) or not admin:
                         raise _Preserve("uncertain", "Worktree path/administrative state is ambiguous")
                     if admin.get("locked") or admin.get("prunable"):
+                        row["next_action"] = ("Ask the lock or checkout owner to verify the exact worktree is inactive "
+                                              "and resolve its lock or registration before reapplying.")
                         raise _Preserve("locked", "Locked or prunable worktree must be preserved")
                     if item["classification"] != "disposable-temporary":
                         raise _Preserve("protected", "Preserved-existing checkout is never a disposable worktree")
@@ -1017,6 +1157,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     row["observed_oid"] = observed["commit"]
                     if observed["commit"] != head or observed["branch"] != item["branch"]:
                         raise _Preserve("unfinished_work", "Worktree branch/head advanced or changed after the merged head")
+                    output_root = (path, checkout_stat)
                     if observed["branch"] in protected:
                         raise _Preserve("protected", "Protected/shared working branch must be preserved")
                     if any(entry["path"] != item["identity"] and entry.get("branch") == observed["branch"]
@@ -1034,7 +1175,10 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                         row["preservation"] = _preserved(record, item, _ignored(path), preservation)
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
                         raise _Preserve("private_preservation", str(error)) from error
-                    if (item["management"] == "native" and isinstance(client_state, dict)
+                    claim = client_state.get("native_management") if isinstance(client_state, dict) else None
+                    native_observed = _native_management(record, item, claim) if item["management"] == "manual" else None
+                    native_route = _has_native_route(record, item) or native_observed is not None
+                    if (native_route and isinstance(client_state, dict)
                             and client_state.get("client") == item["client"]
                             and client_state.get("primary_checkout") == item["identity"]
                             and client_state.get("reference") and retention
@@ -1044,13 +1188,27 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                         if problem:
                             raise problem
                         raise _Preserve("deferred_primary", "Owning primary checkout retained under explicit setup policy; separate maintenance context owns later physical cleanup")
+                    if registry.directory.resolve().is_relative_to(path):
+                        raise _Preserve("private_preservation", "Use a verified external Registry before worktree removal")
                     if root == path or path in root.parents or Path.cwd().resolve() == path or path in Path.cwd().resolve().parents:
                         raise _Preserve("active", "Safely leave the disposable execution checkout before cleanup")
                     if not isinstance(client_state, dict) or client_state.get("client") != item["client"]:
                         raise _Preserve("uncertain", "Actual matching client and safe-leave observation are required")
-                    if item["management"] == "native":
-                        if client_state.get("protected") is True and client_state.get("reference"):
-                            raise _Preserve("client_protection", "Documented native client protection prevents cleanup: " + str(client_state["reference"]))
+                    if client_state.get("protected") is True:
+                        reference = client_state.get("reference")
+                        detail = (reference.strip() if isinstance(reference, str) and reference.strip()
+                                  else "protection reference is missing")
+                        raise _Preserve("client_protection", "Native client protection prevents cleanup: " + detail)
+                    if (item["management"] == "manual" and native_observed is None
+                            and isinstance(claim, dict) and claim.get("managed") is True
+                            and (claim.get("path") == item["identity"] or claim.get("git_dir") == item["git_dir"])):
+                        raise _Preserve("uncertain", "Disputed native management requires verified current ownership of this worktree")
+                    if native_route:
+                        if item["management"] == "manual" and not native_observed:
+                            raise _Preserve("uncertain", "Current matching native management observation is required")
+                        if any(event.get("event") == "intent" and event.get("route") != "native"
+                               for event in _events(record, item["id"])) and item["management"] == "manual":
+                            raise _Preserve("uncertain", "Reconcile the existing Git removal intent before using a native route")
                         if client_state.get("available") is False and client_state.get("reference"):
                             raise _Preserve("native_unavailable", "Documented native cleanup capability is unavailable: " + str(client_state["reference"]))
                         if client_state.get("available") is not True:
@@ -1058,18 +1216,29 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     elif not item.get("git_managed"):
                         raise _Preserve("uncertain", "Manual worktree lacks explicit ordinary-Git cleanup authority")
                     else:
-                        fallback = record["configuration"]["values"].get("checkout_policy", {})
-                        managed_root = Path.home() / ".codex/worktrees"
                         known_native = any(other["flight"] != flight and any(
                             entry["path"] == item["identity"] and entry["management"] == "native"
                             for entry in [other["checkout"], *other["children"]]) for other in state["records"])
-                        if (fallback.get("git_fallback") is not True or not fallback.get("fallback_reference")
-                                or path == managed_root or managed_root in path.parents or known_native):
+                        if not _ordinary_git_authorized(record, item) or known_native:
                             raise _Preserve("uncertain", "Current scoped ordinary-Git provenance is unavailable or target is Codex-managed")
+                        if any(event.get("event") == "intent" and not _git_cleanup_intent(record, item, event)
+                               for event in _events(record, item["id"])):
+                            row["next_action"] = "Reconcile the recorded worktree intent from stable control before retrying Git removal."
+                            raise _RequiredVerification("The recorded worktree intent cannot be verified as ordinary Git removal")
                     if client_state.get("safely_left") is not True:
                         raise _Preserve("active", "Actual safe-leave observation is required")
+                    row["removal_route"] = "native" if native_route else "git"
+                    if native_observed:
+                        row["native_management"] = native_observed
                     problem = _operation_problem(record, item, retention)
                     if problem:
+                        if problem.code == "native_pending":
+                            intent = next(event for event in reversed(_events(record, item["id"]))
+                                          if event.get("event") == "intent")
+                            if (saved_preservation != row["preservation"]
+                                    or intent.get("native_management") != native_observed):
+                                row["next_action"] = "Restore matching request evidence or reconcile its actual result with ack-native."
+                                raise _RequiredVerification("Pending native request evidence changed; reconcile the original request")
                         raise problem
             else:
                 name = item["identity"][len("refs/heads/"):]
@@ -1081,10 +1250,10 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     if completed and observed is not None:
                         raise _Preserve("reappeared", "Branch reappeared after completed cleanup; a separate decision is required")
                     users = [x["path"] for x in worktrees if x.get("branch") == name]
-                    if not item.get("retain") and any(path not in planned_paths for path in users):
+                    if observed is not None and not item.get("retain") and any(path not in planned_paths for path in users):
                         raise _Preserve("checked_out", "Branch is checked out in a preserved/other active worktree")
-                    row["requires"] = users
-                    if not item.get("retain") and retention is not None and users:
+                    row["requires"] = users if observed is not None else []
+                    if not item.get("retain") and retention is not None and row["requires"]:
                         raise _Preserve("checked_out", "Branch remains checked out; retain it until that worktree is safely removed")
                 else:
                     endpoint = row["endpoint"]
@@ -1124,7 +1293,52 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             if isinstance(error, _RequiredVerification):
                 row["verification_blocked"] = True
             row["blockers"].append(str(error))
+            if item["kind"] == "worktree":
+                guidance = {
+                    "protected": "Keep this checkout and review its protection with the owner from stable control.",
+                    "client_protection": "Ask the owning client to resolve its protection from a safely left checkout.",
+                    "native_unavailable": "Use the owning client's supported removal when available, or reconcile a separately scoped owner action.",
+                    "uncertain": "Verify exact management and removal capability with the owning client, or reconcile a separately scoped owner action.",
+                    "native_pending": "Use the bound request with the owning client and acknowledge its actual result.",
+                    "native_failed": "Review the refusal with the owning client and reconcile its actual result.",
+                    "native_unknown": "Reconcile the actual native result with ack-native before any further removal attempt.",
+                }
+                if row["reason_code"] in guidance:
+                    row.setdefault("next_action", guidance[row["reason_code"]])
+        if item["kind"] == "worktree":
+            # The pre-action receipt retains the original inventory even if a
+            # partial operation changes the current ignored-file set.
+            proof = saved_preservation or row.get("preservation") or {}
+            if proof:
+                files, retained = saved_outputs if saved_outputs is not None else (
+                    proof.get("files", []), proof.get("retained_outputs", []))
+                row["outputs"] = [
+                    {"path": entry["path"], "sha256": entry["sha256"], "copy": entry["copy"],
+                     "state": "absent" if row.get("path_exists") is False else
+                              _output_state(*output_root, entry["path"]) if output_root else "unknown",
+                     "reason": "Verified external preservation copy"}
+                    for entry in files
+                ]
+                for name in retained:
+                    active = any(other["flight"] != flight and other["lifecycle"]["state"] != "closed"
+                                 and any(Path(name) == Path(entry["path"]) or Path(entry["path"]) in Path(name).parents
+                                         for entry in [other["checkout"], *other["children"]])
+                                 for other in state["records"])
+                    row["outputs"].append({"path": name, "state": "outside_scope",
+                                           "reason": "Within another active flight's checkout" if active
+                                           else "Outside the authorized worktree"})
+            if row.get("reason_code") == "private_preservation":
+                row["output_retention_reason"] = "Ownership or preservation is unverified. Keep ignored outputs in place."
+        if item["kind"] != "worktree" and row["state"] == "already_absent":
+            row["existence"] = "absent"
         report["artifacts"].append(row)
+    eligible_paths = {row["identity"] for row in report["artifacts"]
+                      if row["kind"] == "worktree" and row["state"] == "eligible"}
+    for row in report["artifacts"]:
+        if row["kind"] == "local_branch" and row["state"] == "eligible" and row.get("requires") and (
+                after_apply or set(row["requires"]) - eligible_paths):
+            row.update(state="retained", reason_code="checked_out", operation_state="blocked")
+            row["blockers"].append("Branch remains checked out; retain it until that worktree is safely removed")
     frozen = cleanup.get("frozen_binding")
     bound_delivery = actual_delivery
     if frozen and actual_delivery and "head_ref" not in (frozen.get("delivery") or {}):
@@ -1188,9 +1402,11 @@ def plan(control_checkout, registry, flight, *, delivery=None, policy=None, clie
     return report
 
 
-def _persist(registry, flight, binding, event=None, delivery=None):
+def _persist(registry, flight, binding, event=None, delivery=None, *, expected_revision=None):
     registry, state, record = _read(registry, flight)
     cleanup = record["cleanup"]
+    if expected_revision is not None and state["revision"] != expected_revision:
+        raise LifecycleError("Registry changed before cleanup dispatch; reapply the frozen scope")
     if _hash(binding) != _hash(cleanup.get("frozen_binding", binding)):
         raise LifecycleError("Cleanup scope/lease changed during interrupted operation")
     if (cleanup["grant_sha256"] != binding["grant_sha256"] or cleanup["inventory"] != binding["inventory"]
@@ -1200,7 +1416,14 @@ def _persist(registry, flight, binding, event=None, delivery=None):
     cleanup.setdefault("frozen_delivery", copy.deepcopy(delivery))
     if event is not None:
         cleanup["operations"].append(copy.deepcopy(event))
-    cleanup["state"] = "pending"
+    # Accepted closure is historical. New evidence and authorized actions can
+    # change the current disposition and reservations through the operation log.
+    closure = cleanup.get("closure") or {}
+    accepted = (record["lifecycle"]["state"] == "closed"
+                and cleanup.get("state") in ("complete", "closed_with_retained_artifacts")
+                and closure.get("disposition_complete") is True and closure.get("binding") == binding)
+    if not accepted and (event is None or event["event"] != "native_ack_rejected"):
+        cleanup["state"] = "pending"
     registry.save(record, expected_revision=state["revision"])
     return record
 
@@ -1220,46 +1443,58 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
         raise LifecycleError("Artifact is outside the frozen authorized inventory")
     order = {"worktree": 0, "remote_branch": 1, "local_branch": 2, "native_operation": 3}
     pending_requests = []
+    native_acknowledgements = []
     for selected_row in sorted(selected, key=lambda row: order[row["kind"]]):
         current = _build_plan(root, registry, flight, delivery=delivery, policy=policy,
                               client_state=client_state, preservation=preservation)
         if current.get("global_blockers") or current.get("plan_sha256") != fresh["plan_sha256"]:
-            return current
+            break
         row = next(x for x in current["artifacts"] if x["id"] == selected_row["id"])
-        external_request = (row.get("reason_code") == "native_pending" and native_cleanup is not None)
+        external_request = row.get("reason_code") == "native_pending"
         if row["state"] not in ("eligible", "already_absent") and not external_request:
             continue  # Blocked/retained rows cannot suppress independent eligible actions.
-        if row["state"] == "already_absent" and row.get("last_operation", {}).get("event") == "owner_manual":
-            continue  # Fresh planning verified the manual proof; preserve its actual method/history.
+        if row["state"] == "already_absent" and row.get("last_operation", {}).get("state") in ("removed", "already_absent"):
+            continue  # Fresh planning verified absence; preserve the original outcome and method.
+        if row["kind"] == "local_branch" and row.get("requires"):
+            continue  # A selected ref alone cannot remove its checkout dependency.
         operation_id = "cleanup-" + _hash({"plan": current["plan_sha256"], "artifact": row["id"]})[:24]
         event = {"event": "intent", "artifact_id": row["id"], "operation_id": operation_id,
                  "expected_oid": row["expected_oid"], "state": "started"}
         if row["kind"] == "worktree":
             event["preservation"] = copy.deepcopy(row.get("preservation"))
-            event["attempted"] = native_cleanup is not None or row.get("management") == "manual"
-        _, _, record = _read(registry, flight)
+            event["route"] = row.get("removal_route")
+            event["attempted"] = native_cleanup is not None or event["route"] == "git"
+            if "native_management" in row:
+                event["native_management"] = copy.deepcopy(row["native_management"])
+        _, state, record = _read(registry, flight)
+        if state["revision"] != current["registry_revision"]:
+            raise LifecycleError("Registry changed before cleanup dispatch; reapply the frozen scope")
         item = next(x for x in record["cleanup"]["inventory"] if x["id"] == row["id"])
         if item.get("retain"):
             continue
-        existing = next((x for x in _events(record, row["id"])
+        existing = next((x for x in reversed(_events(record, row["id"]))
                          if x.get("event") == "intent" and x.get("operation_id") == operation_id), None)
-        if existing is None:
-            _persist(registry, flight, current["binding"], event, current["delivery"])
-        elif external_request:
-            _persist(registry, flight, current["binding"], dict(event, event="dispatch", attempted=True), current["delivery"])
+        git_retry = existing is not None and event.get("route") == "git"
+        if git_retry and not _git_cleanup_intent(record, item, existing):
+            continue
+        refreshed_git_proof = git_retry and existing.get("preservation") != event["preservation"]
+        if existing is None or refreshed_git_proof:
+            _persist(registry, flight, current["binding"], event, current["delivery"],
+                     expected_revision=current["registry_revision"])
+        elif external_request and native_cleanup is not None:
+            _persist(registry, flight, current["binding"], dict(event, event="dispatch", attempted=True), current["delivery"],
+                     expected_revision=current["registry_revision"])
         if row["state"] == "already_absent":
             _persist(registry, flight, current["binding"], dict(event, event="outcome", state="already_absent"), current["delivery"])
             continue
-        if row["kind"] == "worktree" and item["management"] == "native":
+        if row["kind"] == "worktree" and event["route"] == "native":
             request = {"operation_id": operation_id, "artifact_id": row["id"], "client": item["client"],
                        "path": row["identity"], "expected_oid": row["expected_oid"], "git_dir": item["git_dir"],
-                       "plan_sha256": current["plan_sha256"], "preservation": row.get("preservation")}
+                       "plan_sha256": current["plan_sha256"], "preservation": (existing or event)["preservation"]}
+            if "native_management" in (existing or event):
+                request["native_management"] = (existing or event)["native_management"]
             if native_cleanup is None:
                 pending_requests.append(request)
-                if current.get("retention_policy") is None:
-                    pending = copy.deepcopy(current)
-                    next(x for x in pending["artifacts"] if x["id"] == row["id"])["state"] = "native_action_required"
-                    return dict(pending, status="native_action_required", complete=False, request=request)
                 continue
             try:
                 result = native_cleanup(copy.deepcopy(request))
@@ -1269,8 +1504,7 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
                               error=str(error)[:4000], error_sha256=_hash(str(error))), current["delivery"])
                 continue
             acknowledged = acknowledge_native(root, registry, flight, plan, row["id"], result)
-            if not acknowledged["ready"] and current.get("retention_policy") is None:
-                return acknowledged
+            native_acknowledgements.append(acknowledged)
             continue
         if row["kind"] == "worktree":
             # Only the launch-authorized ordinary-Git worker has this path.
@@ -1307,9 +1541,16 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
                        output_truncated=len(stderr) > 4000)
         _persist(registry, flight, current["binding"], outcome, current["delivery"])
     result = _build_plan(root, registry, flight, delivery=delivery, policy=policy,
-                         client_state=client_state, preservation=preservation)
-    if pending_requests:
-        result.update(status="native_action_required", request=pending_requests[0], requests=pending_requests)
+                         client_state=client_state, preservation=preservation, after_apply=True)
+    if pending_requests and not result.get("global_blockers"):
+        pending_ids = {row["id"] for row in result["artifacts"] if row.get("reason_code") == "native_pending"}
+        pending_requests = [request for request in pending_requests if request["artifact_id"] in pending_ids]
+        if pending_requests:
+            result.update(status="native_action_required", request=pending_requests[0], requests=pending_requests)
+    if native_acknowledgements:
+        result["native_acknowledgements"] = native_acknowledgements
+        if len(native_acknowledgements) == 1:
+            result["artifact_id"] = native_acknowledgements[0]["artifact_id"]
     return result
 
 
@@ -1325,33 +1566,54 @@ def acknowledge_native(control_checkout, registry, flight, plan, artifact_id, re
         raise LifecycleError("This artifact was reconciled by its owner; do not relabel it with a later native acknowledgement")
     if item is None:
         raise LifecycleError("Native acknowledgement is outside worktree cleanup scope")
-    intent = next((row for row in reversed(_events(record, artifact_id)) if row.get("event") == "intent"), None)
+    events = _events(record, artifact_id)
+    intent = next((row for row in reversed(events) if row.get("event") == "intent"), None)
+    if intent is None or not _has_native_route(record, item):
+        raise LifecycleError("Native acknowledgement requires an existing native cleanup request")
+    previously_removed = _native_done(events, intent["operation_id"]) is not None
+    matched = (isinstance(result, dict) and result.get("client") == item["client"] and result.get("path") == item["identity"]
+               and result.get("operation_id") == intent["operation_id"])
+    reported_success = matched and result.get("success") is True
     blockers = []
+    if not matched:
+        blockers.append("Actual native result does not match the existing client, path and operation request")
+    elif not reported_success:
+        blockers.append("Native client did not report successful removal")
+    verification_blockers = []
     if _hash(_disposition_grant(record, cleanup["reference"], cleanup["inventory"])) != cleanup["grant_sha256"]:
-        blockers.append("Cleanup authority changed during the native action")
-    if not intent or not isinstance(result, dict):
-        blockers.append("Actual native result/request is unavailable")
-    elif (result.get("client") != item["client"] or result.get("path") != item["identity"]
-          or result.get("operation_id") != intent["operation_id"] or result.get("success") is not True):
-        blockers.append("Native result does not match the observed client, path and operation")
-    if _lexists(item["identity"]) or _lexists(item["git_dir"]) or any(
-            row["path"] == item["identity"] for row in launch_detection._worktrees(root)):
-        blockers.append("Native success cannot substitute for actual worktree path/admin removal")
-    if not blockers:
+        verification_blockers.append("Cleanup authority changed during the native action")
+    try:
+        if _lexists(item["identity"]) or _lexists(item["git_dir"]) or any(
+                row["path"] == item["identity"] for row in launch_detection._worktrees(root)):
+            verification_blockers.append("Native success cannot substitute for actual worktree path/admin removal")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        verification_blockers.append("Native worktree readback unavailable: " + str(error))
+    if not verification_blockers and (reported_success or previously_removed):
         try:
             _saved_preservation(record, item)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            blockers.append(str(error))
-    actual_outcome = ("removed" if not blockers else "failed" if isinstance(result, dict)
-                      and result.get("success") is False else "unknown")
-    event = {"event": "native_ack", "artifact_id": artifact_id, "operation_id": intent["operation_id"] if intent else None,
-             "state": "failed" if blockers else "removed", "operation_state": actual_outcome,
-             "result": copy.deepcopy(result), "blockers": blockers}
-    _persist(registry, flight, binding, event, cleanup.get("frozen_delivery"))
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            verification_blockers.append(str(error))
+    blockers.extend(verification_blockers)
+    if blockers or not previously_removed:
+        event = {"artifact_id": artifact_id, "result": copy.deepcopy(result), "blockers": blockers}
+        previous = next((entry for entry in reversed(events)
+                         if entry.get("event") in ("native_ack", "outcome")
+                         and entry.get("operation_id") == intent["operation_id"]), None)
+        if previously_removed or (not matched and (not _native_dispatched(events, intent) or previous is not None)):
+            event.update(event="native_ack_rejected", request_operation_id=intent["operation_id"])
+        else:
+            actual_outcome = ("removed" if not blockers else "failed" if matched
+                              and result.get("success") is False else "unknown")
+            event.update(event="native_ack", operation_id=intent["operation_id"],
+                         state="failed" if blockers else "removed", operation_state=actual_outcome)
+        prior = next((entry for entry in reversed(events) if entry.get("event") == event["event"]), None)
+        if prior != event:
+            _persist(registry, flight, binding, event, cleanup.get("frozen_delivery"), expected_revision=state["revision"])
+    removed = not verification_blockers and (previously_removed or reported_success)
     return {"schema": 1, "status": "blocked" if blockers else "acknowledged", "flight": flight,
             "ready": not blockers, "complete": False, "blockers": blockers, "artifact_id": artifact_id,
             "artifacts": [{"id": artifact_id, "kind": "worktree", "identity": item["identity"],
-                           "state": "retained" if blockers else "removed", "expected_oid": intent.get("expected_oid") if intent else None,
+                           "state": "removed" if removed else "retained", "expected_oid": intent.get("expected_oid"),
                            "observed_oid": None, "blockers": blockers}]}
 
 
