@@ -87,18 +87,43 @@ The preview shows the effective defaults, including explicit opt-in and delivery
 requiring owner approval for provider writes. A project interpreter inside the
 disposable FlightCheck tool environment is refused.
 
-Setup requires the project's real non-mutating check. In interactive setup, the
-CLI can suggest a command using tracked Python tests in `tests/` with a clear
-`unittest` or `pytest` convention. Pytest detection uses `pytest.ini` or,
-on Python 3.11+, a `pyproject.toml` that specifies `testpaths = ["tests"]`.
-The suggestion shows the command and
-what was detected. Press `Y` to use it, or enter the existing command when
-prompted. Unclear layouts go directly to manual entry. Either choice uses the
-`authoritative` phase. Press Enter at the manual prompt to leave setup pending.
-You can finish later by rerunning `init`, using guided
-`flightcheck-init`, or supplying a private `--config` file with the check and
-its phase. The complete plan and Apply approval follow the check. Setup records
-the command for use during a flight.
+Use [AGENTS.md](../AGENTS.md) and [CONTRIBUTING.md](../CONTRIBUTING.md)
+to set up a FlightCheck contributor checkout.
+
+Setup requires the project's real non-mutating check. Interactive init shows
+one suggestion with its source and phase. A tracked root-level
+`.flightcheck-check.json` takes precedence:
+
+```json
+{"command": ["python3", "scripts/check.py"], "phase": "cheap"}
+```
+
+Declare a non-mutating command that runs from the repository root. Use a
+direct argument array and a `cheap` or `authoritative` phase. A local
+script must be a tracked regular file. Supported Python commands use the
+interpreter you selected in the interview.
+
+Without a usable declaration, the CLI looks for standalone, single-command
+shell code blocks in tracked development docs and the README. Supported
+examples include `git diff --check`, a Python check script, and simple
+`pytest` or `unittest` commands with tracked tests that match the runner's
+collection conventions. Commands requiring shell operators or
+working-directory changes need manual entry. The final fallback recognizes
+bounded `unittest` or `pytest` conventions in `tests/`.
+Documented pytest examples require ordinary collection settings. If setup
+finds custom collection settings, a visible `conftest.py`, or pytest
+environment overrides, declare the check or enter it manually.
+Pytest inference uses `pytest.ini` or, on Python 3.11+, a `pyproject.toml`
+that specifies `testpaths = ["tests"]`.
+
+Press `Y` to accept the suggestion or enter your own command at the next
+prompt. Accepting a declared check keeps its phase. Documented and inferred
+checks use `authoritative`. After entering a manual check, choose `cheap` or
+press Enter for `authoritative`. Press Enter at the required command prompt to
+leave setup pending. Rerun `flightcheck init` with a real check, use guided
+`flightcheck-init`, or supply a private `--config` with the check and phase.
+The installer records the command for use during a flight. It does not run
+the check during setup.
 
 The preview lists every create/update/unchanged operation and content digest, with text diffs for changed instruction files. The full hash-bound plan is saved outside the project under owner-only installer state. No target files change until you confirm application. Successful `init` verifies the installation and reports `ready_for_client_probe` with source identity, the complete component count, and real Python-tool/loopback checks. Open a [fresh client session](#branded-skills-discovery-and-upgrades) to confirm discovery.
 
@@ -167,18 +192,29 @@ flightcheck init /path/to/project --apply /private/project-plan.json
 flightcheck doctor /path/to/project --json
 ```
 
+Even in an interactive terminal, `init --plan` writes only the requested external review plan and skips the Apply prompt. Use `init --apply` to apply that plan after review.
+
 The plan records normalized choices, source/distribution identity, exact target/repository, runtime identity, and before/after hashes/modes. Apply recomputes that plan: changed files, modes, runtime, package or configuration require a new preview. Existing instructions, independent `CLAUDE.md`/`AGENTS.md`, nested policy, settings, hooks, application license and dependency files are preserved. Project choices remain in `.flightcheck/project.json`; `.flightcheck/distribution.json` records the CLI bundle/runtime pin. The application is not a Python dependency of the adopting project.
 
 ### Failure, recovery and version limits
 
-Each explicit apply serializes this CLI's operations and saves original bytes/modes plus a recovery journal privately outside the repository. A failed verification restores the original project where safe. A process crash leaves setup pending; it cannot silently authorize the next install. Run:
+Each apply holds the private installer lock and saves original bytes and
+modes alongside a recovery journal outside the repository. A failed
+verification restores the original project where safe. After a crash during
+first-time installation, an ordinary interactive `flightcheck init` retry
+validates and rolls back under that lock. It then asks you to review a fresh
+preview and explicitly Apply.
+
+`flightcheck doctor` and `flightcheck init --plan` leave an interrupted installation untouched.
+They direct you to explicit recovery, which is also available for an
+interrupted update.
 
 ```sh
 flightcheck recover /path/to/project
 flightcheck doctor /path/to/project
 ```
 
-Recovery checks all affected files before restoration and refuses to overwrite changes made after interruption. Original backups remain available for manual reconciliation. Error messages identify the retained recovery information. The state location defaults to `$XDG_STATE_HOME/flightcheck/installer` or `~/.local/state/flightcheck/installer`; `FLIGHTCHECK_INSTALLER_STATE_DIR` can select another absolute private directory outside the project. Do not delete it while recovery is pending.
+Recovery validates all affected files and their backups before restoring anything. If an owner edit or invalid backup makes recovery unsafe, the error identifies the affected path and where the journal and remaining backups are retained. The state location defaults to `$XDG_STATE_HOME/flightcheck/installer` or `~/.local/state/flightcheck/installer`; `FLIGHTCHECK_INSTALLER_STATE_DIR` can select another absolute private directory outside the project. Do not delete it while recovery is pending.
 
 The CLI supports fresh installations and identical repeats. It refuses implicit migrations, configuration changes, client changes and bundle upgrades to an existing installation. It is not a runtime manager or an active-flight upgrade coordinator. Upgrading/removing the global tool does not rewrite installed projects or their selected runtime; a disappeared/changed project interpreter is a blocker, not permission to substitute another. Explicit project removal and upgrades remain separate future work. Keep evidence and backups when uninstalling the tool.
 

@@ -173,6 +173,28 @@ def snapshot(module, root, state, operations):
     return value
 
 
+def recovery_backup(state, row):
+    name = row.get("backup")
+    if not isinstance(name, str) or not re.fullmatch(r"backup-[a-f0-9]{32}/[0-9]+\.bin", name):
+        raise ValueError("Unsafe recovery backup path for " + row["path"] + ": " + repr(name))
+    path = state / name
+    try:
+        no_links(path)
+        if not path.is_file():
+            raise ValueError("expected an existing regular file")
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("expected a regular file")
+            data = stream.read()
+    except (OSError, ValueError) as error:
+        raise ValueError("Invalid recovery backup for " + row["path"] + " at " + str(path)
+                         + ": " + str(error)) from error
+    if sha(data) != row["before"]:
+        raise ValueError("Recovery backup hash mismatch for " + row["path"] + " at " + str(path))
+    return data
+
+
 def restore(module, root, state, value):
     if value.get("target") != str(root) or not isinstance(value.get("files"), list):
         raise ValueError("Recovery journal targets another project")
@@ -202,12 +224,7 @@ def restore(module, root, state, value):
         if (identity, mode) not in allowed:
             raise ValueError("Recovery conflict; preserve owner changes at " + row["path"] + ". Original backup retained in " + str(state))
         if row["before"] is not None:
-            if not isinstance(row["backup"], str) or not re.fullmatch(r"backup-[a-f0-9]{32}/[0-9]+\.bin", row["backup"]):
-                raise ValueError("Unsafe recovery backup path")
-            backup = no_links(state / row["backup"]).read_bytes()
-            if sha(backup) != row["before"]:
-                raise ValueError("Recovery backup hash mismatch: " + row["path"])
-            originals[row["path"]] = backup
+            originals[row["path"]] = recovery_backup(state, row)
     # Journals written before removals were supported have no such entry.
     directories = []
     ancestors = {str(parent) for row in value["files"] for parent in Path(row["path"]).parents if str(parent) != "."}
