@@ -1621,7 +1621,10 @@ def _evidence_file(record, value):
     if not isinstance(value, dict):
         raise LifecycleError("Expected external evidence reference and SHA-256")
     roots = [Path(x["identity"]) for x in record["cleanup"]["inventory"] if x["kind"] == "worktree"]
-    path = _private_file(value.get("reference", ""), roots)
+    reference = _text(value.get("reference"), "external evidence reference")
+    if not Path(reference).is_absolute():
+        raise LifecycleError("External evidence reference must be an absolute path")
+    path = _private_file(reference, roots)
     if _file_hash(path) != value.get("sha256"):
         raise LifecycleError("External evidence digest differs: " + str(path))
     return path
@@ -1708,6 +1711,91 @@ def amend_owner(control_checkout, registry, flight, decision):
             "limits": ["Original grants, registration and frozen lease preserved; no cleanup executed"]}
 
 
+def _verify_archived_source(root, archive, head, *, tracked_only=False):
+    """Verify Git blob content and modes without extracting or trusting tar metadata."""
+    tree = _git(root, "ls-tree", "-rz", head).stdout
+    with tarfile.open(archive, "r:*") as tar:
+        members = {}
+        for member in tar:
+            name = member.name.removeprefix("./")
+            if name in members or len(members) >= MAX_FILES:
+                raise LifecycleError("Tracked-source archive has duplicate or unbounded entries")
+            members[name] = member
+        verified = set()
+        for raw in tree.split(b"\0"):
+            if not raw:
+                continue
+            fields, name_raw = raw.split(b"\t", 1)
+            mode, kind, oid = fields.decode().split()
+            name = os.fsdecode(name_raw)
+            member = members.get(name)
+            if kind != "blob" or member is None:
+                raise LifecycleError("Archived source tree is incomplete or unsupported: " + name)
+            if mode == "120000":
+                if not member.issym():
+                    raise LifecycleError("Archived source link type differs: " + name)
+                data = os.fsencode(member.linkname)
+            else:
+                if not member.isfile() or bool(member.mode & 0o111) != (mode == "100755"):
+                    raise LifecycleError("Archived source type/executable mode differs: " + name)
+                data = None
+            algorithm = hashlib.sha1 if len(oid) == 40 else hashlib.sha256
+            digest = algorithm(b"blob " + str(len(data) if data is not None else member.size).encode() + b"\0")
+            if data is not None:
+                digest.update(data)
+            else:
+                with tar.extractfile(member) as stream:
+                    for chunk in iter(lambda: stream.read(65536), b""):
+                        digest.update(chunk)
+            if digest.hexdigest() != oid:
+                raise LifecycleError("Archived bytes differ from accepted source: " + name)
+            verified.add(name)
+        if tracked_only and tar.pax_headers.get("comment") not in (None, head):
+            raise LifecycleError("Tracked-source archive carries a different Git commit identity")
+        if tracked_only and any(name not in verified and not member.isdir() for name, member in members.items()):
+            raise LifecycleError("Tracked-source archive includes entries outside the accepted source tree")
+
+
+def _verify_recovery_manifest(record, archive, manifest, head, *, complete=False):
+    """Match preserved files to the independent source-bound baseline."""
+    if (manifest.get("flight") != record["flight"] or manifest.get("source_head") != head
+            or not isinstance(manifest.get("files"), list) or not manifest["files"]):
+        raise LifecycleError("Recovery archive needs a source-bound independent baseline manifest")
+    expected = {x["path"]: x for x in manifest["files"]}
+    if len(expected) != len(manifest["files"]) or len(expected) > MAX_FILES:
+        raise LifecycleError("Recovery manifest has duplicate or unbounded identities")
+    with tarfile.open(archive, "r:*") as tar:
+        members = tar.getmembers()
+        if len(members) > MAX_FILES:
+            raise LifecycleError("Recovery archive exceeds bounded inspection")
+        found = {}
+        for member in members:
+            name = member.name.removeprefix("./")
+            if name in found:
+                raise LifecycleError("Recovery archive has duplicate path identities")
+            found[name] = member
+        if complete and {name for name, member in found.items() if not member.isdir()} != expected.keys():
+            raise LifecycleError("Original-worktree manifest must cover every archived file and link")
+        for name, entry in expected.items():
+            _relative(name)
+            member = found.get(name)
+            if member is None or member.mode != entry.get("mode"):
+                raise LifecycleError("Recovery archive baseline path/mode differs: " + name)
+            if entry.get("kind", "file") == "symlink":
+                if not member.issym() or member.linkname != entry.get("target"):
+                    raise LifecycleError("Recovery archive symlink differs: " + name)
+            elif not member.isfile():
+                raise LifecycleError("Recovery archive baseline type differs: " + name)
+            else:
+                digest = hashlib.sha256()
+                with tar.extractfile(member) as stream:
+                    for chunk in iter(lambda: stream.read(65536), b""):
+                        digest.update(chunk)
+                if digest.hexdigest() != entry.get("sha256"):
+                    raise LifecycleError("Recovery archive baseline bytes differ: " + name)
+    return expected
+
+
 def _verify_manual(root, record, amendment, result):
     decision = amendment["decision"]
     binding = _amendment_scope(record, decision)
@@ -1738,71 +1826,9 @@ def _verify_manual(root, record, amendment, result):
         raise LifecycleError("Recovery bundle advertises a changed scoped source ref; preserve its new work")
     archive = _evidence_file(record, recovery.get("archive"))
     manifest = _evidence_object(record, recovery.get("manifest"))
-    if (manifest.get("flight") != record["flight"] or manifest.get("source_head") != binding["source_head"]
-            or not isinstance(manifest.get("files"), list) or not manifest["files"]):
-        raise LifecycleError("Recovery archive needs a source-bound independent baseline manifest")
-    expected = {x["path"]: x for x in manifest["files"]}
-    if len(expected) != len(manifest["files"]) or len(expected) > MAX_FILES:
-        raise LifecycleError("Recovery manifest has duplicate or unbounded identities")
-    with tarfile.open(archive, "r:*") as tar:
-        members = tar.getmembers()
-        if len(members) > MAX_FILES:
-            raise LifecycleError("Recovery archive exceeds bounded inspection")
-        found = {}
-        for member in members:
-            name = member.name.removeprefix("./")
-            if name in found:
-                raise LifecycleError("Recovery archive has duplicate path identities")
-            found[name] = member
-        for name, entry in expected.items():
-            _relative(name)
-            member = found.get(name)
-            if member is None or member.mode != entry.get("mode"):
-                raise LifecycleError("Recovery archive baseline path/mode differs: " + name)
-            if entry.get("kind", "file") == "symlink":
-                if not member.issym() or member.linkname != entry.get("target"):
-                    raise LifecycleError("Recovery archive symlink differs: " + name)
-            elif not member.isfile():
-                raise LifecycleError("Recovery archive baseline type differs: " + name)
-            else:
-                digest = hashlib.sha256()
-                with tar.extractfile(member) as stream:
-                    for chunk in iter(lambda: stream.read(65536), b""):
-                        digest.update(chunk)
-                if digest.hexdigest() != entry.get("sha256"):
-                    raise LifecycleError("Recovery archive baseline bytes differ: " + name)
-    # Verify the archived original product as well as the independently retained
-    # private-file baseline. A manifest cannot omit tracked source history.
-    tree = _git(root, "ls-tree", "-rz", binding["source_head"]).stdout
-    with tarfile.open(archive, "r:*") as tar:
-        members = {x.name.removeprefix("./"): x for x in tar.getmembers()}
-        for raw in tree.split(b"\0"):
-            if not raw:
-                continue
-            fields, name_raw = raw.split(b"\t", 1)
-            mode, kind, oid = fields.decode().split()
-            name = os.fsdecode(name_raw)
-            member = members.get(name)
-            if kind != "blob" or member is None:
-                raise LifecycleError("Archived source tree is incomplete or unsupported: " + name)
-            if mode == "120000":
-                if not member.issym():
-                    raise LifecycleError("Archived source link type differs: " + name)
-                data = os.fsencode(member.linkname)
-            else:
-                if not member.isfile() or bool(member.mode & 0o111) != (mode == "100755"):
-                    raise LifecycleError("Archived source type/executable mode differs: " + name)
-                data = None
-            algorithm = hashlib.sha1 if len(oid) == 40 else hashlib.sha256
-            digest = algorithm(b"blob " + str(len(data) if data is not None else member.size).encode() + b"\0")
-            if data is not None:
-                digest.update(data)
-            else:
-                with tar.extractfile(member) as stream:
-                    for chunk in iter(lambda: stream.read(65536), b""):
-                        digest.update(chunk)
-            if digest.hexdigest() != oid:
-                raise LifecycleError("Archived bytes differ from accepted source: " + name)
+    expected = _verify_recovery_manifest(record, archive, manifest, binding["source_head"])
+    # Check both the source tree and the independent private-file baseline.
+    _verify_archived_source(root, archive, binding["source_head"])
     worktrees = launch_detection._worktrees(root)
     remote_endpoints = {}
     for scoped in decision["artifacts"]:
@@ -1884,11 +1910,564 @@ def reconcile_owner(control_checkout, registry, flight, amendment_id, result, *,
             "limits": ["No deletion replayed; native refusal and original authority/history retained"]}
 
 
+# Retrospective reconciliation only observes artifacts. Its sole write is an
+# owner amendment in the existing Registry, separate from operation outcomes.
+_RETRO_KIND = "retrospective-closeout"
+_OBSERVATION_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError)
+
+
+def _retro_gap(report, item, code, fact, action, *, acknowledgeable=False, output=None, output_binding=None):
+    prefix = item["id"] if item else "flight"
+    gap = {"id": prefix + ":" + code, "artifact_id": item["id"] if item else None,
+           "identity": item["identity"] if item else report["flight"], "fact": fact,
+           "next_action": action, "acknowledgeable": acknowledgeable}
+    if output is not None:
+        gap["id"] += ":" + output
+        gap["output"] = output
+        gap["identity"] = str(Path(item["identity"]) / output)
+    if output_binding is not None:
+        gap["id"] += ":" + output_binding
+        gap["output_binding"] = output_binding
+    report["gaps"].append(gap)
+
+
+def _retro_operations(record, item, head, normal):
+    events = _events(record, item["id"])
+    intent = next((entry for entry in reversed(events) if entry.get("event") == "intent"), None)
+    if normal.get("method") == "owner_cli" and normal.get("manual_reconciliation"):
+        return intent, normal.get("last_operation"), True
+    if not intent:
+        return None, None, False
+    outcomes = [entry for entry in events[events.index(intent) + 1:]
+                if entry.get("event") in ("outcome", "native_ack")
+                and entry.get("operation_id") == intent.get("operation_id")]
+    outcome = _effective_outcome(outcomes)
+    removed = (bool(outcome) and outcome.get("state") == "removed" and intent.get("expected_oid") == head
+               and (outcome.get("event") == "native_ack" or outcome.get("exit_code") == 0)
+               and outcome.get("expected_oid", head) == head)
+    return intent, outcome, removed
+
+
+def _retro_archive(root, record, head, evidence, report):
+    pointer = evidence.get("tracked_source_archive")
+    result = {"scope": "tracked_source", "state": "missing"}
+    if pointer is not None:
+        result["reference"] = copy.deepcopy(pointer)
+        try:
+            _verify_archived_source(root, _evidence_file(record, pointer), head, tracked_only=True)
+            result.update(state="verified", source_head=head)
+        except _OBSERVATION_ERRORS as error:
+            result.update(state="missing" if isinstance(error, FileNotFoundError) else "insufficient")
+            _retro_gap(report, None, "tracked_source_archive", str(error),
+                       "Supply the verified tracked-source archive at its current absolute location, or omit the optional reference.")
+    report["evidence"]["tracked_source_archive"] = result
+
+
+def _retro_worktree_proof(root, record, item, head, evidence):
+    pointer = evidence.get("worktree_preservation", {}).get(item["id"])
+    if pointer is None:
+        raise FileNotFoundError("No independent pre-removal original-worktree snapshot was referenced")
+    proof = _evidence_object(record, pointer)
+    if (proof.get("schema") != 1 or proof.get("kind") != "original-worktree"
+            or proof.get("flight") != record["flight"] or proof.get("artifact_id") != item["id"]
+            or proof.get("source_head") != head or proof.get("path") != item["identity"]
+            or proof.get("git_dir") != item["git_dir"] or proof.get("observed_before_removal") is not True):
+        raise LifecycleError("Snapshot provenance does not identify the original worktree before removal")
+    _text(proof.get("capture_reference"), "original pre-removal observation reference")
+    archive = _evidence_file(record, proof.get("archive"))
+    manifest = _evidence_object(record, proof.get("manifest"))
+    expected = _verify_recovery_manifest(record, archive, manifest, head, complete=True)
+    pointer_digest = hashlib.sha256(("gitdir: " + item["git_dir"] + "\n").encode()).hexdigest()
+    git_pointer = expected.get(".git", {})
+    if git_pointer.get("kind", "file") != "file" or git_pointer.get("sha256") != pointer_digest:
+        raise LifecycleError("The captured .git pointer must be a regular file with verified bytes binding the original Git administrative entry")
+    _verify_archived_source(root, archive, head)
+    return {"state": "verified", "scope": "original_worktree", "reference": copy.deepcopy(pointer)}
+
+
+def _retro_file(path, name):
+    """Read an exact output through a no-follow directory walk."""
+    parts = PurePosixPath(_relative(name)).parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        with ExitStack() as opened:
+            directory = os.open(path, flags)
+            opened.callback(os.close, directory)
+            for component in parts[:-1]:
+                directory = os.open(component, flags, dir_fd=directory)
+                opened.callback(os.close, directory)
+            entry = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(entry.st_mode):
+                return {"state": "changed", "observed_mode": stat.S_IMODE(entry.st_mode),
+                        "observed_type": stat.S_IFMT(entry.st_mode)}
+            descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(descriptor, "rb") as stream:
+                if not os.path.samestat(entry, os.fstat(stream.fileno())):
+                    return {"state": "unknown"}
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    digest.update(chunk)
+                after = os.fstat(stream.fileno())
+                if entry.st_size != after.st_size or entry.st_mtime_ns != after.st_mtime_ns:
+                    return {"state": "unknown"}
+            return {"state": "present", "observed_sha256": digest.hexdigest(), "observed_mode": stat.S_IMODE(entry.st_mode)}
+    except FileNotFoundError:
+        return {"state": "currently_absent"}
+    except OSError as error:
+        return {"state": "unknown", "observation_error": str(error)}
+
+
+def _retro_saved_outputs(proof):
+    """Require the original file scope before looking for its external copies."""
+    if not isinstance(proof, dict) or proof.get("verified") is not True:
+        raise LifecycleError("Required pre-action preservation was not verified")
+    files, retained = proof.get("files"), proof.get("retained_outputs", [])
+    if (not isinstance(files, list) or not isinstance(retained, list)
+            or len(files) + len(retained) > MAX_FILES):
+        raise LifecycleError("Recorded private output inventory is missing or malformed")
+    names = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise LifecycleError("Recorded private output entry is malformed")
+        name = _relative(entry.get("path"))
+        if (name in names or not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+                or type(entry.get("mode")) is not int or not 0 <= entry["mode"] <= 0o7777
+                or not Path(_text(entry.get("copy"), "recorded output copy")).is_absolute()):
+            raise LifecycleError("Recorded private output identity, hash, mode or copy is malformed: " + name)
+        names.add(name)
+    if any(not Path(_text(path, "recorded retained output")).is_absolute() for path in retained):
+        raise LifecycleError("Recorded retained output lacks its absolute location")
+    return files, retained
+
+
+def _retro_current_output(item, row, saved, removed, report):
+    """Observe the path once, against its latest recorded binding only."""
+    name = saved["path"]
+    seen = _retro_file(item["identity"], name)
+    if seen["state"] == "present" and (seen["observed_sha256"] != saved["sha256"] or seen["observed_mode"] != saved["mode"]):
+        seen["state"] = "changed"
+    if seen["state"] == "currently_absent":
+        if removed:
+            seen["state"] = "removed"
+        elif row["state"] in ("changed", "unknown"):
+            seen["state"] = "unknown"
+    inconsistent = row["state"] in ("currently_absent", "removed") and seen["state"] == "present"
+    if inconsistent or seen["state"] in ("changed", "unknown") and row["state"] not in ("changed", "unknown"):
+        _retro_gap(report, item, "output_observation", f"The current identity of {name} is {seen['state']}",
+                   "Preserve the output and resolve its exact path and identity before retrying.", output=name)
+    return seen
+
+
+def _retro_outputs(record, item, row, intent, outcome, evidence, report):
+    """Account for each recorded output version and its independently verified copy."""
+    known, latest, retained, invalid = {}, {}, {}, []
+    roots = [Path(entry["identity"]) for entry in record["cleanup"]["inventory"] if entry["kind"] == "worktree"]
+    for entry in _events(record, item["id"]):
+        if entry.get("event") != "intent":
+            continue
+        proof = entry.get("preservation")
+        try:
+            files, outside = _retro_saved_outputs(proof)
+        except _OBSERVATION_ERRORS as error:
+            invalid.append(f"{entry.get('operation_id', 'unknown operation')}: {error}")
+            continue
+        intent_digest = _hash(entry)
+        for saved in files:
+            name = saved["path"]
+            binding = "output-" + _hash({"intent_sha256": intent_digest, "path": name})[:24]
+            known.setdefault(name, {})[binding] = (entry, saved)
+            latest[name] = binding
+        if outside:
+            try:
+                _verify_saved_copies(proof, [], roots)
+            except _OBSERVATION_ERRORS as error:
+                for name in outside:
+                    retained.setdefault(name, []).append(error)
+            else:
+                for name in outside:
+                    retained.setdefault(name, [])
+    if invalid:
+        _retro_gap(report, item, "required_pre_action_preservation", "; ".join(invalid),
+                   "Recover the exact verified pre-action preservation receipt and output inventory for each listed operation.")
+    replacements = evidence.get("output_copies", {}).get(item["id"], {})
+    row["outputs"] = []
+    for name in sorted(set(replacements) - known.keys()):
+        _retro_gap(report, item, "unbound_output_copy", "No original proof binds this output's content or ownership",
+                   "Supply a copy only for an exact output recorded in a verified pre-action preservation receipt.", output=name)
+    for name, bindings in sorted(known.items()):
+        copies = replacements.get(name, {})
+        if not isinstance(copies, dict):
+            if len(bindings) == 1:
+                copies = {latest[name]: copies}
+            else:
+                _retro_gap(report, item, "ambiguous_output_copy", f"More than one recorded binding owns {name}",
+                           "Map the output's exact reported binding IDs to their verified external copy paths.", output=name)
+                copies = {}
+        if set(copies) - bindings.keys():
+            _retro_gap(report, item, "unbound_output_binding", f"A supplied copy is outside the recorded bindings for {name}",
+                       "Use only the binding IDs reported for this exact artifact and output path.", output=name)
+        for binding, (entry, saved) in bindings.items():
+            copy_path = copies.get(binding, saved["copy"])
+            seen = {"state": "historical"}
+            if binding == latest[name]:
+                removed = (row["state"] == "removed" and outcome and outcome.get("state") == "removed" and entry == intent)
+                seen = _retro_current_output(item, row, saved, removed, report)
+            operation = entry.get("operation_id")
+            output = {"path": name, "binding_id": binding, "operation_id": operation, "copy": copy_path,
+                      "original_copy": saved["copy"], "sha256": saved["sha256"], "mode": saved["mode"], **seen}
+            try:
+                if not Path(_text(copy_path, "private output copy")).is_absolute():
+                    raise LifecycleError("Private output copy requires its absolute external path")
+                _verify_saved_copies(entry["preservation"], [dict(saved, copy=copy_path)], roots)
+                output["preservation"] = "verified"
+            except _OBSERVATION_ERRORS as error:
+                output["preservation"] = "missing" if isinstance(error, FileNotFoundError) else "insufficient"
+                _retro_gap(report, item, "output_preservation",
+                           f"The pre-action proof for {name} ({operation}, {binding}) cannot be verified: {error}",
+                           "Restore its exact producer evidence and copied bytes/mode, or point output_copies to the verified external copy.",
+                           output=name, output_binding=binding)
+            row["outputs"].append(output)
+    for name, failures in sorted(retained.items()):
+        output = {"path": name, "state": "retained", "scope": "outside_cleanup", "preservation": "verified"}
+        if failures:
+            status = "missing" if all(isinstance(error, FileNotFoundError) for error in failures) else "insufficient"
+            output.update(state="unknown", preservation=status)
+            details = "; ".join(dict.fromkeys(str(error) for error in failures))
+            _retro_gap(report, item, "retained_output_preservation",
+                       f"The original retained output producer evidence for {name} cannot be verified: {details}",
+                       "Restore the exact recorded producer receipt and verify its digest before retrying.", output=name)
+        row["outputs"].append(output)
+
+
+def _retro_worktree(item, row, worktrees):
+    path, admin = item["identity"], item["git_dir"]
+    registrations = worktrees or []
+    row.update(path_exists=_lexists(path), git_admin_exists=_lexists(admin),
+               registrations=[entry for entry in registrations if entry["path"] == path
+                              or (item.get("branch") and entry.get("branch") == item["branch"])])
+    row["git_admin_state"] = "absent"
+    if row["git_admin_exists"]:
+        # A recycled administrative name is occupied by its new registration.
+        row["git_admin_state"] = "unknown"
+        try:
+            with ExitStack() as opened:
+                directory = os.open(admin, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                opened.callback(os.close, directory)
+                descriptor = os.open("gitdir", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(descriptor, "rb") as stream:
+                    target = os.fsdecode(stream.read(4097)).rstrip("\n") if stat.S_ISREG(os.fstat(stream.fileno()).st_mode) else ""
+        except OSError as error:
+            row["git_admin_error"] = str(error)
+        else:
+            if len(target) <= 4096 and target and "\0" not in target and "\n" not in target:
+                actual = Path(admin) / target
+                row["git_admin_checkout"] = str(actual.parent.resolve())
+                row["git_admin_state"] = "present" if row["git_admin_checkout"] == path else "changed"
+                row["registrations"].extend(entry for entry in registrations if entry["path"] == row["git_admin_checkout"]
+                                            and entry not in row["registrations"])
+    if row["path_exists"]:
+        mode = os.lstat(path).st_mode
+        row["observed_path_type"] = stat.S_IFMT(mode)
+        registration = next((entry for entry in row["registrations"] if entry["path"] == path), None)
+        if registration and stat.S_ISDIR(mode):
+            row["observed_oid"] = registration.get("commit")
+            row["observed_branch"] = registration.get("branch")
+            row["observed_git_dir"] = _out(path, "rev-parse", "--path-format=absolute", "--git-dir")
+        return ("present" if row.get("observed_git_dir") == admin and row.get("observed_oid") == row["expected_oid"]
+                and row.get("observed_branch") == item.get("branch") and row["git_admin_state"] == "present"
+                else "changed")
+    if row["git_admin_state"] == "changed" or any(entry["path"] != path for entry in row["registrations"]):
+        return "changed"
+    if row["git_admin_exists"] or row["registrations"] or worktrees is None:
+        return "unknown"
+    return "currently_absent"
+
+
+def _retro_artifact(root, record, records, item, normal, protected, worktrees, evidence, report):
+    kind, identity = item["kind"], item["identity"]
+    head = report.get("binding", {}).get("source_head")
+    row = {key: copy.deepcopy(item.get(key)) for key in ("id", "kind", "identity", "remote", "git_dir", "endpoint")}
+    row.update(expected_oid=head, observed_oid=None, method="owner_retrospective", native_archive_success=False,
+               disposition="pending", operation_state="unknown", reservations=copy.deepcopy(normal.get("reservations", {})))
+    intent, outcome, removed = _retro_operations(record, item, head, normal)
+    history = _events(record, item["id"])
+    if history:
+        row["last_operation"] = copy.deepcopy(history[-1])
+    if any(event.get("event") == "owner_manual" for event in history) and not normal.get("manual_reconciliation"):
+        details = "; ".join(normal.get("blockers", []))
+        fact = "Recorded owner-manual removal requires its original verification evidence"
+        _retro_gap(report, item, "owner_manual_verification", fact + (": " + details if details else ""),
+                   "Restore the exact original owner-manual recovery and preservation proof, then rerun the lifecycle preview.")
+    if intent:
+        row["last_intent"] = {key: intent.get(key) for key in ("operation_id", "expected_oid", "route")}
+    try:
+        if kind == "worktree":
+            state = _retro_worktree(item, row, worktrees)
+        elif kind == "native_operation":
+            state = "unknown"
+        else:
+            if kind == "local_branch":
+                row["observed_oid"] = _local_ref(root, identity)
+                row["checked_out_paths"] = [entry["path"] for entry in (worktrees or [])
+                                            if entry.get("branch") == identity[len("refs/heads/"):]]
+            else:
+                endpoint = _required_remote_endpoint(root, record, item)
+                row["observed_oid"] = _advertised(root, endpoint, identity)
+            state = ("currently_absent" if row["observed_oid"] is None else
+                     "present" if head is None or row["observed_oid"] == head else "changed")
+        if state == "present" and (removed or any(
+                previous.get("id") == item["id"] and previous.get("state") in ("currently_absent", "removed")
+                for previous in report["previous_observations"])):
+            state = "changed"
+        if state == "currently_absent" and removed:
+            state = "removed"
+    except _OBSERVATION_ERRORS as error:
+        state = "unknown"
+        row["observation_error"] = str(error)
+    row["state"] = state
+
+    # Ordinary maintenance can report actual retention, but an availability
+    # failure in this observer cannot be promoted by that policy.
+    accepted_retention = normal.get("disposition") == "retained_accepted" and (
+        state == "present" or kind == "native_operation")
+    if accepted_retention:
+        row.update(state="retained", retained_observation=state,
+                   **{key: normal[key] for key in ("reason", "next_action", "responsible", "policy_reference", "operation_state")})
+        row["disposition"] = "retained_accepted"
+    conflicts = _conflicting_reservations(records, record, item)
+    branch = item.get("branch") if kind == "worktree" else identity.removeprefix("refs/heads/")
+    other_active = [other for other in records if other["flight"] != record["flight"]
+                    and other["lifecycle"]["state"] != "closed"]
+    for other in other_active:
+        checkouts = [other["checkout"], *other["children"]]
+        if kind == "worktree":
+            if any(entry["path"] in (identity, row.get("git_admin_checkout")) for entry in checkouts):
+                conflicts.append({"flight": other["flight"]})
+        elif kind in ("local_branch", "remote_branch") and (other["repository"] == record["repository"]
+                or kind == "remote_branch" and other["repository"]["id"].lower() == record["repository"]["id"].lower()):
+            if any(entry.get("branch") == branch for entry in checkouts):
+                conflicts.append({"flight": other["flight"]})
+    if conflicts:
+        row["reservation_conflicts"] = conflicts
+        _retro_gap(report, item, "ownership_conflict", "Another active or unresolved artifact reservation conflicts with this identity",
+                   "Keep the occupied identity and have its recorded owner reconcile it before retrying this flight.")
+    associated = [record["checkout"], *record["children"]]
+    if (kind == "worktree" and (item.get("classification") != "disposable-temporary" or item.get("git_dir") == record["repository"]["git_common_dir"])
+            or kind != "native_operation" and branch in protected
+            or kind in ("local_branch", "remote_branch") and not any(entry.get("branch") == branch for entry in associated)):
+        _retro_gap(report, item, "protected_identity", "Identity is protected, not disposable, or lacks an exact owning-flight checkout association",
+                   "Keep the identity; resolve ownership and protection through the existing flight association and lifecycle before retrying.")
+    if kind == "remote_branch" and report.get("delivery") and report["delivery"].get("head_ref") != identity:
+        _retro_gap(report, item, "remote_delivery_ref", "Verified delivery does not identify this exact remote topic ref",
+                   "Verify the exact merged PR head ref and original endpoint before retrying.")
+    if row.get("checked_out_paths") and state in ("currently_absent", "removed"):
+        _retro_gap(report, item, "checked_out", "Git still claims this ref in a worktree registration",
+                   "Have the owning checkout resolve its exact registration without deleting unrelated work.")
+    if state in ("present", "changed", "unknown") and not accepted_retention:
+        if kind == "worktree" and row.get("git_admin_state") == "changed":
+            fact = "The original Git administrative locator is occupied by " + row["git_admin_checkout"]
+            action = "Keep that worktree; retry after its owner disposes of the distinct registration through its authorized lifecycle."
+        elif kind == "worktree" and row.get("git_admin_exists") and not row.get("path_exists"):
+            fact = "The worktree path is absent but Git administration or its registration remains"
+            action = "Ask the owning client to reconcile this exact Git worktree registration; then retry from stable control."
+        elif kind == "remote_branch" and state == "unknown":
+            fact = "Actual remote-ref disposition is unknown: " + row.get("observation_error", "no exact readback")
+            action = "Restore read access to the registered push endpoint and observe the exact remote ref; then rerun the preview."
+        elif state == "present":
+            fact = "The original artifact is currently present"
+            action = "Use lifecycle plan/apply with the existing separately authorized cleanup route, or obtain applicable retention approval."
+        else:
+            fact = "The artifact is " + state + (": " + row["observation_error"] if "observation_error" in row else "")
+            action = "Preserve the observed artifact and verify its exact identity or resolve its original operation before retrying."
+        _retro_gap(report, item, "current_disposition", fact, action)
+    if state in ("currently_absent", "removed"):
+        if not intent and not removed:
+            _retro_gap(report, item, "missing_intent", "No recorded removal intent binds this artifact to a prior operation",
+                       "Locate the original intent or acknowledge the historical gap; retain the artifact reservation.", acknowledgeable=True)
+        if state == "currently_absent":
+            fact = ("There is no recorded outcome for the original cleanup intent" if intent and not outcome else
+                    "Current absence does not establish when, how, or by whom this artifact was removed")
+            _retro_gap(report, item, "unverified_removal", fact,
+                       "Reconcile an independently verified prior outcome through the existing lifecycle, or acknowledge the uncertainty.", acknowledgeable=True)
+        if kind == "worktree" and not normal.get("manual_reconciliation"):
+            try:
+                row["preservation"] = _retro_worktree_proof(root, record, item, head, evidence)
+            except _OBSERVATION_ERRORS as error:
+                row["preservation"] = {"state": "missing" if isinstance(error, FileNotFoundError) else "insufficient",
+                                       "scope": "original_worktree"}
+                _retro_gap(report, item, "worktree_preservation", str(error),
+                           "Supply independent evidence of the original worktree, or acknowledge the missing historical scope where permitted. A tracked-source archive covers Git content only.",
+                           acknowledgeable=True)
+    if kind == "worktree":
+        row["declared_output_scope"] = copy.deepcopy(item.get("owned_ignored_prefixes", []))
+        paths = row["reservations"].setdefault("paths", [])
+        row["reservations"]["paths"] = sorted(set([*paths, item["git_dir"]]))
+        _retro_outputs(record, item, row, intent, outcome, evidence, report)
+    return row
+
+
+def _retrospective_report(root, registry, state, record, evidence, *, delivery=None, policy=None):
+    if not isinstance(evidence, dict) or set(evidence) - {"handoff", "tracked_source_archive", "worktree_preservation", "output_copies"}:
+        raise LifecycleError("Retrospective evidence must be an object with supported scoped references")
+    for key in ("worktree_preservation", "output_copies"):
+        if not isinstance(evidence.get(key, {}), dict):
+            raise LifecycleError(key + " must map worktree artifact IDs to external evidence")
+    if any(not isinstance(copies, dict) for copies in evidence.get("output_copies", {}).values()):
+        raise LifecycleError("output_copies entries must map recorded relative paths to private absolute copy paths")
+    active_paths = [Path(entry["path"]) for owner in state["records"] if owner["repository"] == record["repository"]
+                    and (owner["flight"] == record["flight"] or owner["lifecycle"]["state"] != "closed")
+                    for entry in [owner["checkout"], *owner["children"]] if entry["kind"] == "disposable-temporary"]
+    if any(root == path or path in root.parents or Path.cwd().resolve() == path or path in Path.cwd().resolve().parents
+           for path in active_paths):
+        raise LifecycleError("Use stable same-clone control outside flight-owned disposable worktrees")
+    report = {"schema": 1, "status": "blocked", "flight": record["flight"], "ready": False, "complete": False,
+              "cleanup_complete": False, "disposition_complete": False, "artifacts": [], "gaps": [], "evidence": {},
+              "global_blockers": [], "retrospective": True, "registry_revision": state["revision"]}
+    cleanup = record.get("cleanup", {})
+    inventory = cleanup.get("inventory", [])
+    if cleanup.get("protocol") != PROTOCOL or not inventory or not cleanup.get("registration"):
+        _retro_gap(report, None, "registered_scope", "Existing registered cleanup inventory is unavailable",
+                   "Locate the original flight's exact scoped registration in the existing Registry and reconcile its authority before retrying.")
+        report["blockers"] = [gap["fact"] + ". " + gap["next_action"] for gap in report["gaps"]]
+        return report
+    current_policy, normal = None, {}
+    try:
+        current_policy = _current_policy(root, record, policy)
+        normal = _build_plan(root, registry, record["flight"], delivery=delivery, policy=current_policy,
+                             client_state={"handoff": evidence.get("handoff")})
+    except _OBSERVATION_ERRORS as error:
+        report["global_blockers"].append(str(error))
+        _retro_gap(report, None, "lifecycle_verification", "Current lifecycle authority or provider policy cannot be verified",
+                   "Restore access to the exact repository and provider policy, then run lifecycle plan from stable control to diagnose the remaining blocker.")
+    if normal and normal["registry_revision"] != state["revision"]:
+        raise LifecycleError("Registry changed during observation; refresh the retrospective preview")
+    report["global_blockers"].extend(normal.get("global_blockers", []) if normal.get("binding") else normal.get("blockers", []))
+    if normal.get("binding"):
+        report.update(binding=normal["binding"], plan_sha256=normal["plan_sha256"], delivery=normal.get("delivery"),
+                      integration=normal.get("integration"))
+    else:
+        # A provider failure may still allow scoped local observations. A
+        # historical binding supports readback only until the policy is verified.
+        frozen = cleanup.get("frozen_binding") or {}
+        if (frozen.get("flight") == record["flight"] and frozen.get("repository") == record["repository"]
+                and frozen.get("inventory") == inventory and frozen.get("source_head")):
+            report["binding"] = frozen
+    artifact_ids = {entry["id"] for entry in inventory if entry["kind"] == "worktree"}
+    for key in ("worktree_preservation", "output_copies"):
+        if set(evidence.get(key, {})) - artifact_ids:
+            raise LifecycleError(key + " identifies an artifact outside the exact registered worktree scope")
+    report["previous_observations"] = [row for entry in record["cleanup"].get("owner_amendments", [])
+            if entry.get("decision", {}).get("kind") == _RETRO_KIND for row in entry.get("observations", [])]
+    head = report.get("binding", {}).get("source_head")
+    try:
+        if head is None:
+            raise LifecycleError("The bound accepted source head is unavailable")
+        report["accountable_handoff"] = verify_handoff(record, evidence.get("handoff"), head)
+        report["evidence"]["handoff"] = {"state": "verified"}
+    except _OBSERVATION_ERRORS as error:
+        report["evidence"]["handoff"] = {"state": "unverified"}
+        report["global_blockers"].append("Required accountable handoff is unverified: " + str(error))
+        _retro_gap(report, None, "accountable_handoff", str(error),
+                   "Locate the accepted source/check/review, helper/runtime, card-history and private preservation receipts; supply the existing accountable handoff references.")
+    _retro_archive(root, record, head, evidence, report)
+    try:
+        worktrees = launch_detection._worktrees(root)
+    except _OBSERVATION_ERRORS as error:
+        worktrees = None
+        report["global_blockers"].append("Git worktree readback unavailable: " + str(error))
+    protected = set(record["configuration"]["values"].get("protected_branches", []))
+    if current_policy:
+        protected.update(current_policy["protected_branches"])
+        protected.add(current_policy["default_branch"])
+    if normal.get("delivery"):
+        protected.add(_target_branch(normal["delivery"]["target"]))
+    ordinary_rows = {row["id"]: row for row in normal.get("artifacts", [])}
+    for item in inventory:
+        row = _retro_artifact(root, record, state["records"], item, ordinary_rows.get(item["id"], {}),
+                              protected, worktrees, evidence, report)
+        report["artifacts"].append(row)
+    del report["previous_observations"]
+    report["acknowledgeable_gaps"] = sorted(gap["id"] for gap in report["gaps"] if gap["acknowledgeable"])
+    report["blockers"] = [*report["global_blockers"], *(gap["identity"] + ": " + gap["fact"] + ". " + gap["next_action"]
+                           for gap in report["gaps"] if not gap["acknowledgeable"])]
+    if normal.get("binding"):
+        report["decision_scope"] = {"flight": record["flight"], "repository": record["repository"], "source_head": head,
+                "plan_sha256": report["plan_sha256"], "observed_disposition_sha256": _hash({
+                    "artifacts": report["artifacts"], "gaps": report["gaps"], "global_blockers": report["global_blockers"],
+                    "evidence": evidence})}
+    report["status"] = "blocked" if report["blockers"] else "review_required"
+    report["ready"] = not report["blockers"]
+    return report
+
+
+def _retrospective_decision(report, decision):
+    if (not isinstance(decision, dict) or set(decision) != {"schema", "authority", "reference", "scope", "acknowledge"}
+            or decision.get("schema") != 1 or decision.get("authority") != "owner"):
+        raise LifecycleError("Supply one explicit owner decision using the retrospective preview's exact scope and gaps")
+    _text(decision.get("reference"), "explicit retrospective owner decision reference")
+    if decision["scope"] != report.get("decision_scope"):
+        report["blockers"].append("Owner decision does not match current identities, evidence and observations; obtain a fresh retrospective preview and owner decision.")
+    if not isinstance(decision["acknowledge"], list) or decision["acknowledge"] != report.get("acknowledgeable_gaps"):
+        report["blockers"].append("Owner acknowledgment must list the exact acknowledgeable gaps from the current preview.")
+    if report["blockers"]:
+        report.update(status="blocked", ready=False)
+        return
+    for row in report["artifacts"]:
+        gaps = [gap for gap in report["gaps"] if gap["artifact_id"] == row["id"]]
+        if row["state"] == "removed" and not gaps:
+            row.update(disposition="cleanup_complete", operation_state="removed")
+        elif row["disposition"] != "retained_accepted":
+            row.update(disposition="retained_accepted", reason="; ".join(gap["fact"] for gap in gaps),
+                       next_action=" ".join(gap["next_action"] for gap in gaps), responsible="Flight owner",
+                       policy_reference=decision["reference"])
+    retained = [row for row in report["artifacts"] if row["disposition"] == "retained_accepted"]
+    report.update(complete=True, disposition_complete=True, cleanup_complete=not retained,
+                  status="closed_with_retained_artifacts" if retained else "complete", retained_artifacts=retained,
+                  owner_reference=decision["reference"])
+
+
+def retrospective(control_checkout, registry, flight, *, evidence=None, decision=None, delivery=None, policy=None):
+    """Preview exact observed disposition, or append the matching owner decision."""
+    registry, state, record = _read(registry, flight)
+    root = _root(control_checkout, record)
+    amendments = record.get("cleanup", {}).get("owner_amendments", [])
+    saved = None
+    if isinstance(decision, dict):
+        saved = next((entry for entry in amendments if entry["decision"].get("reference") == decision.get("reference")), None)
+        if saved and (saved["decision"].get("kind") != _RETRO_KIND or saved["decision"].get("input") != decision):
+            raise LifecycleError("The same owner decision reference cannot replay a changed scope or payload")
+    proof = copy.deepcopy(evidence if evidence is not None else saved["evidence"] if saved else {})
+    report = _retrospective_report(root, registry, state, record, proof,
+                                   delivery=delivery or (saved or {}).get("delivery"), policy=policy)
+    if decision is None or not report.get("decision_scope"):
+        return report
+    _retrospective_decision(report, decision)
+    if not report["complete"]:
+        return report
+    if not saved:
+        if record["lifecycle"]["state"] == "closed":
+            raise LifecycleError("Closed flight cannot replace its accepted release with a new retrospective decision")
+        identifier = "owner-" + _hash({"kind": _RETRO_KIND, "input": decision})[:24]
+        record["cleanup"].setdefault("owner_amendments", []).append({"id": identifier,
+            "decision": {"kind": _RETRO_KIND, "reference": decision["reference"], "input": copy.deepcopy(decision)},
+            "evidence": proof, "delivery": report["delivery"], "observations": copy.deepcopy(report["artifacts"]),
+            "gaps": copy.deepcopy(report["gaps"]), "native_archive_success": False})
+        registry.save(record, expected_revision=state["revision"])
+    else:
+        identifier = saved["id"]
+    return dict(report, amendment=identifier, idempotent=saved is not None)
+
+
 def closure_status(control_checkout, registry, flight, *, delivery=None, policy=None, client_state=None, preservation=None):
     _, _, record = _read(registry, flight)
     if not isinstance(record.get("cleanup"), dict) or record["cleanup"].get("protocol") != PROTOCOL:
         return {"schema": 1, "status": "legacy", "flight": flight, "ready": True, "complete": True,
                 "blockers": [], "coverage": "Preexisting markerless record; no historical cleanup authority invented"}
+    accepted = next((entry for entry in reversed(record["cleanup"].get("owner_amendments", []))
+                     if entry.get("decision", {}).get("kind") == _RETRO_KIND), None)
+    if accepted:
+        return retrospective(control_checkout, registry, flight, decision=accepted["decision"]["input"],
+                             delivery=delivery, policy=policy)
     result = _build_plan(control_checkout, registry, flight, delivery=delivery, policy=policy,
                          client_state=client_state, preservation=preservation)
     if not result["complete"] and result["ready"]:
@@ -1899,7 +2478,7 @@ def closure_status(control_checkout, registry, flight, *, delivery=None, policy=
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner", "reconcile-owner", "status"))
+    parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner", "reconcile-owner", "retrospective", "status"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path, required=True)
     parser.add_argument("--flight")
@@ -1936,6 +2515,12 @@ def main(argv=None):
             elif args.action == "ack-native":
                 result = acknowledge_native(args.checkout, args.registry, args.flight, read(args.plan),
                                             args.artifact, read(args.result))
+            elif args.action == "retrospective":
+                for submission in (args.result, args.decision):
+                    if submission is not None:
+                        _private_file(submission, [])
+                result = retrospective(args.checkout, args.registry, args.flight, evidence=read(args.result),
+                                       decision=read(args.decision))
             elif args.action == "status":
                 result = closure_status(args.checkout, args.registry, args.flight,
                                         client_state=read(args.client_state), preservation=read(args.preservation))
