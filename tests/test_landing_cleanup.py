@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from deferred_disposition_cases import DeferredDispositionCases
+from lifecycle_cases import PRODUCT
 import test_governing_evidence as governing_witness
 
 
@@ -161,6 +162,227 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
     def finish(self):
         return self.life.finish_landing(self.root, self.registry, "fixture", policy=self.policy,
                                         client_state=self.client_state, preservation=self.saved_assets)
+
+    def merged_for_retention(self):
+        self.record_landing(self.decision(cleanup=False))
+        self.prepare()
+        self.integrate()
+        pending = self.finish()
+        self.assertEqual(pending["status"], "merged with cleanup pending", pending)
+        return self.registry.get("fixture")
+
+    def retention_decision(self, record):
+        landing = record["landing"]["verified_delivery"]
+        return {
+            "schema": 1, "authority": "owner", "kind": "post-merge-retention",
+            "reference": "Fixture owner approves retaining the merged worker, refs, and evidence",
+            "flight": record["flight"], "repository": record["repository"],
+            "pull_request": landing["pull_request"], "target": landing["target"],
+            "source_head": landing["head"], "merge_commit": landing["merge_commit"],
+            "responsible": "Fixture owner", "next_action": "Keep the approved artifacts available for maintenance",
+            "inventory": [dict({key: value for key, value in row.items() if key != "owned_ignored_prefixes"}, retain=True)
+                          for row in self.inventory()],
+        }
+
+    def finish_retained(self, decision, *, handoff=None, expected=0):
+        options = []
+        if decision is not None:
+            options += ["--decision", self.cli_input("retention-decision.json", decision)]
+        if handoff is not None:
+            client_state = dict(self.client_state, handoff=handoff)
+            options += ["--client-state", self.cli_input("retention-client-state.json", client_state)]
+        return self.cli_lifecycle("finish-landing", *options, expected=expected)
+
+    def assert_no_disposition_commands(self, start):
+        commands = [json.loads(line)["args"] for line in self.git_calls.read_text().splitlines()[start:]]
+        self.assertFalse(any("push" in args or "update-ref" in args or "remove" in args for args in commands))
+
+    def assert_retained_closeout(self, result, before, command_count):
+        self.assertEqual(result["status"], "closed with retained artifacts", result)
+        self.assertTrue(result["disposition_complete"], result)
+        self.assertFalse(result["cleanup_complete"], result)
+        record = self.registry.get("fixture")
+        self.assertEqual(record["lifecycle"]["state"], "closed")
+        self.assertEqual(record["landing"], before["landing"])
+        self.assertEqual(record["grants"]["delivery"], before["grants"]["delivery"])
+        self.assertEqual(record["cleanup"]["operations"], [])
+        self.assertEqual({(row["kind"], row["identity"]) for row in result["retained_artifacts"]},
+                         {("worktree", str(self.source)), ("local_branch", self.ref), ("remote_branch", self.ref)})
+        self.assertTrue(self.associations.reservation_conflicts(record, path=str(self.source)))
+        self.assertTrue(self.associations.reservation_conflicts(record, ref=self.ref))
+        self.assert_worker_present()
+        self.assertEqual(self.git(self.source, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.remote_tip(), self.head)
+        for row in result["retained_artifacts"]:
+            reservation = "paths" if row["kind"] == "worktree" else "refs"
+            self.assertIn(row["identity"], row["reservations"][reservation])
+        self.assert_no_disposition_commands(command_count)
+
+    def test_post_merge_retention_closes_exact_artifacts(self):
+        with self.landing_world():
+            before = self.merged_for_retention()
+            start = len(self.git_calls.read_text().splitlines())
+            result = self.finish_retained(self.retention_decision(before), handoff=self.handoff())
+            self.assert_retained_closeout(result, before, start)
+
+    def test_post_merge_retention_rejects_wrong_scope(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            original = self.registry.read()
+            approved = self.retention_decision(self.registry.get("fixture"))
+            handoff = self.handoff()
+            start = len(self.git_calls.read_text().splitlines())
+            missing = self.finish_retained(None, handoff=handoff, expected=2)
+            self.assertIn("merge only", " ".join(missing["blockers"]))
+            self.assertEqual(self.registry.read(), original)
+            invalid_inventory = [dict(row, identity=str(self.area / "other-worker") if row["kind"] == "worktree"
+                                      else "refs/heads/other-topic") for row in approved["inventory"]]
+            wrong_identity = (
+                (dict(inventory=[*approved["inventory"][:i], row, *approved["inventory"][i + 1:]]),
+                 "exact retained inventory")
+                for i, row in enumerate(invalid_inventory)
+            )
+            for change, blocker in (
+                (dict(merge_commit=self.base), "exact verified merge"),
+                (dict(source_head=self.base), "exact verified merge"),
+                (dict(repository={"id": "foreign/repo"}), "exact verified merge"),
+                (dict(inventory=approved["inventory"][:-1]), "exact retained inventory"),
+                (dict(inventory=[dict(approved["inventory"][0], retain=False), *approved["inventory"][1:]]),
+                 "exact retained inventory"),
+                *wrong_identity,
+            ):
+                with self.subTest(change=change):
+                    result = self.finish_retained(dict(approved, **change), handoff=handoff, expected=2)
+                    self.assertFalse(result["complete"])
+                    self.assertIn(blocker, " ".join(result["blockers"]))
+                    self.assertEqual(self.registry.read(), original)
+            self.assert_worker_present()
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assert_no_disposition_commands(start)
+
+    def test_prior_land_disposition_is_preserved(self):
+        with self.landing_world():
+            self.record_landing(self.decision(cleanup=False))
+            reference = "Owner's earlier registered disposition"
+            rows = self.decision()["inventory"]
+            record = self.registry.get("fixture")
+            record["grants"]["cleanup"] = [{"schema": 1, "authority": "owner", "reference": reference,
+                                             "inventory": rows}]
+            record["grant_reference"] = reference
+            self.registry.save(record, expected_revision=self.registry.read()["revision"])
+            self.life.register_cleanup(self.root, self.registry, "fixture", inventory=rows, reference=reference)
+            self.prepare()
+            self.integrate()
+            original = self.finish()
+            self.assertFalse(original["complete"], original)
+            before = self.registry.read()
+            start = len(self.git_calls.read_text().splitlines())
+            changed = self.finish_retained(self.retention_decision(self.registry.get("fixture")),
+                                           handoff=self.handoff(), expected=2)
+            self.assertFalse(changed["complete"], changed)
+            self.assertEqual(self.finish(), original)
+            self.assertEqual(self.registry.read(), before)
+            self.assert_worker_present()
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assert_no_disposition_commands(start)
+
+    def test_post_merge_retention_retries_without_replacing_approval(self):
+        with self.landing_world():
+            before = self.merged_for_retention()
+            decision = self.retention_decision(before)
+            handoff = self.handoff()
+            evidence = self.area / "private-handoff"
+            evidence_files = sorted(evidence.glob("*.json"))
+            initial_digests = [self.pointer(path) for path in evidence_files]
+            result = self.finish_retained(decision, expected=2)
+            self.assertFalse(result["complete"])
+            self.assertIn("Accountable handoff", " ".join(result["blockers"]))
+            recorded_state = self.registry.read()
+            recorded = self.registry.get("fixture")
+            self.assertEqual(recorded["lifecycle"]["state"], "merged")
+            self.assertEqual(recorded["landing"], before["landing"])
+            self.assertEqual(recorded["grants"]["retention"]["reference"], decision["reference"])
+            self.assertEqual(recorded["cleanup"]["registration"]["post_merge_retention"], decision)
+            self.assertEqual(len(recorded["cleanup"]["inventory"]), 3)
+            start = len(self.git_calls.read_text().splitlines())
+            conflict = self.finish_retained(dict(decision, responsible="Changed owner"), handoff=handoff, expected=2)
+            self.assertIn("already registered", " ".join(conflict["blockers"]))
+            self.assertEqual(self.registry.read(), recorded_state)
+            wrong_release = subprocess.run([
+                sys.executable, "-B", str(PRODUCT / "setup/install.py"), "checkout", "release",
+                "--checkout", str(self.root), "--registry", str(self.registry.directory), "--flight", "fixture",
+                "--control-checkout", str(self.root), "--reference", "Unrelated owner decision",
+                "--client-state", self.cli_input("checkout-release-state.json", dict(self.client_state, handoff=handoff)),
+            ], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=50)
+            self.assertEqual(wrong_release.returncode, 2, wrong_release.stdout + wrong_release.stderr)
+            self.assertIn("recorded post-merge retention reference", json.loads(wrong_release.stdout)["reason"])
+            self.assertEqual(self.registry.read(), recorded_state)
+            bad_handoff = dict(handoff, helper_runtime=dict(handoff["helper_runtime"], sha256="0" * 64))
+            blocked = self.finish_retained(decision, handoff=bad_handoff, expected=2)
+            self.assertIn("External evidence digest differs", " ".join(blocked["blockers"]))
+            self.assertEqual(self.registry.read(), recorded_state)
+            self.assert_no_disposition_commands(start)
+
+            def assert_blocked_without_mutation():
+                start = len(self.git_calls.read_text().splitlines())
+                blocked = self.finish_retained(decision, handoff=handoff, expected=2)
+                self.assertFalse(blocked["complete"], blocked)
+                self.assertIn("observe all approved retained artifacts", " ".join(blocked["blockers"]))
+                self.assertEqual(self.registry.read(), recorded_state)
+                self.assert_no_disposition_commands(start)
+
+            with self.subTest("worker boundary changes while both refs stay exact"):
+                self.git(self.source, "switch", "--detach", self.head)
+                self.assertEqual((self.local_tip(), self.remote_tip()), (self.head, self.head))
+                assert_blocked_without_mutation()
+                self.git(self.source, "switch", self.topic)
+            with self.subTest("worker path disappears while both refs stay exact"):
+                moved = self.source.with_name("worker-unavailable")
+                self.source.rename(moved)
+                try:
+                    self.assertEqual((self.local_tip(), self.remote_tip()), (self.head, self.head))
+                    assert_blocked_without_mutation()
+                finally:
+                    moved.rename(self.source)
+            with self.subTest("retained local ref drifts while the remote ref stays exact"):
+                self.git(self.root, "update-ref", self.ref, self.base, self.head)
+                self.assertEqual((self.local_tip(), self.remote_tip()), (self.base, self.head))
+                assert_blocked_without_mutation()
+                self.git(self.root, "update-ref", self.ref, self.head, self.base)
+            with self.subTest("retained local ref disappears while the remote ref stays exact"):
+                self.git(self.root, "update-ref", "-d", self.ref, self.head)
+                self.assertIsNone(self.local_tip())
+                self.assertEqual(self.remote_tip(), self.head)
+                assert_blocked_without_mutation()
+                self.git(self.root, "update-ref", self.ref, self.head)
+            with self.subTest("retained remote ref drifts while local identity stays exact"):
+                self.git(self.root, "push", "--quiet", "--force", "origin", self.base + ":" + self.ref)
+                self.assertEqual((self.local_tip(), self.remote_tip()), (self.head, self.base))
+                assert_blocked_without_mutation()
+                self.git(self.source, "push", "--quiet", "origin", "HEAD:" + self.ref)
+            with self.subTest("retained remote ref disappears while local identity stays exact"):
+                self.git(self.root, "push", "--quiet", "origin", ":" + self.ref)
+                self.assertIsNone(self.remote_tip())
+                self.assert_worker_present()
+                assert_blocked_without_mutation()
+                self.git(self.source, "push", "--quiet", "origin", "HEAD:" + self.ref)
+
+            start = len(self.git_calls.read_text().splitlines())
+            closed = self.finish_retained(decision, handoff=handoff)
+            self.assert_retained_closeout(closed, before, start)
+            after = self.registry.get("fixture")
+            for key in ("registration", "inventory", "reference", "grant_sha256", "operations"):
+                self.assertEqual(after["cleanup"][key], recorded["cleanup"][key])
+            self.assertEqual(after["grants"], recorded["grants"])
+            history = after["checkout_guard"]["history"]
+            self.assertEqual(history[:-1], recorded["checkout_guard"]["history"])
+            self.assertEqual((history[-1]["action"], history[-1]["reference"]), ("release", decision["reference"]))
+            self.assertEqual([self.pointer(path) for path in evidence_files], initial_digests)
+            saved = self.registry.read()
+            self.assertEqual(self.finish_retained(decision, handoff=handoff)["status"], closed["status"])
+            self.assertEqual(self.registry.read(), saved)
+            self.assertEqual([self.pointer(path) for path in evidence_files], initial_digests)
+            self.assert_no_disposition_commands(start)
 
     def outputs(self, *names):
         directory = self.area / "scoped-outputs"
