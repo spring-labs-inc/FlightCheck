@@ -171,7 +171,7 @@ python3 scripts/handoff.py checks --task "$task_json" --evidence-dir "$evidence_
 
 Use the resulting plan at the applicable stage. Carry a current verified receipt directly into the next stage. For `reuse`, use the recorder to bind the matching older pass to the current candidate and retain its reuse decision. For `run`, the controller takes over and records a fresh result with `--refresh`. For `repair`, return the current failure to the implementer. For `wait`, reconcile the in-progress attempt before continuing. If the process has stopped without a result, resolve the incomplete attempt and record a fresh run. Validate the final packet against the same gate definitions. Keep check commands, coverage, phase, and independent review requirements in force when the owner changes.
 
-After handoff, one controller registers the due gate before launching it in the background through the existing recorder. Park the implementation worker until repair or another assigned action is needed. Use one bounded observer only when the client needs one. Reconcile the current attempt before retrying.
+After handoff, one controller registers the due gate before launching it in the background through the existing recorder. Park the implementation worker until repair or another assigned action is needed. Wait on the existing recorder completion and card heartbeat. Report completion, failure, stale heartbeat or owner input from the observed state. Use one bounded observer only when the client needs one. Reconcile the current attempt before retrying.
 
 ### Collect governing evidence before final review
 
