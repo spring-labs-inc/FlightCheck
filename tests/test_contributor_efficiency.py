@@ -498,6 +498,50 @@ print(json.dumps(rows))
                     self.assertFalse(any(event.get('event') == 'native_ack'
                                          for event in self.registry.get('fixture')['cleanup']['operations']))
 
+    def test_fixture_git_transport_preserves_native_contract(self):
+        with self.fixture():
+            self.transport()
+            shim = self.area / 'tools/git'
+            origin = 'https://github.com/fixture/repo.git'
+            prefix = ['-C', str(self.root), '-c', 'core.pager=fixture with spaces']
+
+            def call(*args, env=None):
+                return subprocess.run([str(shim), *prefix, *args],
+                                      env=env or self.env, capture_output=True, timeout=20)
+
+            ref = 'refs/heads/fixture-transport'
+            push = ['push', origin, 'HEAD:' + ref]
+            created = call(*push)
+            self.assertEqual(created.returncode, 0, created.stderr)
+            self.assertEqual(self.remote_tip(ref), self.base)
+            observed = call('ls-remote', 'origin', ref)
+            self.assertEqual(observed.returncode, 0, observed.stderr)
+            self.assertEqual(observed.stdout, f'{self.base}\t{ref}\n'.encode())
+
+            failed_args = ['rev-parse', '--verify', '--end-of-options', 'absent-ref']
+            failed = call(*failed_args)
+            real = subprocess.run([self.real_git, *prefix, *failed_args], env=self.env,
+                                  capture_output=True, timeout=20)
+            self.assertNotEqual(real.returncode, 0)
+            self.assertEqual((failed.returncode, failed.stdout, failed.stderr),
+                             (real.returncode, real.stdout, real.stderr))
+
+            denied = call('push', origin, ':' + ref, env=dict(self.env, FC_AUDIT_READONLY='1'))
+            self.assertEqual(denied.returncode, 91)
+            self.assertIn(b'AUDIT_MUTATION_DENIED:push', denied.stderr)
+            self.assertEqual(self.remote_tip(ref), self.base)
+            unavailable = call('ls-remote', 'origin', ref, env=dict(self.env, FC_REMOTE_UNAVAILABLE='1'))
+            self.assertEqual(unavailable.returncode, 75)
+            self.assertIn(b'Fixture remote observation unavailable', unavailable.stderr)
+            calls = [json.loads(row) for row in self.git_calls.read_text().splitlines()]
+            self.assertEqual(calls[-5:], [
+                {'args': prefix + push, 'readonly': False},
+                {'args': prefix + ['ls-remote', 'origin', ref], 'readonly': False},
+                {'args': prefix + failed_args, 'readonly': False},
+                {'args': prefix + ['push', origin, ':' + ref], 'readonly': True},
+                {'args': prefix + ['ls-remote', 'origin', ref], 'readonly': False},
+            ])
+
     def test_verification_precedes_observation_errors(self):
         self.deferred = self.policy(); self.deferred['allowed_reasons']['uncertain'] = {
             'next_action': 'Owner verifies ordinary observation', 'responsible': 'Fixture owner'}

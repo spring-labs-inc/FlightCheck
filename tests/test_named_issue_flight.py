@@ -345,16 +345,18 @@ def test_readme_setup_and_named_issue_examples():
     init_at = quickstart.index("flightcheck init .", install_at)
     verified = re.compile(r"`Setup verified\.?`").search(quickstart, init_at)
     assert verified is not None
-    discovery = re.compile(r"\bfour (?:FlightCheck )?skills\b").search(quickstart, verified.end())
+    doctor_at = quickstart.index("flightcheck doctor .", verified.end())
+    ready_at = quickstart.index("`ready_for_client_probe`", doctor_at)
+    discovery = re.compile(r"\bfour (?:FlightCheck )?skills\b").search(quickstart, ready_at)
     assert discovery is not None
     assert "approve" in quickstart[init_at:verified.start()]
-    assert "fresh" in quickstart[verified.end():discovery.start()].lower()
-    assert "flightcheck doctor" not in quickstart
+    assert "fresh" in quickstart[ready_at:discovery.start()].lower()
     assert "setup/README.md#troubleshooting" in skills
     for prefix in ("$", "/"):
-        init_skill_at = quickstart.index(f"`{prefix}flightcheck-init`", discovery.end())
+        init_skill_at = quickstart.index(f"`{prefix}flightcheck-init`", ready_at)
+        assert init_skill_at < discovery.start()
         issue_example = re.escape(f"`{prefix}flightcheck") + r" start #\d+`"
-        assert re.search(issue_example, quickstart[init_skill_at:], re.IGNORECASE)
+        assert re.search(issue_example, quickstart[discovery.end():], re.IGNORECASE)
         assert prefix + "flightcheck-card" in skills
 
 
@@ -363,7 +365,15 @@ def test_both_installations_detect_stale_guidance():
         source = fixture.source(PRODUCT, "reviewed-source")
         canonical = body(source / SKILL)
         assert "act as PM/Overseer" in canonical
-        opening = canonical.split("Use the small first-flight guide", 1)[0]
+        # Installation relocates documentation links while retaining the
+        # entire PM ownership section, including its landing instructions.
+        def opening(markdown):
+            section = markdown.split("## Plan and implement", 1)[0]
+            return re.sub(r"\[([^]\n]+)\]\([^)\n]+\)", r"[\1]", section)
+
+        canonical_opening = opening(canonical)
+        assert "## Own the flight" in canonical_opening
+        assert "`lifecycle finish-landing`" in canonical_opening
         installed_bodies = {}
         for client, base in CLIENT_ROOTS.items():
             current_project = fixture.project(name=client)
@@ -371,8 +381,14 @@ def test_both_installations_detect_stale_guidance():
             assert current["status"] == "ready_for_client_probe"
             installed = base + "/flightcheck/SKILL.md"
             assert fixture.state(current_project)["files"][installed]["source"] == SKILL
-            installed_bodies[client] = body(current_project / installed)
-            assert installed_bodies[client].startswith(opening)
+            installed_path = current_project / installed
+            installed_bodies[client] = body(installed_path)
+            assert opening(installed_bodies[client]) == canonical_opening
+            landing = re.search(r"\[landing continuation\]\(([^)]+)\)", installed_bodies[client])
+            assert landing is not None
+            local_guide = (installed_path.parent / landing[1]).resolve()
+            assert local_guide == current_project / ".flightcheck/docs/flight-lifecycle.md"
+            assert local_guide.is_file()
         assert installed_bodies["codex"] == installed_bodies["claude"]
         stale = fixture.source(PRODUCT, "stale-source")
         skill = stale / SKILL
@@ -385,4 +401,6 @@ def test_both_installations_detect_stale_guidance():
         stale_project = fixture.project(name="stale-claude")
         result = fixture.install(stale, stale_project, agent="claude")
         assert result["status"] == "ready_for_client_probe"
-        assert not body(stale_project / CLIENT_ROOTS["claude"] / "flightcheck/SKILL.md").startswith(opening)
+        stale_body = body(stale_project / CLIENT_ROOTS["claude"] / "flightcheck/SKILL.md")
+        assert "## Own the flight" not in stale_body
+        assert opening(stale_body) != canonical_opening
