@@ -535,6 +535,31 @@ def _execution_policy(record, state, policy):
             "applied_rulesets": sorted(set(rulesets))}
 
 
+def _execution_grants(record):
+    """Keep separately bound landing decisions out of tracked check identity."""
+    grants = record["grants"]
+    landing = record.get("landing") or {}
+    projection = landing.get("evidence_grant_projection")
+    if projection is None:
+        return grants
+    from flight_lifecycle import _landing_grant_scope
+
+    decisions = [decision for decision in landing["decisions"] if decision["reference"] in projection["references"]]
+    delivery = [dict(_landing_grant_scope(decision), operation="merge") for decision in decisions]
+    cleanup = [dict(_landing_grant_scope(decision),
+                    inventory=[item for item in decision["inventory"] if not item.get("retain")])
+               for decision in decisions if decision["choice"] == "Land and clean up"]
+    execution_grants = dict(grants)
+    for kind, scoped in (("delivery", delivery), ("cleanup", cleanup)):
+        if isinstance(grants.get(kind), list):
+            remaining = [grant for grant in grants[kind] if grant not in scoped]
+            if remaining or kind in projection["keep_empty"]:
+                execution_grants[kind] = remaining
+            else:
+                execution_grants.pop(kind)
+    return execution_grants
+
+
 def _report(registry, revision, record, state, phase, policy):
     guard = record["checkout_guard"]
     main = state["path"] == record["checkout"]["path"]
@@ -546,7 +571,7 @@ def _report(registry, revision, record, state, phase, policy):
                 "classification": {key: next(item for item in [record["checkout"], *record["children"]]
                                               if item["path"] == state["path"])[key] for key in ("kind", "management")},
                 "configuration": record["configuration"],
-                "grants": record["grants"], "delivery": record["delivery"], "base": guard["base"],
+                "grants": _execution_grants(record), "delivery": record["delivery"], "base": guard["base"],
                 "client": guard["client_observation"], "generation": guard["generation"],
                 "policy": policy, "execution_open": record["lifecycle"]["state"] in ("active", "review")}
     binding_digest = _digest(identity)
