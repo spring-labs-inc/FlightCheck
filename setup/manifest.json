@@ -4,6 +4,7 @@
     ["workflow/scripts/capture_check.py", ".flightcheck/scripts/capture_check.py", "shared"],
     ["workflow/scripts/checkout_guard.py", ".flightcheck/scripts/checkout_guard.py", "shared"],
     ["workflow/scripts/handoff.py", ".flightcheck/scripts/handoff.py", "shared"],
+    ["workflow/scripts/governing_evidence.py", ".flightcheck/scripts/governing_evidence.py", "shared"],
     ["workflow/scripts/proof.py", ".flightcheck/scripts/proof.py", "shared"],
     ["workflow/scripts/recovery.py", ".flightcheck/scripts/recovery.py", "shared"],
     ["workflow/scripts/behavior.py", ".flightcheck/scripts/behavior.py", "shared"],

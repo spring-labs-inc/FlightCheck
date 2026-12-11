@@ -520,6 +520,34 @@ def _landing_control(checkout, record):
     return root
 
 
+def _verify_landing_collection(record, validation, worker):
+    """An older approval cannot authorize landing after governing work changes."""
+    from governing_evidence import required
+
+    binding = validation.get("evidence_collection")
+    evidence_dir = record["configuration"]["values"].get("evidence_dir")
+    if binding is None and (not evidence_dir or not required(Path(evidence_dir))):
+        return
+    try:
+        root = Path(evidence_dir).resolve(strict=True)
+        task = (root / binding["task"]).resolve(strict=True)
+        if root not in task.parents:
+            raise ValueError("Task path is outside the configured evidence directory")
+        command = [sys.executable, "-B", str(Path(__file__).with_name("handoff.py")), "review",
+                   "--prepare", "--task", str(task), "--evidence-dir", str(root)]
+        result = subprocess.run(command, cwd=worker["path"], capture_output=True, text=True, timeout=180)
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or "Current collection could not be read")
+        packet = json.loads(result.stdout)
+        collection = packet["evidence_collection"]
+        if (packet["candidate"] == validation["candidate"] and collection["confirmed"] is True
+                and collection["basis_sha256"] == binding["basis_sha256"]):
+            return
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        raise LifecycleError("Cannot verify the verdict's governing evidence: " + str(error)) from error
+    raise LifecycleError("Governing evidence changed since the verdict; collect it and obtain a current review")
+
+
 def _landing_validation(registry, record, validation, current=None):
     if not isinstance(validation, dict):
         raise LifecycleError("Supply the current handoff verdict validation")
@@ -549,6 +577,7 @@ def _landing_validation(registry, record, validation, current=None):
     if (current["commit"] != head or current["branch"] != worker["branch"]
             or current["git_dir"] != worker.get("git_dir") or current["dirty"] or current["untracked"]):
         raise LifecycleError("Flight worker changed since review; obtain a verdict for its current source")
+    _verify_landing_collection(record, validation, worker)
     return {"head": head, "candidate": validation["candidate"],
             "observations_sha256": validation.get("observations_sha256")}
 

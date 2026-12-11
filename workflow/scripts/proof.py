@@ -140,7 +140,9 @@ def review_protocol(root):
 def incremental_configuration(task, root):
     protocol = review_protocol(root)
     if protocol == "legacy" and "incremental" not in task:
-        return None
+        from governing_evidence import required
+        if root is None or not required(root, task):
+            return None
     configured = task.get("incremental", {})
     if not isinstance(configured, dict):
         raise ValueError("incremental must be an object")
@@ -180,6 +182,8 @@ def freeze(task, root, amendment=None):
         contract["review_protocol"] = INCREMENTAL_PROTOCOL
     elif "review_protocol" in previous:
         contract["review_protocol"] = previous["review_protocol"]
+    if (previous or {}).get("governing_evidence") is True or task.get("governing_evidence") is True:
+        contract["governing_evidence"] = True
     for item in contract["acceptance"]:
         for proof in item["proofs"]:
             if proof["kind"] == "check" and proof["gate"] not in contract["required_gates"]:
@@ -193,7 +197,8 @@ def freeze(task, root, amendment=None):
                 raise ValueError("Frozen scope changed; record the owner's scope instruction with --amend-contract")
             decision = owner_decision(root, amendment, task["candidate"], "previous_contract_sha256", digest(path))
             contract["amendment"] = decision
-        if changed or set(previous["required_gates"]) != set(contract["required_gates"]):
+        if (changed or set(previous["required_gates"]) != set(contract["required_gates"])
+                or previous.get("governing_evidence") != contract.get("governing_evidence")):
             history = root / "contracts"
             history.mkdir(mode=0o700, exist_ok=True)
             (history / (digest(path) + ".json")).write_bytes(path.read_bytes())
@@ -845,7 +850,9 @@ def incremental_status(task, root, packet, target="final"):
             changed_gate = any(row["state"] != "accepted" and gate_id in row["gates"] for row in current)
             binding["receipt_sha256"] = receipt(check["receipt"], expand=not accepted_gate or changed_gate)
         if check.get("reuse"):
-            require(check["reuse"])
+            reuse_sha = require(check["reuse"])
+            if "governing_jobs" in packet:
+                binding["reuse_sha256"] = reuse_sha
         governing_checks.append(binding)
     require(task["diff"])
     require("acceptance-contract.json")
@@ -872,6 +879,13 @@ def incremental_status(task, root, packet, target="final"):
              "regressions": task.get("regressions", {}), "case_controls": task.get("case_controls", {}),
              "decisions": task.get("decisions", []), "preview": task.get("preview"),
              "delivery": task["delivery"], "prerequisite_blockers": list(packet.get("blockers", []))}
+    if "governing_jobs" in packet:
+        basis["governing_jobs"] = packet["governing_jobs"]
+        basis["acceptance_contract_sha256"] = digest(inside(root, "acceptance-contract.json"))
+        basis["early_code"] = packet.get("early_code_receipt")
+        basis["early_code_decision"] = task.get("early_code_decision")
+        if basis["early_code"]:
+            require(basis["early_code"]["reference"])
     manifest = {"candidate": task["candidate"], "target": target,
                 "decision_basis_sha256": content_hash(basis),
                 "accepted_validation_sha256": content_hash(accepted["record"]) if accepted and "record" in accepted else None,

@@ -10,23 +10,25 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from capture_check import (digest, evidence_directory, fingerprint, latest_run, matches_pass, same_pass_checkout,
                            write_json, verify_checkout, checkout_identity, same_checkout, configuration_request, request_dependencies)
 from proof import acceptance_status, contract_status, freeze, obligations_status, record_review, verdict_status
-from recovery import plan as recovery_plan
+from recovery import final_readiness, plan as recovery_plan
+import governing_evidence as governing
 from behavior import challenge_brief, proposal_packet, record_plan, status as behavior_status
 from disposition import review_packet as disposition_packet
 from proof import (ledger, incremental_status, incremental_configuration, review_protocol,
                    declared_dependencies, claim_checkpoint, INCREMENTAL_PROTOCOL)
-from proof import workflow_version, CURRENT_WORKFLOW
+from proof import content_hash, workflow_version, CURRENT_WORKFLOW
 
 LEGACY_STAGES = ("Plan", "Implement", "Cheap Tests", "Interactive UI Approval",
                  "Independent Code Review", "Authoritative Gates", "Skeptical Evidence Review",
                  "Final Verdict", "PR & Merge")
 CURRENT_STAGES = (LEGACY_STAGES[0], LEGACY_STAGES[3], *LEGACY_STAGES[1:3], *LEGACY_STAGES[4:])
-from handoff_schema import brief_fields, coverage as coverage_shape, schema
+from handoff_schema import brief_fields, coverage as coverage_shape, response, schema
 
 COVERAGE_OUTCOMES = ("passed", "skipped", "expected_failures", "failed")
 EARLY_CODE_CRITERIA = (
@@ -467,6 +469,40 @@ def code_review_packet(task, root):
     return packet
 
 
+def early_code_status(task, root):
+    decision = task.get("early_code_decision")
+    repair_requires_code = ((task.get("final_review") or {}).get("verdict") == "REVISE"
+                            and (task.get("repair_assessment") or {}).get("early_code") is True)
+    explicitly_required = isinstance(decision, dict) and decision.get("required") is True
+    if not explicitly_required and not repair_requires_code:
+        return None, None
+    if explicitly_required and decision.get("candidate") != task["candidate"]:
+        return None, "Reassess the need for early CODE for the current candidate"
+    try:
+        receipt = read_json(root / "early-code-current.json")
+        native = evidence_path(root, receipt["reference"])
+        review = read_json(native)
+        if (digest(native) == receipt["sha256"] and review["candidate"] == task["candidate"]
+                and review["role"] == "CODE" and review["phase"] == "code"
+                and review["verdict"] in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")
+                and not any(finding["severity"] == "BLOCKER" for finding in review["findings"])
+                and receipt["diff_sha256"] == digest(evidence_path(root, task["diff"]))
+                and receipt["contract_sha256"] == digest(root / "acceptance-contract.json")):
+            return receipt, None
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None, "Run required independent early CODE before final review"
+
+
+def collection_basis(task, root, packet):
+    if "incremental_evidence" in packet:
+        return packet["incremental_evidence"]["decision_basis_sha256"]
+    return content_hash({"candidate": task["candidate"], "jobs": packet["governing_jobs"],
+                         "gates": packet["checks"], "contract": digest(root / "acceptance-contract.json"),
+                         "proof": packet["acceptance_evidence"], "behavior": packet["behavior_evidence"],
+                         "obligations": packet["review_obligations"], "diff": packet["diff"]})
+
+
 def build_packet(task, root, final):
     task = checkout_task(task, root, "review" if final else "resume")
     candidate = task["candidate"]
@@ -502,6 +538,16 @@ def build_packet(task, root, final):
                       ready_for_review=not blockers)
         if "scope" in task:
             packet["scope"] = task["scope"]
+        collection = governing.snapshot(root, task)
+        if collection["required"]:
+            packet["governing_jobs"] = collection["jobs"]
+            code_receipt, code_blocker = early_code_status(task, root)
+            packet["early_code_receipt"] = code_receipt
+            state = task.get("resume_state")
+            if isinstance(state, dict):
+                for flag in ("pending_work", "pending_decisions", "active_processes"):
+                    if state.get(flag) is True:
+                        blockers.append("Unresolved resume state: " + flag)
     if incremental_configuration(task, root) is not None:
         incremental = incremental_status(task, root, packet)
         packet["incremental_evidence"] = incremental
@@ -510,6 +556,19 @@ def build_packet(task, root, final):
             packet["ready_for_review"] = not blockers
     if not final:
         packet["route"] = resume_route(task, packet)
+    elif collection["required"]:
+        basis = collection_basis(task, root, packet)
+        confirmed = collection["confirmation"] == {"candidate": candidate, "basis_sha256": basis}
+        packet["evidence_collection"] = {"basis_sha256": basis, "confirmed": confirmed,
+                                         "outstanding": collection["outstanding"]}
+        plan = recovery_plan(task, root, checks, "final")
+        readiness = final_readiness(packet, plan, collection, confirmed, code_blocker)
+        packet.update(final_readiness=readiness, ready_for_review=readiness["ready"])
+        for row in readiness["blockers"]:
+            if row.get("job"):
+                packet["blockers"].append("governing job " + row["job"] + ": " + row["reason"])
+            elif row.get("state") in ("confirmation_required", "code_required"):
+                packet["blockers"].append(row["reason"])
     return packet
 
 
@@ -583,7 +642,8 @@ def main():
     global _GATE_STATUS
     _GATE_STATUS = {}
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("preflight", "resume", "review", "code-review", "checks", "brief", "requests", "verdict", "next-action", "challenge-brief", "challenges", "challenge-review", "disposition-review", "schema", "refresh"))
+    evidence_modes = ("evidence-register", "evidence-collect", "evidence-confirm")
+    parser.add_argument("mode", choices=("preflight", "resume", "review", "code-review", "checks", "brief", "requests", "verdict", "next-action", "challenge-brief", "challenges", "challenge-review", "disposition-review", "schema", "refresh", *evidence_modes))
     parser.add_argument("--task", type=Path)
     parser.add_argument("--kind", choices=("challenge", "review", "coverage"), help="Machine-readable JSON Schema to export")
     parser.add_argument("--candidate", help="New candidate identity for refresh only; frozen requirements stay unchanged")
@@ -592,6 +652,13 @@ def main():
     parser.add_argument("--amend-contract", help="Evidence-root-relative owner scope decision; preflight only")
     parser.add_argument("--target", choices=("code", "final"), default="code",
                         help="Review whose dependencies next-action should reconcile")
+    parser.add_argument("--prepare", action="store_true", help="Prepare the final packet for access probes")
+    parser.add_argument("--job", help="Exact governing evidence job identifier")
+    parser.add_argument("--gate", help="Configured gate for a governing check")
+    parser.add_argument("--evidence-name", help="Name for a governing job outside a configured gate")
+    parser.add_argument("--owner", choices=("controller", "worker"), default="controller")
+    parser.add_argument("--receipt", help="Exact terminal native recorder receipt to collect")
+    parser.add_argument("--interrupted", help="Reconcile an observed interruption with no terminal receipt")
     args = parser.parse_args()
     if args.candidate is not None and args.mode != "refresh":
         parser.error("--candidate is only available during refresh")
@@ -604,6 +671,9 @@ def main():
         parser.error("--review is required for requests/verdict/challenges")
     if args.amend_contract and args.mode != "preflight":
         parser.error("--amend-contract is only available during preflight")
+    if args.prepare and not final:
+        parser.error("--prepare is only available with review")
+    boundary = ExitStack()
     try:
         if args.mode == "schema":
             if args.kind is None:
@@ -630,9 +700,27 @@ def main():
             packet = challenge_brief(task)
         else:
             root = evidence_directory(args.evidence_dir, Path.cwd(), create=args.mode == "preflight")
+            if args.mode in (*evidence_modes, "review", "resume", "verdict", "requests", "refresh", "preflight", "challenges") or (
+                    args.mode == "next-action" and args.target == "final"):
+                boundary.enter_context(governing.transaction(root))
+                task = read_json(args.task)
+                task["_checkout_context"] = context
             task = checkout_task(task, root, args.mode)
             if args.mode == "preflight":
                 packet = preflight(task, root, args.amend_contract)
+            elif args.mode == "evidence-register":
+                _, error = contract_status(task, root)
+                if error:
+                    raise ValueError(error)
+                packet = governing.register(root, task, args.job, args.gate, args.evidence_name, args.owner)
+            elif args.mode == "evidence-collect":
+                packet = governing.collect(root, args.job, args.receipt, args.interrupted)
+            elif args.mode == "evidence-confirm":
+                if not governing.required(root, task):
+                    raise ValueError("Register governing evidence before confirming its collection")
+                current = build_packet(task, root, final=True)
+                collection = current["evidence_collection"]
+                packet = governing.confirm(root, task["candidate"], collection["basis_sha256"], collection)
             elif args.mode == "refresh":
                 _, error = contract_status(task, root)
                 if error:
@@ -660,8 +748,21 @@ def main():
             elif args.mode in ("requests", "verdict"):
                 # The packet this native review is bound to, before its own
                 # obligations are appended; a claim checkpoint uses exactly it.
-                reviewed_packet = (build_packet(task, root, final=True)
-                                   if args.mode == "verdict" and review_protocol(root) == INCREMENTAL_PROTOCOL else None)
+                tracked = governing.required(root, task)
+                reviewed_packet = (build_packet(task, root, final=True) if args.mode == "verdict"
+                                   and (tracked or review_protocol(root) == INCREMENTAL_PROTOCOL) else None)
+                if args.mode == "verdict" and tracked:
+                    _, incoming, _ = response(root, args.review, "review")
+                    blockers = list(reviewed_packet["blockers"])
+                    basis = reviewed_packet["evidence_collection"]["basis_sha256"]
+                    if incoming.get("decision_basis_sha256") != basis:
+                        blockers.append("current incremental decision basis")
+                    if blockers or not reviewed_packet["ready_for_review"]:
+                        packet = {"candidate": task["candidate"], "ready_for_approval": False,
+                                  "blockers": sorted(set(blockers)), "checkout_context": context,
+                                  "final_readiness": reviewed_packet["final_readiness"]}
+                        print(json.dumps(packet, indent=2))
+                        return 1
                 try:
                     def retire_prior(review, source):
                         if review_protocol(root) == INCREMENTAL_PROTOCOL and review["verdict"] == "REVISE":
@@ -672,17 +773,33 @@ def main():
                                                  "Final REVISE review is being recorded", validated=(review, source))
                     review = record_review(task, root, args.review, before_record=retire_prior)
                 except (OSError, KeyError, TypeError, ValueError) as error:
-                    if (reviewed_packet is not None and supersede_acceptance(
+                    if (not tracked and reviewed_packet is not None and supersede_acceptance(
                             args.task, task, root, args.review, context, guard_phase,
                             "Final review was not recorded: " + str(error))):
                         raise ValueError(str(error) + "; claim checkpoint not recorded and prior reuse superseded") from error
                     raise
+                if (args.mode == "requests" and tracked and review.get("phase") == "code" and review["role"] == "CODE"
+                        and review["verdict"] in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")):
+                    code = code_review_packet(task, root)
+                    if code["action"] != "blocked" and code["incremental_evidence"]["decision_basis_sha256"] == review["decision_basis_sha256"]:
+                        sha = digest(args.review)
+                        write_json(root / "early-code-current.json", {"reference": "reviews/" + sha + ".json",
+                                   "sha256": sha, "diff_sha256": code["diff"]["sha256"],
+                                   "contract_sha256": digest(root / "acceptance-contract.json")})
                 final_packet = build_packet(task, root, final=True)
                 packet = (verdict_status(task, root, final_packet, review, digest(args.review)) if args.mode == "verdict"
                           else {"candidate": task["candidate"], **final_packet["review_obligations"]})
                 packet["checkout_context"] = context
                 if args.mode == "verdict":
                     packet["workflow_prerequisite"] = final_packet["workflow_prerequisite"]
+                    if tracked and packet["ready_for_approval"]:
+                        task_file = args.task.resolve()
+                        if root not in task_file.parents or args.task.is_symlink():
+                            raise ValueError("Governing verdict needs its task file inside the private evidence directory")
+                        packet["evidence_collection"] = {
+                            "task": str(task_file.relative_to(root)),
+                            "basis_sha256": final_packet["evidence_collection"]["basis_sha256"],
+                        }
                     if review_protocol(root) != INCREMENTAL_PROTOCOL and not packet["ready_for_approval"]:
                         packet["claim_checkpoint"] = {"status": "not-recorded",
                             "reason": "Legacy review protocol records lack the bindings for claim checkpoints"}
@@ -730,11 +847,30 @@ def main():
                         packet["review_superseded"] = read_json(args.task)["review_superseded"]
             elif args.mode == "checks":
                 packet = check_plan(task, root)
+            elif args.mode == "resume" and governing.required(root, task):
+                packet = build_packet(task, root, final=True)
+                packet["route"] = packet["final_readiness"]["route"]
             elif args.mode == "next-action":
                 checks = [gate_status(root, gate, task["candidate"], final=True, checkout_context=task.get("_checkout_context"))
                           for gate in configured_gates(task["gates"])]
                 packet = recovery_plan(task, root, checks, args.target)
                 packet["workflow_prerequisite"] = workflow_prerequisite(task, root)
+                if args.target == "final" and governing.required(root, task):
+                    final_packet = build_packet(task, root, final=True)
+                    readiness = final_packet["final_readiness"]
+                    packet.update(final_readiness=readiness, ready_for_review=readiness["ready"],
+                                  route=readiness["route"], blockers=final_packet["blockers"])
+                    if readiness["route"] == "collect_evidence":
+                        packet.update(state="waiting", action="wait")
+                        packet["review_route"] = {"next": "collect_evidence", "reason": "Reconcile governing evidence"}
+                    elif readiness["route"] == "code_review":
+                        packet.update(state="needs_review", action="code_review")
+                        if packet["review_route"]["next"] == "final":
+                            packet["review_route"] = {"next": "code", "reason": "Required early CODE review"}
+                    elif readiness["route"] == "repair":
+                        packet.update(state="needs_repair", action="repair")
+                    elif not readiness["ready"] and packet["action"] == "review":
+                        packet.update(state="waiting", action="wait")
             elif args.mode == "disposition-review":
                 _, error = contract_status(task, root)
                 if error:
@@ -746,13 +882,17 @@ def main():
                 packet = code_review_packet(task, root)
             else:
                 packet = build_packet(task, root, final)
+                if args.prepare:
+                    packet["action"] = "prepare"
         verify_checkout(Path.cwd(), task, context, guard_phase)
         if args.mode != "challenge-brief":
             packet.setdefault("checkout_context", context)
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.exit(2, f"Cannot build handoff packet: {error}\n")
+    finally:
+        boundary.close()
     print(json.dumps(packet, indent=2))
-    return int(packet.get("action") == "blocked" or (final and not packet["ready_for_review"])
+    return int(packet.get("action") == "blocked" or (final and not args.prepare and not packet["ready_for_review"])
                or (args.mode == "verdict" and not packet["ready_for_approval"]))
 
 
