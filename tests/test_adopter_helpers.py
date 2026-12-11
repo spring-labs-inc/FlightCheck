@@ -93,9 +93,19 @@ class Cases(unittest.TestCase):
  def test_native(self):
   for value in (1,2):
    with self.subTest(value=value): self.assertEqual(value,1)
+ def test_unrelated(self):
+  pass
 ''',1)
-        self.assertEqual(unit['failed'],['test_contract.py::Cases::test_native'])
-        self.assertEqual(unit['passed'],[])
+        parent = 'test_contract.py::Cases::test_native'
+        self.assertEqual(unit['failed'], [parent])
+        self.assertEqual(unit['passed'], ['test_contract.py::Cases::test_unrelated'])
+        events = detail['events'][parent]
+        self.assertEqual([(e['when'], e['outcome']) for e in events if not e['subtest'] and e['when'] == 'call'],
+                         [('call', 'passed')])
+        self.assertEqual([(e['when'], e['outcome'], e['context']) for e in events if e['subtest']], [
+            ('call', 'passed', "SubtestContext(msg=None, kwargs={'value': '1'})"),
+            ('call', 'failed', "SubtestContext(msg=None, kwargs={'value': '2'})"),
+        ])
         # Unsupported retries must not collapse into the final passing attempt.
         sys.path.insert(0,str(SCRIPTS))
         try:
