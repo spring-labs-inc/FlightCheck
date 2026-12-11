@@ -906,15 +906,16 @@ def incremental_status(task, root, packet, target="final"):
         access_delta = [row["path"] for row in manifest["files"]
                         if not row["sha256"] or access.get(row["path"], {}).get("readable") is not True
                         or access.get(row["path"], {}).get("sha256") != row["sha256"]]
-        if report["manifest_sha256"] != manifest_sha:
-            # An earlier actual observation is reusable only by the same
-            # declared current reviewer session and effective boundary, for
-            # identical paths and bytes. Anything else needs a fresh probe.
-            declared = task.get("reviewer_access")
-            if (not isinstance(declared, dict) or declared.get("session") != report["session"]
-                    or declared.get("boundary") != report["boundary"]):
-                access_delta = [row["path"] for row in manifest["files"]]
-                raise ValueError("Reviewer session or boundary changed or is undeclared")
+        manifest_changed = report["manifest_sha256"] != manifest_sha
+        declared = task.get("reviewer_access")
+        # An explicit declaration binds even an exact manifest match. Saved
+        # flights without a declaration can only use an exact report.
+        if (manifest_changed or "reviewer_access" in task) and (
+                not isinstance(declared, dict) or declared.get("session") != report["session"]
+                or declared.get("boundary") != report["boundary"]):
+            access_delta = [row["path"] for row in manifest["files"]]
+            raise ValueError("Reviewer session or boundary changed or is undeclared")
+        if manifest_changed:
             if access_delta:
                 raise ValueError("Changed or new required files need a fresh actual probe")
             access_status = "reused"
