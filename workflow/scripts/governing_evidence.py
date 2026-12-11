@@ -59,10 +59,10 @@ def load(root):
 def register(root, task, job_id, gate, name, owner):
     if not job_id or not re.fullmatch(r"[a-zA-Z0-9_-]+", job_id):
         raise ValueError("Provide a unique governing --job identifier")
-    if bool(gate) == bool(name and name.strip()):
+    if (gate is None) == (name is None) or (name is not None and not name.strip()):
         raise ValueError("Register exactly one --gate or --evidence-name")
     configured = next((check for check in task["gates"] if check["id"] == gate), None)
-    if gate and configured is None:
+    if gate is not None and configured is None:
         raise ValueError("Unknown governing gate " + gate)
     state = load(root)
     candidate = task["candidate"]
