@@ -670,6 +670,13 @@ def record_landing(checkout, registry, flight, decision, *, validation=None):
         _open_landing_pr(root, record, prepared["pull_request"], candidate_binding, target)
     scopes = _landing_grant_scope(decision)
     grants = record["grants"]
+    if validation is not None and validation.get("evidence_collection"):
+        # A separately validated provider grant does not change the execution
+        # proof that was already collected for this exact source candidate.
+        projection = landing.setdefault("evidence_grant_projection", {
+            "references": [], "keep_empty": [kind for kind in ("delivery", "cleanup") if kind in grants],
+        })
+        projection["references"].append(reference)
     if not isinstance(grants.setdefault("delivery", []), list):
         raise LifecycleError("Preserve the existing delivery grant; reconcile its recorded format")
     grants["delivery"].append(dict(scopes, operation="merge"))

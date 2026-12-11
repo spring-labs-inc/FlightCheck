@@ -537,24 +537,23 @@ def _execution_policy(record, state, policy):
 
 def _execution_grants(record):
     """Keep separately bound landing decisions out of tracked check identity."""
-    from governing_evidence import required
-
     grants = record["grants"]
-    evidence_dir = record["configuration"]["values"].get("evidence_dir")
-    if not evidence_dir or not required(Path(evidence_dir)):
+    landing = record.get("landing") or {}
+    projection = landing.get("evidence_grant_projection")
+    if projection is None:
         return grants
     from flight_lifecycle import _landing_grant_scope
 
-    landing = (record.get("landing") or {}).get("decisions", [])
-    delivery = [dict(_landing_grant_scope(decision), operation="merge") for decision in landing]
+    decisions = [decision for decision in landing["decisions"] if decision["reference"] in projection["references"]]
+    delivery = [dict(_landing_grant_scope(decision), operation="merge") for decision in decisions]
     cleanup = [dict(_landing_grant_scope(decision),
                     inventory=[item for item in decision["inventory"] if not item.get("retain")])
-               for decision in landing if decision["choice"] == "Land and clean up"]
+               for decision in decisions if decision["choice"] == "Land and clean up"]
     execution_grants = dict(grants)
     for kind, scoped in (("delivery", delivery), ("cleanup", cleanup)):
         if isinstance(grants.get(kind), list):
             remaining = [grant for grant in grants[kind] if grant not in scoped]
-            if remaining:
+            if remaining or kind in projection["keep_empty"]:
                 execution_grants[kind] = remaining
             else:
                 execution_grants.pop(kind)
