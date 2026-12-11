@@ -169,7 +169,11 @@ def verify_shard(directory, index, assignment, plugins, inputs, spec_digest, att
     phases = checked_json(directory / f"{name}-phases.json", receipt.get("phases_sha256"))
     bound(phases, f"{name} phase report", attempt=attempt, shard=index, inputs=inputs,
           manifest_sha256=manifest_digest, spec_sha256=spec_digest, collected=assignment, plugins=plugins,
-          pytest_exit_code=0, spec_changed=False)
+          pytest_exit_code=0, spec_changed=False, interrupted=False)
+    native_start = phases.get("native_started_monotonic")
+    native_finish = phases.get("native_finished_monotonic")
+    require(finite_duration(native_start) and finite_duration(native_finish) and native_start < native_finish,
+            f"{name} native execution interval is invalid")
     coverage, incomplete = classify(assignment, phases.get("events"))
     require(not incomplete and phases.get("incomplete") == [],
             f"{name} has incomplete or unexpected native phases")
@@ -186,6 +190,8 @@ def verify_shard(directory, index, assignment, plugins, inputs, spec_digest, att
         "duration_seconds": receipt["duration_seconds"],
         "started_at": started,
         "finished_at": finished,
+        "native_started_monotonic": native_start,
+        "native_finished_monotonic": native_finish,
         "execution_root": str(home),
         "log_bytes": log.stat().st_size,
         "log_sha256": log_digest,
@@ -237,8 +243,8 @@ def verify(directory):
     first_root, second_root = (Path(row["execution_root"]) for row in shards)
     require(first_root != second_root and first_root not in second_root.parents and second_root not in first_root.parents,
             "Shard execution roots overlap")
-    require(max(row["started_at"] for row in shards) < min(row["finished_at"] for row in shards),
-            "Shard process times do not overlap")
+    require(max(row["native_started_monotonic"] for row in shards) <
+            min(row["native_finished_monotonic"] for row in shards), "Native shard execution intervals do not overlap")
     for nodes in totals.values():
         nodes.sort()
     require({node for nodes in totals.values() for node in nodes} == expected,

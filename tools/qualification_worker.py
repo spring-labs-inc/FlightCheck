@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import sys
+import time
 
 import pytest
 
@@ -75,14 +76,19 @@ def observe(directory, request, shard):
         plugin = QualificationReports(request["inventory"], request["assignments"][shard - 1])
         options = list(NATIVE_ARGS)
 
+    # Observe the actual native interval in each process. The monotonic
+    # clock is common to the workers on this host.
+    native_started = time.monotonic()
     code = int(pytest.main(options, plugins=[plugin]))
+    native_finished = time.monotonic()
     try:
         changed = before != source_manifest(Path.cwd(), list(SOURCES)) or effective_inputs(Path.cwd()) != inputs
     except (OSError, ValueError):
         changed = True
     common = dict(schema=1, attempt=request["attempt"], inputs=inputs,
                   pytest_exit_code=code, plugins=plugin.plugins, spec_sha256=spec_sha,
-                  spec_changed=changed, interrupted=plugin.interrupted)
+                  spec_changed=changed, interrupted=plugin.interrupted,
+                  native_started_monotonic=native_started, native_finished_monotonic=native_finished)
     if shard is None:
         write_json(directory / "native.json", dict(common, inventory=plugin.selected))
         return code or (3 if changed else 0)

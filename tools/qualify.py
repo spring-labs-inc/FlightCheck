@@ -30,7 +30,7 @@ INHERITED = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
 STATE_DIRS = {
-    "TMPDIR": "tmp", "XDG_STATE_HOME": "state", "XDG_CONFIG_HOME": "config",
+    "HOME": "home", "TMPDIR": "tmp", "XDG_STATE_HOME": "state", "XDG_CONFIG_HOME": "config",
     "XDG_CACHE_HOME": "cache", "XDG_DATA_HOME": "data", "FLIGHTCHECK_STATE_DIR": "registry",
     "FLIGHTCHECK_INSTALLER_STATE_DIR": "installer", "PIP_CACHE_DIR": "pip-cache",
     "PIPX_HOME": "pipx", "PIPX_BIN_DIR": "pipx-bin", "GH_CONFIG_DIR": "gh",
@@ -314,13 +314,15 @@ def private_directory(path, root, create=False):
     return path
 
 
-def record(root, evidence):
+def record(root, evidence, job=None):
     command = [sys.executable, "-B", "tools/qualify.py"]
     candidate = effective_inputs(root)["candidate"]
     recorder = [sys.executable, "-B", "workflow/scripts/capture_check.py",
                 "--evidence-dir", str(evidence), "--candidate", candidate,
                 "--scope", SCOPE, "--gate", GATE, "--owner", "controller", "--refresh",
                 "--isolated-reports", "--fingerprint-command", json.dumps([*command, "--fingerprint"])]
+    if job is not None:
+        recorder.extend(("--job", job))
     for name in ARTIFACTS:
         recorder.extend(("--artifact", name))
     recorder.extend(("--", *command))
@@ -344,11 +346,15 @@ def record(root, evidence):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence-dir", type=Path, help="Private evidence parent outside the checkout")
+    parser.add_argument("--job", help="Controller-registered governing evidence job")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--collect-only", action="store_true", help="Freeze the same inventory without executing tests")
     mode.add_argument("--fingerprint", action="store_true", help="Report candidate and effective inputs to the recorder")
     mode.add_argument("--verify", type=Path, metavar="REPORTS", help="Independently verify an original reports directory")
     args = parser.parse_args()
+    if args.job is not None and (args.evidence_dir is None or args.collect_only
+                                 or args.verify is not None or args.fingerprint):
+        parser.error("--job requires a full qualification with --evidence-dir")
     root = Path.cwd()
     try:
         if args.verify is not None:
@@ -369,7 +375,7 @@ def main():
             if args.collect_only:
                 output = Path(tempfile.mkdtemp(prefix="collect-", dir=evidence))
                 return qualify(root, output, collect_only=True)
-            return record(root, evidence)
+            return record(root, evidence, args.job)
         if not args.collect_only and os.environ.get("FLIGHTCHECK_REPORT_DIR"):
             output = private_directory(Path(os.environ["FLIGHTCHECK_REPORT_DIR"]), root)
             if any(output.iterdir()):

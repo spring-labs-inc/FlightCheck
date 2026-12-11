@@ -61,6 +61,8 @@ The fast pass covers native reporting and contributor documentation. Include rea
 
 The comprehensive command prints a bounded summary and the retained run directory. Use that directory for complete collection and shard logs, manifests, native phase and subtest outcomes, and receipt digests. Recompute the aggregate independently with `python3 -B tools/qualify.py --verify /private/flightcheck-qualification/check-RUN/reports`. On retry use the same evidence directory so prior attempts stay available. For other recorder checks, redirect the replay to a private file, retain its exit status, and summarize the reported run with `python3 -B tools/qualification_summary.py /private/evidence/check-RUN --recorder-exit STATUS`.
 
+For a flight that uses governing evidence collection, register a `contributor-suite` job through handoff and pass `--job JOB_ID` with the flight's `--evidence-dir`. Collect the exact recorder attempt through handoff before review.
+
 Append `--collect-only` to inspect the inventory without executing the shards. For explicit serial diagnosis, use the pinned pytest runner directly. Diagnostic runs do not satisfy the governing comprehensive gate.
 
 ```sh

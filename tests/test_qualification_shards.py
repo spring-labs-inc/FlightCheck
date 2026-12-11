@@ -1,6 +1,7 @@
 """Native controls for the contributor qualification gate and its receipts."""
 
 import importlib.util
+from collections import defaultdict
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,14 @@ import pytest
 
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).parents[1])).resolve()
+QUALIFY = [sys.executable, "-B", "tools/qualify.py"]
+GATE = "contributor-suite"
+SCOPE = "Comprehensive standalone exact-inventory two-shard qualification"
+ARTIFACTS = [
+    "coverage.json", "spec.json", "manifest.json", "collection.json", "collection.log",
+    "shard-1.json", "shard-1-phases.json", "shard-1.log",
+    "shard-2.json", "shard-2-phases.json", "shard-2.log", "aggregate.json",
+]
 
 
 @pytest.fixture
@@ -32,7 +41,8 @@ def environment(repo):
         if not key.startswith(("FLIGHTCHECK_", "GIT_", "PYTEST_"))
     }
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-               FLIGHTCHECK_STATE_DIR=str(repo.parent / "fixture-registry"))
+               FLIGHTCHECK_STATE_DIR=str(repo.parent / "fixture-registry"),
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1")
     return env
 
 
@@ -45,7 +55,7 @@ def git(repo, *args):
     return run_native(repo, ["git", *args], check=True).stdout.strip()
 
 
-def create_candidate(area, source):
+def create_candidate(area, source, files=None, *, transform_runner=None):
     repo = area / "candidate"
     for directory in ("tools", "tests", "workflow/tests"):
         (repo / directory).mkdir(parents=True, exist_ok=True)
@@ -57,6 +67,13 @@ def create_candidate(area, source):
     shutil.copy2(PRODUCT / "requirements.dev.txt", repo)
     (repo / "tests/test_native.py").write_text(textwrap.dedent(source), encoding="utf-8")
     (repo / "workflow/tests/.gitkeep").touch()
+    for name, content in (files or {}).items():
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(textwrap.dedent(content), encoding="utf-8")
+    if transform_runner is not None:
+        runner = repo / "tools/qualify.py"
+        runner.write_text(transform_runner(runner.read_text()), encoding="utf-8")
     git(repo, "init", "-q")
     git(repo, "add", ".")
     git(repo, "-c", "user.name=Qualification Fixture", "-c", "user.email=fixture@example.invalid",
@@ -64,8 +81,9 @@ def create_candidate(area, source):
     return repo, area / "evidence"
 
 
-def command(evidence):
-    return [sys.executable, "-B", "tools/qualify.py", "--evidence-dir", str(evidence)]
+def command(evidence, job=None):
+    args = [*QUALIFY, "--evidence-dir", str(evidence)]
+    return args if job is None else [*args, "--job", job]
 
 
 def read(path):
@@ -93,27 +111,133 @@ print(json.dumps(gate_status(root, gate, receipt['candidate'], True)))
     return json.loads(result.stdout)["status"]
 
 
-def test_inventory_partition(verifier):
-    inventory = [
-        "tests/test_native.py::test_frozen[outer::inner @ label]",
-        "tests/test_native.py::test_frozen[other]",
-        "tests/test_native.py::test_new_and_untimed",
-        "tests/test_adopter.py::test_relocated[claude]",
-        "tests/test_adopter.py::test_relocated[codex]",
-        "tests/test_adopter.py::test_other_untimed",
-    ]
-    timings = dict(zip(inventory, (16, 8, 5, 8)))
-    assignments, estimates = verifier.partition(inventory, timings)
-    repeated, repeated_estimates = verifier.partition(list(reversed(inventory)), timings)
+def handoff(repo, evidence, mode, *options, expected=0):
+    result = run_native(repo, [sys.executable, "-B", "workflow/scripts/handoff.py", mode,
+                               "--task", str(evidence / "task.json"), "--evidence-dir",
+                               str(evidence), *options])
+    assert result.returncode == expected, result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+def governed_task(repo, evidence, *, native_command=None, fingerprint=None):
+    evidence.mkdir(mode=0o700)
+    candidate = git(repo, "rev-parse", "HEAD")
+    request = {
+        "command": native_command or QUALIFY, "scope": SCOPE, "summary": None,
+        "fingerprint_command": fingerprint or [*QUALIFY, "--fingerprint"],
+        "artifacts": ARTIFACTS, "isolated_reports": True,
+    }
+    task = {
+        "scope": "Retain the native standalone qualification of a private fixture",
+        "candidate": candidate, "saved_candidate": candidate, "governing_evidence": True,
+        "plan": {"complete": True}, "preview": {"applicable": False, "reason": "No UI change"},
+        "delivery": "Private fixture only", "diff": "candidate.diff",
+        "resume_state": {"phase": "awaiting_final_review", "pending_work": False,
+                         "pending_decisions": False, "active_processes": False},
+        "gates": [{"id": GATE, "owner": "controller", "phase": "authoritative", "request": request}],
+        "acceptance": [{"id": "suite", "kind": "policy", "description": "Exact native aggregate",
+                        "proofs": [{"kind": "check", "gate": GATE, "assertion": "Both shards reconcile"}]}],
+    }
+    (evidence / "task.json").write_text(json.dumps(task), encoding="utf-8")
+    (evidence / "candidate.diff").write_text("Private qualification fixture.\n", encoding="utf-8")
+    handoff(repo, evidence, "preflight")
+    return candidate, request
+
+
+def register(repo, evidence, job):
+    handoff(repo, evidence, "evidence-register", "--job", job, "--gate", GATE, "--owner", "controller")
+
+
+def collect(repo, evidence, job, run):
+    return handoff(repo, evidence, "evidence-collect", "--job", job, "--receipt", str(run / "run.json"))
+
+
+def test_inventory_partition(tmp_path, verifier):
+    prefix = "tests/test_native.py::"
+    known = {prefix + "test_frozen[outer::inner @ label]": 16,
+             prefix + "test_frozen[other]": 8, prefix + "test_relocated[claude]": 8}
+    repo, evidence = create_candidate(tmp_path, """
+        from pathlib import Path
+        import runpy
+        import shutil
+        import tempfile
+
+        import pytest
+
+        relocated = tempfile.TemporaryDirectory()
+        bundle = Path(relocated.name) / ".flightcheck/tests"
+        bundle.mkdir(parents=True)
+        contract = bundle / "adopter_contract.py"
+        shutil.copyfile("workflow/tests/adopter_contract.py", contract)
+        test_relocated = runpy.run_path(str(contract))["test_relocated"]
+
+        @pytest.mark.parametrize("arg", [1, 2], ids=["outer::inner @ label", "other"])
+        def test_frozen(arg):
+            assert arg
+
+        def test_new_and_untimed():
+            pass
+
+        def test_other_untimed():
+            pass
+    """, files={
+        "workflow/tests/adopter_contract.py": """
+            from pathlib import Path
+
+            import pytest
+
+            @pytest.mark.parametrize("client", ["claude", "codex"])
+            def test_relocated(client):
+                assert ".flightcheck" in Path(__file__).parts
+                assert client
+        """,
+        "tools/qualification_timings.json": json.dumps(
+            {"modules": {}, "nodes": known, "default_seconds": 1.0}),
+    })
+    inventory_path = tmp_path / "independent-inventory.json"
+    direct = """
+import json, sys
+from pathlib import Path
+import pytest
+
+class Capture:
+    def pytest_collection_finish(self, session):
+        Path(sys.argv[1]).write_text(json.dumps([item.nodeid for item in session.items]))
+
+raise SystemExit(pytest.main(["--collect-only", "-q", "-p", "no:cacheprovider", "tests"], plugins=[Capture()]))
+"""
+    run_native(repo, [sys.executable, "-B", "-c", direct, str(inventory_path)], check=True)
+    inventory = read(inventory_path)
+    assert set(inventory) == set(known) | {
+        prefix + "test_relocated[codex]", prefix + "test_new_and_untimed", prefix + "test_other_untimed",
+    }
+
+    assignments, estimates = verifier.partition(inventory, known)
+    repeated, repeated_estimates = verifier.partition(list(reversed(inventory)), known)
     assert len(assignments) == 2
     assert not set(assignments[0]) & set(assignments[1])
     assert set(assignments[0]) | set(assignments[1]) == set(inventory)
     assert list(map(set, assignments)) == list(map(set, repeated))
-    assert estimates == repeated_estimates
-    assert min(estimates) > 0
-    assert abs(estimates[0] - estimates[1]) < max(timings.values())
+    assert estimates == repeated_estimates == [18, 17]
+    assert set(assignments[0]) == {
+        prefix + "test_frozen[outer::inner @ label]", prefix + "test_relocated[codex]",
+        prefix + "test_new_and_untimed",
+    }
     for assignment in assignments:
         assert assignment == [node for node in inventory if node in assignment]
+
+    result = run_native(repo, command(evidence))
+    assert result.returncode == 0, result.stdout + result.stderr
+    reports = latest(evidence) / "reports"
+    manifest = read(reports / "manifest.json")
+    assert manifest["inventory"] == inventory
+    assert manifest["assignments"] == assignments
+    assert manifest["estimates_seconds"] == estimates
+    assert set(verifier.verify(reports)["coverage"]["passed"]) == set(inventory)
+    manifest["assignments"][0][0] = prefix + "test_uncollected_substitution"
+    verifier.write_json(reports / "manifest.json", manifest)
+    with pytest.raises(ValueError, match="disjoint cover"):
+        verifier.verify(reports)
 
 
 def test_isolation(tmp_path):
@@ -126,51 +250,199 @@ def test_isolation(tmp_path):
         import subprocess
         import time
 
+        import pytest
+
         rendezvous = Path({str(marker)!r})
 
-        def exercise(name, peer):
-            worktree_file = Path("same-relative-file")
-            tmp_file = Path(os.environ["TMPDIR"]) / "same-temp-file"
+        @pytest.mark.parametrize("index", range(4))
+        def test_items(index):
+            started = time.monotonic()
+            tmp = Path(os.environ["TMPDIR"])
+            home = Path.home()
+            assert home.parent == tmp.parent, "Path.home() must resolve inside each worker's private root"
+            identities = (Path("same-relative-file"), tmp / "same-temp-file", home / "same-home-file")
             git = ["git", "config", "--local"]
+            state = {{key: os.environ[key] for key in (
+                "HOME", "TMPDIR", "FLIGHTCHECK_STATE_DIR", "FLIGHTCHECK_INSTALLER_STATE_DIR",
+                "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                "PIP_CACHE_DIR", "PIPX_HOME", "PIPX_BIN_DIR", "GH_CONFIG_DIR",
+                "GIT_CONFIG_GLOBAL", "FLIGHTCHECK_REPORT_DIR",
+            )}}
+            state["checkout"] = str(Path.cwd())
+            state["git"] = subprocess.check_output(
+                ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()
             try:
-                assert not worktree_file.exists()
-                assert not tmp_file.exists()
+                for path in identities:
+                    with path.open("x") as stream:
+                        stream.write(str(index))
                 assert subprocess.run(git + ["--get", "fixture.shard"], capture_output=True).returncode == 1
-                worktree_file.write_text(name)
-                tmp_file.write_text(name)
-                subprocess.run(git + ["fixture.shard", name], check=True)
-                state = {{key: os.environ[key] for key in ("TMPDIR", "FLIGHTCHECK_STATE_DIR",
-                         "FLIGHTCHECK_INSTALLER_STATE_DIR", "GIT_CONFIG_GLOBAL")}}
-                state["checkout"] = str(Path.cwd())
-                state["git"] = subprocess.check_output(
-                    ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()
-                (rendezvous / (name + ".tmp")).write_text(json.dumps(state))
-                (rendezvous / (name + ".tmp")).replace(rendezvous / name)
-                deadline = time.monotonic() + 15
-                while not (rendezvous / peer).exists() and time.monotonic() < deadline:
-                    time.sleep(0.025)
-                assert (rendezvous / peer).exists(), "workers did not overlap"
-                assert worktree_file.read_text() == name
-                assert tmp_file.read_text() == name
-                assert subprocess.check_output(git + ["--get", "fixture.shard"], text=True).strip() == name
+                subprocess.run(git + ["fixture.shard", str(index)], check=True)
+                if index < 2:
+                    (rendezvous / f"ready-{{index}}").touch()
+                    peer = rendezvous / f"ready-{{1-index}}"
+                    deadline = time.monotonic() + 15
+                    while not peer.exists() and time.monotonic() < deadline:
+                        time.sleep(0.025)
+                    assert peer.exists(), "workers did not overlap"
+                assert all(path.read_text() == str(index) for path in identities)
+                assert subprocess.check_output(git + ["--get", "fixture.shard"], text=True).strip() == str(index)
             finally:
-                worktree_file.unlink(missing_ok=True)
-                tmp_file.unlink(missing_ok=True)
+                for path in identities:
+                    path.unlink(missing_ok=True)
                 subprocess.run(git + ["--unset", "fixture.shard"], check=False)
-
-        def test_first():
-            exercise("first", "second")
-
-        def test_second():
-            exercise("second", "first")
+            finished = time.monotonic()
+            (rendezvous / f"item-{{index}}.json").write_text(json.dumps(
+                dict(state=state, started=started, finished=finished)))
     """)
     result = run_native(repo, command(evidence))
-    assert result.returncode == 0, result.stdout + result.stderr
-    first, second = read(marker / "first"), read(marker / "second")
-    assert first.keys() == second.keys()
-    assert all(first[key] != second[key] for key in first)
-    assert str(repo) not in {first["checkout"], second["checkout"]}
+    if result.returncode:
+        reports = latest(evidence) / "reports"
+        native = "\n".join(path.read_text() for path in sorted(reports.glob("shard-*.log")))
+        pytest.fail(result.stdout + result.stderr + native)
+    first, second, *others = [read(marker / f"item-{index}.json") for index in range(4)]
+    by_checkout = defaultdict(list)
+    for item in (first, second, *others):
+        by_checkout[item["state"]["checkout"]].append(item)
+    assert len(by_checkout) == 2
+    for items in by_checkout.values():
+        earlier, later = sorted(items, key=lambda item: item["started"])
+        assert earlier["finished"] <= later["started"]
+        assert earlier["state"] == later["state"]
+    assert max(first["started"], second["started"]) < min(first["finished"], second["finished"])
+    assert first["state"].keys() == second["state"].keys()
+    assert all(first["state"][key] != second["state"][key] for key in first["state"])
+    assert str(repo) not in by_checkout
     assert git(repo, "status", "--porcelain") == ""
+
+
+BOUNDARY_PRODUCER = """
+import os
+from pathlib import Path
+import shutil
+import sys
+
+sys.path.insert(0, "tools")
+from qualification_evidence import verify, write_json
+
+selected = Path(sys.argv[1]).read_text()
+output = Path(os.environ["FLIGHTCHECK_REPORT_DIR"])
+shutil.copytree(selected, output, dirs_exist_ok=True)
+try:
+    result = verify(output)
+except (OSError, ValueError) as error:
+    write_json(output / "aggregate.json", {"passed": False, "error": str(error)})
+    print(f"Fixture producer rejected the native pair: {error}", file=sys.stderr)
+    raise SystemExit(1)
+write_json(output / "coverage.json", result["coverage"])
+write_json(output / "aggregate.json", {"passed": True, "result": result})
+"""
+
+
+def create_boundary(repo, evidence, selector):
+    fingerprint = """
+import hashlib, json, subprocess, sys
+from pathlib import Path
+
+selected = Path(Path(sys.argv[1]).read_text())
+inputs = {file.name: hashlib.sha256(file.read_bytes()).hexdigest()
+          for file in sorted(selected.iterdir()) if file.is_file()}
+print(json.dumps({"candidate": subprocess.check_output(["git", "rev-parse", "HEAD"],
+      text=True).strip(), "selected_pair": str(selected), "inputs": inputs}, sort_keys=True))
+"""
+    return governed_task(repo, evidence, native_command=[sys.executable, "-B", "-c", BOUNDARY_PRODUCER, str(selector)],
+                         fingerprint=[sys.executable, "-B", "-c", fingerprint, str(selector)])
+
+
+def record_boundary(repo, evidence, job, candidate, request):
+    register(repo, evidence, job)
+    invocation = [sys.executable, "-B", "workflow/scripts/capture_check.py",
+                  "--evidence-dir", str(evidence), "--candidate", candidate,
+                  "--scope", SCOPE, "--gate", GATE, "--owner", "controller",
+                  "--job", job, "--refresh", "--isolated-reports", "--fingerprint-command",
+                  json.dumps(request["fingerprint_command"])]
+    for artifact in ARTIFACTS:
+        invocation.extend(("--artifact", artifact))
+    return run_native(repo, [*invocation, "--", *request["command"]])
+
+
+def write_phases(verifier, reports, shard, phases):
+    path = reports / f"shard-{shard}-phases.json"
+    verifier.write_json(path, phases)
+    receipt_path = reports / f"shard-{shard}.json"
+    receipt = read(receipt_path)
+    receipt["phases_sha256"] = verifier.sha256(path)
+    verifier.write_json(receipt_path, receipt)
+
+
+FAST_PAIR = """
+    import time
+
+    def test_first():
+        time.sleep(0.15)
+
+    def test_second():
+        time.sleep(0.15)
+"""
+
+
+def test_native_interruption_flag_rejected(tmp_path, verifier):
+    repo, evidence = create_candidate(tmp_path, FAST_PAIR)
+    run_native(repo, command(evidence), check=True)
+    reports = latest(evidence) / "reports"
+    assert verifier.verify(reports)["identities"] == 2
+    phases = read(reports / "shard-1-phases.json")
+    assert phases["interrupted"] is False
+    phases["interrupted"] = True
+    write_phases(verifier, reports, 1, phases)
+    assert read(reports / "shard-1.json")["status"] == "finished"
+    with pytest.raises(ValueError, match="interrupted"):
+        verifier.verify(reports)
+
+
+def test_native_nonoverlap_rejected(tmp_path, verifier):
+    repo, evidence = create_candidate(tmp_path, FAST_PAIR)
+    run_native(repo, command(evidence), check=True)
+    reports = latest(evidence) / "reports"
+    assert verifier.verify(reports)["identities"] == 2
+    for index, (start, finish) in enumerate(((10.0, 11.0), (12.0, 13.0)), 1):
+        phases = read(reports / f"shard-{index}-phases.json")
+        phases.update(native_started_monotonic=start, native_finished_monotonic=finish)
+        write_phases(verifier, reports, index, phases)
+    with pytest.raises(ValueError, match="do not overlap"):
+        verifier.verify(reports)
+
+    def serial_schedule(source):
+        overlap = (
+            "            jobs = [(scratch, children.start(*invocation)) for scratch, invocation in plans]\n"
+            "            children.wait([job for _, job in jobs])"
+        )
+        sequential = (
+            "            jobs = []\n"
+            "            for scratch, invocation in plans:\n"
+            "                job = children.start(*invocation)\n"
+            "                children.wait([job])\n"
+            "                jobs.append((scratch, job))"
+        )
+        assert source.count(overlap) == 1
+        return source.replace(overlap, sequential)
+
+    repo, evidence = create_candidate(tmp_path / "serialized", FAST_PAIR, transform_runner=serial_schedule)
+    governed_task(repo, evidence)
+    register(repo, evidence, "serialized")
+    failure = run_native(repo, command(evidence, "serialized"))
+    assert failure.returncode == 1, failure.stdout + failure.stderr
+    run = latest(evidence)
+    reports = run / "reports"
+    first = read(reports / "shard-1-phases.json")
+    second = read(reports / "shard-2-phases.json")
+    assert first["native_finished_monotonic"] <= second["native_started_monotonic"]
+    aggregate = read(reports / "aggregate.json")
+    assert not aggregate["passed"] and "do not overlap" in aggregate["error"]
+    assert collect(repo, evidence, "serialized", run)["collection"]["outcome"] == "failed"
+    handoff(repo, evidence, "evidence-confirm")
+    packet = handoff(repo, evidence, "review", expected=1)
+    assert packet["checks"][0]["status"] == "failed"
+    assert packet["final_readiness"]["route"] == "repair"
 
 
 def test_rejects_invalid_receipts(tmp_path, verifier):
@@ -205,12 +477,20 @@ def test_rejects_invalid_receipts(tmp_path, verifier):
     assert len(expected["coverage"]["expected_failures"]) == 1
     assert any("[outer::inner @ [v2]]" in node for node in read(reports / "manifest.json")["inventory"])
 
+    boundary = tmp_path / "producer-boundary"
+    selector = tmp_path / "selected-native-pair"
+    selector.write_text(str(reports), encoding="utf-8")
+    candidate, request = create_boundary(repo, boundary, selector)
+    assert record_boundary(repo, boundary, "verified-original", candidate, request).returncode == 0
+    original = latest(boundary)
+    assert collect(repo, boundary, "verified-original", original)["collection"]["outcome"] == "passed"
+
     witness = next(index for index in (1, 2)
                    if any(node.endswith("::TestNativeSubtest::test_subtest")
                           for node in read(reports / f"shard-{index}-phases.json")["collected"]))
     companion = 3 - witness
     for mutation in ("missing", "duplicated", "unexpected-extra", "stale", "wrong-shard", "damaged-log",
-                     "interrupted", "same-count-substitution", "hidden-subtest-failure",
+                     "interrupted", "phase-interrupted", "same-count-substitution", "hidden-subtest-failure",
                      "wrong-candidate", "wrong-runtime", "wrong-policy"):
         changed = tmp_path / mutation
         shutil.copytree(reports, changed)
@@ -237,7 +517,9 @@ def test_rejects_invalid_receipts(tmp_path, verifier):
             verifier.write_json(receipt_path, receipt)
         else:
             node = phases["collected"][0]
-            if mutation == "same-count-substitution":
+            if mutation == "phase-interrupted":
+                phases["interrupted"] = True
+            elif mutation == "same-count-substitution":
                 replacement = "tests/test_native.py::test_uncollected_replacement"
                 phases["collected"][0] = replacement
                 phases["events"][replacement] = phases["events"].pop(node)
@@ -249,11 +531,31 @@ def test_rejects_invalid_receipts(tmp_path, verifier):
                 next(event for event in events if event["subtest"])["outcome"] = "failed"
             else:
                 phases["inputs"][mutation.removeprefix("wrong-")] = "different input"
-            verifier.write_json(phases_path, phases)
-            receipt["phases_sha256"] = verifier.sha256(phases_path)
-            verifier.write_json(receipt_path, receipt)
+            write_phases(verifier, changed, witness, phases)
         with pytest.raises(ValueError):
             verifier.verify(changed)
+        selector.write_text(str(changed), encoding="utf-8")
+        failure = record_boundary(repo, boundary, mutation, candidate, request)
+        assert failure.returncode == 1, (mutation, failure.stdout, failure.stderr)
+        rejected = latest(boundary)
+        aggregate = read(rejected / "reports/aggregate.json")
+        assert aggregate["passed"] is False and aggregate["error"], mutation
+        disposition = collect(repo, boundary, mutation, rejected)
+        assert disposition["collection"]["outcome"] == "failed", mutation
+        handoff(repo, boundary, "evidence-confirm")
+        packet = handoff(repo, boundary, "review", expected=1)
+        assert packet["checks"][0]["status"] == "failed", mutation
+        assert packet["final_readiness"]["route"] == "repair", mutation
+
+    selector.write_text(str(reports), encoding="utf-8")
+    assert record_boundary(repo, boundary, "verified-retry", candidate, request).returncode == 0
+    retry = latest(boundary)
+    assert collect(repo, boundary, "verified-retry", retry)["collection"]["outcome"] == "passed"
+    assert handoff_status(repo, boundary, retry) == "passed"
+    jobs = read(boundary / "governing-evidence.json")["jobs"]
+    assert len(jobs) == 15
+    assert all(row["collection"]["outcome"] == "failed"
+               for name, row in jobs.items() if not name.startswith("verified-"))
 
     assert handoff_status(repo, evidence, run) == "passed"
     outer_receipt = read(run / "run.json")
@@ -335,7 +637,13 @@ def test_standalone_retry(tmp_path, verifier):
             assert True
     """)
     assert not evidence.exists()
-    with subprocess.Popen(command(evidence), cwd=repo, env=environment(repo), stdout=subprocess.PIPE,
+    governed_task(repo, evidence)
+    assert run_native(repo, command(evidence)).returncode != 0
+    assert not list(evidence.glob("check-*"))
+    register(repo, evidence, "interrupted-native")
+    pending = handoff(repo, evidence, "review", expected=1)
+    assert pending["final_readiness"]["route"] == "collect_evidence"
+    with subprocess.Popen(command(evidence, "interrupted-native"), cwd=repo, env=environment(repo), stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as attempt:
         try:
             deadline = time.monotonic() + 25
@@ -354,12 +662,19 @@ def test_standalone_retry(tmp_path, verifier):
     first_reports = first / "reports"
     interrupted = [read(first_reports / f"shard-{index}.json") for index in (1, 2)]
     assert sorted(row["status"] for row in interrupted) == ["finished", "interrupted"]
+    assert read(first / "run.json")["governing_job"] == "interrupted-native"
     assert handoff_status(repo, evidence, first) in {"failed", "pending"}
+    refused = collect(repo, evidence, "interrupted-native", first)
+    assert refused["collection"]["outcome"] == "failed"
+    handoff(repo, evidence, "evidence-confirm")
+    packet = handoff(repo, evidence, "review", expected=1)
+    assert packet["final_readiness"]["route"] == "repair"
     first_digest = verifier.sha256(first / "run.json")
     first_artifacts = {path: verifier.sha256(path) for path in first_reports.iterdir()
                        if path.is_file()}
 
-    result = run_native(repo, command(evidence))
+    register(repo, evidence, "retry-native")
+    result = run_native(repo, command(evidence, "retry-native"))
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(result.stdout.encode()) + len(result.stderr.encode()) < 8192
     second = latest(evidence)
@@ -370,6 +685,17 @@ def test_standalone_retry(tmp_path, verifier):
     assert {path: verifier.sha256(path) for path in first_artifacts} == first_artifacts
     assert len(verifier.verify(second_reports)["coverage"]["passed"]) == 2
     assert handoff_status(repo, evidence, second) == "passed"
+    assert read(second / "run.json")["governing_job"] == "retry-native"
+    assert collect(repo, evidence, "retry-native", second)["collection"]["outcome"] == "passed"
+    handoff(repo, evidence, "evidence-confirm")
+    packet = handoff(repo, evidence, "review", "--prepare")
+    assert packet["evidence_collection"]["confirmed"]
+    assert not packet["evidence_collection"]["outstanding"]
+    assert packet["checks"][0]["status"] == "passed"
+    assert [(row["id"], row["collection"]["outcome"]) for row in packet["governing_jobs"]] == [
+        ("interrupted-native", "failed"), ("retry-native", "passed"),
+    ]
+    assert len(list(evidence.glob("check-*"))) == 2
 
     mixed = tmp_path / "mixed"
     shutil.copytree(second_reports, mixed)
