@@ -520,7 +520,7 @@ def _landing_control(checkout, record):
     return root
 
 
-def _landing_validation(registry, record, validation):
+def _landing_validation(registry, record, validation, current=None):
     if not isinstance(validation, dict):
         raise LifecycleError("Supply the current handoff verdict validation")
     verdict = validation.get("verdict")
@@ -529,11 +529,12 @@ def _landing_validation(registry, record, validation):
         raise LifecycleError("Landing requires the current verified verdict and any candidate-specific owner approval")
     if verdict == "APPROVE_WITH_OBSERVATIONS" and (
             validation.get("owner_approval_required") is not True
-            or not re.fullmatch("[a-f0-9]{64}", validation.get("observations_sha256") or "")):
+            or not isinstance(validation.get("observations_sha256"), str)
+            or not re.fullmatch("[a-f0-9]{64}", validation["observations_sha256"])):
         raise LifecycleError("Landing requires the handoff validation for the current candidate's observations")
-    context = validation.get("checkout_context") or {}
-    worker = context.get("checkout") or {}
-    if (context.get("status") != "verified" or context.get("role") != "main"
+    context = validation.get("checkout_context")
+    worker = context.get("checkout") if isinstance(context, dict) else None
+    if (not isinstance(worker, dict) or context.get("status") != "verified" or context.get("role") != "main"
             or context.get("flight") != record["flight"] or context.get("registry") != str(registry.directory)
             or context.get("repository") != record["repository"]
             or context.get("configuration_revision") != record["configuration"]["revision"]
@@ -541,7 +542,14 @@ def _landing_validation(registry, record, validation):
             or worker.get("dirty") is not False or worker.get("untracked") != []):
         raise LifecycleError("Landing validation must bind this flight's clean execution checkout and configuration")
     _text(validation.get("candidate"), "validated candidate")
-    return _oid(worker.get("commit"), "validated source head"), worker
+    head = _oid(worker.get("commit"), "validated source head")
+    if current is None:
+        from checkout_guard import observe
+        current = observe(worker["path"])
+    if (current["commit"] != head or current["branch"] != worker["branch"]
+            or current["git_dir"] != worker.get("git_dir") or current["dirty"] or current["untracked"]):
+        raise LifecycleError("Flight worker changed since review; obtain a verdict for its current source")
+    return head
 
 
 def _landing_inventory(record, inventory):
@@ -609,13 +617,16 @@ def _landing_pr(root, record, number, head, target):
     if checkout_guard._remote_repository(root).lower() != repository.lower():
         raise LifecycleError("Actual GitHub origin differs from the authorized repository")
     value = checkout_guard._gh(f"repos/{repository}/pulls/{number}", time.monotonic() + 30)
-    expected = [("base", target), ("head", record["checkout"]["branch"])]
-    if (not isinstance(value, dict) or value.get("number") != number
-            or any((value.get(side) or {}).get("ref") != branch
-                   or ((value.get(side) or {}).get("repo") or {}).get("full_name", "").lower() != repository.lower()
-                   for side, branch in expected)
-            or value["head"].get("sha") != head):
-        raise LifecycleError("Actual PR repository, target, topic or head differs from the prepared landing")
+    if not isinstance(value, dict) or value.get("number") != number:
+        raise LifecycleError("Actual provider response does not identify the exact PR")
+    for side, branch in (("base", target), ("head", record["checkout"]["branch"])):
+        ref = value.get(side)
+        repo = ref.get("repo") if isinstance(ref, dict) else None
+        name = repo.get("full_name") if isinstance(repo, dict) else None
+        if not isinstance(name, str) or name.lower() != repository.lower() or ref.get("ref") != branch:
+            raise LifecycleError("Actual PR repository, target or topic differs from the prepared landing")
+    if value["head"].get("sha") != head:
+        raise LifecycleError("Actual PR head differs from the prepared landing")
     return value
 
 
@@ -635,11 +646,8 @@ def prepare_landing(checkout, registry, flight, *, pull_request, validation, pol
         raise LifecycleError("The recorded landing decision has no matching scoped delivery grant")
     if type(pull_request) is not int or pull_request <= 0 or record["pull_requests"] not in ([], [pull_request]):
         raise LifecycleError("Landing requires its exact repository-qualified PR")
-    head, reviewed = _landing_validation(registry, record, validation)
     current = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase="delivery", policy=policy)["checkout"]
-    if (current["commit"] != head or current["git_dir"] != reviewed.get("git_dir")
-            or current["dirty"] or current["untracked"]):
-        raise LifecycleError("Flight worker changed since review; obtain a verdict for its current source")
+    head = _landing_validation(registry, record, validation, current)
     target = previous["target"]
     provider = _landing_pr(root, record, pull_request, head, target)
     if provider.get("state") != "open" or provider.get("merged") is not False:
@@ -974,10 +982,10 @@ def _register_external_output(record, item):
     if _file_hash(receipt) != raw["sha256"]:
         raise LifecycleError("External output producer receipt digest differs")
     facts = json.loads(receipt.read_bytes())
-    if (facts.get("schema") != 1 or facts.get("flight") != record["flight"]
+    if (not isinstance(facts, dict) or facts.get("schema") != 1 or facts.get("flight") != record["flight"]
             or facts.get("repository") != record["repository"] or not isinstance(facts.get("files"), list)):
         raise LifecycleError("Producer receipt does not establish this flight's output ownership")
-    rows = [row for row in facts["files"] if row.get("path") == item["identity"]]
+    rows = [row for row in facts["files"] if isinstance(row, dict) and row.get("path") == item["identity"]]
     if len(rows) != 1 or rows[0].get("disposable") is not True:
         raise LifecycleError("Producer receipt does not identify the exact disposable output")
     with _external_file(no_links(item["identity"])) as (_, parent, output):
@@ -1410,7 +1418,13 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             raise LifecycleError("Merged target differs from the recorded flight target")
         remote_items = [row for row in cleanup["inventory"] if row["kind"] == "remote_branch"]
         remote_observation = None
-        if remote_items:
+        if accepted:
+            endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+            if endpoint != prepared["endpoint"]:
+                raise LifecycleError("Actual target endpoint changed after landing preparation")
+            target_tip = _advertised(root, endpoint, "refs/heads/" + _target_branch(target_ref))
+            remote_observation = {"available": True, "target_tip": target_tip}
+        elif remote_items:
             endpoint = _push_endpoint(root, remote_items[0]["remote"], record["repository"]["id"])
             if endpoint != remote_items[0]["endpoint"]:
                 raise LifecycleError("Actual push endpoint changed after launch registration")
@@ -2927,9 +2941,12 @@ def main(argv=None):
         else:
             _text(args.flight, "flight")
             if args.action in ("record-landing", "prepare-landing"):
+                _, _, flight_record = _read(args.registry, args.flight)
+                disposable = [Path(row["path"]) for row in [flight_record["checkout"], *flight_record["children"]]
+                              if row["kind"] == "disposable-temporary"]
                 for submission in (args.decision, args.validation):
                     if submission is not None:
-                        _private_file(submission, [])
+                        _private_file(submission, disposable)
                 if args.action == "record-landing":
                     result = record_landing(args.checkout, args.registry, args.flight, read(args.decision),
                                             validation=read(args.validation))

@@ -162,6 +162,8 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertNotEqual(previous["candidate"], current["candidate"])
             with self.assertRaises(ValueError):
                 self.record_landing(self.decision(), validation=current)
+            with self.assertRaisesRegex(ValueError, "worker changed since review"):
+                self.record_landing(self.decision(), validation=previous)
             self.assertEqual(self.registry.get("fixture")["grants"], old_grants)
             self.assert_worker_present()
 
@@ -264,6 +266,15 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             preserved_copy = Path(self.saved_assets["files"][0]["copy"])
             retained = {path: path.read_bytes() for path in (outside, review, history, preserved_copy, active)}
 
+            false_receipt = self.evidence("incorrect-private-output.json", {
+                "schema": 1, "flight": "fixture", "repository": self.registry.get("fixture")["repository"],
+                "files": [{"path": str(review), "sha256": self.pointer(review)["sha256"],
+                           "mode": stat.S_IMODE(review.stat().st_mode), "disposable": True}],
+            })
+            with self.assertRaisesRegex(ValueError, "overlaps.*private evidence"):
+                self.record_landing(self.decision(outputs=[{"kind": "external_output", "identity": str(review),
+                                                            "producer": false_receipt}]))
+            self.assertEqual(self.registry.get("fixture")["grants"]["cleanup"], [])
             self.record_landing(self.decision(outputs=outputs))
             self.prepare()
             self.integrate()
