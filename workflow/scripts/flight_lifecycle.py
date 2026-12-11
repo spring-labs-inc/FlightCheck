@@ -6,8 +6,9 @@ Read-only planning/integration helpers never fetch or prune repository state.
 """
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -20,13 +21,14 @@ import time
 import tarfile
 
 import launch_detection
-from flight_associations import (AssociationError, Registry, encoded, repository_identity,
+from flight_associations import (AssociationError, Registry, encoded, no_links, repository_identity,
                                  reservation_conflicts)
 
 PROTOCOL = "required-v1"
 KINDS = {"worktree": "worktree", "temporary worktree": "worktree",
          "local_branch": "local_branch", "local branch": "local_branch",
          "remote_branch": "remote_branch", "actual remote branch": "remote_branch",
+         "external_output": "external_output",
          "native_operation": "native_operation", "unresolved_native_operation": "native_operation"}
 MAX_FILES = 10000
 from project_config import DISPOSITION_REASONS
@@ -200,12 +202,16 @@ def _artifact(value):
     if not isinstance(value, dict) or value.get("kind") not in KINDS:
         raise LifecycleError("Cleanup inventory requires explicit artifact kinds")
     kind = KINDS[value["kind"]]
-    identity = value.get("identity") or value.get("path" if kind == "worktree" else "ref")
+    identity = value.get("identity") or value.get("path" if kind in ("worktree", "external_output") else "ref")
     if kind == "worktree":
         _text(identity, "worktree path")
         if not Path(identity).is_absolute():
             raise LifecycleError("Worktree identity must be absolute")
         identity = str(Path(identity).resolve())
+    elif kind == "external_output":
+        path = Path(_text(identity, "external output path"))
+        if not path.is_absolute() or str(path) != identity or ".." in path.parts:
+            raise LifecycleError("External output requires an exact absolute path")
     elif kind != "native_operation":
         identity = _ref(identity)
     else:
@@ -216,6 +222,14 @@ def _artifact(value):
     if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", identifier):
         raise LifecycleError("Artifact id is invalid")
     result = dict(key, id=identifier, owned_ignored_prefixes=_prefixes(value.get("owned_ignored_prefixes", [])))
+    if kind == "external_output":
+        producer = value.get("producer")
+        if (not isinstance(producer, dict) or set(producer) != {"reference", "sha256"}
+                or not isinstance(producer["sha256"], str) or not re.fullmatch("[a-f0-9]{64}", producer["sha256"])
+                or not Path(_text(producer["reference"], "output producer receipt")).is_absolute()
+                or result["owned_ignored_prefixes"] or value.get("retain")):
+            raise LifecycleError("External output requires exact private producer evidence and removal scope")
+        result["producer"] = copy.deepcopy(producer)
     if "retain" in value:
         if type(value["retain"]) is not bool:
             raise LifecycleError("Retention intent must be a boolean")
@@ -306,7 +320,12 @@ def _grant(record, reference):
                if isinstance(grant, dict) and grant.get("authority") == "owner" and grant.get("reference") == reference]
     if len(matches) != 1 or not isinstance(matches[0].get("inventory"), list) or not matches[0]["inventory"]:
         raise LifecycleError("Concrete cleanup inventory is not covered by an explicit current owner grant")
-    return matches[0]
+    grant = matches[0]
+    if "landing_choice" in grant and (grant["landing_choice"] != "Land and clean up"
+            or grant.get("flight") != record["flight"] or grant.get("repository") != record["repository"]
+            or grant.get("target") != _target_branch(record["delivery"].get("target"))):
+        raise LifecycleError("Combined cleanup grant does not match this flight, repository and target")
+    return grant
 
 
 def _disposition_grant(record, reference, requested):
@@ -392,6 +411,15 @@ def _advertised(root, endpoint, ref):
 def register_cleanup(checkout, registry, flight, *, inventory, reference):
     registry, state, record = _read(registry, flight)
     root = _root(checkout, record)
+    record, idempotent = _register_cleanup(root, registry, state, record, inventory, reference)
+    if idempotent:
+        return {"schema": 1, "status": "registered", "flight": flight, "record": record, "idempotent": True}
+    saved = registry.save(record, expected_revision=state["revision"])
+    return {"schema": 1, "status": "registered", "flight": flight, "record": saved["record"], "registry_revision": saved["revision"]}
+
+
+def _register_cleanup(root, registry, state, record, inventory, reference):
+    flight = record["flight"]
     if record["lifecycle"]["state"] not in ("active", "review"):
         raise LifecycleError("Only this active flight may register its cleanup contract")
     _text(reference, "owner disposition reference")
@@ -425,10 +453,10 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
             raise LifecycleError("Ignored-file ownership exceeds the explicit cleanup grant")
         if item.get("git_managed") != by_key[_key(item)].get("git_managed"):
             raise LifecycleError("Ordinary Git removal requires the exact explicit owner classification")
-        if item["kind"] == "native_operation" and item != by_key[_key(item)]:
-            raise LifecycleError("Unresolved native observations/reservations must match the owner inventory")
+        if item["kind"] in ("native_operation", "external_output") and item != by_key[_key(item)]:
+            raise LifecycleError("Native reservations and external outputs must match the exact owner inventory")
     if existing.get("inventory"):
-        return {"schema": 1, "status": "registered", "flight": flight, "record": record, "idempotent": True}
+        return record, True
     for item in requested:
         if item["kind"] == "worktree":
             owned = next((row for row in [record["checkout"], *record["children"]] if row["path"] == item["identity"]), None)
@@ -451,6 +479,11 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
         elif item["kind"] == "remote_branch":
             endpoint = _push_endpoint(root, item["remote"], record["repository"]["id"])
             item.update(endpoint=endpoint, initial_oid=_advertised(root, endpoint, item["identity"]))
+        elif item["kind"] == "external_output":
+            if grant.get("landing_choice") != "Land and clean up":
+                raise LifecycleError("External output requires the combined flight-scoped cleanup grant")
+            _external_scope(root, registry, state["records"], record, item, inventory=requested)
+            item["output_binding"] = _register_external_output(record, item)
     # Save the input shape separately from enriched observed facts for exact,
     # idempotent registration; neither prefixes nor discovery expand this list.
     record["cleanup"].update(state="registered", inventory=requested, reference=reference,
@@ -461,8 +494,7 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
     if retention is not None:
         record["cleanup"]["registration"].update(retention_policy=retention,
                                                   retention_policy_sha256=_hash(retention))
-    saved = registry.save(record, expected_revision=state["revision"])
-    return {"schema": 1, "status": "registered", "flight": flight, "record": saved["record"], "registry_revision": saved["revision"]}
+    return record, False
 
 
 def _target_branch(reference):
@@ -478,6 +510,299 @@ def _target_branch(reference):
     if reference.startswith("refs/"):
         raise LifecycleError("Unsupported delivery target ref")
     return reference
+
+
+def _landing_control(checkout, record):
+    root = _root(checkout, record)
+    if any(str(root) == item["path"] and item["kind"] == "disposable-temporary"
+           for item in [record["checkout"], *record["children"]]):
+        raise LifecycleError("Use retained same-clone control outside the disposable execution checkout")
+    return root
+
+
+def _landing_validation(registry, record, validation, current=None):
+    if not isinstance(validation, dict):
+        raise LifecycleError("Supply the current handoff verdict validation")
+    verdict = validation.get("verdict")
+    if (verdict not in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")
+            or validation.get("ready_for_approval") is not True or validation.get("blockers") != []):
+        raise LifecycleError("Landing requires the current verified verdict and any candidate-specific owner approval")
+    if verdict == "APPROVE_WITH_OBSERVATIONS" and (
+            validation.get("owner_approval_required") is not True
+            or not isinstance(validation.get("observations_sha256"), str)
+            or not re.fullmatch("[a-f0-9]{64}", validation["observations_sha256"])):
+        raise LifecycleError("Landing requires the handoff validation for the current candidate's observations")
+    context = validation.get("checkout_context")
+    worker = context.get("checkout") if isinstance(context, dict) else None
+    if (not isinstance(worker, dict) or context.get("status") != "verified" or context.get("role") != "main"
+            or context.get("flight") != record["flight"] or context.get("registry") != str(registry.directory)
+            or context.get("repository") != record["repository"]
+            or context.get("configuration_revision") != record["configuration"]["revision"]
+            or worker.get("path") != record["checkout"]["path"] or worker.get("branch") != record["checkout"]["branch"]
+            or worker.get("dirty") is not False or worker.get("untracked") != []):
+        raise LifecycleError("Landing validation must bind this flight's clean execution checkout and configuration")
+    _text(validation.get("candidate"), "validated candidate")
+    head = _oid(worker.get("commit"), "validated source head")
+    if current is None:
+        from checkout_guard import observe
+        current = observe(worker["path"])
+    if (current["commit"] != head or current["branch"] != worker["branch"]
+            or current["git_dir"] != worker.get("git_dir") or current["dirty"] or current["untracked"]):
+        raise LifecycleError("Flight worker changed since review; obtain a verdict for its current source")
+    return {"head": head, "candidate": validation["candidate"],
+            "observations_sha256": validation.get("observations_sha256")}
+
+
+def _landing_inventory(record, inventory):
+    if not isinstance(inventory, list):
+        raise LifecycleError("Combined landing requires an explicit artifact inventory")
+    rows = [_artifact(item) for item in inventory]
+    branch = _ref("refs/heads/" + _text(record["checkout"]["branch"], "flight topic branch"))
+    required = {(kind, branch) for kind in ("local_branch", "remote_branch")}
+    required.update(("worktree", item["path"]) for item in [record["checkout"], *record["children"]]
+                    if item["kind"] == "disposable-temporary")
+    if (not required <= {(row["kind"], row["identity"]) for row in rows}
+            or [(row["identity"]) for row in rows if row["kind"] == "remote_branch"] != [branch]):
+        raise LifecycleError("Account for each disposable checkout and the exact local and GitHub PR topic refs")
+    return rows
+
+
+def _landing_grant_scope(decision):
+    scopes = {key: decision[key] for key in ("schema", "authority", "reference", "flight", "repository", "target")}
+    if "candidate_binding" in decision:
+        scopes["candidate_binding"] = decision["candidate_binding"]
+    return dict(scopes, landing_choice=decision["choice"])
+
+
+def _open_landing_pr(root, record, number, binding, target):
+    provider = _landing_pr(root, record, number, target)
+    if provider.get("state") != "open" or provider.get("merged") is not False:
+        raise LifecycleError("The exact PR is not open and unmerged; reconcile the actual delivery")
+    if provider["head"].get("sha") != binding["head"]:
+        raise LifecycleError("Actual PR head differs from the approved landing candidate")
+
+
+def record_landing(checkout, registry, flight, decision, *, validation=None):
+    """Record an explicit owner choice and its independently scoped grants."""
+    registry, state, record = _read(registry, flight)
+    root = _landing_control(checkout, record)
+    if not isinstance(decision, dict):
+        raise LifecycleError("An explicit owner landing decision is required")
+    choice = decision.get("choice")
+    target = _target_branch(record["delivery"].get("target"))
+    reference = _text(decision.get("reference"), "owner landing decision reference")
+    combined = choice == "Land and clean up"
+    if (decision.get("schema") != 1 or decision.get("authority") != "owner"
+            or choice not in ("Land", "Land and clean up") or decision.get("flight") != flight
+            or decision.get("repository") != record["repository"] or _target_branch(decision.get("target")) != target
+            or set(decision) != {"schema", "authority", "choice", "reference", "flight", "repository", "target"}
+            | ({"inventory"} if combined else set())):
+        raise LifecycleError("Owner choice must bind this flight, repository, target and exact cleanup scope")
+    candidate_binding = _landing_validation(registry, record, validation) if validation is not None else None
+    decision = dict(decision, target=target)
+    if candidate_binding is not None:
+        decision["candidate_binding"] = candidate_binding
+    if combined:
+        decision["inventory"] = _landing_inventory(record, decision["inventory"])
+    landing = record.setdefault("landing", {"decisions": []})
+    history = landing["decisions"]
+    if history and history[-1] == decision:
+        return {"status": "recorded", "choice": choice, "flight": flight, "idempotent": True}
+    if (record["lifecycle"]["state"] not in ("active", "review") or landing.get("verified_delivery")
+            or (record.get("cleanup") or {}).get("frozen_binding")
+            or any(old["reference"] == reference for old in history)):
+        raise LifecycleError("Recorded landing or cleanup scope cannot be replaced; reconcile the original decision")
+    existing = (record.get("cleanup") or {}).get("registration", {}).get("requested")
+    if existing is not None and (not combined or decision["inventory"] != existing):
+        raise LifecycleError("Renewed landing authority must preserve the exact registered cleanup inventory")
+    if history and candidate_binding is None:
+        raise LifecycleError("Renewed landing authority needs the current approved candidate")
+    if landing.get("prepared"):
+        prepared = landing["prepared"]
+        _open_landing_pr(root, record, prepared["pull_request"], candidate_binding, target)
+    scopes = _landing_grant_scope(decision)
+    grants = record["grants"]
+    if not isinstance(grants.setdefault("delivery", []), list):
+        raise LifecycleError("Preserve the existing delivery grant; reconcile its recorded format")
+    grants["delivery"].append(dict(scopes, operation="merge"))
+    landing["decisions"].append(decision)
+    record["grant_reference"] = reference
+    if combined:
+        if not isinstance(grants.setdefault("cleanup", []), list):
+            raise LifecycleError("Preserve the existing cleanup grant; reconcile its recorded format")
+        grants["cleanup"].append(dict(scopes, inventory=[item for item in decision["inventory"] if not item.get("retain")]))
+        if existing is None:
+            record, _ = _register_cleanup(root, registry, state, record, decision["inventory"], reference)
+    registry.save(record, expected_revision=state["revision"])
+    return {"status": "recorded", "choice": choice, "flight": flight}
+
+
+def _landing_pr(root, record, number, target):
+    import checkout_guard
+    repository = record["repository"]["id"]
+    if checkout_guard._remote_repository(root).lower() != repository.lower():
+        raise LifecycleError("Actual GitHub origin differs from the authorized repository")
+    value = checkout_guard._gh(f"repos/{repository}/pulls/{number}", time.monotonic() + 30)
+    if not isinstance(value, dict) or value.get("number") != number:
+        raise LifecycleError("Actual provider response does not identify the exact PR")
+    for side, branch in (("base", target), ("head", record["checkout"]["branch"])):
+        ref = value.get(side)
+        repo = ref.get("repo") if isinstance(ref, dict) else None
+        name = repo.get("full_name") if isinstance(repo, dict) else None
+        if not isinstance(name, str) or name.lower() != repository.lower() or ref.get("ref") != branch:
+            raise LifecycleError("Actual PR repository, target or topic differs from the prepared landing")
+    return value
+
+
+def prepare_landing(checkout, registry, flight, *, pull_request, validation, policy=None):
+    """Bind the existing provider merge step to its exact accepted candidate."""
+    import checkout_guard
+    registry, state, record = _read(registry, flight)
+    root = _landing_control(checkout, record)
+    landing = record.get("landing") or {}
+    decisions = landing.get("decisions", [])
+    if not decisions or record["lifecycle"]["state"] not in ("active", "review"):
+        raise LifecycleError("Record the owner's landing choice before preparing the merge")
+    previous = decisions[-1]
+    grants = record["grants"].get("delivery", [])
+    if dict(_landing_grant_scope(previous), operation="merge") not in grants:
+        raise LifecycleError("The recorded landing decision has no matching scoped delivery grant")
+    if type(pull_request) is not int or pull_request <= 0 or record["pull_requests"] not in ([], [pull_request]):
+        raise LifecycleError("Landing requires its exact repository-qualified PR")
+    current = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase="delivery", policy=policy)["checkout"]
+    candidate_binding = _landing_validation(registry, record, validation, current)
+    if previous.get("candidate_binding", candidate_binding) != candidate_binding:
+        raise LifecycleError("The landing decision approved a different candidate; record the current owner's decision")
+    head = candidate_binding["head"]
+    target = previous["target"]
+    _open_landing_pr(root, record, pull_request, candidate_binding, target)
+    endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+    prepared = {"pull_request": pull_request, "candidate": validation["candidate"], "head": head,
+                "source_base": record["checkout_guard"]["base"]["commit"], "target": target,
+                "reference": previous["reference"], "validation_sha256": _hash(validation),
+                "endpoint": endpoint, "candidate_binding": candidate_binding}
+    if previous["choice"] == "Land and clean up":
+        grant = _grant(record, previous["reference"])
+        if (grant.get("candidate_binding", candidate_binding) != candidate_binding
+                or grant.get("inventory") != [row for row in previous["inventory"] if not row.get("retain")]):
+            raise LifecycleError("Cleanup grant does not match the prepared candidate and recorded inventory")
+        prepared["cleanup_grant_sha256"] = _hash(grant)
+    prior = landing.get("prepared")
+    if prior and all(prior.get(key) == value for key, value in prepared.items() if key != "validation_sha256"):
+        prepared = prior
+    if prior and prior != prepared:
+        if (prior["reference"] == prepared["reference"] or landing.get("verified_delivery")
+                or any(prior[key] != prepared[key] for key in ("pull_request", "target", "endpoint", "source_base"))):
+            raise LifecycleError("Changed preparation needs a new decision for the same open PR and target")
+        landing.setdefault("preparation_history", []).append(prior)
+    if prior != prepared:
+        landing["prepared"] = prepared
+        record["pull_requests"] = [pull_request]
+        registry.save(record, expected_revision=state["revision"])
+    return {"status": "prepared", "flight": flight, "head": head, "target": target, "pull_request": pull_request,
+            "next_action": "Verify required CI and protection, merge this exact PR head, then run finish-landing from stable control"}
+
+
+@contextmanager
+def _landing_execution(registry, flight):
+    registry._private(create=False)
+    fd = os.open(registry.directory / ("landing-" + _hash(flight)[:24] + ".lock"),
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise LifecycleError("Another landing continuation owns this flight; inspect its recorded outcome before retrying") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def finish_landing(checkout, registry, flight, *, policy=None, client_state=None, preservation=None,
+                   native_cleanup=None):
+    """Continue the ordinary landing from verified provider merge through disposition."""
+    registry = _registry(registry)
+    with _landing_execution(registry, flight):
+        return _finish_landing(checkout, registry, flight, policy, client_state, preservation, native_cleanup)
+
+
+def _finish_landing(checkout, registry, flight, policy, client_state, preservation, native_cleanup):
+    from checkout_guard import release
+    _, state, record = _read(registry, flight)
+    root = _landing_control(checkout, record)
+    landing = record.get("landing") or {}
+    latest = landing.get("prepared")
+    if not latest:
+        raise LifecycleError("Landing is not prepared; use retrospective for incomplete historical cleanup")
+    pending = {"flight": flight, "status": "merged with cleanup pending", "ready": False, "complete": False}
+    try:
+        provider = _landing_pr(root, record, latest["pull_request"], latest["target"])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if not landing.get("verified_delivery"):
+            raise
+        return dict(pending, blockers=[str(error)],
+                    next_action="Restore observation of the original merged PR, then resume its recorded cleanup")
+    if provider.get("merged") is not True:
+        same_head = provider["head"].get("sha") == latest["head"]
+        return {"flight": flight, "status": "landing pending", "ready": False, "complete": False,
+                "blockers": ["The prepared PR is not verified merged" if same_head
+                             else "The current PR head differs from its recorded preparation"],
+                "next_action": "Observe the exact PR merge, then rerun finish-landing" if same_head
+                else "Verify the open PR and record a current approved decision before preparing again"}
+    # A renewed owner decision can coexist with an in-flight exact-head merge.
+    # Match the actual delivery to an approved preparation, never to the latest
+    # decision alone. Once selected, resume only the original matched preparation.
+    pinned = landing.get("merged_preparation")
+    preparations = [pinned] if pinned else [latest, *reversed(landing.get("preparation_history", []))]
+    merged_head = provider["head"].get("sha")
+    prepared = next((value for value in preparations if value["head"] == merged_head), None)
+    if prepared is None:
+        return dict(pending, blockers=["The actual merged PR head does not match any eligible recorded preparation"],
+                    merged_head=merged_head,
+                    next_action="Reconcile the actual merge and original approved preparation from stable control")
+    choice = next(decision["choice"] for decision in landing["decisions"]
+                  if decision["reference"] == prepared["reference"])
+    try:
+        actual = _normalize_delivery(provider, prepared["source_base"])
+        endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+        if endpoint != prepared["endpoint"]:
+            raise LifecycleError("Actual push endpoint changed since landing preparation")
+        tip = _advertised(root, endpoint, "refs/heads/" + prepared["target"])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return dict(pending, blockers=[str(error)],
+                    next_action="Verify the original merged PR and its exact target endpoint from stable control")
+    integration = integration_status(root, prepared["head"], prepared["target"], delivery=actual,
+                                     remote_observation={"available": True, "target_tip": tip})
+    if not integration["verified"]:
+        return dict(pending, blockers=integration["blockers"], integration=integration,
+                    next_action="Verify the prepared source at the actual target and fetch missing objects from stable control")
+    if landing.get("verified_delivery", actual) != actual:
+        return dict(pending, blockers=["Verified delivery differs from the already recorded merge"],
+                    next_action="Reconcile the original merged PR observation without changing the cleanup lease")
+    if "verified_delivery" not in landing:
+        landing["merged_preparation"] = prepared
+        landing["verified_delivery"] = actual
+        record["lifecycle"].update(state="merged", disposition=pending["status"])
+        registry.save(record, expected_revision=state["revision"])
+    if choice != "Land and clean up":
+        return dict(pending, blockers=["The owner granted merge only"], integration=integration,
+                    next_action="Use separately scoped disposition authority or the existing owner reconciliation route")
+    options = dict(policy=policy, client_state=client_state, preservation=preservation)
+    result = integration
+    try:
+        if record["lifecycle"]["state"] != "closed":
+            planned = plan(root, registry, flight, **options)
+            result = apply(root, registry, flight, planned, native_cleanup=native_cleanup, **options)
+            if not result.get("disposition_complete"):
+                return dict(result, **pending, next_action="Resolve the reported artifact blockers, then rerun finish-landing with the recorded scope")
+        closed = release(registry, flight, prepared["reference"], control_checkout=root, **options)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return dict(result, **pending, blockers=[*result.get("blockers", []), str(error)],
+                    next_action="Re-observe the recorded artifact outcomes and retry finish-landing from stable control")
+    disposition = closed["record"]["cleanup"]["closure"]
+    return dict(disposition, status=("cleanup complete" if disposition["cleanup_complete"]
+                                    else "closed with retained artifacts"),
+                ready=True, complete=True, release="verified")
 
 
 def _normalize_delivery(value, source_base=None):
@@ -632,12 +957,186 @@ def _file_hash(path):
     return digest.hexdigest()
 
 
+def _producer_document(path, sha256, mismatch):
+    # The digest must authenticate the facts this invocation actually uses,
+    # even if the producer replaces the pathname while publishing a receipt.
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha256:
+        raise LifecycleError(mismatch)
+    return json.loads(raw)
+
+
+def _external_scope(root, registry, records, record, item, *, inventory=None, output_preservation=()):
+    path = no_links(item["identity"])
+    protected = [root, registry.directory, Path(record["repository"]["git_common_dir"]),
+                 Path(os.environ.get("FLIGHTCHECK_STATE_DIR") or
+                      Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "flightcheck"),
+                 Path(item["producer"]["reference"])]
+    protected.extend(Path(entry["path"]) for entry in launch_detection._worktrees(root))
+    items = (record.get("cleanup") or {}).get("inventory", []) if inventory is None else inventory
+    protected.extend(Path(row["producer"]["reference"]) for row in items if row["kind"] == "external_output")
+    for owner in records:
+        protected.extend(Path(entry["path"]) for entry in [owner["checkout"], *owner["children"]])
+        evidence = owner["configuration"]["values"].get("evidence_dir")
+        if evidence:
+            protected.append(Path(evidence))
+        cleanup = owner.get("cleanup") or {}
+        protected.extend(Path(row["producer"]["reference"]) for row in cleanup.get("inventory", [])
+                         if row["kind"] == "external_output")
+        for event in cleanup.get("operations", []):
+            proof = event.get("preservation") or {}
+            protected.extend(Path(row["copy"]) for row in proof.get("files", []) if row.get("copy"))
+            protected.extend(Path(value) for value in proof.get("retained_outputs", []))
+            if event.get("event") == "external_preservation":
+                protected.extend(Path(path) for raw in event["receipts"] for path in raw["paths"])
+        if owner["flight"] != record["flight"] and owner["lifecycle"]["state"] != "closed":
+            protected.extend(Path(row["identity"]) for row in cleanup.get("inventory", [])
+                             if row["kind"] == "external_output")
+    protected.extend(Path(path) for raw in output_preservation for path in raw["paths"])
+    candidates = {str(parent).casefold() for parent in (path, *path.parents)}
+    if any(str(value.resolve()).casefold() in candidates for value in protected):
+        raise _Preserve("protected", "External output overlaps a checkout, private evidence, producer receipt, preservation copy or another owner")
+    return path
+
+
+@contextmanager
+def _external_file(path):
+    """Observe and lock an exact single-link file in an owner-controlled directory."""
+    with ExitStack() as resources:
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, parent)
+        directory = os.fstat(parent)
+        if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
+            raise _Preserve("protected", "External output directory is writable by other users")
+        parent_identity = [directory.st_dev, directory.st_ino]
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            yield parent, parent_identity, None
+            return
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or before.st_nlink != 1:
+                raise _Preserve("protected", "Output is shared or is not an owned, single-link regular file")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise _Preserve("active", "The output is locked by an active producer") from error
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+            after = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if _file_identity(before) != _file_identity(after) or not os.path.samestat(directory, path.parent.stat()):
+                raise _Preserve("unfinished_work", "External output changed during observation")
+            yield parent, parent_identity, {"file": _file_identity(after), "sha256": digest.hexdigest()}
+
+
+def _file_identity(info):
+    return [info.st_dev, info.st_ino, info.st_nlink, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _register_external_output(record, item):
+    # The receipt is part of the frozen scope, not a glob or caller-supplied
+    # claim that an arbitrary external path is disposable.
+    raw = item["producer"]
+    receipt = _private_file(raw["reference"], [Path(record["checkout"]["path"]),
+                                                  *(Path(entry["path"]) for entry in record["children"])])
+    facts = _producer_document(receipt, raw["sha256"], "External output producer receipt digest differs")
+    if (not isinstance(facts, dict) or facts.get("schema") != 1 or facts.get("flight") != record["flight"]
+            or facts.get("repository") != record["repository"] or not isinstance(facts.get("files"), list)):
+        raise LifecycleError("Producer receipt does not establish this flight's output ownership")
+    rows = [row for row in facts["files"] if isinstance(row, dict) and row.get("path") == item["identity"]]
+    if len(rows) != 1 or rows[0].get("disposable") is not True:
+        raise LifecycleError("Producer receipt does not identify the exact disposable output")
+    with _external_file(no_links(item["identity"])) as (_, parent, output):
+        if (not output or rows[0].get("sha256") != output["sha256"]
+                or rows[0].get("mode") != stat.S_IMODE(output["file"][3])):
+            raise LifecycleError("External output identity differs from the producer receipt")
+        return {"parent": parent, **output}
+
+
+def _external_state(path, item, *, remove=False):
+    expected = item["output_binding"]
+    with _external_file(path) as (parent_fd, parent, output):
+        if parent != expected["parent"]:
+            raise _Preserve("unfinished_work", "External output parent identity changed")
+        if output is None:
+            return "already_absent"
+        if output != {key: expected[key] for key in ("file", "sha256")}:
+            raise _Preserve("unfinished_work", "External output was replaced or changed")
+        if not remove:
+            return "eligible"
+        # Keep the producer lock and verified directory descriptor through the
+        # mutation. Repeat the identity comparison immediately before unlink.
+        live = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if _file_identity(live) != expected["file"] or not os.path.samestat(os.fstat(parent_fd), path.parent.stat()):
+            raise _Preserve("unfinished_work", "External output changed before removal")
+        os.unlink(path.name, dir_fd=parent_fd)
+        return "removed"
+
+
 def _ignored(root):
     raw = _git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z").stdout
     files = [os.fsdecode(name) for name in raw.split(b"\0") if name]
     if len(files) > MAX_FILES or len(raw) > 2 * 1024 * 1024:
         raise LifecycleError("Ignored-file inventory exceeds bounded coverage; preserve the worktree")
     return files
+
+
+def _preservation_producer(record, checkout, receipt, roots):
+    if receipt.get("flight") != record["flight"]:
+        raise LifecycleError("Preservation receipt belongs to another flight")
+    producer = receipt.get("producer")
+    if not isinstance(producer, dict) or not isinstance(producer.get("reference"), str):
+        raise LifecycleError("Ignored/private files need an exact producer reference")
+    producer_path = _private_file(producer.get("reference", ""), roots)
+    original = _producer_document(producer_path, producer.get("sha256"), "Producer provenance digest differs")
+    if (not isinstance(original, dict) or original.get("schema") != 1 or original.get("kind") != "generated-private-assets"
+            or original.get("flight") != record["flight"] or original.get("checkout") != checkout
+            or not original.get("source") or not original.get("reference")):
+        raise LifecycleError("Producer provenance does not establish this flight's generated assets")
+    return producer, original
+
+
+def _retained_output_paths(original, roots):
+    external = original.get("retained_outputs", [])
+    if not isinstance(external, list) or len(external) > MAX_FILES:
+        raise LifecycleError("Retained output inventory must be a bounded list")
+    for name in external:
+        path = Path(_text(name, "retained output path"))
+        # This manifest is accounting only. Never inspect the named outputs.
+        if (not path.is_absolute() or ".." in path.parts
+                or any(path == root or root in path.parents for root in roots)):
+            raise LifecycleError("Retained output must name an exact path outside disposable worktrees")
+    return sorted(set(external))
+
+
+def _current_output_preservation(record, preservation):
+    """Collect exact paths to protect even if the worktree cannot start removal."""
+    roots = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "worktree"]
+    checkout_paths = {str(root) for root in roots}
+    outputs = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "external_output"]
+    scope = {str(parent).casefold() for path in outputs for parent in (path, *path.parents)}
+    supplied = preservation if isinstance(preservation, list) else [preservation]
+    protected = []
+    for receipt in supplied:
+        if not isinstance(receipt, dict) or receipt.get("checkout") not in checkout_paths:
+            continue
+        producer, original = _preservation_producer(record, receipt["checkout"], receipt, roots)
+        paths = [producer["reference"], *_retained_output_paths(original, roots)]
+        files = receipt.get("files")
+        if not isinstance(files, list) or len(files) > MAX_FILES:
+            raise LifecycleError("Preservation copy inventory is unavailable or unbounded")
+        for row in files:
+            name = _text(row.get("copy") if isinstance(row, dict) else None, "preservation copy")
+            if not Path(name).is_absolute():
+                raise LifecycleError("Preservation copy must name an exact external path")
+            paths.append(name)
+        resolved = {str(Path(path).resolve()) for path in paths}
+        conflicts = sorted(path for path in resolved if path.casefold() in scope)
+        if conflicts:
+            protected.append({"checkout": receipt["checkout"], "producer": producer, "paths": conflicts})
+    return protected
 
 
 def _preserved(record, item, files, preservation):
@@ -649,19 +1148,7 @@ def _preserved(record, item, files, preservation):
     if len(receipts) != 1:
         raise LifecycleError("Ignored/private files require one exact external preservation receipt")
     receipt = receipts[0]
-    if receipt.get("flight") != record["flight"]:
-        raise LifecycleError("Preservation receipt belongs to another flight")
-    producer = receipt.get("producer")
-    if not isinstance(producer, dict) or not isinstance(producer.get("reference"), str):
-        raise LifecycleError("Ignored/private files need an exact producer reference")
-    producer_path = _private_file(producer.get("reference", ""), roots)
-    if _file_hash(producer_path) != producer.get("sha256"):
-        raise LifecycleError("Producer provenance digest differs")
-    original = json.loads(producer_path.read_bytes())
-    if (not isinstance(original, dict) or original.get("schema") != 1 or original.get("kind") != "generated-private-assets"
-            or original.get("flight") != record["flight"] or original.get("checkout") != item["identity"]
-            or not original.get("source") or not original.get("reference")):
-        raise LifecycleError("Producer provenance does not establish this flight's generated assets")
+    producer, original = _preservation_producer(record, item["identity"], receipt, roots)
     rows = receipt.get("files")
     if (not isinstance(rows, list) or len(rows) != len(files)
             or any(not isinstance(row, dict) or not isinstance(row.get("path"), str)
@@ -687,17 +1174,9 @@ def _preserved(record, item, files, preservation):
             raise LifecycleError("Generated private source/copy bytes or modes changed: " + name)
         observed.append({"path": name, "sha256": row["sha256"], "mode": row["mode"], "copy": str(target)})
     proof = {"verified": True, "producer": producer, "files": observed, "receipt_sha256": _hash(receipt)}
-    external = original.get("retained_outputs", [])
-    if not isinstance(external, list) or len(external) > MAX_FILES:
-        raise LifecycleError("Retained output inventory must be a bounded list")
-    for name in external:
-        path = Path(_text(name, "retained output path"))
-        # This manifest is accounting only. Never resolve or inspect external outputs.
-        if (not path.is_absolute() or ".." in path.parts
-                or any(path == root or root in path.parents for root in roots)):
-            raise LifecycleError("Retained output must name an exact path outside disposable worktrees")
+    external = _retained_output_paths(original, roots)
     if external:
-        proof["retained_outputs"] = sorted(set(external))
+        proof["retained_outputs"] = external
     return proof
 
 
@@ -843,7 +1322,7 @@ def _conflicting_reservations(records, record, item):
                     other["repository"]["git_common_dir"] != record["repository"]["git_common_dir"]):
                 continue
             matching = reservation_conflicts(other, ref=item["identity"])
-        elif item["kind"] == "worktree":
+        elif item["kind"] in ("worktree", "external_output"):
             matching = reservation_conflicts(other, path=item["identity"])
         else:
             continue
@@ -938,7 +1417,7 @@ def _dispositions(report, retention):
     report["retained_artifacts"] = []
     for row in report["artifacts"]:
         reservations = copy.deepcopy(row.get("reservations", {"paths": [], "refs": [], "names": []}))
-        if row["kind"] == "worktree":
+        if row["kind"] in ("worktree", "external_output"):
             reservations["paths"] = sorted(set(reservations.get("paths", []) + [row["identity"]]))
         elif row["kind"] in ("local_branch", "remote_branch"):
             reservations["refs"] = sorted(set(reservations.get("refs", []) + [row["identity"]]))
@@ -960,6 +1439,13 @@ def _dispositions(report, retention):
     for row in report["artifacts"]:
         if row["disposition"] == "pending":
             blockers.extend(row["id"] + ": " + reason for reason in row["blockers"])
+            if row["blockers"] and "next_action" not in row:
+                row["next_action"] = {
+                    "unfinished_work": "Preserve the changed artifact; reconcile its ownership before retrying the original lease.",
+                    "checked_out": "Resolve the checkout using this branch before retrying local ref removal.",
+                    "reappeared": "Keep the new artifact and reconcile its ownership without reusing the former removal.",
+                    "active": "Have the current owner verify the artifact is idle before resuming the recorded cleanup.",
+                }.get(row.get("reason_code"), "Re-observe the exact artifact and resolve the reported blocker before retrying.")
     report["blockers"] = blockers
     report["cleanup_complete"] = (not report["global_blockers"] and
                                   all(row["disposition"] == "cleanup_complete" for row in report["artifacts"]))
@@ -990,6 +1476,19 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
     if _hash(grant) != cleanup["grant_sha256"]:
         report["blockers"].append("Cleanup grant changed after registration; do not expand the existing plan")
         return report
+    accepted = None
+    if grant and "landing_choice" in grant:
+        landing = record.get("landing") or {}
+        prepared = landing.get("merged_preparation") or landing.get("prepared") or {}
+        accepted = landing.get("verified_delivery")
+        if not accepted or not prepared.get("cleanup_grant_sha256"):
+            report["blockers"].append("Combined cleanup awaits the prepared landing's verified merge and integration")
+            return report
+        current_grant = _grant(record, prepared["reference"])
+        if (_hash(current_grant) != prepared["cleanup_grant_sha256"]
+                or current_grant.get("inventory") != grant["inventory"]):
+            report["blockers"].append("Prepared cleanup authority no longer matches the exact registered inventory")
+            return report
     try:
         retention = _retention_policy(record)
         current_policy = _current_policy(root, record, policy)
@@ -1008,9 +1507,11 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             if owned is None or any(owned.get(key) != item.get(field) for key, field in
                                     (("branch", "branch"), ("management", "management"), ("kind", "classification"))):
                 report["blockers"].append("Registered worktree ownership changed; reconcile the flight association before cleanup")
-    source_tip = _record_head(root, record)
+    source_tip = accepted["head"] if accepted else _record_head(root, record)
     try:
-        actual_delivery = _frozen_delivery(root, record, source_tip, delivery)
+        actual_delivery = _frozen_delivery(root, record, source_tip, accepted if delivery is None and accepted else delivery)
+        if accepted and actual_delivery != accepted:
+            raise LifecycleError("Cleanup must use the recorded actual merge and accepted source head")
         if actual_delivery["repository"].lower() != record["repository"]["id"].lower():
             raise LifecycleError("Merged provider repository differs from the authorized flight")
         target_ref = record["delivery"].get("target") or "refs/heads/" + current_policy["default_branch"]
@@ -1018,7 +1519,13 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             raise LifecycleError("Merged target differs from the recorded flight target")
         remote_items = [row for row in cleanup["inventory"] if row["kind"] == "remote_branch"]
         remote_observation = None
-        if remote_items:
+        if accepted:
+            endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+            if endpoint != prepared["endpoint"]:
+                raise LifecycleError("Actual target endpoint changed after landing preparation")
+            target_tip = _advertised(root, endpoint, "refs/heads/" + _target_branch(target_ref))
+            remote_observation = {"available": True, "target_tip": target_tip}
+        elif remote_items:
             endpoint = _push_endpoint(root, remote_items[0]["remote"], record["repository"]["id"])
             if endpoint != remote_items[0]["endpoint"]:
                 raise LifecycleError("Actual push endpoint changed after launch registration")
@@ -1038,6 +1545,12 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
     worktrees = launch_detection._worktrees(root)
     worktree_by_path = {row["path"]: row for row in worktrees}
     planned_paths = {row["identity"] for row in cleanup["inventory"] if row["kind"] == "worktree"}
+    output_protection_error = None
+    if preservation is not None and any(item["kind"] == "external_output" for item in cleanup["inventory"]):
+        try:
+            report["output_preservation"] = _current_output_preservation(record, preservation)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            output_protection_error = str(error)
     for item in cleanup["inventory"]:
         row = {key: copy.deepcopy(item.get(key)) for key in ["id", "kind", "identity", "remote"]}
         row.update(state="eligible", expected_oid=head, observed_oid=None, blockers=[],
@@ -1099,11 +1612,11 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                     continue
                 if item["kind"] == "worktree" and any(x["path"] == item["identity"] for x in [other["checkout"], *other["children"]]):
                     raise _Preserve("active", "Another unfinished flight owns this worktree")
-                if item["kind"] != "worktree" and other["repository"]["id"] != record["repository"]["id"]:
+                if item["kind"] not in ("local_branch", "remote_branch") or other["repository"]["id"] != record["repository"]["id"]:
                     continue
                 if item["kind"] == "local_branch" and other["repository"]["git_common_dir"] != record["repository"]["git_common_dir"]:
                     continue
-                if item["kind"] != "worktree" and any(x.get("branch") == item["identity"][len("refs/heads/"):] for x in [other["checkout"], *other["children"]]):
+                if any(x.get("branch") == item["identity"][len("refs/heads/"):] for x in [other["checkout"], *other["children"]]):
                     raise _Preserve("active", "Branch is shared with another unfinished flight")
             if item["kind"] == "worktree":
                 path = Path(item["identity"])
@@ -1239,6 +1752,19 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                                     or intent.get("native_management") != native_observed):
                                 row["next_action"] = "Restore matching request evidence or reconcile its actual result with ack-native."
                                 raise _RequiredVerification("Pending native request evidence changed; reconcile the original request")
+                        raise problem
+            elif item["kind"] == "external_output":
+                if output_protection_error:
+                    raise _RequiredVerification("External output preservation could not be verified: " + output_protection_error)
+                path = _external_scope(root, registry, state["records"], record, item,
+                                       output_preservation=report.get("output_preservation", ()))
+                row["existence"] = "present" if _lexists(path) else "absent"
+                if completed and row["existence"] == "present":
+                    raise _Preserve("reappeared", "External output reappeared after verified disposal; preserve the replacement")
+                row["state"] = _external_state(path, item)
+                if row["state"] == "eligible":
+                    problem = _operation_problem(record, item, retention)
+                    if problem:
                         raise problem
             else:
                 name = item["identity"][len("refs/heads/"):]
@@ -1441,7 +1967,15 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
     selected = [row for row in fresh["artifacts"] if artifact_id is None or row["id"] == artifact_id]
     if not selected:
         raise LifecycleError("Artifact is outside the frozen authorized inventory")
-    order = {"worktree": 0, "remote_branch": 1, "local_branch": 2, "native_operation": 3}
+    if fresh.get("output_preservation"):
+        _, state, record = _read(registry, flight)
+        saved = [receipt for event in record["cleanup"]["operations"]
+                 if event.get("event") == "external_preservation" for receipt in event["receipts"]]
+        new = [receipt for receipt in fresh["output_preservation"] if receipt not in saved]
+        if new:
+            _persist(registry, flight, fresh["binding"], {"event": "external_preservation", "receipts": new},
+                     fresh["delivery"], expected_revision=fresh["registry_revision"])
+    order = {"worktree": 0, "external_output": 1, "remote_branch": 2, "local_branch": 3, "native_operation": 4}
     pending_requests = []
     native_acknowledgements = []
     for selected_row in sorted(selected, key=lambda row: order[row["kind"]]):
@@ -1486,6 +2020,18 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
                      expected_revision=current["registry_revision"])
         if row["state"] == "already_absent":
             _persist(registry, flight, current["binding"], dict(event, event="outcome", state="already_absent"), current["delivery"])
+            continue
+        if row["kind"] == "external_output":
+            try:
+                path = _external_scope(root, registry, state["records"], record, item,
+                                       output_preservation=current.get("output_preservation", ()))
+                outcome = _external_state(path, item, remove=True)
+                if _external_state(path, item) != "already_absent":
+                    raise LifecycleError("External output absence verification failed")
+                event.update(state=outcome)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                event.update(state="unknown", error=str(error))
+            _persist(registry, flight, current["binding"], dict(event, event="outcome"), current["delivery"])
             continue
         if row["kind"] == "worktree" and event["route"] == "native":
             request = {"operation_id": operation_id, "artifact_id": row["id"], "client": item["client"],
@@ -2205,6 +2751,11 @@ def _retro_artifact(root, record, records, item, normal, protected, worktrees, e
             state = _retro_worktree(item, row, worktrees)
         elif kind == "native_operation":
             state = "unknown"
+        elif kind == "external_output":
+            state = ("currently_absent" if normal.get("state") == "already_absent"
+                     else "present" if normal.get("state") == "eligible"
+                     else "changed" if normal.get("reason_code") in ("unfinished_work", "reappeared")
+                     else "unknown")
         else:
             if kind == "local_branch":
                 row["observed_oid"] = _local_ref(root, identity)
@@ -2478,7 +3029,9 @@ def closure_status(control_checkout, registry, flight, *, delivery=None, policy=
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner", "reconcile-owner", "retrospective", "status"))
+    parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner",
+                                          "reconcile-owner", "retrospective", "status", "record-landing",
+                                          "prepare-landing", "finish-landing"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path, required=True)
     parser.add_argument("--flight")
@@ -2495,6 +3048,7 @@ def main(argv=None):
     parser.add_argument("--amendment")
     parser.add_argument("--preservation", type=Path)
     parser.add_argument("--client-state", type=Path)
+    parser.add_argument("--validation", type=Path, help="Private current handoff verdict validation")
     args = parser.parse_args(argv)
     read = lambda path: json.loads(path.read_bytes()) if path else None
     try:
@@ -2505,7 +3059,25 @@ def main(argv=None):
                             pull_requests=args.pr, current_flight=args.current_flight)
         else:
             _text(args.flight, "flight")
-            if args.action == "register":
+            if args.action in ("record-landing", "prepare-landing"):
+                _, _, flight_record = _read(args.registry, args.flight)
+                disposable = [Path(row["path"]) for row in [flight_record["checkout"], *flight_record["children"]]
+                              if row["kind"] == "disposable-temporary"]
+                for submission in (args.decision, args.validation):
+                    if submission is not None:
+                        _private_file(submission, disposable)
+                if args.action == "record-landing":
+                    result = record_landing(args.checkout, args.registry, args.flight, read(args.decision),
+                                            validation=read(args.validation))
+                else:
+                    if len(args.pr) != 1:
+                        raise LifecycleError("prepare-landing requires exactly one --pr")
+                    result = prepare_landing(args.checkout, args.registry, args.flight, pull_request=args.pr[0],
+                                             validation=read(args.validation))
+            elif args.action == "finish-landing":
+                result = finish_landing(args.checkout, args.registry, args.flight,
+                                        client_state=read(args.client_state), preservation=read(args.preservation))
+            elif args.action == "register":
                 result = register_cleanup(args.checkout, args.registry, args.flight,
                                           inventory=read(args.inventory), reference=args.reference)
             elif args.action == "amend-owner":

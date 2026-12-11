@@ -309,6 +309,16 @@ Retain each review's actual role, candidate, coverage, findings, and disposition
 
 Before any provider write, verify the actual head, target, branch protections, required CI, and current grant. If the provider requires no CI, record it as inapplicable. A required check with no result stays pending. After an ambiguous provider response, inspect the actual remote state before retrying. Record the verified result.
 
+Offer the explicit [Land and clean up](../../docs/flight-lifecycle.md)
+choice at Plan or when the owner grants landing authority. Use `lifecycle
+record-landing` to bind that one decision to separate delivery and cleanup
+grants. Use `prepare-landing` with the current validated verdict before the
+ordinary provider merge. Continue with `finish-landing` from stable control
+as part of the same landing. It checks the actual merged PR and integration
+before using the recorded cleanup grant. Carry the verified closeout status
+to the card and keep exact blockers and next actions with the flight. Existing
+merge-only authority keeps its recorded scope.
+
 
 ## Acceptance proof and handoff preflight
 

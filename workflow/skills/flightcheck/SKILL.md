@@ -11,6 +11,8 @@ For a full flight, coordinate implementation workers and separate independent re
 
 In Plan, record the delivery policy, target and actual authority. Follow the ordinary PR and merge flow under the recorded grant once the final verdict and required approvals permit it. Ask only for missing authority. When work actually starts, run status-sync for the linked issue using the project’s mapped in_progress status and the existing tracker-status grant. Update the linked GitHub issue when authorized. Verify integration and accepted closeout before marking the flight complete.
 
+Offer **Land and clean up** at Plan or when the owner grants landing authority. Use the [landing continuation](../../../docs/flight-lifecycle.md) to record separate delivery and exact cleanup grants from that decision. Prepare with the current validated verdict, including any candidate-specific approval for observations. After the provider merge, continue through `lifecycle finish-landing` from retained same-clone control under the recorded scope. Report the verified disposition on the card and resume pending cleanup with its original leases. Existing merge-only grants keep their scope.
+
 ## Plan and implement
 
 Use the small first-flight guide linked from the [project workflow](../../../workflow/docs/development-workflow.md) when adopting the evidence helpers. Before editing, record scope, acceptance proof and delivery authority. Run the related-work detector and bind the actual native checkout and pinned base using the [checkout contract](../../../docs/checkout-verification.md). Follow its protection and isolation rules, and reconcile checkout changes before resuming work or delivering.
