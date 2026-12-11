@@ -16,6 +16,8 @@ import unittest
 PRODUCT = Path(os.environ.get('FLIGHTCHECK_PRODUCT_ROOT', Path(__file__).resolve().parents[1]))
 SCRIPTS = PRODUCT.resolve() / 'workflow/scripts'
 BOUNDARY = {'read_only': True, 'write_rejected': True}
+CHECKOUT_READER = dict(BOUNDARY, profile='checkout-and-evidence')
+EVIDENCE_READER = dict(BOUNDARY, profile='evidence-only')
 FINAL_ROUTES = ('review', 'resume', 'next-action')
 
 NATIVE_CHECK = '''
@@ -58,11 +60,22 @@ import os
 from pathlib import Path
 import sys
 
+checkout, profile = sys.argv[1:]
+
 def enforce_read_only(event, args):
     if event == 'open' and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
         raise PermissionError('fixture reviewer is read-only')
+    if (event == 'open' and profile == 'evidence-only' and isinstance(args[0], str)
+            and args[0].startswith(checkout + os.sep)):
+        raise PermissionError('fixture reviewer cannot read checkout files')
 
 sys.addaudithook(enforce_read_only)
+try:
+    (Path(checkout) / 'input-a').read_bytes()
+except PermissionError:
+    assert profile == 'evidence-only'
+else:
+    assert profile != 'evidence-only'
 paths = [Path(name) for name in json.load(sys.stdin)]
 try:
     paths[0].open('ab').close()
@@ -147,16 +160,19 @@ class GoverningEvidenceTests(unittest.TestCase):
     def collect(self, job, receipt):
         self.handoff('evidence-collect', '--job', job, '--receipt', str(receipt))
 
-    def probe(self, packet):
+    def probe(self, packet, session='fixture-reviewer', boundary=BOUNDARY):
         # Probe exact manifest bytes and write rejection through the fixture adapter.
         evidence = packet['incremental_evidence']
         paths = [row['path'] for row in evidence['access_manifest']['files']]
-        observed = subprocess.run([sys.executable, '-B', '-c', READ_ONLY_PROBE], input=json.dumps(paths),
-                                  capture_output=True, text=True, timeout=15)
+        observed = subprocess.run([sys.executable, '-B', '-c', READ_ONLY_PROBE, str(self.checkout),
+                                   boundary.get('profile', 'checkout-and-evidence')],
+                                  input=json.dumps(paths), capture_output=True, text=True, timeout=15)
         self.assertEqual(observed.returncode, 0, observed.stdout + observed.stderr)
+        reads = json.loads(observed.stdout)
+        self.assertEqual(reads, [dict(row, readable=True) for row in evidence['access_manifest']['files']])
         (self.evidence / 'reviewer-access.json').write_text(json.dumps({
-            'manifest_sha256': evidence['access_manifest_sha256'], 'session': 'fixture-reviewer',
-            'boundary': BOUNDARY, 'files': json.loads(observed.stdout),
+            'manifest_sha256': evidence['access_manifest_sha256'], 'session': session,
+            'boundary': boundary, 'files': reads,
         }))
 
     def review_file(self, packet, role='EVIDENCE'):
@@ -228,11 +244,12 @@ class GoverningEvidenceTests(unittest.TestCase):
                 self.collect(job, receipts[gate])
         if governing:
             self.handoff('evidence-confirm')
-        self.probe(self.handoff('review', expected=1)[1])
+        access = self.task.get('reviewer_access', {})
+        self.probe(self.handoff('review', expected=1)[1], **access)
         proof = self.handoff('review')[1]
         verdict = self.handoff('verdict', '--review', str(self.review_file(proof)))[1]
         self.assertTrue(verdict['ready_for_approval'])
-        self.probe(self.handoff('review', expected=None)[1])
+        self.probe(self.handoff('review', expected=None)[1], **access)
         packet = self.handoff('review')[1]
         self.assertEqual(self.dependencies(packet), {'a': 'accepted', 'b': 'accepted'})
         return receipts
@@ -240,6 +257,62 @@ class GoverningEvidenceTests(unittest.TestCase):
     @staticmethod
     def dependencies(packet):
         return {item['criterion']: item['state'] for item in packet['incremental_evidence']['dependencies']}
+
+    def ready_for_access_renewal(self):
+        self.task['reviewer_access'] = {'session': 'reviewer-a', 'boundary': CHECKOUT_READER}
+        self.initial_proof()
+        packet = self.handoff('review')[1]
+        self.assertTrue(packet['ready_for_review'])
+        self.assertTrue(packet['evidence_collection']['confirmed'])
+        self.assertEqual(packet['incremental_evidence']['access_status'], 'verified')
+        return packet
+
+    def test_access_stays_verified_on_repeat_preparation(self):
+        previous = self.ready_for_access_renewal()
+        self.assertEqual(self.handoff('review')[1], previous)
+
+    def assert_access_renewal(self, **change):
+        previous = self.ready_for_access_renewal()
+        original = previous['incremental_evidence']
+        report = self.evidence / 'reviewer-access.json'
+        former_report = report.read_bytes()
+        governing = self.evidence / 'governing-evidence.json'
+        former_governing = governing.read_bytes()
+        history = self.checkout / 'executed'
+        former_history = history.read_bytes()
+        paths = [row['path'] for row in original['access_manifest']['files']]
+        self.assertTrue(paths)
+        self.task['reviewer_access'].update(change)
+        result, pending = self.handoff('review', expected=None)
+        self.assertEqual(report.read_bytes(), former_report)
+
+        def assert_same_proof(packet):
+            evidence = packet['incremental_evidence']
+            self.assertEqual(packet['candidate'], previous['candidate'])
+            for key in ('decision_basis_sha256', 'access_manifest_sha256', 'access_manifest'):
+                self.assertEqual(evidence[key], original[key])
+            self.assertEqual(self.dependencies(packet), {'a': 'accepted', 'b': 'accepted'})
+            self.assertEqual(governing.read_bytes(), former_governing)
+            self.assertEqual(history.read_bytes(), former_history)
+
+        assert_same_proof(pending)
+        self.assertEqual((result.returncode, pending['ready_for_review'],
+                          pending['incremental_evidence']['access_status']), (1, False, 'pending'))
+        self.assertEqual(pending['blockers'], ['incremental reviewer access'])
+        self.assertEqual(pending['incremental_evidence']['access_delta'], paths)
+
+        self.probe(pending, **self.task['reviewer_access'])
+        _, restored = self.handoff('review')
+        assert_same_proof(restored)
+        self.assertTrue(restored['ready_for_review'])
+        self.assertEqual(restored['incremental_evidence']['access_status'], 'verified')
+        self.assertEqual(restored['incremental_evidence']['access_delta'], [])
+
+    def test_access_requires_fresh_probe_when_only_session_changes(self):
+        self.assert_access_renewal(session='reviewer-b')
+
+    def test_access_requires_fresh_probe_when_only_boundary_changes(self):
+        self.assert_access_renewal(boundary=EVIDENCE_READER)
 
     def test_delegated_refresh_holds_admission_and_stale_verdict(self):
         # Only the explicitly selected original-product control uses an external
@@ -440,6 +513,8 @@ class InstalledCollectionInstructionsTests(unittest.TestCase):
             self.assertIn('.flightcheck/scripts/handoff.py ' + command, body)
         self.assertIn('.flightcheck/scripts/capture_check.py', body)
         self.assertIn(('workflow/scripts/governing_evidence.py', '.flightcheck/scripts/governing_evidence.py'), paths)
+        for helper in ('handoff.py', 'proof.py'):
+            self.assertIn((f'workflow/scripts/{helper}', f'.flightcheck/scripts/{helper}'), paths)
         for client, location in (('codex', '.agents'), ('claude', '.claude')):
             with self.subTest(client=client):
                 installed = f'{location}/skills/flightcheck/SKILL.md'
