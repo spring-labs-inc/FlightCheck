@@ -90,5 +90,6 @@ def test_explicit_recovery_preserves_flight_and_route(execution):
                 "context": "local execution",
                 "codex": "$flightcheck-card",
                 "claude": "/flightcheck-card",
+                "selection": {"checkout": str(case.checkout.resolve()), "task": case.task},
             }
         assert case.protected_flight_state() == before

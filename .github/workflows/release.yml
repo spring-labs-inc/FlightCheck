@@ -41,7 +41,7 @@ jobs:
       - name: Contributor checks
         env:
           TMPDIR: ${{ runner.temp }}
-        run: python -B -m unittest discover -s tests
+        run: python -B -m pytest -v -p no:cacheprovider --durations=0 tests
       - name: Prepare exact tagged artifacts
         env:
           VERSION_TAG: ${{ inputs.tag }}

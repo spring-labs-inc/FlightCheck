@@ -48,15 +48,17 @@ Start with whitespace and the fast contributor checks:
 
 ```sh
 git diff --check
-python3 -B -m pytest -q -p no:cacheprovider tests/test_contributor_efficiency.py tests/test_contributor_docs.py
+python3 -B -m pytest -q -p no:cacheprovider tests/test_contributor_efficiency.py::ContributorEfficiencyTests::test_native_timing_and_identity_reporting tests/test_contributor_docs.py
 ```
 
 Unknown impact requires comprehensive coverage. Select affected native tests from the changed contract and its callers; the exact selection belongs in the flight, not a universal path selector. For a broad change, run the complete suite once after required CODE review:
 
 ```sh
-python3 -B -m unittest discover -s tests -v --durations 0
+python3 -B -m pytest -v -p no:cacheprovider --durations=0 tests
 ```
 
-`--durations` is an existing unittest option on Python 3.12+. On another supported contributor interpreter, use `python3 -B -m unittest discover -s tests`. The optional timing output does not raise the installed application's Python 3.9+ requirement. Governing runs use the configured interpreter and existing recorder/handoff, retain native IDs and phase timing, and keep report/build/cache output outside the checkout.
+The fast pass covers native reporting and contributor documentation. Include real cleanup, read-only audit, and release scenarios in affected qualification when their contracts or callers change. The comprehensive pass uses the pinned pytest runner for the same full test inventory as the release prepare job, including individually collected parameterized cases and portable adopter contracts. Governing runs use the configured interpreter and existing recorder/handoff, retain native IDs and phase timing, and keep report/build/cache output outside the checkout.
+
+For agent-facing qualification, redirect the recorder replay to a private file. Keep the recorder exit status, then summarize the exact attempt with `python3 -B tools/qualification_summary.py /private/evidence/check-RUN --recorder-exit STATUS`. The run directory is on the first replay line. Use the isolated native coverage and phase reports for identity-level outcomes and timing. The summary leaves the complete digest-bound native log and all attempt receipts in private storage. Measure surfaced bytes from the summary stream.
 
 For an uncommitted review build, use `FLIGHTCHECK_BUILD_DEVELOPMENT=1 python3 -m build --no-isolation --outdir /private/flightcheck-artifacts`. The backend records a separately labeled immutable development snapshot and its actual tree, retaining the base revision; it does not claim those bytes are a published upstream commit. Clean builds retain their actual Git commit. Build outputs stay outside the checkout. PyPI publication remains a separately authorized release under #67.

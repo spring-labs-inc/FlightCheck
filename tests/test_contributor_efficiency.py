@@ -23,7 +23,7 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
         sys.path.insert(0, scripts)
         self.addCleanup(lambda: sys.path.remove(scripts))
 
-    def _record(self, path, gate, inputs, candidate=None, code=None, dependencies=()):
+    def _record(self, path, gate, inputs, candidate=None, code=None, dependencies=(), *, command=None):
         directory = self.area / 'recorded-checks'
         probe = [sys.executable, '-B', '-c',
                  "import hashlib,json,sys;from pathlib import Path;print(json.dumps({p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sys.argv[1:]},sort_keys=True))",
@@ -35,7 +35,7 @@ class ContributorEfficiencyTests(DeferredDispositionCases, unittest.TestCase):
                 '--gate', gate, '--owner', 'controller', '--fingerprint-command', json.dumps(probe)]
         if dependencies is not None:
             argv += ['--configuration-dependencies', json.dumps(list(dependencies))]
-        argv += ['--', sys.executable, '-B', '-c', code or "print('Native selected check passed')"]
+        argv += ['--', *(command or [sys.executable, '-B', '-c', code or "print('Native selected check passed')"])]
         result = subprocess.run(argv, cwd=path, env=self.env, text=True, capture_output=True, timeout=45)
         return result, directory
 
@@ -327,6 +327,89 @@ print(json.dumps(rows))
             self.assertEqual(self.handoff_gate_status_for(path, evidence, 'full', receipt)['status'], 'failed')
             self.assertEqual(json.loads((evidence / full_id / 'run.json').read_text())['exit_code'], 1)
 
+    def test_failed_or_missing_required_audit_blocks_review(self):
+        with self.fixture():
+            path = self.worktree(self.area / 'selected', 'topic')
+            self.adopt(path)
+            candidate = self.git(path, 'rev-parse', 'HEAD')
+            # Keep the recorder's valid checkout binding separate from the
+            # conflicting record observed by the actual read-only audit.
+            audit_registry = self.associations.Registry(self.area / 'audit-observation')
+            observed = self.record(path)
+            observed['repository']['id'] = 'fixture/other'
+            audit_registry.save(observed, expected_revision=audit_registry.read()['revision'])
+            audit = [sys.executable, '-B', str(PRODUCT / 'workflow/scripts/repository_audit.py'),
+                     '--checkout', str(path), '--registry', str(audit_registry.directory), '--offline']
+            fast = [sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
+                    str(PRODUCT / 'tests/test_contributor_efficiency.py')
+                    + '::ContributorEfficiencyTests::test_native_timing_and_identity_reporting',
+                    str(PRODUCT / 'tests/test_contributor_docs.py')]
+            inputs = [path / 'existing.txt', audit_registry.path, PRODUCT / 'CONTRIBUTING.md',
+                      PRODUCT / 'workflow/scripts/repository_audit.py']
+            passed, evidence = self._record(path, 'fast', inputs, candidate, command=fast)
+            self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+            fast_id = json.loads((evidence / 'gate-fast.json').read_text())
+            fast_receipt = evidence / fast_id / 'run.json'
+            fast_bytes = fast_receipt.read_bytes()
+            fast_request = json.loads(fast_bytes)['request']
+            audit_request = dict(fast_request, scope='required-audit', command=audit)
+            (evidence / 'candidate.diff').write_text('Fixture checkout for required audit qualification')
+            task = evidence / 'required-audit-task.json'
+            task.write_text(json.dumps({
+                'candidate': candidate, 'saved_candidate': candidate,
+                'plan': {'complete': True}, 'preview': {'applicable': False, 'reason': 'Non-UI audit fixture'},
+                'checkout_binding': {'registry': str(self.registry.directory), 'flight': 'fixture'},
+                'gates': [
+                    {'id': 'fast', 'phase': 'cheap', 'request': fast_request},
+                    {'id': 'required-audit', 'phase': 'authoritative', 'request': audit_request},
+                ],
+                'acceptance': [{
+                    'id': 'audit', 'kind': 'policy', 'description': 'The required read-only audit passes',
+                    'proofs': [{'kind': 'check', 'gate': 'required-audit',
+                                'assertion': 'The audit result governs readiness for review'}],
+                }],
+                'diff': 'candidate.diff', 'delivery': 'local fixture only',
+            }))
+
+            def handoff(mode, expected):
+                outcome = subprocess.run(
+                    [sys.executable, '-B', str(PRODUCT / 'workflow/scripts/handoff.py'), mode,
+                     '--task', str(task), '--evidence-dir', str(evidence)],
+                    cwd=path, env=self.env, capture_output=True, text=True, timeout=45)
+                self.assertEqual(outcome.returncode, expected, outcome.stdout + outcome.stderr)
+                return json.loads(outcome.stdout)
+
+            def blocked_with(audit_status):
+                packet = handoff('review', 1)
+                self.assertFalse(packet['ready_for_review'])
+                self.assertIn('required-audit', packet['blockers'])
+                checks = {check['id']: check for check in packet['checks']}
+                self.assertEqual(checks['fast']['status'], 'passed')
+                self.assertEqual(checks['required-audit']['status'], audit_status)
+                self.assertEqual(fast_receipt.read_bytes(), fast_bytes)
+                return checks['required-audit']
+
+            self.assertTrue(handoff('preflight', 0)['ready'])
+            blocked_with('missing')
+            before = self.snapshot([path, self.registry.directory, audit_registry.directory])
+            failed, _ = self._record(path, 'required-audit', inputs, candidate, command=audit)
+            self.assertEqual(failed.returncode, 2, failed.stdout + failed.stderr)
+            self.assertEqual(self.snapshot([path, self.registry.directory, audit_registry.directory]), before)
+
+            check = blocked_with('failed')
+            self.assertTrue(check['current_failure'])
+            receipt = Path(check['receipt'])
+            packet = json.loads(receipt.read_bytes())
+            self.assertEqual(packet['command'], audit)
+            self.assertEqual(packet['exit_code'], 2)
+            output = (receipt.parent / 'output.log').read_bytes()
+            self.assertEqual(hashlib.sha256(output).hexdigest(), packet['output']['sha256'])
+            result = json.loads(output)
+            self.assertEqual(result['status'], 'unavailable')
+            self.assertTrue(result['read_only'])
+            self.assertFalse(result['cleanup_authorized'])
+            self.assertIn('Registry repository fixture/other conflicts with origin fixture/repo', result['reason'])
+
     def test_unrelated_policy_preserves_midrun_and_reuse(self):
         with self.fixture():
             path = self.worktree(self.area / 'selected', 'topic'); self.adopt(path)
@@ -497,6 +580,50 @@ print(json.dumps(rows))
                     self.assertEqual(self.remote_tip(item['identity']), self.head)
                     self.assertFalse(any(event.get('event') == 'native_ack'
                                          for event in self.registry.get('fixture')['cleanup']['operations']))
+
+    def test_fixture_git_transport_preserves_native_contract(self):
+        with self.fixture():
+            self.transport()
+            shim = self.area / 'tools/git'
+            origin = 'https://github.com/fixture/repo.git'
+            prefix = ['-C', str(self.root), '-c', 'core.pager=fixture with spaces']
+
+            def call(*args, env=None):
+                return subprocess.run([str(shim), *prefix, *args],
+                                      env=env or self.env, capture_output=True, timeout=20)
+
+            ref = 'refs/heads/fixture-transport'
+            push = ['push', origin, 'HEAD:' + ref]
+            created = call(*push)
+            self.assertEqual(created.returncode, 0, created.stderr)
+            self.assertEqual(self.remote_tip(ref), self.base)
+            observed = call('ls-remote', 'origin', ref)
+            self.assertEqual(observed.returncode, 0, observed.stderr)
+            self.assertEqual(observed.stdout, f'{self.base}\t{ref}\n'.encode())
+
+            failed_args = ['rev-parse', '--verify', '--end-of-options', 'absent-ref']
+            failed = call(*failed_args)
+            real = subprocess.run([self.real_git, *prefix, *failed_args], env=self.env,
+                                  capture_output=True, timeout=20)
+            self.assertNotEqual(real.returncode, 0)
+            self.assertEqual((failed.returncode, failed.stdout, failed.stderr),
+                             (real.returncode, real.stdout, real.stderr))
+
+            denied = call('push', origin, ':' + ref, env=dict(self.env, FC_AUDIT_READONLY='1'))
+            self.assertEqual(denied.returncode, 91)
+            self.assertIn(b'AUDIT_MUTATION_DENIED:push', denied.stderr)
+            self.assertEqual(self.remote_tip(ref), self.base)
+            unavailable = call('ls-remote', 'origin', ref, env=dict(self.env, FC_REMOTE_UNAVAILABLE='1'))
+            self.assertEqual(unavailable.returncode, 75)
+            self.assertIn(b'Fixture remote observation unavailable', unavailable.stderr)
+            calls = [json.loads(row) for row in self.git_calls.read_text().splitlines()]
+            self.assertEqual(calls[-5:], [
+                {'args': prefix + push, 'readonly': False},
+                {'args': prefix + ['ls-remote', 'origin', ref], 'readonly': False},
+                {'args': prefix + failed_args, 'readonly': False},
+                {'args': prefix + ['push', origin, ':' + ref], 'readonly': True},
+                {'args': prefix + ['ls-remote', 'origin', ref], 'readonly': False},
+            ])
 
     def test_verification_precedes_observation_errors(self):
         self.deferred = self.policy(); self.deferred['allowed_reasons']['uncertain'] = {

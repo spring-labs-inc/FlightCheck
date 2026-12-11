@@ -522,6 +522,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
         jobs = workflow['jobs']
         self.assertEqual(jobs['prepare']['if'], "${{ inputs.mode == 'prepare' }}")
+        prepare = jobs['prepare']['steps']
+        qualification = next(step for step in prepare if step.get('name') == 'Contributor checks')
+        build = next(step for step in prepare if step.get('name') == 'Prepare exact tagged artifacts')
+        self.assertEqual(qualification['run'], 'python -B -m pytest -v -p no:cacheprovider --durations=0 tests')
+        self.assertLess(prepare.index(qualification), prepare.index(build))
         for name, job in jobs.items():
             if name != 'publish':self.assertNotIn('id-token', job.get('permissions', {}))
             for step in job['steps']:

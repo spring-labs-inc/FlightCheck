@@ -93,9 +93,19 @@ class Cases(unittest.TestCase):
  def test_native(self):
   for value in (1,2):
    with self.subTest(value=value): self.assertEqual(value,1)
+ def test_unrelated(self):
+  pass
 ''',1)
-        self.assertEqual(unit['failed'],['test_contract.py::Cases::test_native'])
-        self.assertEqual(unit['passed'],[])
+        parent = 'test_contract.py::Cases::test_native'
+        self.assertEqual(unit['failed'], [parent])
+        self.assertEqual(unit['passed'], ['test_contract.py::Cases::test_unrelated'])
+        events = detail['events'][parent]
+        self.assertEqual([(e['when'], e['outcome']) for e in events if not e['subtest'] and e['when'] == 'call'],
+                         [('call', 'passed')])
+        self.assertEqual([(e['when'], e['outcome'], e['context']) for e in events if e['subtest']], [
+            ('call', 'passed', "SubtestContext(msg=None, kwargs={'value': '1'})"),
+            ('call', 'failed', "SubtestContext(msg=None, kwargs={'value': '2'})"),
+        ])
         # Unsupported retries must not collapse into the final passing attempt.
         sys.path.insert(0,str(SCRIPTS))
         try:
@@ -160,16 +170,46 @@ class Cases(unittest.TestCase):
         self.assertNotEqual(git_candidate,self.run_script('fingerprint.py','candidate','--root',self.project).stdout)
 
     def test_shared_contract_tests_use_configured_scripts_root(self):
-        scripts=self.root/'configured scripts';shutil.copytree(SCRIPTS,scripts)
-        tests=self.root/'portable tests';shutil.copytree(PRODUCT/'workflow/tests',tests)
-        env=dict(self.env,FLIGHTCHECK_SCRIPTS_ROOT=str(scripts))
-        env.pop('FLIGHTCHECK_PRODUCT_ROOT',None)
-        result=subprocess.run([sys.executable,'-B','-m','unittest','discover','-s',str(tests),'-v'],cwd=self.project,
-                              env=env,capture_output=True,text=True,timeout=150)
-        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertIn('Ran 65 tests',result.stderr)
-        self.assertFalse((scripts.parent/'AGENTS.md').exists())
-        self.assertFalse((scripts.parent/'CONTRIBUTING.md').exists())
+        from contextlib import ExitStack
+        import portable_contracts
+        import runpy
+        from unittest.mock import patch
+
+        source = PRODUCT / 'workflow/tests'
+        source_scripts = SCRIPTS.resolve()
+        with patch.dict(os.environ):
+            os.environ.pop('FLIGHTCHECK_SCRIPTS_ROOT', None)
+            for filename in ('test_capture_check.py', 'test_handoff.py', 'test_workflow_contract.py'):
+                with self.subTest(source=filename):
+                    native = runpy.run_path(str(source / filename))
+                    self.assertEqual(native['SCRIPTS'], source_scripts)
+                    if filename == 'test_capture_check.py':
+                        result = self.run_script(
+                            'capture_check.py', '--evidence-dir', self.evidence, '--candidate',
+                            'source-layout', '--scope', 'Source smoke', '--', sys.executable,
+                            '-B', '-c', 'print("source capture")')
+                        self.assertIn(b'source capture', result.stdout)
+                    elif filename == 'test_handoff.py':
+                        result = self.run_script('handoff.py', 'schema', '--kind', 'coverage')
+                        self.assertEqual(set(json.loads(result.stdout)['required']),
+                                         {'passed', 'skipped', 'failed', 'expected_failures'})
+                    else:
+                        workflow = native['FlightFixture']()
+                        with ExitStack() as cleanup:
+                            cleanup.callback(workflow.doCleanups)
+                            workflow.setUp()
+                            self.assertTrue((workflow.evidence / 'acceptance-contract.json').is_file())
+
+        real_run_path = runpy.run_path
+
+        def force_source(path, **kwargs):
+            with patch.dict(os.environ, {'FLIGHTCHECK_SCRIPTS_ROOT': str(source_scripts)}):
+                return real_run_path(path, **kwargs)
+
+        with patch.object(portable_contracts.runpy, 'run_path', side_effect=force_source):
+            for filename in ('test_capture_check.py', 'test_handoff.py', 'test_workflow_contract.py'):
+                with self.subTest(fallback=filename), self.assertRaisesRegex(RuntimeError, 'resolved scripts'):
+                    portable_contracts.portable_module(filename, '_fallback_control')
 
     def test_controller_capture_retains_complete_original_bytes(self):
         variants=[b'{"candidate":"synthetic","role":"EVIDENCE"}\r\n',b'{\r\n "candidate": "partial",\xff',b'```json\n{}\n```\n',b'Note before JSON\n{}']
