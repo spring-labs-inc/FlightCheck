@@ -1089,6 +1089,8 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
     record["lifecycle"]["state"] = "closed"
     if record.get("cleanup", {}).get("state") == "closed_with_retained_artifacts":
         record["lifecycle"]["disposition"] = "closed with retained artifacts"
+    elif record.get("landing", {}).get("verified_delivery") and record.get("cleanup", {}).get("state") == "complete":
+        record["lifecycle"]["disposition"] = "cleanup complete"
     saved = registry.save(record, expected_revision=previous["revision"])
     return {"schema": 1, "status": "released", "flight": flight, "registry": str(registry.directory),
             "registry_revision": saved["revision"], "record": saved["record"],

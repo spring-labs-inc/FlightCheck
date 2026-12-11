@@ -35,6 +35,68 @@ Only a separate standing cleanup policy or scoped owner grant can authorize
 deletion. `lifecycle register` consumes recorded authority.
 Unexpected artifacts require a separate decision instead of a broader inventory.
 
+## Land and clean up
+
+At Plan or when granting landing authority, the owner can choose **Land** or
+**Land and clean up**. Record the choice with `lifecycle record-landing` from
+retained control in the same clone. Keep the decision in private storage.
+It contains `schema: 1`, `authority: "owner"`, the exact `choice`, the owner's
+decision `reference`, the `flight` ID, the Registry `repository` identity
+object, and the delivery `target`. For **Land and clean up** include the
+explicit `inventory`. The command records the merge grant and the distinct
+cleanup grant together with the observed artifact registration. A **Land**
+decision records delivery authority only. Prior grants keep their original
+scope.
+
+Account for the exact PR topic on the local and actual remote repository and
+every disposable flight checkout. Use the existing `git_managed: true` field
+for a verified manually launched Git worker. Record any approved retention
+separately. To include a disposable external file, use `kind: "external_output"`,
+its exact absolute `identity`, and `producer: {reference, sha256}` pointing to
+a private producer receipt. The receipt contains `schema: 1`, `flight`, the
+exact Registry `repository`, and `files` entries with the absolute `path`,
+`sha256`, numeric `mode` and `disposable: true`. Use a directory owned by the
+flight operator and unwritable by other users. Producers must honor the file
+lock while an output is in use. The helper binds the file and parent identity
+and verifies absence after removal. It preserves changed, shared, locked,
+recreated and unowned files, as well as evidence, Registry and card data,
+preservation copies, and files outside the inventory.
+
+```sh
+python3 -B setup/install.py lifecycle record-landing --checkout "$control" \
+  --registry "$registry" --flight "$flight" --decision "$private_decision"
+python3 -B setup/install.py lifecycle prepare-landing --checkout "$control" \
+  --registry "$registry" --flight "$flight" --pr "$pr" --validation "$validated_verdict"
+```
+
+Prepare from the current `handoff.py verdict` output for the clean, committed
+source in the recorded worker. When recording a decision at the landing gate,
+also pass that validation to `record-landing`. The candidate-specific approval
+for `APPROVE_WITH_OBSERVATIONS` remains part of verdict validation. Verify
+required CI and protections then use the ordinary provider merge with the
+prepared head as its exact subject. Keep the helper runtime outside the worker.
+Whether the merge response succeeds, fails, or is ambiguous, observe the actual
+PR and continue the same landing from stable control:
+
+```sh
+python3 -B setup/install.py lifecycle finish-landing --checkout "$control" \
+  --registry "$registry" --flight "$flight" --client-state "$safe_leave"
+```
+
+Pass `--preservation` when required. `finish-landing` verifies the exact merged
+PR and actual target integration, drives the existing disposition helpers, and
+releases execution ownership only after verified disposition. Use the existing
+bound native request and `ack-native` if an owning client must perform removal.
+Resume with the same flight and recorded decision. If target objects are missing,
+fetch them from the verified target and retry. Incomplete historical flights use
+the existing retrospective reconciliation path.
+
+Publish the continuation's verified status in the card summary using the usual
+controller card preparation. **Cleanup complete** and **closed with retained
+artifacts** follow verified release. **Merged with cleanup pending** keeps
+execution ownership open and includes the affected artifact, blocker and next
+action in the closeout report. Issue and board changes follow their own grants.
+
 Newly adopted flights carry required cleanup state. Missing authorization remains
 pending. A helper save cannot remove that protocol to obtain legacy closeout.
 Existing markerless records remain readable without reconstructing archives or
