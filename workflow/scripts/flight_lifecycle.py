@@ -957,6 +957,15 @@ def _file_hash(path):
     return digest.hexdigest()
 
 
+def _producer_document(path, sha256, mismatch):
+    # The digest must authenticate the facts this invocation actually uses,
+    # even if the producer replaces the pathname while publishing a receipt.
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha256:
+        raise LifecycleError(mismatch)
+    return json.loads(raw)
+
+
 def _external_scope(root, registry, records, record, item, *, inventory=None, output_preservation=()):
     path = no_links(item["identity"])
     protected = [root, registry.directory, Path(record["repository"]["git_common_dir"]),
@@ -1032,9 +1041,7 @@ def _register_external_output(record, item):
     raw = item["producer"]
     receipt = _private_file(raw["reference"], [Path(record["checkout"]["path"]),
                                                   *(Path(entry["path"]) for entry in record["children"])])
-    if _file_hash(receipt) != raw["sha256"]:
-        raise LifecycleError("External output producer receipt digest differs")
-    facts = json.loads(receipt.read_bytes())
+    facts = _producer_document(receipt, raw["sha256"], "External output producer receipt digest differs")
     if (not isinstance(facts, dict) or facts.get("schema") != 1 or facts.get("flight") != record["flight"]
             or facts.get("repository") != record["repository"] or not isinstance(facts.get("files"), list)):
         raise LifecycleError("Producer receipt does not establish this flight's output ownership")
@@ -1083,9 +1090,7 @@ def _preservation_producer(record, checkout, receipt, roots):
     if not isinstance(producer, dict) or not isinstance(producer.get("reference"), str):
         raise LifecycleError("Ignored/private files need an exact producer reference")
     producer_path = _private_file(producer.get("reference", ""), roots)
-    if _file_hash(producer_path) != producer.get("sha256"):
-        raise LifecycleError("Producer provenance digest differs")
-    original = json.loads(producer_path.read_bytes())
+    original = _producer_document(producer_path, producer.get("sha256"), "Producer provenance digest differs")
     if (not isinstance(original, dict) or original.get("schema") != 1 or original.get("kind") != "generated-private-assets"
             or original.get("flight") != record["flight"] or original.get("checkout") != checkout
             or not original.get("source") or not original.get("reference")):

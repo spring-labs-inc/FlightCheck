@@ -725,6 +725,96 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             producer = Path(outputs[0]["producer"]["reference"])
             self.assertEqual(self.pointer(producer), outputs[0]["producer"])
 
+    @contextlib.contextmanager
+    def replaced_producer_reads(self, path, replacement):
+        read_bytes = Path.read_bytes
+        original = read_bytes(path)
+        mode = stat.S_IMODE(path.stat().st_mode)
+        staged = path.with_name(path.name + ".publication")
+        replacements = []
+
+        def publish(content):
+            staged.write_bytes(content)
+            staged.chmod(mode)
+            staged.replace(path)
+
+        def read(target):
+            if target != path:
+                return read_bytes(target)
+            # Publish at the JSON read and restore before the next plan so a
+            # separate digest read would still see the admitted original bytes.
+            publish(replacement)
+            try:
+                content = read_bytes(target)
+                replacements.append(content)
+                return content
+            finally:
+                publish(original)
+
+        with patch.object(Path, "read_bytes", read):
+            yield replacements
+
+    def test_bind_producer_digest_to_consumed_bytes(self):
+        with self.subTest("Ownership cannot come from another publication"), self.landing_world():
+            (output,), outputs = self.outputs("ordinary.zip")
+            path = Path(outputs[0]["producer"]["reference"])
+            authorized_bytes = path.read_bytes()
+            declined = json.loads(authorized_bytes)
+            declined["files"][0]["disposable"] = False
+            path.write_text(json.dumps(declined))
+            outputs[0]["producer"] = self.pointer(path)
+
+            before = self.registry.read()
+            with self.assertRaisesRegex(ValueError, "exact disposable output"):
+                self.record_landing(self.decision(outputs=outputs))
+            with self.replaced_producer_reads(path, authorized_bytes) as replacements:
+                with self.assertRaisesRegex(ValueError, "digest|exact disposable output"):
+                    self.record_landing(self.decision(outputs=outputs))
+            self.assertTrue(replacements)
+            self.assertEqual(self.registry.read(), before)
+            self.assertTrue(output.is_file())
+
+            path.write_bytes(authorized_bytes)
+            outputs[0]["producer"] = self.pointer(path)
+            self.record_landing(self.decision(outputs=outputs))
+            self.prepare()
+            self.integrate()
+            complete = self.finish()
+            self.assertEqual(complete["status"], "cleanup complete", complete)
+            self.assertFalse(output.exists())
+
+        with self.subTest("An unverified manifest cannot drop retention"), self.landing_world():
+            (retained, ordinary), outputs = self.outputs("retained.zip", "ordinary.zip")
+            path = Path(self.saved_assets["producer"]["reference"])
+            missing_retention = path.read_bytes()
+            original = json.loads(missing_retention)
+            original["retained_outputs"] = [str(retained)]
+            path.write_text(json.dumps(original))
+            self.saved_assets["producer"] = self.pointer(path)
+            retained_bytes = retained.read_bytes()
+
+            self.record_landing(self.decision(outputs=outputs))
+            self.prepare()
+            self.integrate()
+            self.git(self.root, "worktree", "lock", str(self.source))
+            with self.replaced_producer_reads(path, missing_retention) as replacements:
+                pending = self.finish()
+            self.assertTrue(replacements)
+            self.assertEqual(pending["status"], "merged with cleanup pending", pending)
+            self.assertTrue(retained.is_file(), "An unverified publication must not remove a retained output")
+            self.assertEqual(retained.read_bytes(), retained_bytes)
+            self.assert_worker_present()
+            self.assertIsNone(self.remote_tip())
+            operations = self.registry.get("fixture")["cleanup"]["operations"]
+            self.assertFalse(any(event["event"] == "intent" and event.get("artifact_id") == retained.stem
+                                 for event in operations))
+
+            resumed = self.finish()
+            self.assertEqual(resumed["status"], "merged with cleanup pending", resumed)
+            self.assertFalse(ordinary.exists())
+            self.assertEqual(retained.read_bytes(), retained_bytes)
+            self.assert_worker_present()
+
     def test_native_ack_and_historical_closeout(self):
         with self.subTest("Bound native acknowledgment"), self.landing_world(native=True):
             decision = self.decision()
