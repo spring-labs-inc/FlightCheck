@@ -211,6 +211,49 @@ def review_route(task, actions):
             "reason": assessment["reason"]}
 
 
+def final_readiness(packet, plan, collection, confirmation, early_code):
+    """One admission decision for final review, resume, planning and verdicts."""
+    blockers = [dict(row) for row in collection["outstanding"]]
+    if collection["required"] and not confirmation and not blockers:
+        reason = ("Governing evidence changed; explicitly confirm the current evidence"
+                  if collection["confirmation"] else "Explicitly confirm the current governing evidence")
+        blockers.append({"state": "confirmation_required",
+                         "reason": reason})
+    waiting_for_collection = bool(blockers)
+    repair = [row for row in plan["actions"] if row["action"] == "repair"]
+    for job in collection.get("latest", []):
+        if job["collection"]["outcome"] not in ("passed", "reused"):
+            row = {"job": job["id"], "gate": job["gate"], "receipt": job.get("receipt"),
+                   "state": job["collection"]["outcome"], "reason": "Refresh the unsuccessful governing evidence job"}
+            blockers.append(row)
+            if row["state"] == "failed" and job["gate"] is None:
+                repair.append(row)
+    for row in repair:
+        if row not in blockers:
+            blockers.append(dict(row, state="failed"))
+    route = plan.get("review_route", {})
+    early_route = (route.get("next") == "assess_early_code"
+                   or (route.get("next") == "code" and packet.get("early_code_receipt") is None))
+    if early_code or early_route:
+        blockers.append({"state": "code_required", "reason": early_code or route["reason"]})
+    for requirement in packet["blockers"]:
+        blockers.append({"requirement": requirement, "reason": "Final review prerequisite unresolved"})
+    for row in plan.get("remaining_blockers", []):
+        if not any(blocker.get("requirement") == row["requirement"] for blocker in blockers):
+            blockers.append(row)
+    if repair:
+        next_route = "repair"
+    elif waiting_for_collection:
+        next_route = "collect_evidence"
+    elif early_code or early_route:
+        next_route = "code_review"
+    elif blockers or plan["action"] != "review":
+        next_route = "resume_work"
+    else:
+        next_route = "final_review"
+    return {"ready": next_route == "final_review", "route": next_route, "blockers": blockers}
+
+
 def remaining_blockers(task, obligations, behavior, statuses, required, route):
     """Finite landing blockers: requirement, actual failure/impact and closing evidence."""
     rows = []

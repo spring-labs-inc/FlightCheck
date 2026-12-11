@@ -6,10 +6,48 @@ import fcntl
 import json
 from pathlib import Path
 import stat
+import subprocess
+import sys
+import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from deferred_disposition_cases import DeferredDispositionCases
+import test_governing_evidence as governing_witness
+
+
+OBSERVE_REGISTRATION_LOCK = """
+import fcntl
+import os
+from pathlib import Path
+import runpy
+import sys
+
+lock, observation, *argv = sys.argv[1:]
+original = fcntl.flock
+
+def report(state):
+    pending = Path(observation + '.pending')
+    pending.write_text(state)
+    pending.replace(observation)
+
+def observe(file, operation):
+    descriptor = file if isinstance(file, int) else file.fileno()
+    if operation != fcntl.LOCK_EX or not os.path.samestat(os.stat(lock), os.fstat(descriptor)):
+        return original(file, operation)
+    try:
+        original(file, operation | fcntl.LOCK_NB)
+    except BlockingIOError:
+        report('blocked')
+        return original(file, operation)
+    report('acquired')
+
+fcntl.flock = observe
+sys.argv = argv
+sys.path.insert(0, str(Path(argv[0]).parent))
+runpy.run_path(argv[0], run_name='__main__')
+"""
 
 
 class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
@@ -156,6 +194,83 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
     def delete_requests(self):
         return [row["args"] for row in map(json.loads, self.git_calls.read_text().splitlines())
                 if "push" in row["args"] and ":" + self.ref in row["args"]]
+
+    def test_governing_registration_cannot_overtake_landing_preparation(self):
+        with self.landing_world():
+            self.record_landing(self.decision(cleanup=False))
+            fixture = governing_witness.GoverningEvidenceTests()
+            self.addCleanup(fixture.doCleanups)
+            fixture.setUp()
+            fixture.checkout = self.source
+            fixture.evidence = Path(self.registry.get("fixture")["configuration"]["values"]["evidence_dir"])
+            fixture.evidence.mkdir(mode=0o700, exist_ok=True)
+            fixture.task_path = fixture.evidence / "task.json"
+            (fixture.evidence / "candidate.diff").write_text(self.git(self.source, "diff", self.base, self.head))
+            fixture.env = dict(self.env, FLIGHTCHECK_REGISTRY=str(self.registry.directory), FLIGHTCHECK_FLIGHT="fixture")
+            fixture.gates.pop("b")
+            gate = fixture.gates["a"]
+            gate["request"].update(command=["git", "rev-parse", "HEAD"],
+                                   fingerprint_command=["git", "rev-parse", "HEAD"])
+            fixture.task.update(candidate=self.head, saved_candidate=self.head, governing_evidence=True,
+                                gates=[gate], acceptance=fixture.task["acceptance"][:1],
+                                checkout_binding={"registry": str(self.registry.directory), "flight": "fixture"})
+
+            def run_in_selected_checkout(command, *, timeout, **kwargs):
+                if Path(command[2]).name in ("handoff.py", "capture_check.py"):
+                    # Selected commands repeatedly verify the disposable provider and checkout.
+                    timeout = 120
+                return subprocess.run(command, timeout=timeout, **kwargs)
+
+            with patch.object(governing_witness, "subprocess", SimpleNamespace(run=run_in_selected_checkout)):
+                fixture.handoff("preflight")
+                fixture.collect("initial-a", fixture.run_gate("a", "initial-a"))
+                fixture.handoff("evidence-confirm")
+                fixture.probe(fixture.handoff("review", "--prepare")[1])
+                approval = fixture.review_file(fixture.handoff("review")[1])
+                _, validation = fixture.handoff("verdict", "--review", str(approval))
+            self.assertTrue(validation["ready_for_approval"], validation)
+
+            # Pause at the actual publication boundary, after the initial
+            # landing validation and disposable provider checks have passed.
+            save = self.registry.save
+            marker = self.area / "registration-lock.txt"
+            process = None
+
+            def race_registration(record, **kwargs):
+                nonlocal process
+                process = subprocess.Popen([
+                    sys.executable, "-B", "-c", OBSERVE_REGISTRATION_LOCK,
+                    str(fixture.evidence / "governing-evidence.lock"), str(marker),
+                    str(governing_witness.SCRIPTS / "handoff.py"), "evidence-register",
+                    "--task", str(fixture.task_path), "--evidence-dir", str(fixture.evidence),
+                    "--job", "racing-a", "--gate", "a", "--owner", "worker",
+                ], cwd=self.source, env=fixture.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                deadline = time.monotonic() + 120
+                while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists(), "Registration did not reach the actual governing lock")
+                if marker.read_text() == "acquired":
+                    stdout, stderr = process.communicate(timeout=120)
+                    self.assertEqual(process.returncode, 0, stdout + stderr)
+                    self.assertIn("racing-a", json.loads((fixture.evidence / "governing-evidence.json").read_text())["jobs"])
+                return save(record, **kwargs)
+
+            try:
+                with patch.object(self.registry, "save", side_effect=race_registration):
+                    prepared = self.prepare(validation)
+                self.assertIsNotNone(process, "Preparation did not reach the registry publication boundary")
+                stdout, stderr = process.communicate(timeout=120)
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+            finally:
+                if process and process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=10)
+
+            self.assertEqual(prepared["status"], "prepared")
+            self.assertEqual(self.registry.get("fixture")["landing"]["prepared"]["head"], self.head)
+            with self.assertRaisesRegex(ValueError, "Governing evidence changed since the verdict"):
+                self.prepare(validation)
+            self.assertEqual(marker.read_text(), "blocked", "Preparation persisted stale authorization after A registered")
 
     def test_authority(self):
         with self.subTest("Candidate approval cannot be borrowed"), self.landing_world(legacy_merge=True):

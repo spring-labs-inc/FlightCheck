@@ -409,12 +409,22 @@ def replay(log):
             os.dup2(sink.fileno(), sys.stdout.fileno())
 
 
+def bind_governing_receipt(args, parent, receipt, request):
+    if importlib.util.find_spec("governing_evidence") is not None:
+        from governing_evidence import attach
+        attach(parent, args, receipt, request)
+    elif args.job:
+        raise ValueError("Governing evidence support is unavailable to this recorder")
+    return {"governing_job": args.job} if args.job else {}
+
+
 def capture(args, command, worktree, parent, latest, request, before, checkout_context=None, checkout_task=None, lease=None):
     # Input probes are executable too. Verify again after the probe and before
     # creating an attempt that could launch a native command.
     checkout_context = verify_checkout(worktree, checkout_task, checkout_context)
     run = Path(tempfile.mkdtemp(prefix="check-", dir=parent))
     log = run / "output.log"
+    binding = bind_governing_receipt(args, parent, run / "run.json", request)
     packet = {
         "run_id": run.name,
         "candidate": args.candidate,
@@ -427,6 +437,7 @@ def capture(args, command, worktree, parent, latest, request, before, checkout_c
         "output": {"path": log.name, "status": "incomplete", "sha256": None},
         "warnings": {"status": "incomplete", "count": None},
         "checkout_context": checkout_context,
+        **binding,
     }
     if latest:
         packet.update(request=request, inputs_before=before, inputs_after=None, artifacts={})
@@ -542,6 +553,7 @@ def main():
     parser.add_argument("--scope", required=True, help="Intended gate coverage")
     parser.add_argument("--summary", choices=("pytest",), help="Interpret tool-specific totals")
     parser.add_argument("--gate", help="Stable identifier for a reusable check")
+    parser.add_argument("--job", help="Controller-registered governing evidence job identifier")
     parser.add_argument("--owner", choices=("worker", "controller"), help="Role responsible for this check run")
     parser.add_argument("--adopt-project-settings", action="store_true", help="Controller-owned execution boundary; never a read-only review admission")
     parser.add_argument("--configuration-check", help="Exact common-model check name after trusted command/classification reconciliation")
@@ -584,8 +596,8 @@ def selected_capture(args, command, worktree, checkout_task, lease, parser):
         parser.error("--gate must contain only letters, digits, underscores or dashes")
     if bool(args.gate) != bool(args.fingerprint_command):
         parser.error("--gate and --fingerprint-command must be used together")
-    if (args.artifact or args.refresh or args.owner or args.isolated_reports) and not args.gate:
-        parser.error("--artifact, --refresh, --owner and --isolated-reports require --gate")
+    if (args.artifact or args.refresh or args.isolated_reports or (args.owner and not args.job)) and not args.gate:
+        parser.error("--artifact, --refresh and --isolated-reports require --gate; --owner requires --gate or --job")
     if args.artifact and not args.isolated_reports:
         parser.error("artifacts require --isolated-reports; produce reports in FLIGHTCHECK_REPORT_DIR")
     if len(set(args.artifact)) != len(args.artifact):
@@ -616,6 +628,11 @@ def selected_capture(args, command, worktree, checkout_task, lease, parser):
                 raise ValueError("Checkout verifier unavailable for configured checks")
             request["configuration_check"] = configured_check(checkout_context, args.configuration_check, command)
         configuration_request(checkout_context, request)
+        if importlib.util.find_spec("governing_evidence") is not None:
+            from governing_evidence import recording_job
+            recording_job(parent, args, request)
+        elif args.job:
+            raise ValueError("Governing evidence support is unavailable to this recorder")
     except ValueError as error:
         parser.error(str(error))
     with lock as lock_file:
@@ -635,11 +652,16 @@ def selected_capture(args, command, worktree, checkout_task, lease, parser):
                 except (OSError, ValueError) as error:
                     parser.error(str(error))
                 reuse = Path(tempfile.mkdtemp(prefix="reuse-", dir=parent))
+                try:
+                    binding = bind_governing_receipt(args, parent, reuse / "reuse.json", request)
+                except (OSError, ValueError) as error:
+                    parser.error(str(error))
                 write_json(reuse / "reuse.json", {
                     "gate": args.gate, "candidate": args.candidate, "cwd": str(worktree),
                     "source_run_id": run.name, "source_receipt_sha256": digest(run / "run.json"),
                     "inputs": before, "reused_at": time.time(),
                     "checkout_context": checkout_context,
+                    **binding,
                 })
                 print(f"Check reused: {run} (decision: {reuse / 'reuse.json'})", flush=True)
                 return 0
