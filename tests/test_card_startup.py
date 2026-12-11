@@ -84,7 +84,7 @@ class StartupTests(unittest.TestCase):
     def api(self, command, *args, expected=0, env=None, cwd=None):
         if command == "prepare" and "--context" not in args:
             args=['--details',str(self.write_details()),*args]
-        run = self.prepare_fixture if command == 'prepare' else subprocess.run
+        run = StartupTests.prepare_fixture if command == 'prepare' else subprocess.run
         result = run([sys.executable, "-B", str(self.checkout / "status-card/reply.py"),
                       command, "--task", "test-change", *args],
                      cwd=cwd or self.checkout, env=env or self.env,
@@ -271,8 +271,8 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
         command=[sys.executable,'-B',str(self.checkout/'status-card/connect.py'),'--ssh','worker-fixture',
                  '--checkout',str(self.checkout),'--card-dir','status-card','--remote-python',sys.executable,
                  '--remote-state-dir',str(self.state),'--task','test-change','--local-port',str(self.local_port),*extra]
-        result = self.prepare_fixture(command, cwd=self.root, env=env or self.connector_env,
-                                      capture_output=True, text=True, timeout=40)
+        result = StartupTests.prepare_fixture(command, cwd=self.root, env=env or self.connector_env,
+                                              capture_output=True, text=True, timeout=40)
         for p in self.state.glob('*/tasks/*/endpoint.json'):
             self.listeners.add(json.loads(p.read_text())['pid'])
         self.assertEqual(result.returncode,expected,result.stdout+result.stderr)
