@@ -144,7 +144,7 @@ Supply the existing verified external handoff through `--client-state`. The
 command rechecks the merge, exact Git worktree and refs, and that handoff before
 releasing execution ownership. A completed flight reports
 **closed with retained artifacts** and keeps the original landing authority and
-all three artifacts reserved. An exact retry uses the recorded retention scope.
+all three artifacts reserved. Release and exact retries use the recorded retention reference.
 A missing or changed artifact leaves closeout pending for reconciliation.
 
 ## Setup-approved retention policy
