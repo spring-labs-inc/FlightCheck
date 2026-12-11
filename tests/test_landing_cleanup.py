@@ -162,6 +162,106 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
         return self.life.finish_landing(self.root, self.registry, "fixture", policy=self.policy,
                                         client_state=self.client_state, preservation=self.saved_assets)
 
+    def merged_for_retention(self):
+        self.record_landing(self.decision(cleanup=False))
+        self.prepare()
+        self.integrate()
+        pending = self.finish()
+        self.assertEqual(pending["status"], "merged with cleanup pending", pending)
+        return self.registry.get("fixture")
+
+    def retention_decision(self, record):
+        landing = record["landing"]["verified_delivery"]
+        return {
+            "schema": 1, "authority": "owner", "kind": "post-merge-retention",
+            "reference": "Fixture owner approves retaining the merged worker, refs, and evidence",
+            "flight": record["flight"], "repository": record["repository"],
+            "pull_request": landing["pull_request"], "target": landing["target"],
+            "source_head": landing["head"], "merge_commit": landing["merge_commit"],
+            "responsible": "Fixture owner", "next_action": "Keep the approved artifacts available for maintenance",
+            "inventory": [dict({key: value for key, value in row.items() if key != "owned_ignored_prefixes"}, retain=True)
+                          for row in self.inventory()],
+        }
+
+    def finish_retained(self, decision, *, handoff=True, expected=0):
+        options = ["--decision", self.cli_input("retention-decision.json", decision)]
+        if handoff:
+            self.client_state["handoff"] = self.handoff()
+            options += ["--client-state", self.cli_input("retention-client-state.json", self.client_state)]
+        return self.cli_lifecycle("finish-landing", *options, expected=expected)
+
+    def assert_retained_closeout(self, result, before, command_count):
+        self.assertEqual(result["status"], "closed with retained artifacts", result)
+        self.assertTrue(result["disposition_complete"], result)
+        self.assertFalse(result["cleanup_complete"], result)
+        record = self.registry.get("fixture")
+        self.assertEqual(record["lifecycle"]["state"], "closed")
+        self.assertEqual(record["landing"], before["landing"])
+        self.assertEqual(record["grants"]["delivery"], before["grants"]["delivery"])
+        self.assertEqual(record["cleanup"]["operations"], [])
+        self.assertEqual({(row["kind"], row["identity"]) for row in result["retained_artifacts"]},
+                         {("worktree", str(self.source)), ("local_branch", self.ref), ("remote_branch", self.ref)})
+        self.assertTrue(self.associations.reservation_conflicts(record, path=str(self.source)))
+        self.assertTrue(self.associations.reservation_conflicts(record, ref=self.ref))
+        self.assert_worker_present()
+        self.assertEqual(self.git(self.source, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.remote_tip(), self.head)
+        commands = [json.loads(line)["args"] for line in self.git_calls.read_text().splitlines()[command_count:]]
+        self.assertFalse(any("push" in args or "update-ref" in args or "remove" in args for args in commands))
+
+    def test_post_merge_retention_closes_exact_artifacts(self):
+        with self.landing_world():
+            before = self.merged_for_retention()
+            start = len(self.git_calls.read_text().splitlines())
+            result = self.finish_retained(self.retention_decision(before))
+            self.assert_retained_closeout(result, before, start)
+
+    def test_post_merge_retention_rejects_wrong_scope(self):
+        with self.landing_world():
+            original = self.merged_for_retention()
+            approved = self.retention_decision(original)
+            for change, blocker in (
+                (dict(merge_commit=self.base), "exact verified merge"),
+                (dict(repository={"id": "foreign/repo"}), "exact verified merge"),
+                (dict(inventory=approved["inventory"][:-1]), "exact retained inventory"),
+                (dict(inventory=[dict(approved["inventory"][0], retain=False), *approved["inventory"][1:]]),
+                 "exact retained inventory"),
+            ):
+                with self.subTest(change=change):
+                    result = self.finish_retained(dict(approved, **change), handoff=False, expected=2)
+                    self.assertIn(blocker, " ".join(result["blockers"]))
+                    self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_worker_present()
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assertEqual(self.delete_requests(), [])
+
+    def test_post_merge_retention_retries_without_replacing_approval(self):
+        with self.landing_world():
+            before = self.merged_for_retention()
+            decision = self.retention_decision(before)
+            result = self.finish_retained(decision, handoff=False, expected=2)
+            self.assertFalse(result["complete"])
+            self.assertIn("Accountable handoff", " ".join(result["blockers"]))
+            recorded = self.registry.get("fixture")
+            self.assertEqual(recorded["lifecycle"]["state"], "merged")
+            self.assertEqual(recorded["landing"], before["landing"])
+            self.assertEqual(recorded["grants"]["retention"]["reference"], decision["reference"])
+            self.assertEqual(len(recorded["cleanup"]["inventory"]), 3)
+            conflict = self.finish_retained(dict(decision, responsible="Changed owner"), handoff=False, expected=2)
+            self.assertIn("already registered", " ".join(conflict["blockers"]))
+            self.assertEqual(self.registry.get("fixture"), recorded)
+            self.git(self.root, "push", "--quiet", "origin", ":" + self.ref)
+            blocked = self.finish_retained(decision, expected=2)
+            self.assertIn("observe all approved retained artifacts", " ".join(blocked["blockers"]))
+            self.assertEqual(self.registry.get("fixture"), recorded)
+            self.git(self.source, "push", "--quiet", "origin", "HEAD:" + self.ref)
+            start = len(self.git_calls.read_text().splitlines())
+            closed = self.finish_retained(decision)
+            self.assert_retained_closeout(closed, before, start)
+            saved = self.registry.read()
+            self.assertEqual(self.finish_retained(decision)["status"], closed["status"])
+            self.assertEqual(self.registry.read(), saved)
+
     def outputs(self, *names):
         directory = self.area / "scoped-outputs"
         directory.mkdir(mode=0o700)

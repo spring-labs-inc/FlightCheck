@@ -127,6 +127,26 @@ the producer's declared paths and Registry associations. The external Registry
 keeps the verified per-file digests and copy locations
 in the cleanup intent, and the worktree disposition reports their source state.
 
+## Retained closeout after a merge-only landing
+
+After `finish-landing` records the verified merge for a Land-only flight, the owner
+can approve a retention-only disposition if the flight has one recorded
+Git-managed worker and its disposition has no registered inventory or prior grant.
+Pass this decision as a private external JSON file with `finish-landing --decision`
+from stable control. The decision has `schema: 1`, `authority: "owner"`,
+`kind: "post-merge-retention"`, and the owner's `reference`. Bind it to the exact
+`flight`, `repository` identity object, `pull_request`, `target`, `source_head`,
+and `merge_commit` of the recorded delivery. Name `responsible` and `next_action`
+for maintenance. Its `inventory` contains exactly the owned worktree, its local
+topic ref, and the matching `origin` topic ref, each with `retain: true`.
+
+Supply the existing verified external handoff through `--client-state`. The
+command rechecks the merge, exact Git worktree and refs, and that handoff before
+releasing execution ownership. A completed flight reports
+**closed with retained artifacts** and keeps the original landing authority and
+all three artifacts reserved. An exact retry uses the recorded retention scope.
+A missing or changed artifact leaves closeout pending for reconciliation.
+
 ## Setup-approved retention policy
 
 Cleanup authority and retention approval are separate. A flight may declare an

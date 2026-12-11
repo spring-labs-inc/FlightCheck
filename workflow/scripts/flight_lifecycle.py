@@ -418,14 +418,17 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
     return {"schema": 1, "status": "registered", "flight": flight, "record": saved["record"], "registry_revision": saved["revision"]}
 
 
-def _register_cleanup(root, registry, state, record, inventory, reference):
+def _register_cleanup(root, registry, state, record, inventory, reference, *, after_merge=False):
     flight = record["flight"]
-    if record["lifecycle"]["state"] not in ("active", "review"):
+    lifecycle = record["lifecycle"]["state"]
+    if lifecycle not in ("active", "review") and not (after_merge and lifecycle == "merged"):
         raise LifecycleError("Only this active flight may register its cleanup contract")
     _text(reference, "owner disposition reference")
     if not isinstance(inventory, list) or not inventory:
         raise LifecycleError("Cleanup inventory must be concrete and nonempty")
     requested = [_artifact(row) for row in inventory]
+    if after_merge and not all(row.get("retain") for row in requested):
+        raise LifecycleError("Post-merge registration is retention-only")
     existing = record.get("cleanup", {})
     if existing.get("inventory") and (existing.get("registration", {}).get("requested") != requested
                                       or existing["reference"] != reference):
@@ -774,15 +777,85 @@ def _landing_execution(registry, flight):
         os.close(fd)
 
 
+def _record_landing_retention(root, registry, flight, decision):
+    """Register a retention-only decision against the already verified merge."""
+    import checkout_guard
+
+    _, state, record = _read(registry, flight)
+    cleanup = record["cleanup"]
+    registration = cleanup.get("registration", {})
+    saved = registration.get("post_merge_retention")
+    if saved is not None:
+        if decision is not None and decision != saved:
+            raise LifecycleError("A different post-merge retention decision is already registered")
+        return saved["reference"]
+    if decision is None:
+        return None
+    if (record["lifecycle"]["state"] != "merged" or cleanup.get("inventory") or registration
+            or cleanup.get("frozen_binding") or cleanup.get("operations")
+            or record["grants"].get("cleanup") or record["grants"].get("retention") is not None):
+        raise LifecycleError("Post-merge retention requires a merged flight with unregistered disposition")
+    landing = record["landing"]
+    delivery = landing["verified_delivery"]
+    expected = {"schema": 1, "authority": "owner", "kind": "post-merge-retention", "flight": flight,
+                "repository": record["repository"], "pull_request": delivery["pull_request"],
+                "target": delivery["target"], "source_head": delivery["head"],
+                "merge_commit": delivery["merge_commit"]}
+    if (not isinstance(decision, dict)
+            or set(decision) != expected.keys() | {"reference", "responsible", "next_action", "inventory"}
+            or any(decision[key] != value for key, value in expected.items())):
+        raise LifecycleError("Owner retention decision must bind the exact verified merge")
+    reference = _text(decision["reference"], "owner retention reference")
+    worker = record["checkout"]
+    guard = record["checkout_guard"]
+    if (record["children"] or worker["kind"] != "disposable-temporary" or worker["management"] != "manual"
+            or not guard.get("git_launch") or not worker["branch"]):
+        raise LifecycleError("Post-merge retention requires one recorded Git-managed worker")
+    topic = "refs/heads/" + worker["branch"]
+    inventory = decision["inventory"]
+    expected_artifacts = {("worktree", worker["path"], None), ("local_branch", topic, None),
+                          ("remote_branch", topic, "origin")}
+    if not isinstance(inventory, list) or len(inventory) != len(expected_artifacts):
+        raise LifecycleError("Owner decision must name the exact retained inventory")
+    requested = [_artifact(row) for row in inventory]
+    if ({_key(row) for row in requested} != expected_artifacts or not all(row.get("retain") for row in requested)
+            or delivery.get("head_ref") != topic):
+        raise LifecycleError("Owner decision must name the exact retained inventory")
+    recorded_admin = guard.get("anchors", {}).get(worker["path"], {}).get("git_dir")
+    observed = checkout_guard.observe(worker["path"])
+    if (not recorded_admin or observed["git_dir"] != recorded_admin
+            or observed["git_common_dir"] != record["repository"]["git_common_dir"]
+            or observed["commit"] != delivery["head"] or observed["branch"] != worker["branch"]):
+        raise LifecycleError("Retained worktree does not match its verified Git identity and merged head")
+
+    record["grants"]["retention"] = {
+        "schema": 1, "authority": "owner", "reference": reference, "inventory": inventory,
+        "allowed_reasons": {"retain_for_maintenance": {
+            "responsible": _text(decision["responsible"], "retention responsible party"),
+            "next_action": _text(decision["next_action"], "retention next action"),
+        }},
+    }
+    record["grant_reference"] = reference
+    record, _ = _register_cleanup(root, registry, state, record, inventory, reference, after_merge=True)
+    for row in record["cleanup"]["inventory"]:
+        if (row["kind"] == "worktree" and row["git_dir"] != recorded_admin
+                or row["kind"] != "worktree" and row["initial_oid"] != delivery["head"]
+                or row["kind"] == "remote_branch" and row["endpoint"] != landing["merged_preparation"]["endpoint"]):
+            raise LifecycleError("Register only after observing all approved retained artifacts at the verified merged head")
+    record["cleanup"]["registration"]["post_merge_retention"] = copy.deepcopy(decision)
+    registry.save(record, expected_revision=state["revision"])
+    return reference
+
+
 def finish_landing(checkout, registry, flight, *, policy=None, client_state=None, preservation=None,
-                   native_cleanup=None):
+                   native_cleanup=None, decision=None):
     """Continue the ordinary landing from verified provider merge through disposition."""
     registry = _registry(registry)
     with _landing_execution(registry, flight):
-        return _finish_landing(checkout, registry, flight, policy, client_state, preservation, native_cleanup)
+        return _finish_landing(checkout, registry, flight, policy, client_state, preservation, native_cleanup, decision)
 
 
-def _finish_landing(checkout, registry, flight, policy, client_state, preservation, native_cleanup):
+def _finish_landing(checkout, registry, flight, policy, client_state, preservation, native_cleanup, decision):
     from checkout_guard import release
     _, state, record = _read(registry, flight)
     root = _landing_control(checkout, record)
@@ -816,8 +889,9 @@ def _finish_landing(checkout, registry, flight, policy, client_state, preservati
         return dict(pending, blockers=["The actual merged PR head does not match any eligible recorded preparation"],
                     merged_head=merged_head,
                     next_action="Reconcile the actual merge and original approved preparation from stable control")
-    choice = next(decision["choice"] for decision in landing["decisions"]
-                  if decision["reference"] == prepared["reference"])
+    choice = next(grant["choice"] for grant in landing["decisions"] if grant["reference"] == prepared["reference"])
+    if decision is not None and (choice != "Land" or not landing.get("verified_delivery")):
+        raise LifecycleError("A separate retention decision requires a recorded verified Land-only merge")
     try:
         actual = _normalize_delivery(provider, prepared["source_base"])
         endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
@@ -840,18 +914,22 @@ def _finish_landing(checkout, registry, flight, policy, client_state, preservati
         landing["verified_delivery"] = actual
         record["lifecycle"].update(state="merged", disposition=pending["status"])
         registry.save(record, expected_revision=state["revision"])
-    if choice != "Land and clean up":
-        return dict(pending, blockers=["The owner granted merge only"], integration=integration,
-                    next_action="Use separately scoped disposition authority or the existing owner reconciliation route")
     options = dict(policy=policy, client_state=client_state, preservation=preservation)
     result = integration
     try:
+        retention_reference = None
+        if choice == "Land":
+            retention_reference = _record_landing_retention(root, registry, flight, decision)
+            if retention_reference is None:
+                return dict(pending, blockers=["The owner granted merge only"], integration=integration,
+                            next_action="Supply a separate retention decision or use the existing owner reconciliation route")
         if record["lifecycle"]["state"] != "closed":
             planned = plan(root, registry, flight, **options)
-            result = apply(root, registry, flight, planned, native_cleanup=native_cleanup, **options)
+            result = planned if retention_reference else apply(root, registry, flight, planned,
+                                                               native_cleanup=native_cleanup, **options)
             if not result.get("disposition_complete"):
                 return dict(result, **pending, next_action="Resolve the reported artifact blockers, then rerun finish-landing with the recorded scope")
-        closed = release(registry, flight, prepared["reference"], control_checkout=root, **options)
+        closed = release(registry, flight, retention_reference or prepared["reference"], control_checkout=root, **options)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return dict(result, **pending, blockers=[*result.get("blockers", []), str(error)],
                     next_action="Re-observe the recorded artifact outcomes and retry finish-landing from stable control")
@@ -1533,7 +1611,12 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
         report["blockers"].append("Cleanup grant changed after registration; do not expand the existing plan")
         return report
     accepted = None
-    if grant and "landing_choice" in grant:
+    post_merge_retention = cleanup.get("registration", {}).get("post_merge_retention")
+    if post_merge_retention:
+        landing = record["landing"]
+        prepared = landing["merged_preparation"]
+        accepted = landing["verified_delivery"]
+    elif grant and "landing_choice" in grant:
         landing = record.get("landing") or {}
         prepared = landing.get("merged_preparation") or landing.get("prepared") or {}
         accepted = landing.get("verified_delivery")
@@ -1952,6 +2035,10 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                 amended_deferred["handoff"] if amended_deferred else (client_state or {}).get("handoff", manual_handoff), head)
         except (OSError, ValueError, KeyError) as error:
             report["blockers"].append(str(error))
+    if post_merge_retention and any(row.get("observed_oid") != head
+                                    or row.get("reason_code") != "retain_for_maintenance"
+                                    for row in report["artifacts"]):
+        report["blockers"].append("Release must observe all approved retained artifacts at the verified merged head")
     report["global_blockers"] = list(report["blockers"])
     if retention:
         report["retention_policy"] = copy.deepcopy(retention)
@@ -3131,8 +3218,14 @@ def main(argv=None):
                     result = prepare_landing(args.checkout, args.registry, args.flight, pull_request=args.pr[0],
                                              validation=read(args.validation))
             elif args.action == "finish-landing":
+                if args.decision is not None:
+                    _, _, flight_record = _read(args.registry, args.flight)
+                    disposable = [Path(row["path"]) for row in [flight_record["checkout"], *flight_record["children"]]
+                                  if row["kind"] == "disposable-temporary"]
+                    _private_file(args.decision, disposable)
                 result = finish_landing(args.checkout, args.registry, args.flight,
-                                        client_state=read(args.client_state), preservation=read(args.preservation))
+                                        client_state=read(args.client_state), preservation=read(args.preservation),
+                                        decision=read(args.decision))
             elif args.action == "register":
                 result = register_cleanup(args.checkout, args.registry, args.flight,
                                           inventory=read(args.inventory), reference=args.reference)
