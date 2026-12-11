@@ -520,6 +520,18 @@ def _landing_control(checkout, record):
     return root
 
 
+@contextmanager
+def _landing_collection_boundary(record):
+    from governing_evidence import transaction
+
+    evidence_dir = record["configuration"]["values"].get("evidence_dir")
+    if evidence_dir and Path(evidence_dir).is_dir():
+        with transaction(Path(evidence_dir).resolve()):
+            yield
+    else:
+        yield
+
+
 def _verify_landing_collection(record, validation, worker):
     """An older approval cannot authorize landing after governing work changes."""
     from governing_evidence import required
@@ -533,13 +545,19 @@ def _verify_landing_collection(record, validation, worker):
         task = (root / binding["task"]).resolve(strict=True)
         if root not in task.parents:
             raise ValueError("Task path is outside the configured evidence directory")
-        command = [sys.executable, "-B", str(Path(__file__).with_name("handoff.py")), "review",
-                   "--prepare", "--task", str(task), "--evidence-dir", str(root)]
+        # The parent owns the lock through authorization publication. The
+        # child verifies in the execution checkout without acquiring it again.
+        script = ("import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                  "from handoff import landing_collection; "
+                  "print(json.dumps(landing_collection(Path(sys.argv[2]), Path(sys.argv[3]))))")
+        command = [sys.executable, "-B", "-c", script, str(Path(__file__).resolve().parent), str(task), str(root)]
         result = subprocess.run(command, cwd=worker["path"], capture_output=True, text=True, timeout=180)
         if result.returncode:
             raise ValueError(result.stderr.strip() or "Current collection could not be read")
         packet = json.loads(result.stdout)
         collection = packet["evidence_collection"]
+        if packet["resume_reconciled"] is not True:
+            raise ValueError("Reconcile the current candidate and resume state before landing")
         if (packet["candidate"] == validation["candidate"] and collection["confirmed"] is True
                 and collection["basis_sha256"] == binding["basis_sha256"]):
             return
@@ -627,7 +645,8 @@ def record_landing(checkout, registry, flight, decision, *, validation=None):
             or set(decision) != {"schema", "authority", "choice", "reference", "flight", "repository", "target"}
             | ({"inventory"} if combined else set())):
         raise LifecycleError("Owner choice must bind this flight, repository, target and exact cleanup scope")
-    candidate_binding = _landing_validation(registry, record, validation) if validation is not None else None
+    with _landing_collection_boundary(record):
+        candidate_binding = _landing_validation(registry, record, validation) if validation is not None else None
     decision = dict(decision, target=target)
     if candidate_binding is not None:
         decision["candidate_binding"] = candidate_binding
@@ -699,37 +718,38 @@ def prepare_landing(checkout, registry, flight, *, pull_request, validation, pol
     if type(pull_request) is not int or pull_request <= 0 or record["pull_requests"] not in ([], [pull_request]):
         raise LifecycleError("Landing requires its exact repository-qualified PR")
     current = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase="delivery", policy=policy)["checkout"]
-    candidate_binding = _landing_validation(registry, record, validation, current)
-    if previous.get("candidate_binding", candidate_binding) != candidate_binding:
-        raise LifecycleError("The landing decision approved a different candidate; record the current owner's decision")
-    head = candidate_binding["head"]
-    target = previous["target"]
-    _open_landing_pr(root, record, pull_request, candidate_binding, target)
-    endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
-    prepared = {"pull_request": pull_request, "candidate": validation["candidate"], "head": head,
-                "source_base": record["checkout_guard"]["base"]["commit"], "target": target,
-                "reference": previous["reference"], "validation_sha256": _hash(validation),
-                "endpoint": endpoint, "candidate_binding": candidate_binding}
-    if previous["choice"] == "Land and clean up":
-        grant = _grant(record, previous["reference"])
-        if (grant.get("candidate_binding", candidate_binding) != candidate_binding
-                or grant.get("inventory") != [row for row in previous["inventory"] if not row.get("retain")]):
-            raise LifecycleError("Cleanup grant does not match the prepared candidate and recorded inventory")
-        prepared["cleanup_grant_sha256"] = _hash(grant)
-    prior = landing.get("prepared")
-    if prior and all(prior.get(key) == value for key, value in prepared.items() if key != "validation_sha256"):
-        prepared = prior
-    if prior and prior != prepared:
-        if (prior["reference"] == prepared["reference"] or landing.get("verified_delivery")
-                or any(prior[key] != prepared[key] for key in ("pull_request", "target", "endpoint", "source_base"))):
-            raise LifecycleError("Changed preparation needs a new decision for the same open PR and target")
-        landing.setdefault("preparation_history", []).append(prior)
-    if prior != prepared:
-        landing["prepared"] = prepared
-        record["pull_requests"] = [pull_request]
-        registry.save(record, expected_revision=state["revision"])
-    return {"status": "prepared", "flight": flight, "head": head, "target": target, "pull_request": pull_request,
-            "next_action": "Verify required CI and protection, merge this exact PR head, then run finish-landing from stable control"}
+    with _landing_collection_boundary(record):
+        candidate_binding = _landing_validation(registry, record, validation, current)
+        if previous.get("candidate_binding", candidate_binding) != candidate_binding:
+            raise LifecycleError("The landing decision approved a different candidate; record the current owner's decision")
+        head = candidate_binding["head"]
+        target = previous["target"]
+        _open_landing_pr(root, record, pull_request, candidate_binding, target)
+        endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+        prepared = {"pull_request": pull_request, "candidate": validation["candidate"], "head": head,
+                    "source_base": record["checkout_guard"]["base"]["commit"], "target": target,
+                    "reference": previous["reference"], "validation_sha256": _hash(validation),
+                    "endpoint": endpoint, "candidate_binding": candidate_binding}
+        if previous["choice"] == "Land and clean up":
+            grant = _grant(record, previous["reference"])
+            if (grant.get("candidate_binding", candidate_binding) != candidate_binding
+                    or grant.get("inventory") != [row for row in previous["inventory"] if not row.get("retain")]):
+                raise LifecycleError("Cleanup grant does not match the prepared candidate and recorded inventory")
+            prepared["cleanup_grant_sha256"] = _hash(grant)
+        prior = landing.get("prepared")
+        if prior and all(prior.get(key) == value for key, value in prepared.items() if key != "validation_sha256"):
+            prepared = prior
+        if prior and prior != prepared:
+            if (prior["reference"] == prepared["reference"] or landing.get("verified_delivery")
+                    or any(prior[key] != prepared[key] for key in ("pull_request", "target", "endpoint", "source_base"))):
+                raise LifecycleError("Changed preparation needs a new decision for the same open PR and target")
+            landing.setdefault("preparation_history", []).append(prior)
+        if prior != prepared:
+            landing["prepared"] = prepared
+            record["pull_requests"] = [pull_request]
+            registry.save(record, expected_revision=state["revision"])
+        return {"status": "prepared", "flight": flight, "head": head, "target": target, "pull_request": pull_request,
+                "next_action": "Verify required CI and protection, merge this exact PR head, then run finish-landing from stable control"}
 
 
 @contextmanager

@@ -761,6 +761,10 @@ def incremental_status(task, root, packet, target="final"):
             if gate:
                 relevant.add(gate)
     checks = {key: value for key, value in all_checks.items() if key in relevant}
+    from governing_evidence import required
+    code_scope = target == "code" and required(root, task)
+    scoped_cases = [row for row in packet.get("behavior_evidence", {}).get("cases", [])
+                    if not code_scope or row.get("gate") is None or row["gate"] in relevant]
     required_evidence = []
     known_criteria = {item["id"] for item in criteria(task)}
     declarations = configuration.get("required_evidence", [])
@@ -799,8 +803,7 @@ def incremental_status(task, root, packet, target="final"):
                     evidence.append({"owner_sha256": digest(inside(root, proof["reference"]))})
                 except OSError:
                     evidence.append({"owner_sha256": None})
-        cases = [row for row in packet.get("behavior_evidence", {}).get("cases", [])
-                 if row["criterion"] == item["id"]]
+        cases = [row for row in scoped_cases if row["criterion"] == item["id"]]
         case_bindings = []
         for case in cases:
             control = task.get("case_controls", {}).get(case["id"], {})
@@ -870,7 +873,7 @@ def incremental_status(task, root, packet, target="final"):
             require(proof["exception"])
     dependencies = [{key: value for key, value in row.items() if key != "state"} for row in current]
     cases = [{key: value for key, value in row.items() if key not in ("receipt", "control", "recorded_at")}
-             for row in packet.get("behavior_evidence", {}).get("cases", [])]
+             for row in scoped_cases]
     basis = {"candidate": task["candidate"], "target": target, "review_protocol": review_protocol(root),
              "diff_sha256": digest(inside(root, task["diff"])), "scope": task.get("scope"),
              "acceptance": criteria(task), "gates": gate_contracts(task), "dependencies": dependencies,

@@ -338,6 +338,19 @@ def resume_route(task, packet):
     return "resume_work"
 
 
+def resume_blockers(task):
+    state = task.get("resume_state")
+    blockers = []
+    if task.get("saved_candidate") != task["candidate"]:
+        blockers.append("Reconcile the saved candidate with the current candidate")
+    if not isinstance(state, dict) or state.get("phase") != "awaiting_final_review":
+        blockers.append("Record the reconciled resume phase awaiting_final_review")
+    for flag in ("pending_work", "pending_decisions", "active_processes"):
+        if not isinstance(state, dict) or state.get(flag) is not False:
+            blockers.append("Reconcile resume state: " + flag + " must be false")
+    return blockers
+
+
 def configured_gates(gates):
     if not isinstance(gates, list):
         raise ValueError("The handoff needs a required gate list")
@@ -488,7 +501,10 @@ def early_code_status(task, root):
                 and not any(finding["severity"] == "BLOCKER" for finding in review["findings"])
                 and receipt["diff_sha256"] == digest(evidence_path(root, task["diff"]))
                 and receipt["contract_sha256"] == digest(root / "acceptance-contract.json")):
-            return receipt, None
+            current = code_review_packet(task, root)["incremental_evidence"]["decision_basis_sha256"]
+            if current == review["decision_basis_sha256"]:
+                return receipt, None
+            return None, "The early CODE decision basis changed; obtain a current CODE review"
     except (OSError, KeyError, TypeError, ValueError):
         pass
     return None, "Run required independent early CODE before final review"
@@ -543,11 +559,6 @@ def build_packet(task, root, final):
             packet["governing_jobs"] = collection["jobs"]
             code_receipt, code_blocker = early_code_status(task, root)
             packet["early_code_receipt"] = code_receipt
-            state = task.get("resume_state")
-            if isinstance(state, dict):
-                for flag in ("pending_work", "pending_decisions", "active_processes"):
-                    if state.get(flag) is True:
-                        blockers.append("Unresolved resume state: " + flag)
     if incremental_configuration(task, root) is not None:
         incremental = incremental_status(task, root, packet)
         packet["incremental_evidence"] = incremental
@@ -557,6 +568,7 @@ def build_packet(task, root, final):
     if not final:
         packet["route"] = resume_route(task, packet)
     elif collection["required"]:
+        blockers.extend(resume_blockers(task))
         basis = collection_basis(task, root, packet)
         confirmed = collection["confirmation"] == {"candidate": candidate, "basis_sha256": basis}
         packet["evidence_collection"] = {"basis_sha256": basis, "confirmed": confirmed,
@@ -570,6 +582,17 @@ def build_packet(task, root, final):
             elif row.get("state") in ("confirmation_required", "code_required"):
                 packet["blockers"].append(row["reason"])
     return packet
+
+
+def landing_collection(task_path, evidence_dir):
+    """Observe the final basis while the landing controller owns the lock."""
+    global _GATE_STATUS
+    _GATE_STATUS = {}
+    root = evidence_directory(evidence_dir, Path.cwd())
+    task = read_json(task_path)
+    packet = build_packet(task, root, final=True)
+    return {"candidate": packet["candidate"], "evidence_collection": packet["evidence_collection"],
+            "resume_reconciled": not resume_blockers(task)}
 
 
 def preflight(task, root, amendment=None):
