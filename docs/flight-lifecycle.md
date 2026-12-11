@@ -61,6 +61,9 @@ lock while an output is in use. The helper binds the file and parent identity
 and verifies absence after removal. It preserves changed, shared, locked,
 recreated and unowned files, as well as evidence, Registry and card data,
 preservation copies, and files outside the inventory.
+A verified worktree preservation manifest can also protect a scoped external
+path named for retention. FlightCheck records that protection before artifact
+dispatch, including when the worktree is blocked, and honors it on resume.
 
 ```sh
 python3 -B setup/install.py lifecycle record-landing --checkout "$control" \

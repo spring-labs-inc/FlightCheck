@@ -259,6 +259,73 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(self.delete_requests(), before)
             self.assert_worker_absent()
 
+    def test_verify_exact_topic_boundary_for_remote_absence(self):
+        with self.landing_world():
+            extra = self.ref + "-missing"
+            self.assertIsNone(self.remote_tip(extra))
+            before = self.registry.read()
+            decision = self.decision()
+            decision["inventory"].append({"kind": "remote_branch", "identity": extra, "remote": "origin"})
+            command_count = len(self.git_calls.read_text().splitlines())
+            with self.assertRaisesRegex(ValueError, "exact.*PR topic"):
+                self.record_landing(decision)
+            self.assertEqual(self.registry.read(), before)
+            commands = [json.loads(line)["args"] for line in self.git_calls.read_text().splitlines()[command_count:]]
+            self.assertFalse(any("push" in args or "remove" in args or "update-ref" in args for args in commands))
+            self.assert_worker_present()
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assertIsNone(self.remote_tip(extra))
+
+            self.record_landing(self.decision())
+            self.prepare()
+            self.integrate()
+            self.git(self.root, "push", "--quiet", "origin", ":" + self.ref)
+            before_finish = self.delete_requests()
+            result = self.finish()
+            self.assertEqual(result["status"], "cleanup complete", result)
+            topic = self.row(result, "remote_branch")
+            self.assertEqual(topic["identity"], self.ref)
+            self.assertEqual(topic["state"], "already_absent")
+            self.assertEqual(self.delete_requests(), before_finish)
+            self.assertFalse(any(row["identity"] == extra for row in result["artifacts"]))
+
+    def test_original_merged_pr_identifies_only_its_topic(self):
+        with self.world(grant=False):
+            topic = "refs/heads/" + self.topic
+            extra = topic + "-missing"
+            self.assertEqual(self.remote_tip(topic), self.head)
+            self.assertIsNone(self.remote_tip(extra))
+            rows = [
+                {"kind": "remote_branch", "id": "actual-pr-topic", "identity": topic, "remote": "origin"},
+                {"kind": "remote_branch", "id": "separate-missing-ref", "identity": extra, "remote": "origin"},
+            ]
+            record = self.registry.get("fixture")
+            record["grants"]["cleanup"] = [{"authority": "owner", "reference": self.owner_reference,
+                                            "inventory": copy.deepcopy(rows)}]
+            record["grant_reference"] = self.owner_reference
+            self.registry.save(record, expected_revision=self.registry.read()["revision"])
+            self.life.register_cleanup(self.root, self.registry, "fixture", inventory=rows,
+                                       reference=self.owner_reference)
+            self.provider_pr(merged=True)
+            before = self.registry.read()
+            command_count = len(self.git_calls.read_text().splitlines())
+            result = self.life.plan(self.root, self.registry, "fixture", policy=self.policy)
+
+            self.assertTrue(result["integration"]["verified"], result)
+            self.assertEqual(result["delivery"]["head_ref"], topic)
+            disposition = {row["identity"]: row for row in result["artifacts"]}
+            self.assertEqual(disposition[topic]["state"], "eligible")
+            self.assertEqual(disposition[extra]["state"], "retained")
+            self.assertTrue(disposition[extra]["verification_blocked"])
+            self.assertIn("Actual merged PR does not identify this remote topic ref",
+                          disposition[extra]["blockers"])
+            self.assertEqual(self.registry.read(), before)
+            commands = [json.loads(line)["args"] for line in self.git_calls.read_text().splitlines()[command_count:]]
+            self.assertTrue(any("ls-remote" in args and extra in args for args in commands))
+            self.assertFalse(any("push" in args or "update-ref" in args for args in commands))
+            self.assertEqual(self.remote_tip(topic), self.head)
+            self.assertIsNone(self.remote_tip(extra))
+
     def test_outputs(self):
         with self.landing_world():
             (disposable, changed, active), outputs = self.outputs("disposable.zip", "changed.zip", "active.zip")
@@ -301,6 +368,51 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             for path in (changed, active):
                 self.assertEqual(rows[str(path)]["disposition"], "pending")
                 self.assertTrue(rows[str(path)]["blockers"])
+
+    def test_preserve_current_manifest_retained_output_with_blocked_worker(self):
+        with self.landing_world():
+            (retained, ordinary), outputs = self.outputs("retain-by-manifest.zip", "ordinary-disposable.zip")
+            retained_bytes = retained.read_bytes()
+            manifest = Path(self.saved_assets["producer"]["reference"])
+            provenance = json.loads(manifest.read_text())
+            provenance["retained_outputs"] = [str(retained)]
+            manifest.write_text(json.dumps(provenance))
+            self.saved_assets["producer"] = self.pointer(manifest)
+
+            self.record_landing(self.decision(outputs=outputs))
+            self.prepare()
+            self.integrate()
+            self.git(self.root, "worktree", "lock", str(self.source))
+            result = self.finish()
+            self.assertEqual(result["status"], "merged with cleanup pending", result)
+            self.assertTrue(retained.is_file(), "The current manifest protects this output before any worktree intent")
+            self.assertEqual(retained.read_bytes(), retained_bytes)
+            self.assertFalse(ordinary.exists())
+            self.assertIsNone(self.remote_tip())
+            self.assert_worker_present()
+            worker = self.row(result, "worktree")
+            self.assertEqual(worker["reason_code"], "locked", worker)
+            rows = {row["identity"]: row for row in result["artifacts"] if row["kind"] == "external_output"}
+            self.assertEqual(rows[str(ordinary)]["disposition"], "cleanup_complete")
+            conflict = rows[str(retained)]
+            self.assertEqual(conflict["disposition"], "pending", conflict)
+            self.assertRegex(" ".join(conflict["blockers"]), r"retain|preserv")
+            saved = self.registry.get("fixture")
+            self.assertNotEqual(saved["lifecycle"]["state"], "closed")
+            operations = saved["cleanup"]["operations"]
+            self.assertFalse(any(event["event"] == "intent" and event["artifact_id"] in (worker["id"], conflict["id"])
+                                 for event in operations))
+
+            self.registry = type(self.registry)(self.registry.directory)
+            self.saved_assets = None
+            resumed = self.finish()
+            self.assertEqual(resumed["status"], "merged with cleanup pending", resumed)
+            self.assertEqual(retained.read_bytes(), retained_bytes)
+            self.assertFalse(ordinary.exists())
+            self.assert_worker_present()
+            retained_row = next(row for row in resumed["artifacts"] if row["identity"] == str(retained))
+            self.assertRegex(" ".join(retained_row["blockers"]), r"retain|preserv")
+            self.assertEqual(self.registry.get("fixture")["cleanup"]["operations"], operations)
 
     def test_resume(self):
         with self.landing_world():

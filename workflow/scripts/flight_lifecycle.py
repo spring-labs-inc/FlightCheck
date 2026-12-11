@@ -957,7 +957,7 @@ def _file_hash(path):
     return digest.hexdigest()
 
 
-def _external_scope(root, registry, records, record, item, *, inventory=None, preservation=None):
+def _external_scope(root, registry, records, record, item, *, inventory=None, output_preservation=()):
     path = no_links(item["identity"])
     protected = [root, registry.directory, Path(record["repository"]["git_common_dir"]),
                  Path(os.environ.get("FLIGHTCHECK_STATE_DIR") or
@@ -978,15 +978,12 @@ def _external_scope(root, registry, records, record, item, *, inventory=None, pr
             proof = event.get("preservation") or {}
             protected.extend(Path(row["copy"]) for row in proof.get("files", []) if row.get("copy"))
             protected.extend(Path(value) for value in proof.get("retained_outputs", []))
+            if event.get("event") == "external_preservation":
+                protected.extend(Path(path) for raw in event["receipts"] for path in raw["paths"])
         if owner["flight"] != record["flight"] and owner["lifecycle"]["state"] != "closed":
             protected.extend(Path(row["identity"]) for row in cleanup.get("inventory", [])
                              if row["kind"] == "external_output")
-    for receipt in preservation if isinstance(preservation, list) else [preservation]:
-        if isinstance(receipt, dict):
-            protected.extend(Path(row["copy"]) for row in receipt.get("files", []) if row.get("copy"))
-            producer = receipt.get("producer") or {}
-            if isinstance(producer.get("reference"), str):
-                protected.append(Path(producer["reference"]))
+    protected.extend(Path(path) for raw in output_preservation for path in raw["paths"])
     candidates = {str(parent).casefold() for parent in (path, *path.parents)}
     if any(str(value.resolve()).casefold() in candidates for value in protected):
         raise _Preserve("protected", "External output overlaps a checkout, private evidence, producer receipt, preservation copy or another owner")
@@ -1079,15 +1076,7 @@ def _ignored(root):
     return files
 
 
-def _preserved(record, item, files, preservation):
-    if not files:
-        return {"verified": True, "files": []}
-    roots = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "worktree"]
-    receipts = preservation if isinstance(preservation, list) else [preservation]
-    receipts = [row for row in receipts if isinstance(row, dict) and row.get("checkout") == item["identity"]]
-    if len(receipts) != 1:
-        raise LifecycleError("Ignored/private files require one exact external preservation receipt")
-    receipt = receipts[0]
+def _preservation_producer(record, checkout, receipt, roots):
     if receipt.get("flight") != record["flight"]:
         raise LifecycleError("Preservation receipt belongs to another flight")
     producer = receipt.get("producer")
@@ -1098,9 +1087,63 @@ def _preserved(record, item, files, preservation):
         raise LifecycleError("Producer provenance digest differs")
     original = json.loads(producer_path.read_bytes())
     if (not isinstance(original, dict) or original.get("schema") != 1 or original.get("kind") != "generated-private-assets"
-            or original.get("flight") != record["flight"] or original.get("checkout") != item["identity"]
+            or original.get("flight") != record["flight"] or original.get("checkout") != checkout
             or not original.get("source") or not original.get("reference")):
         raise LifecycleError("Producer provenance does not establish this flight's generated assets")
+    return producer, original
+
+
+def _retained_output_paths(original, roots):
+    external = original.get("retained_outputs", [])
+    if not isinstance(external, list) or len(external) > MAX_FILES:
+        raise LifecycleError("Retained output inventory must be a bounded list")
+    for name in external:
+        path = Path(_text(name, "retained output path"))
+        # This manifest is accounting only. Never inspect the named outputs.
+        if (not path.is_absolute() or ".." in path.parts
+                or any(path == root or root in path.parents for root in roots)):
+            raise LifecycleError("Retained output must name an exact path outside disposable worktrees")
+    return sorted(set(external))
+
+
+def _current_output_preservation(record, preservation):
+    """Collect exact paths to protect even if the worktree cannot start removal."""
+    roots = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "worktree"]
+    checkout_paths = {str(root) for root in roots}
+    outputs = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "external_output"]
+    scope = {str(parent).casefold() for path in outputs for parent in (path, *path.parents)}
+    supplied = preservation if isinstance(preservation, list) else [preservation]
+    protected = []
+    for receipt in supplied:
+        if not isinstance(receipt, dict) or receipt.get("checkout") not in checkout_paths:
+            continue
+        producer, original = _preservation_producer(record, receipt["checkout"], receipt, roots)
+        paths = [producer["reference"], *_retained_output_paths(original, roots)]
+        files = receipt.get("files")
+        if not isinstance(files, list) or len(files) > MAX_FILES:
+            raise LifecycleError("Preservation copy inventory is unavailable or unbounded")
+        for row in files:
+            name = _text(row.get("copy") if isinstance(row, dict) else None, "preservation copy")
+            if not Path(name).is_absolute():
+                raise LifecycleError("Preservation copy must name an exact external path")
+            paths.append(name)
+        resolved = {str(Path(path).resolve()) for path in paths}
+        conflicts = sorted(path for path in resolved if path.casefold() in scope)
+        if conflicts:
+            protected.append({"checkout": receipt["checkout"], "producer": producer, "paths": conflicts})
+    return protected
+
+
+def _preserved(record, item, files, preservation):
+    if not files:
+        return {"verified": True, "files": []}
+    roots = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "worktree"]
+    receipts = preservation if isinstance(preservation, list) else [preservation]
+    receipts = [row for row in receipts if isinstance(row, dict) and row.get("checkout") == item["identity"]]
+    if len(receipts) != 1:
+        raise LifecycleError("Ignored/private files require one exact external preservation receipt")
+    receipt = receipts[0]
+    producer, original = _preservation_producer(record, item["identity"], receipt, roots)
     rows = receipt.get("files")
     if (not isinstance(rows, list) or len(rows) != len(files)
             or any(not isinstance(row, dict) or not isinstance(row.get("path"), str)
@@ -1126,17 +1169,9 @@ def _preserved(record, item, files, preservation):
             raise LifecycleError("Generated private source/copy bytes or modes changed: " + name)
         observed.append({"path": name, "sha256": row["sha256"], "mode": row["mode"], "copy": str(target)})
     proof = {"verified": True, "producer": producer, "files": observed, "receipt_sha256": _hash(receipt)}
-    external = original.get("retained_outputs", [])
-    if not isinstance(external, list) or len(external) > MAX_FILES:
-        raise LifecycleError("Retained output inventory must be a bounded list")
-    for name in external:
-        path = Path(_text(name, "retained output path"))
-        # This manifest is accounting only. Never resolve or inspect external outputs.
-        if (not path.is_absolute() or ".." in path.parts
-                or any(path == root or root in path.parents for root in roots)):
-            raise LifecycleError("Retained output must name an exact path outside disposable worktrees")
+    external = _retained_output_paths(original, roots)
     if external:
-        proof["retained_outputs"] = sorted(set(external))
+        proof["retained_outputs"] = external
     return proof
 
 
@@ -1505,6 +1540,12 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
     worktrees = launch_detection._worktrees(root)
     worktree_by_path = {row["path"]: row for row in worktrees}
     planned_paths = {row["identity"] for row in cleanup["inventory"] if row["kind"] == "worktree"}
+    output_protection_error = None
+    if preservation is not None and any(item["kind"] == "external_output" for item in cleanup["inventory"]):
+        try:
+            report["output_preservation"] = _current_output_preservation(record, preservation)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            output_protection_error = str(error)
     for item in cleanup["inventory"]:
         row = {key: copy.deepcopy(item.get(key)) for key in ["id", "kind", "identity", "remote"]}
         row.update(state="eligible", expected_oid=head, observed_oid=None, blockers=[],
@@ -1708,7 +1749,10 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                                 raise _RequiredVerification("Pending native request evidence changed; reconcile the original request")
                         raise problem
             elif item["kind"] == "external_output":
-                path = _external_scope(root, registry, state["records"], record, item, preservation=preservation)
+                if output_protection_error:
+                    raise _RequiredVerification("External output preservation could not be verified: " + output_protection_error)
+                path = _external_scope(root, registry, state["records"], record, item,
+                                       output_preservation=report.get("output_preservation", ()))
                 row["existence"] = "present" if _lexists(path) else "absent"
                 if completed and row["existence"] == "present":
                     raise _Preserve("reappeared", "External output reappeared after verified disposal; preserve the replacement")
@@ -1918,6 +1962,14 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
     selected = [row for row in fresh["artifacts"] if artifact_id is None or row["id"] == artifact_id]
     if not selected:
         raise LifecycleError("Artifact is outside the frozen authorized inventory")
+    if fresh.get("output_preservation"):
+        _, state, record = _read(registry, flight)
+        saved = [receipt for event in record["cleanup"]["operations"]
+                 if event.get("event") == "external_preservation" for receipt in event["receipts"]]
+        new = [receipt for receipt in fresh["output_preservation"] if receipt not in saved]
+        if new:
+            _persist(registry, flight, fresh["binding"], {"event": "external_preservation", "receipts": new},
+                     fresh["delivery"], expected_revision=fresh["registry_revision"])
     order = {"worktree": 0, "external_output": 1, "remote_branch": 2, "local_branch": 3, "native_operation": 4}
     pending_requests = []
     native_acknowledgements = []
@@ -1966,7 +2018,8 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
             continue
         if row["kind"] == "external_output":
             try:
-                path = _external_scope(root, registry, state["records"], record, item, preservation=preservation)
+                path = _external_scope(root, registry, state["records"], record, item,
+                                       output_preservation=current.get("output_preservation", ()))
                 outcome = _external_state(path, item, remove=True)
                 if _external_state(path, item) != "already_absent":
                     raise LifecycleError("External output absence verification failed")
