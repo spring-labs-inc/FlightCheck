@@ -219,7 +219,8 @@ class RepositoryAuditTests(LifecycleCases, unittest.TestCase):
             self.feature("repository_audit")
             life = self.feature("flight_lifecycle")
             self.prepare_base()
-            self.transport()
+            trace = self.area / "audit-promisor-trace.jsonl"
+            self.transport(trace2_event=trace)
             original = self.root
             self.git(self.remote, "config", "uploadpack.allowFilter", "true")
             self.git(self.remote, "config", "uploadpack.allowAnySHA1InWant", "true")
@@ -278,14 +279,6 @@ class RepositoryAuditTests(LifecycleCases, unittest.TestCase):
             needle = " else:raise SystemExit('Unexpected provider request: '+e)"
             self.assertIn(needle, text)
             gh.write_text(text.replace(needle, " elif e=='repos/fixture/repo/pulls/181':v=c['pull']\n" + needle))
-            # Audit intentionally sanitizes inherited trace variables. Inject
-            # tracing in the external native Git wrapper after that boundary.
-            trace = self.area / "audit-promisor-trace.jsonl"
-            shim = self.area / "tools/git"
-            text = shim.read_text()
-            needle = "raise SystemExit(subprocess.call("
-            self.assertIn(needle, text)
-            shim.write_text(text.replace(needle, "os.environ['GIT_TRACE2_EVENT']=" + repr(str(trace)) + "\n" + needle))
             trace.write_text("")
             before = self.snapshot([self.root, self.remote, self.registry.directory])
             delivery = {"repository": "fixture/repo", "merged": True, "source_base": head,
@@ -295,6 +288,7 @@ class RepositoryAuditTests(LifecycleCases, unittest.TestCase):
                                                  remote_observation={"available": True, "target_tip": missing})
             self.assertIs(shared["verified"], False, shared)
             self.assertIn("unavailable", json.dumps(shared).lower())
+            self.assertTrue(trace.read_bytes(), "Shared integration must reach traced native Git")
             self.assertFalse(self.trace_fetches(trace), "Shared integration must not fetch missing promisor objects")
             self.assertFalse(object_available(self.root))
             self.assertEqual(self.snapshot([self.root, self.remote, self.registry.directory]), before)
@@ -302,6 +296,7 @@ class RepositoryAuditTests(LifecycleCases, unittest.TestCase):
             with patch.dict(self.env, GIT_NO_LAZY_FETCH="0"):
                 for route, report in self.audit_routes():
                     self.assert_report(report)
+                    self.assertTrue(trace.read_bytes(), route + ": audit must reach traced native Git")
                     self.assertFalse(self.trace_fetches(trace), route + ": implicit descendant fetch attempted")
                     self.assertFalse(object_available(self.root), route + ": missing H1 was hydrated")
                     self.assertEqual(self.snapshot([self.root, self.remote, self.registry.directory]), before, route)

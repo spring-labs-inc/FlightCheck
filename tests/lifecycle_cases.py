@@ -36,13 +36,17 @@ class LifecycleCases(CheckoutCases):
         return subprocess.run(["git", "-C", str(self.root), "cat-file", "-e", oid + "^{commit}"],
                               env=self.env, capture_output=True).returncode == 0
 
-    def transport(self):
+    def transport(self, *, trace2_event=None):
         self.remote = self.area / "actual-remote.git"
         self.real_git = shutil.which("git", path=self.env["PATH"])
         subprocess.run([self.real_git, "clone", "--bare", "--quiet", str(self.root), str(self.remote)],
                        env=self.env, check=True, capture_output=True)
         self.git_calls = self.area / "git-calls.jsonl"
         shim = self.area / "tools/git"
+        trace_setup = ""
+        if trace2_event is not None:
+            # Audit sanitizes inherited trace variables before invoking Git.
+            trace_setup = f"os.environ['GIT_TRACE2_EVENT'] = {str(trace2_event)!r}\n"
         shim.write_text("#!" + sys.executable + "\n" +
             "import json,os,sys\n" +
             "a=sys.argv[1:]\n" +
@@ -66,6 +70,7 @@ class LifecycleCases(CheckoutCases):
             "  print('AUDIT_MUTATION_DENIED:'+op,file=sys.stderr);sys.exit(91)\n" +
             "if op in ('ls-remote','push'):\n" +
             " a=[" + repr(str(self.remote)) + " if x in ('origin','https://github.com/fixture/repo.git') else x for x in a]\n" +
+            trace_setup +
             "os.execv(" + repr(self.real_git) + ",[" + repr(self.real_git) + ",*a])\n")
         shim.chmod(0o700)
         self.git(self.root, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
