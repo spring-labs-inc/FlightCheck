@@ -51,14 +51,20 @@ git diff --check
 python3 -B -m pytest -q -p no:cacheprovider tests/test_contributor_efficiency.py::ContributorEfficiencyTests::test_native_timing_and_identity_reporting tests/test_contributor_docs.py
 ```
 
-Unknown impact requires comprehensive coverage. Select affected native tests from the changed contract and its callers; the exact selection belongs in the flight, not a universal path selector. For a broad change, run the complete suite once after required CODE review:
+Unknown impact requires comprehensive coverage. Select affected native tests from the changed contract and its callers; record the exact selection in the flight. For a broad change, run comprehensive qualification on the committed, clean candidate after required CODE review. Replace the example evidence path with a writable private directory outside the checkout.
+
+```sh
+python3 -B tools/qualify.py --evidence-dir /private/flightcheck-qualification
+```
+
+The fast pass covers native reporting and contributor documentation. Include real cleanup, read-only audit, and release scenarios in affected qualification when their contracts or callers change. Contributors and the release prepare job use the same pinned pytest entry point. It collects the full native inventory before execution, including parameterized cases and relocated adopter contracts, and freezes two timing-balanced assignments. The two shards run concurrently in isolated checkouts. Each runs its assigned tests serially. The aggregate verifies the exact assignments and native outcomes and records a governing result through the existing recorder and handoff.
+
+The comprehensive command prints a bounded summary and the retained run directory. Use that directory for complete collection and shard logs, manifests, native phase and subtest outcomes, and receipt digests. Recompute the aggregate independently with `python3 -B tools/qualify.py --verify /private/flightcheck-qualification/check-RUN/reports`. On retry use the same evidence directory so prior attempts stay available. For other recorder checks, redirect the replay to a private file, retain its exit status, and summarize the reported run with `python3 -B tools/qualification_summary.py /private/evidence/check-RUN --recorder-exit STATUS`.
+
+Append `--collect-only` to inspect the inventory without executing the shards. For explicit serial diagnosis, use the pinned pytest runner directly. Diagnostic runs do not satisfy the governing comprehensive gate.
 
 ```sh
 python3 -B -m pytest -v -p no:cacheprovider --durations=0 tests
 ```
-
-The fast pass covers native reporting and contributor documentation. Include real cleanup, read-only audit, and release scenarios in affected qualification when their contracts or callers change. The comprehensive pass uses the pinned pytest runner for the same full test inventory as the release prepare job, including individually collected parameterized cases and portable adopter contracts. Governing runs use the configured interpreter and existing recorder/handoff, retain native IDs and phase timing, and keep report/build/cache output outside the checkout.
-
-For agent-facing qualification, redirect the recorder replay to a private file. Keep the recorder exit status, then summarize the exact attempt with `python3 -B tools/qualification_summary.py /private/evidence/check-RUN --recorder-exit STATUS`. The run directory is on the first replay line. Use the isolated native coverage and phase reports for identity-level outcomes and timing. The summary leaves the complete digest-bound native log and all attempt receipts in private storage. Measure surfaced bytes from the summary stream.
 
 For an uncommitted review build, use `FLIGHTCHECK_BUILD_DEVELOPMENT=1 python3 -m build --no-isolation --outdir /private/flightcheck-artifacts`. The backend records a separately labeled immutable development snapshot and its actual tree, retaining the base revision; it does not claim those bytes are a published upstream commit. Clean builds retain their actual Git commit. Build outputs stay outside the checkout. PyPI publication remains a separately authorized release under #67.

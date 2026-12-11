@@ -1,0 +1,384 @@
+"""Record comprehensive FlightCheck qualification with two isolated pytest shards."""
+
+import argparse
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from qualification_evidence import partition, read_json, sha256, verify, write_json
+
+NATIVE_ARGS = ("-v", "-p", "no:cacheprovider", "--durations=0", "tests")
+SOURCES = ("tests", "workflow/tests")
+GATE = "contributor-suite"
+SCOPE = "Comprehensive standalone exact-inventory two-shard qualification"
+ARTIFACTS = (
+    "coverage.json", "spec.json", "manifest.json", "collection.json", "collection.log",
+    "shard-1.json", "shard-1-phases.json", "shard-1.log",
+    "shard-2.json", "shard-2-phases.json", "shard-2.log", "aggregate.json",
+)
+INHERITED = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+STATE_DIRS = {
+    "TMPDIR": "tmp", "XDG_STATE_HOME": "state", "XDG_CONFIG_HOME": "config",
+    "XDG_CACHE_HOME": "cache", "XDG_DATA_HOME": "data", "FLIGHTCHECK_STATE_DIR": "registry",
+    "FLIGHTCHECK_INSTALLER_STATE_DIR": "installer", "PIP_CACHE_DIR": "pip-cache",
+    "PIPX_HOME": "pipx", "PIPX_BIN_DIR": "pipx-bin", "GH_CONFIG_DIR": "gh",
+}
+POLICY = {"scope": list(NATIVE_ARGS), "shards": 2, "plugins_auto_loaded": False,
+          "serial_workers": True, "git": "independent-clones", "umask": "022"}
+
+
+def ambient():
+    return {key: os.environ[key] for key in INHERITED if key in os.environ}
+
+
+def git(root, *args):
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+        stdin=subprocess.DEVNULL, capture_output=True, env=dict(ambient(), **GIT_ENV),
+    )
+    if result.returncode:
+        raise ValueError(f"Git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout.decode().strip()
+
+
+def effective_inputs(root):
+    if Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root.resolve():
+        raise ValueError("Run qualification from the root of the FlightCheck checkout")
+    if git(root, "status", "--porcelain=v1", "--untracked-files=all"):
+        raise ValueError("Comprehensive qualification requires a clean, committed candidate")
+    python_packages = {
+        distribution.metadata["Name"]: distribution.version
+        for distribution in importlib.metadata.distributions() if distribution.metadata["Name"]
+    }
+    if importlib.metadata.version("pytest") != "9.2.0":
+        raise ValueError("Use the pinned contributor tools in requirements.dev.txt")
+    commands = {}
+    for name in ("git", "node", "pipx"):
+        path = shutil.which(name)
+        if path:
+            resolved = Path(path).resolve()
+            commands[name] = {"path": str(resolved), "sha256": sha256(resolved)}
+    runtime = {"python": sys.version, "interpreter": sys.executable,
+               "interpreter_sha256": sha256(Path(sys.executable).resolve()),
+               "platform": platform.platform(), "packages": python_packages, "commands": commands}
+    return {"candidate": git(root, "rev-parse", "HEAD"),
+            "tree": git(root, "rev-parse", "HEAD^{tree}"),
+            "runtime": runtime, "policy": POLICY, "environment": ambient(),
+            "timings_sha256": sha256(root / "tools" / "qualification_timings.json")}
+
+
+def isolated_clone(source, scratch, candidate):
+    scratch.mkdir(mode=0o700)
+    env = dict(ambient(), **GIT_ENV, PYTHONDONTWRITEBYTECODE="1",
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONNOUSERSITE="1", PIP_CONFIG_FILE=os.devnull)
+    for name, basename in STATE_DIRS.items():
+        directory = scratch / basename
+        directory.mkdir(mode=0o700)
+        env[name] = str(directory)
+    global_config = scratch / "git-config"
+    global_config.touch(mode=0o600)
+    env["GIT_CONFIG_GLOBAL"] = str(global_config)
+    # Local upload-pack copies object data. Remove the source remote before
+    # fixtures get a writable repository and run their own Git operations.
+    worktree = scratch / "source"
+    git(source, "clone", "--quiet", "--no-local", "--no-checkout", "--template=",
+        "--config", f"core.hooksPath={os.devnull}", "--", str(source), str(worktree))
+    git(worktree, "checkout", "--quiet", "--detach", candidate)
+    git(worktree, "remote", "remove", "origin")
+    env["FLIGHTCHECK_REPORT_DIR"] = str(scratch)
+    return worktree, env
+
+
+class Children:
+    """Track process-group exits and forward controller interrupts."""
+
+    def __init__(self):
+        self.jobs = []
+        self.interrupt = None
+        self.interrupted_at = None
+
+    def __enter__(self):
+        self.previous = {sig: signal.signal(sig, self.stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+        return self
+
+    @staticmethod
+    def signal(job, value):
+        if job["process"] is not None:
+            try:
+                os.killpg(job["process"].pid, value)
+            except ProcessLookupError:
+                pass
+
+    def stop(self, sig, _frame):
+        if self.interrupt is None:
+            self.interrupt = sig
+            self.interrupted_at = time.monotonic()
+            for job in self.jobs:
+                if job["exit_code"] is None:
+                    self.signal(job, signal.SIGINT)
+
+    def start(self, command, cwd, env, log):
+        job = {"process": None, "exit_code": None, "began": time.monotonic(),
+               "started_at": time.time(), "duration_seconds": None}
+        self.jobs.append(job)
+        with log.open("xb") as stream:
+            try:
+                if self.interrupt is not None:
+                    raise InterruptedError("Controller was interrupted before starting this worker")
+                job["process"] = subprocess.Popen(
+                    command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stream,
+                    stderr=subprocess.STDOUT, start_new_session=True, umask=0o022,
+                )
+                if self.interrupt is not None:
+                    self.signal(job, signal.SIGINT)
+            except OSError as error:
+                stream.write((str(error) + "\n").encode())
+                job["exit_code"] = 127
+                job["duration_seconds"] = time.monotonic() - job["began"]
+        return job
+
+    def wait(self, jobs):
+        pending = [job for job in jobs if job["process"] is not None and job["exit_code"] is None]
+        while pending:
+            survivors = []
+            for job in pending:
+                code = job["process"].poll()
+                if code is None:
+                    if self.interrupted_at is not None and time.monotonic() - self.interrupted_at > 10:
+                        self.signal(job, signal.SIGKILL)
+                    survivors.append(job)
+                else:
+                    job["exit_code"] = code
+                    job["duration_seconds"] = time.monotonic() - job["began"]
+            pending = survivors
+            if pending:
+                time.sleep(0.05)
+
+    def __exit__(self, *_):
+        try:
+            for job in self.jobs:
+                if job["exit_code"] is None:
+                    self.signal(job, signal.SIGKILL)
+            self.wait(self.jobs)
+        finally:
+            for sig, handler in self.previous.items():
+                signal.signal(sig, handler)
+
+
+def prepare_worker(root, scratch, log, request, shard=None):
+    cwd, env = isolated_clone(root, scratch, request["inputs"]["candidate"])
+    target = scratch / "request.json"
+    write_json(target, request)
+    target.chmod(0o400)
+    command = [sys.executable, "-B", "-s", "tools/qualification_worker.py", str(scratch)]
+    if shard is not None:
+        command.extend(("--shard", str(shard)))
+    return command, cwd, env, log
+
+
+def native_report(scratch):
+    path = scratch / "native.json"
+    if not path.is_file():
+        return {}
+    return read_json(path)
+
+
+def collect(root, output, scratch, attempt, inputs, children):
+    log = output / "collection.log"
+    job = children.start(*prepare_worker(root, scratch, log, {"attempt": attempt, "inputs": inputs}))
+    children.wait([job])
+    data = native_report(scratch)
+    spec = scratch / "spec.json"
+    if spec.is_file():
+        shutil.copyfile(spec, output / "spec.json")
+    packet = dict(data, exit_code=job["exit_code"], log_sha256=sha256(log),
+                  log_bytes=log.stat().st_size, duration_seconds=job["duration_seconds"])
+    write_json(output / "collection.json", packet)
+    if (job["exit_code"] != 0 or data.get("pytest_exit_code") != 0
+            or data.get("spec_changed") is not False or children.interrupt
+            or data.get("inputs") != inputs or data.get("attempt") != attempt
+            or not isinstance(data.get("plugins"), list) or not data["plugins"]
+            or data.get("spec_sha256") != sha256(output / "spec.json")):
+        raise ValueError("Native inventory did not collect successfully")
+    inventory = data["inventory"]
+    timing_data = read_json(root / "tools" / "qualification_timings.json")
+    timings = {node: timing_data["nodes"].get(node, timing_data["modules"].get(
+        node.split("::", 1)[0], timing_data["default_seconds"])) for node in inventory}
+    assignments, estimates = partition(inventory, timings)
+    manifest = {"schema": 1, "attempt": attempt, "inputs": inputs, "inventory": inventory,
+                "assignments": assignments, "estimates_seconds": estimates,
+                "collection_sha256": sha256(output / "collection.json")}
+    write_json(output / "manifest.json", manifest)
+    return manifest
+
+
+def shard_receipt(output, scratch, attempt, number, request_sha, job, controller_interrupt):
+    stem = f"shard-{number}"
+    log = output / (stem + ".log")
+    phases = output / (stem + "-phases.json")
+    native = scratch / "native.json"
+    if native.is_file():
+        shutil.copyfile(native, phases)
+    data = native_report(scratch)
+    code = job["exit_code"]
+    if controller_interrupt or code < 0 or code in (130, 143) or data.get("interrupted"):
+        status = "interrupted"
+    elif job["process"] is None:
+        status = "unavailable"
+    else:
+        status = "finished"
+    write_json(output / (stem + ".json"), {
+        "schema": 1, "attempt": attempt, "shard": number, "manifest_sha256": request_sha,
+        "status": status, "exit_code": code, "phases_sha256": sha256(phases) if phases.is_file() else None,
+        "log_sha256": sha256(log), "log_bytes": log.stat().st_size,
+        "started_at": job["started_at"], "finished_at": job["started_at"] + job["duration_seconds"],
+        "duration_seconds": job["duration_seconds"], "worktree": str(scratch / "source"),
+        "state_directories": {key: str(scratch / name) for key, name in STATE_DIRS.items()},
+    })
+
+
+def brief_error(error):
+    return " ".join(str(error).split())[:300]
+
+
+def qualify(root, output, collect_only=False):
+    attempt = uuid.uuid4().hex
+    began = time.monotonic()
+    inputs = effective_inputs(root)
+    temp_parent = Path(tempfile.gettempdir()).resolve()
+    if temp_parent.is_relative_to(root.resolve()):
+        raise ValueError("Native temporary state must be outside the checkout")
+    with Children() as children, tempfile.TemporaryDirectory(prefix="fc-q-", dir=temp_parent) as path:
+        path = Path(path)
+        try:
+            manifest = collect(root, output, path / "c", attempt, inputs, children)
+            if collect_only:
+                print(f"Collected {len(manifest['inventory'])} unique native identities. Evidence: {output}")
+                return 0
+            request_sha = sha256(output / "manifest.json")
+            plans = []
+            for number in (1, 2):
+                scratch = path / str(number)
+                plans.append((scratch, prepare_worker(root, scratch, output / f"shard-{number}.log",
+                                                      manifest, number)))
+            jobs = [(scratch, children.start(*invocation)) for scratch, invocation in plans]
+            children.wait([job for _, job in jobs])
+            for number, (scratch, job) in enumerate(jobs, start=1):
+                shard_receipt(output, scratch, attempt, number, request_sha, job, children.interrupt)
+            if children.interrupt:
+                raise ValueError("Controller was interrupted")
+            if effective_inputs(root) != inputs:
+                raise ValueError("The controller candidate or effective inputs changed during qualification")
+            result = verify(output)
+            write_json(output / "coverage.json", result["coverage"])
+            duration = time.monotonic() - began
+            write_json(output / "aggregate.json", {"schema": 1, "attempt": attempt, "passed": True,
+                                                   "collection_to_aggregate_seconds": duration,
+                                                   "result": result})
+            subtests = sum(result["subtests"].values())
+            print(f"Verified {len(manifest['inventory'])} native identities and {subtests} subtests "
+                  f"in two isolated shards ({duration:.2f}s). Evidence: {output}")
+            return 0
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            if not collect_only:
+                write_json(output / "aggregate.json", {"schema": 1, "attempt": attempt, "passed": False,
+                                                       "collection_to_aggregate_seconds": time.monotonic() - began,
+                                                       "error": brief_error(error)})
+            print(f"Qualification blocked. {brief_error(error)}. Evidence: {output}", file=sys.stderr)
+            return 128 + children.interrupt if children.interrupt else 1
+
+
+def private_directory(path, root, create=False):
+    if path.is_symlink():
+        raise ValueError("Evidence directory cannot be a symlink")
+    path = path.resolve()
+    if path.is_relative_to(root.resolve()):
+        raise ValueError("Keep evidence outside the checkout")
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    status = path.stat()
+    if not path.is_dir() or status.st_uid != os.geteuid() or stat.S_IMODE(status.st_mode) & 0o077:
+        raise ValueError("Evidence directory must be owner-only")
+    return path
+
+
+def record(root, evidence):
+    command = [sys.executable, "-B", "tools/qualify.py"]
+    candidate = effective_inputs(root)["candidate"]
+    recorder = [sys.executable, "-B", "workflow/scripts/capture_check.py",
+                "--evidence-dir", str(evidence), "--candidate", candidate,
+                "--scope", SCOPE, "--gate", GATE, "--owner", "controller", "--refresh",
+                "--isolated-reports", "--fingerprint-command", json.dumps([*command, "--fingerprint"])]
+    for name in ARTIFACTS:
+        recorder.extend(("--artifact", name))
+    recorder.extend(("--", *command))
+    # The recorder replays just the group summary. Native logs remain private
+    # even when an interrupted run can only retain the bytes written so far.
+    with subprocess.Popen(recorder, start_new_session=True) as child:
+        def forward(sig, _frame):
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                pass
+        previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            code = child.wait()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    return 128 - code if code < 0 else code
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evidence-dir", type=Path, help="Private evidence parent outside the checkout")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--collect-only", action="store_true", help="Freeze the same inventory without executing tests")
+    mode.add_argument("--fingerprint", action="store_true", help="Report candidate and effective inputs to the recorder")
+    mode.add_argument("--verify", type=Path, metavar="REPORTS", help="Independently verify an original reports directory")
+    args = parser.parse_args()
+    root = Path.cwd()
+    try:
+        if args.verify is not None:
+            result = verify(args.verify)
+            aggregate = read_json(args.verify / "aggregate.json")
+            manifest = read_json(args.verify / "manifest.json")
+            if (aggregate["passed"] is not True or aggregate["attempt"] != manifest["attempt"]
+                    or aggregate["result"] != result
+                    or read_json(args.verify / "coverage.json") != result["coverage"]):
+                raise ValueError("Retained aggregate or coverage does not match the original evidence")
+            print(f"Verified aggregate for {manifest['inputs']['candidate']}: {len(manifest['inventory'])} identities.")
+            return 0
+        if args.fingerprint:
+            print(json.dumps(effective_inputs(root), sort_keys=True))
+            return 0
+        if args.evidence_dir is not None:
+            evidence = private_directory(args.evidence_dir, root, create=True)
+            if args.collect_only:
+                output = Path(tempfile.mkdtemp(prefix="collect-", dir=evidence))
+                return qualify(root, output, collect_only=True)
+            return record(root, evidence)
+        if not args.collect_only and os.environ.get("FLIGHTCHECK_REPORT_DIR"):
+            output = private_directory(Path(os.environ["FLIGHTCHECK_REPORT_DIR"]), root)
+            if any(output.iterdir()):
+                raise ValueError("Recorder report directory is not empty")
+            return qualify(root, output)
+        parser.error("supply --evidence-dir outside the checkout")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(2, f"Cannot qualify FlightCheck. {brief_error(error)}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

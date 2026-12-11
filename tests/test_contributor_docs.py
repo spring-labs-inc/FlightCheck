@@ -111,10 +111,12 @@ class ContributorDocsTests(unittest.TestCase):
             'tests/test_contributor_docs.py',
         ])
         self.assertTrue(all((ROOT / node.split('::')[0]).is_file() for node in fast[7:]))
-        comprehensive = ['python3', '-B', '-m', 'pytest', '-v', '-p', 'no:cacheprovider', '--durations=0', 'tests']
+        comprehensive = ['python3', '-B', 'tools/qualify.py', '--evidence-dir', '/private/flightcheck-qualification']
         self.assertIn(comprehensive, commands)
+        self.assertTrue((ROOT / comprehensive[2]).is_file())
         workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
         checks = next(step for step in workflow['jobs']['prepare']['steps']
                       if step.get('name') == 'Contributor checks')
-        self.assertEqual(shlex.split(checks['run']), ['python', *comprehensive[1:]])
+        self.assertEqual(shlex.split(checks['run']), ['python', *comprehensive[1:-1],
+                                                   '$RUNNER_TEMP/flightcheck-qualification'])
         self.assertIn('CONTRIBUTING.md', (ROOT / 'AGENTS.md').read_text())
