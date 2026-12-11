@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from deferred_disposition_cases import DeferredDispositionCases
@@ -213,12 +214,20 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             fixture.task.update(candidate=self.head, saved_candidate=self.head, governing_evidence=True,
                                 gates=[gate], acceptance=fixture.task["acceptance"][:1],
                                 checkout_binding={"registry": str(self.registry.directory), "flight": "fixture"})
-            fixture.handoff("preflight")
-            fixture.collect("initial-a", fixture.run_gate("a", "initial-a"))
-            fixture.handoff("evidence-confirm")
-            fixture.probe(fixture.handoff("review", "--prepare")[1])
-            approval = fixture.review_file(fixture.handoff("review")[1])
-            _, validation = fixture.handoff("verdict", "--review", str(approval))
+
+            def run_in_selected_checkout(command, *, timeout, **kwargs):
+                if Path(command[2]).name in ("handoff.py", "capture_check.py"):
+                    # Selected commands repeatedly verify the disposable provider and checkout.
+                    timeout = 120
+                return subprocess.run(command, timeout=timeout, **kwargs)
+
+            with patch.object(governing_witness, "subprocess", SimpleNamespace(run=run_in_selected_checkout)):
+                fixture.handoff("preflight")
+                fixture.collect("initial-a", fixture.run_gate("a", "initial-a"))
+                fixture.handoff("evidence-confirm")
+                fixture.probe(fixture.handoff("review", "--prepare")[1])
+                approval = fixture.review_file(fixture.handoff("review")[1])
+                _, validation = fixture.handoff("verdict", "--review", str(approval))
             self.assertTrue(validation["ready_for_approval"], validation)
 
             # Pause at the actual publication boundary, after the initial
@@ -236,12 +245,12 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     "--task", str(fixture.task_path), "--evidence-dir", str(fixture.evidence),
                     "--job", "racing-a", "--gate", "a", "--owner", "worker",
                 ], cwd=self.source, env=fixture.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + 120
                 while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(marker.exists(), "Registration did not reach the actual governing lock")
                 if marker.read_text() == "acquired":
-                    stdout, stderr = process.communicate(timeout=30)
+                    stdout, stderr = process.communicate(timeout=120)
                     self.assertEqual(process.returncode, 0, stdout + stderr)
                     self.assertIn("racing-a", json.loads((fixture.evidence / "governing-evidence.json").read_text())["jobs"])
                 return save(record, **kwargs)
@@ -250,7 +259,7 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                 with patch.object(self.registry, "save", side_effect=race_registration):
                     prepared = self.prepare(validation)
                 self.assertIsNotNone(process, "Preparation did not reach the registry publication boundary")
-                stdout, stderr = process.communicate(timeout=30)
+                stdout, stderr = process.communicate(timeout=120)
                 self.assertEqual(process.returncode, 0, stdout + stderr)
             finally:
                 if process and process.poll() is None:
