@@ -71,10 +71,17 @@ python3 -B setup/install.py lifecycle prepare-landing --checkout "$control" \
 
 Prepare from the current `handoff.py verdict` output for the clean, committed
 source in the recorded worker. When recording a decision at the landing gate,
-also pass that validation to `record-landing`. The candidate-specific approval
-for `APPROVE_WITH_OBSERVATIONS` remains part of verdict validation. Verify
-required CI and protections then use the ordinary provider merge with the
-prepared head as its exact subject. Keep the helper runtime outside the worker.
+also pass that validation to `record-landing`. That decision's grants bind
+the accepted candidate. The candidate-specific approval for
+`APPROVE_WITH_OBSERVATIONS` remains part of verdict validation. If the candidate
+changes while the same prepared PR is still open and unmerged, record a fresh
+decision with the current validation and the original artifact scope, then
+prepare again. The Registry retains the old preparation. After a verified merge,
+the original preparation and lease stay fixed.
+
+Verify required CI and protections, then merge with the prepared head as the
+exact subject. For GitHub CLI use `gh pr merge "$pr" --match-head-commit "$head"`
+with the authorized merge method. Keep the helper runtime outside the worker.
 Whether the merge response succeeds, fails, or is ambiguous, observe the actual
 PR and continue the same landing from stable control:
 

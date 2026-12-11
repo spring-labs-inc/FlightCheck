@@ -479,10 +479,21 @@ class Registry:
                 prior_landing = old["landing"]
                 landing = record.get("landing", {})
                 decisions = prior_landing["decisions"]
+                prior_prepared = prior_landing.get("prepared")
+                history = prior_landing.get("preparation_history", [])
+                prepared = landing.get("prepared")
+                expected_history = history
+                if prior_prepared is not None and prepared != prior_prepared:
+                    if (not prepared or "verified_delivery" in prior_landing
+                            or old["lifecycle"]["state"] not in ("active", "review")
+                            or prepared["reference"] == prior_prepared["reference"]):
+                        raise AssociationError("Verified or unchanged landing authority cannot replace its preparation")
+                    expected_history = [*history, prior_prepared]
                 if (landing.get("decisions", [])[:len(decisions)] != decisions
-                        or any(key in prior_landing and landing.get(key) != prior_landing[key]
-                               for key in ("prepared", "verified_delivery"))
-                        or "prepared" in prior_landing and landing["decisions"] != decisions):
+                        or landing.get("preparation_history", []) != expected_history
+                        or "verified_delivery" in prior_landing and (
+                            landing.get("verified_delivery") != prior_landing["verified_delivery"]
+                            or landing["decisions"] != decisions)):
                     raise AssociationError("Preserve the original landing decisions, accepted candidate and verified merge")
             if old and isinstance(old.get("cleanup"), dict) and old["cleanup"].get("protocol") == "required-v1":
                 prior = old["cleanup"]

@@ -14,7 +14,7 @@ from deferred_disposition_cases import DeferredDispositionCases
 
 class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
     @contextlib.contextmanager
-    def landing_world(self, *, retention=False, legacy_merge=False):
+    def landing_world(self, *, retention=False, legacy_merge=False, native=False):
         with self.fixture():
             self.life = self.feature("flight_lifecycle")
             self.prepare_base()
@@ -39,14 +39,19 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.configure(self.root, **config)
             record = self.record(self.root)
             record["checkout"] = {"path": str(self.source), "branch": self.topic, "commit": self.base,
-                                  "kind": "disposable-temporary", "management": "manual"}
+                                  "kind": "disposable-temporary", "management": "native" if native else "manual"}
             record["pull_requests"] = [181]
             if legacy_merge:
                 record["grants"]["delivery"] = [{"authority": "owner", "reference": "Original merge-only grant",
                                                  "target": "trunk", "scope": "merge"}]
-            self.guard.launch(self.root, self.registry, record, base=self.base,
-                              client_observation=dict(self.observation, selection="manual"))
-            self.configure(self.source, **config)
+            if native:
+                self.worktree(self.source, self.topic)
+                self.configure(self.source, **config)
+                self.adopt(self.source, record)
+            else:
+                self.guard.launch(self.root, self.registry, record, base=self.base,
+                                  client_observation=dict(self.observation, selection="manual"))
+                self.configure(self.source, **config)
             self.admin = Path(self.git(self.source, "rev-parse", "--absolute-git-dir"))
             self.saved_assets = self.preservation()
             self.client_state = {"client": "codex", "available": True, "safely_left": True}
@@ -93,7 +98,8 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                  "flight": "fixture", "repository": record["repository"], "target": "refs/heads/trunk"}
         if cleanup:
             rows = self.inventory()
-            rows[0]["git_managed"] = True
+            if record["checkout"]["management"] == "manual":
+                rows[0]["git_managed"] = True
             value["inventory"] = [*rows, *outputs]
         return value
 
@@ -399,3 +405,200 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             report = self.finish()
             self.assertEqual(report["status"], "cleanup complete", report)
             self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "closed")
+
+    def test_same_head_candidate_authority(self):
+        with self.subTest("Candidate-bound owner decision"), self.landing_world():
+            first = self.validation(observations=True, candidate="review-A")
+            decision = self.decision()
+            self.record_landing(decision, validation=first)
+            saved = self.registry.get("fixture")
+            second = dict(first, candidate="review-B", observations_sha256="f" * 64)
+            self.assertEqual(first["checkout_context"]["checkout"]["commit"], self.head)
+            self.assertEqual(self.remote_tip(), self.head)
+            with self.assertRaises(ValueError):
+                self.prepare(second)
+            self.assertEqual(self.registry.get("fixture"), saved)
+            self.assert_worker_present()
+
+            binding = {"candidate": "review-A", "head": self.head,
+                       "observations_sha256": first["observations_sha256"]}
+            for grant in (saved["grants"]["delivery"][-1], saved["grants"]["cleanup"][-1]):
+                self.assertEqual(grant["candidate_binding"], binding)
+
+            reaffirmed = dict(decision, reference="Fixture owner explicitly authorizes review B")
+            self.record_landing(reaffirmed, validation=second)
+            self.assertEqual(self.prepare(second)["head"], self.head)
+            self.assertEqual(self.registry.get("fixture")["landing"]["prepared"]["candidate"], "review-B")
+
+        with self.subTest("Plan-time owner decision"), self.landing_world():
+            decision = self.decision()
+            self.record_landing(decision)
+            saved = self.registry.get("fixture")
+            with self.assertRaises(ValueError):
+                self.finish()
+            with self.assertRaises(ValueError):
+                self.prepare(self.validation(observations=True, approved=False))
+            self.assertEqual(self.registry.get("fixture"), saved)
+            self.assertEqual(self.delete_requests(), [])
+            current = self.validation(observations=True)
+            self.assertEqual(self.prepare(current)["head"], self.head)
+            preparation = self.registry.get("fixture")["landing"]["prepared"]
+            self.assertEqual(preparation["reference"], decision["reference"])
+            self.assertEqual(preparation["candidate"], current["candidate"])
+
+    def test_reprepare_still_open_pr(self):
+        for already_merged in (False, True):
+            with self.subTest(already_merged=already_merged), self.landing_world():
+                decision = self.decision()
+                approved_a = self.validation(candidate="review-A")
+                self.record_landing(decision, validation=approved_a)
+                self.prepare(approved_a)
+                before = self.registry.get("fixture")
+                original = before["landing"]["prepared"]
+                if already_merged:
+                    self.integrate()
+                    renewed_a = dict(decision, reference="Fixture owner tries to renew after the merge")
+                    with self.assertRaisesRegex(ValueError, "not open and unmerged"):
+                        self.record_landing(renewed_a, validation=approved_a)
+                else:
+                    self.assertEqual(self.finish()["status"], "landing pending")
+                self.head = self.commit(self.source, "reviewed-correction.txt")
+                self.git(self.source, "push", "--quiet", "origin", "HEAD:" + self.ref)
+                approved_b = self.validation(candidate="review-B")
+                if not already_merged:
+                    self.provider_pr(merged=False)
+                with self.assertRaises(ValueError):
+                    self.prepare(approved_b)
+                reaffirmed = dict(decision, reference="Fixture owner authorizes the reviewed correction")
+                if already_merged:
+                    with self.assertRaises(ValueError):
+                        self.record_landing(reaffirmed, validation=approved_b)
+                        self.prepare(approved_b)
+                    self.assertEqual(self.registry.get("fixture")["landing"]["prepared"], original)
+                else:
+                    self.record_landing(reaffirmed, validation=approved_b)
+                    self.assertEqual(self.prepare(approved_b)["head"], self.head)
+                    landing = self.registry.get("fixture")["landing"]
+                    self.assertEqual(landing["prepared"]["candidate"], "review-B")
+                    self.assertEqual(landing["prepared"]["pull_request"], original["pull_request"])
+                    self.assertIn(original, landing["preparation_history"])
+                cleanup = self.registry.get("fixture")["cleanup"]
+                self.assertEqual(cleanup["operations"], [])
+                self.assertEqual(cleanup["registration"], before["cleanup"]["registration"])
+                self.assertEqual(cleanup["inventory"], before["cleanup"]["inventory"])
+                self.assertEqual(self.delete_requests(), [])
+                self.assert_worker_present()
+                self.assertEqual(self.remote_tip(), self.head)
+                if not already_merged:
+                    self.integrate()
+                    report = self.finish()
+                    self.assertEqual(report["status"], "cleanup complete", report)
+                    self.assert_worker_absent()
+                    self.assertIsNone(self.remote_tip())
+                    command, = self.delete_requests()
+                    self.assertIn("--force-with-lease=" + self.ref + ":" + self.head, command)
+                    final = self.registry.get("fixture")
+                    self.assertEqual(final["cleanup"]["frozen_binding"]["source_head"], self.head)
+                    self.assertIn(original, final["landing"]["preparation_history"])
+
+    def test_protect_sibling_producer_receipt(self):
+        with self.subTest("Cross-output producer proof"), self.landing_world():
+            (ordinary,), outputs = self.outputs("ordinary.zip")
+            original_receipt = Path(outputs[0]["producer"]["reference"])
+            original_bytes = original_receipt.read_bytes()
+            second_receipt = self.evidence("misclassified-proof-receipt.json", {
+                "schema": 1, "flight": "fixture", "repository": self.registry.get("fixture")["repository"],
+                "files": [{"path": str(original_receipt), "sha256": self.pointer(original_receipt)["sha256"],
+                           "mode": stat.S_IMODE(original_receipt.stat().st_mode), "disposable": True}],
+            })
+            collision = {"kind": "external_output", "id": "producer-proof", "identity": str(original_receipt),
+                         "producer": second_receipt}
+            before = self.registry.get("fixture")
+            try:
+                self.record_landing(self.decision(outputs=[*outputs, collision]))
+            except ValueError as error:
+                self.assertRegex(str(error), r"proof|produc")
+                self.assertEqual(self.registry.get("fixture"), before)
+                self.assertTrue(ordinary.is_file())
+            else:
+                self.prepare()
+                self.integrate()
+                result = self.finish()
+                matches = [row for row in result["artifacts"] if row["identity"] == str(original_receipt)]
+                retained, = matches
+                self.assertNotEqual(retained["disposition"], "cleanup_complete")
+                self.assertTrue(retained["blockers"])
+            self.assertEqual(original_receipt.read_bytes(), original_bytes)
+
+        with self.subTest("Ordinary output control"), self.landing_world():
+            (ordinary,), outputs = self.outputs("ordinary.zip")
+            self.record_landing(self.decision(outputs=outputs))
+            self.prepare()
+            self.integrate()
+            report = self.finish()
+            self.assertEqual(report["status"], "cleanup complete", report)
+            self.assertFalse(ordinary.exists())
+            producer = Path(outputs[0]["producer"]["reference"])
+            self.assertEqual(self.pointer(producer), outputs[0]["producer"])
+
+    def test_native_ack_and_historical_closeout(self):
+        with self.subTest("Bound native acknowledgment"), self.landing_world(native=True):
+            decision = self.decision()
+            self.record_landing(decision)
+            self.prepare()
+            self.integrate()
+            pending = self.finish()
+            self.assertEqual(pending["status"], "merged with cleanup pending", pending)
+            request, = pending["requests"]
+            self.assertEqual(request["path"], str(self.source))
+            self.assertEqual(request["git_dir"], str(self.admin))
+            self.assertEqual(request["expected_oid"], self.head)
+            self.assertTrue(self.admin.is_dir())
+            self.assertIsNone(self.remote_tip(), "Independently eligible remote topic must be removed")
+            self.assertEqual(self.local_tip(), self.head)
+            acknowledgement = dict(request, success=True)
+            held_path = self.area / "native-path-moved-with-admin-retained"
+            self.source.rename(held_path)
+            try:
+                self.assertFalse(self.source.exists())
+                self.assertTrue(self.admin.is_dir())
+                rejected = self.life.acknowledge_native(self.root, self.registry, "fixture", pending,
+                                                        request["artifact_id"], acknowledgement)
+            finally:
+                held_path.rename(self.source)
+            self.assertFalse(rejected["ready"], rejected)
+            self.assertIn("path/admin", " ".join(rejected["blockers"]))
+            self.assertNotEqual(self.registry.get("fixture")["lifecycle"]["state"], "closed")
+            self.assertEqual(self.local_tip(), self.head)
+
+            native_result = self.remove_native(request)
+            self.assertFalse(self.source.exists())
+            self.assertFalse(self.admin.exists())
+            self.assertEqual(self.finish()["status"], "merged with cleanup pending")
+            accepted = self.life.acknowledge_native(self.root, self.registry, "fixture", pending,
+                                                    request["artifact_id"], native_result)
+            self.assertTrue(accepted["ready"], accepted)
+            self.assertEqual(self.finish()["status"], "cleanup complete")
+            closed = self.registry.get("fixture")
+            self.assertEqual(closed["lifecycle"]["state"], "closed")
+            outcomes = [event for event in closed["cleanup"]["operations"]
+                        if event.get("operation_id") == request["operation_id"] and event["event"] == "native_ack"]
+            self.assertEqual([event["state"] for event in outcomes], ["failed", "removed"])
+            self.assertEqual(self.finish()["status"], "cleanup complete")
+            self.assertEqual(self.registry.get("fixture"), closed)
+
+        with self.subTest("Historical markerless route"), self.fixture():
+            self.life = self.feature("flight_lifecycle")
+            self.source = self.worktree(self.area / "legacy-worker", "legacy-topic")
+            record = self.record(self.source)
+            record["lifecycle"]["disposition"] = "historical owner record"
+            self.retained_legacy(self.source, record)
+            before = self.registry.read()
+            files = self.snapshot([self.source])
+            result = self.cli_lifecycle("retrospective", expected=2)
+            self.assertEqual(result["status"], "blocked", result)
+            self.assertIn("flight:registered_scope", {gap["id"] for gap in result["gaps"]})
+            self.assertEqual(self.registry.read(), before)
+            self.assertEqual(self.snapshot([self.source]), files)
+            self.assertNotIn("landing", self.registry.get("fixture"))
+            self.assertNotIn("cleanup", self.registry.get("fixture"))

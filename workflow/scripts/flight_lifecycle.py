@@ -482,7 +482,7 @@ def _register_cleanup(root, registry, state, record, inventory, reference):
         elif item["kind"] == "external_output":
             if grant.get("landing_choice") != "Land and clean up":
                 raise LifecycleError("External output requires the combined flight-scoped cleanup grant")
-            _external_scope(root, registry, state["records"], record, item)
+            _external_scope(root, registry, state["records"], record, item, inventory=requested)
             item["output_binding"] = _register_external_output(record, item)
     # Save the input shape separately from enriched observed facts for exact,
     # idempotent registration; neither prefixes nor discovery expand this list.
@@ -549,7 +549,8 @@ def _landing_validation(registry, record, validation, current=None):
     if (current["commit"] != head or current["branch"] != worker["branch"]
             or current["git_dir"] != worker.get("git_dir") or current["dirty"] or current["untracked"]):
         raise LifecycleError("Flight worker changed since review; obtain a verdict for its current source")
-    return head
+    return {"head": head, "candidate": validation["candidate"],
+            "observations_sha256": validation.get("observations_sha256")}
 
 
 def _landing_inventory(record, inventory):
@@ -564,6 +565,19 @@ def _landing_inventory(record, inventory):
             or [(row["identity"]) for row in rows if row["kind"] == "remote_branch"] != [branch]):
         raise LifecycleError("Account for each disposable checkout and the exact local and GitHub PR topic refs")
     return rows
+
+
+def _landing_grant_scope(decision):
+    scopes = {key: decision[key] for key in ("schema", "authority", "reference", "flight", "repository", "target")}
+    if "candidate_binding" in decision:
+        scopes["candidate_binding"] = decision["candidate_binding"]
+    return dict(scopes, landing_choice=decision["choice"])
+
+
+def _open_landing_pr(root, record, number, binding, target):
+    provider = _landing_pr(root, record, number, binding["head"], target)
+    if provider.get("state") != "open" or provider.get("merged") is not False:
+        raise LifecycleError("The exact PR is not open and unmerged; reconcile the actual delivery")
 
 
 def record_landing(checkout, registry, flight, decision, *, validation=None):
@@ -582,20 +596,29 @@ def record_landing(checkout, registry, flight, decision, *, validation=None):
             or set(decision) != {"schema", "authority", "choice", "reference", "flight", "repository", "target"}
             | ({"inventory"} if combined else set())):
         raise LifecycleError("Owner choice must bind this flight, repository, target and exact cleanup scope")
-    if validation is not None:
-        _landing_validation(registry, record, validation)
+    candidate_binding = _landing_validation(registry, record, validation) if validation is not None else None
     decision = dict(decision, target=target)
+    if candidate_binding is not None:
+        decision["candidate_binding"] = candidate_binding
     if combined:
         decision["inventory"] = _landing_inventory(record, decision["inventory"])
     landing = record.setdefault("landing", {"decisions": []})
     history = landing["decisions"]
     if history and history[-1] == decision:
         return {"status": "recorded", "choice": choice, "flight": flight, "idempotent": True}
-    if (record["lifecycle"]["state"] not in ("active", "review") or landing.get("prepared")
-            or any(old["reference"] == reference or old["choice"] == "Land and clean up" for old in history)):
+    if (record["lifecycle"]["state"] not in ("active", "review") or landing.get("verified_delivery")
+            or (record.get("cleanup") or {}).get("frozen_binding")
+            or any(old["reference"] == reference for old in history)):
         raise LifecycleError("Recorded landing or cleanup scope cannot be replaced; reconcile the original decision")
-    scopes = {key: decision[key] for key in ("schema", "authority", "reference", "flight", "repository", "target")}
-    scopes["landing_choice"] = choice
+    existing = (record.get("cleanup") or {}).get("registration", {}).get("requested")
+    if existing is not None and (not combined or decision["inventory"] != existing):
+        raise LifecycleError("Renewed landing authority must preserve the exact registered cleanup inventory")
+    if history and candidate_binding is None:
+        raise LifecycleError("Renewed landing authority needs the current approved candidate")
+    if landing.get("prepared"):
+        prepared = landing["prepared"]
+        _open_landing_pr(root, record, prepared["pull_request"], candidate_binding, target)
+    scopes = _landing_grant_scope(decision)
     grants = record["grants"]
     if not isinstance(grants.setdefault("delivery", []), list):
         raise LifecycleError("Preserve the existing delivery grant; reconcile its recorded format")
@@ -606,7 +629,8 @@ def record_landing(checkout, registry, flight, decision, *, validation=None):
         if not isinstance(grants.setdefault("cleanup", []), list):
             raise LifecycleError("Preserve the existing cleanup grant; reconcile its recorded format")
         grants["cleanup"].append(dict(scopes, inventory=[item for item in decision["inventory"] if not item.get("retain")]))
-        record, _ = _register_cleanup(root, registry, state, record, decision["inventory"], reference)
+        if existing is None:
+            record, _ = _register_cleanup(root, registry, state, record, decision["inventory"], reference)
     registry.save(record, expected_revision=state["revision"])
     return {"status": "recorded", "choice": choice, "flight": flight}
 
@@ -641,25 +665,37 @@ def prepare_landing(checkout, registry, flight, *, pull_request, validation, pol
         raise LifecycleError("Record the owner's landing choice before preparing the merge")
     previous = decisions[-1]
     grants = record["grants"].get("delivery", [])
-    expected_grant = {key: previous[key] for key in ("schema", "authority", "reference", "flight", "repository", "target")}
-    if dict(expected_grant, landing_choice=previous["choice"], operation="merge") not in grants:
+    if dict(_landing_grant_scope(previous), operation="merge") not in grants:
         raise LifecycleError("The recorded landing decision has no matching scoped delivery grant")
     if type(pull_request) is not int or pull_request <= 0 or record["pull_requests"] not in ([], [pull_request]):
         raise LifecycleError("Landing requires its exact repository-qualified PR")
     current = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase="delivery", policy=policy)["checkout"]
-    head = _landing_validation(registry, record, validation, current)
+    candidate_binding = _landing_validation(registry, record, validation, current)
+    if previous.get("candidate_binding", candidate_binding) != candidate_binding:
+        raise LifecycleError("The landing decision approved a different candidate; record the current owner's decision")
+    head = candidate_binding["head"]
     target = previous["target"]
-    provider = _landing_pr(root, record, pull_request, head, target)
-    if provider.get("state") != "open" or provider.get("merged") is not False:
-        raise LifecycleError("The exact PR is not open and unmerged; reconcile the actual delivery")
+    _open_landing_pr(root, record, pull_request, candidate_binding, target)
     endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
     prepared = {"pull_request": pull_request, "candidate": validation["candidate"], "head": head,
                 "source_base": record["checkout_guard"]["base"]["commit"], "target": target,
                 "reference": previous["reference"], "validation_sha256": _hash(validation),
-                "endpoint": endpoint}
-    if landing.get("prepared", prepared) != prepared:
-        raise LifecycleError("Landing preparation changed; reconcile the previously prepared PR and head")
-    if "prepared" not in landing:
+                "endpoint": endpoint, "candidate_binding": candidate_binding}
+    if previous["choice"] == "Land and clean up":
+        grant = _grant(record, previous["reference"])
+        if (grant.get("candidate_binding", candidate_binding) != candidate_binding
+                or grant.get("inventory") != [row for row in previous["inventory"] if not row.get("retain")]):
+            raise LifecycleError("Cleanup grant does not match the prepared candidate and recorded inventory")
+        prepared["cleanup_grant_sha256"] = _hash(grant)
+    prior = landing.get("prepared")
+    if prior and all(prior.get(key) == value for key, value in prepared.items() if key != "validation_sha256"):
+        prepared = prior
+    if prior and prior != prepared:
+        if (prior["reference"] == prepared["reference"] or landing.get("verified_delivery")
+                or any(prior[key] != prepared[key] for key in ("pull_request", "target", "endpoint", "source_base"))):
+            raise LifecycleError("Changed preparation needs a new decision for the same open PR and target")
+        landing.setdefault("preparation_history", []).append(prior)
+    if prior != prepared:
         landing["prepared"] = prepared
         record["pull_requests"] = [pull_request]
         registry.save(record, expected_revision=state["revision"])
@@ -711,6 +747,9 @@ def _finish_landing(checkout, registry, flight, policy, client_state, preservati
         return {"flight": flight, "status": "landing pending", "ready": False, "complete": False,
                 "blockers": ["The prepared PR is not verified merged"],
                 "next_action": "Observe the exact PR merge, then rerun finish-landing"}
+    if prepared["reference"] != landing["decisions"][-1]["reference"]:
+        return dict(pending, blockers=["The merged PR had no preparation under the latest recorded landing decision"],
+                    next_action="Reconcile the actual merge and its previously prepared authority from stable control")
     try:
         actual = _normalize_delivery(provider, prepared["source_base"])
         endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
@@ -905,19 +944,23 @@ def _file_hash(path):
     return digest.hexdigest()
 
 
-def _external_scope(root, registry, records, record, item, *, preservation=None):
+def _external_scope(root, registry, records, record, item, *, inventory=None, preservation=None):
     path = no_links(item["identity"])
     protected = [root, registry.directory, Path(record["repository"]["git_common_dir"]),
                  Path(os.environ.get("FLIGHTCHECK_STATE_DIR") or
                       Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "flightcheck"),
                  Path(item["producer"]["reference"])]
     protected.extend(Path(entry["path"]) for entry in launch_detection._worktrees(root))
+    items = (record.get("cleanup") or {}).get("inventory", []) if inventory is None else inventory
+    protected.extend(Path(row["producer"]["reference"]) for row in items if row["kind"] == "external_output")
     for owner in records:
         protected.extend(Path(entry["path"]) for entry in [owner["checkout"], *owner["children"]])
         evidence = owner["configuration"]["values"].get("evidence_dir")
         if evidence:
             protected.append(Path(evidence))
         cleanup = owner.get("cleanup") or {}
+        protected.extend(Path(row["producer"]["reference"]) for row in cleanup.get("inventory", [])
+                         if row["kind"] == "external_output")
         for event in cleanup.get("operations", []):
             proof = event.get("preservation") or {}
             protected.extend(Path(row["copy"]) for row in proof.get("files", []) if row.get("copy"))
@@ -933,7 +976,7 @@ def _external_scope(root, registry, records, record, item, *, preservation=None)
                 protected.append(Path(producer["reference"]))
     candidates = {str(parent).casefold() for parent in (path, *path.parents)}
     if any(str(value.resolve()).casefold() in candidates for value in protected):
-        raise _Preserve("protected", "External output overlaps a checkout, private evidence, preservation copy or another owner")
+        raise _Preserve("protected", "External output overlaps a checkout, private evidence, producer receipt, preservation copy or another owner")
     return path
 
 
@@ -1385,8 +1428,13 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
         landing = record.get("landing") or {}
         prepared = landing.get("prepared") or {}
         accepted = landing.get("verified_delivery")
-        if not accepted or prepared.get("reference") != grant["reference"]:
+        if not accepted or not prepared.get("cleanup_grant_sha256"):
             report["blockers"].append("Combined cleanup awaits the prepared landing's verified merge and integration")
+            return report
+        current_grant = _grant(record, prepared["reference"])
+        if (_hash(current_grant) != prepared["cleanup_grant_sha256"]
+                or current_grant.get("inventory") != grant["inventory"]):
+            report["blockers"].append("Prepared cleanup authority no longer matches the exact registered inventory")
             return report
     try:
         retention = _retention_policy(record)
