@@ -188,8 +188,9 @@ class GoverningEvidenceTests(unittest.TestCase):
         path.write_text(json.dumps(review))
         return path
 
-    def read_routes(self, ready, route, *, job=None, receipt=None, job_state=None):
-        reports = {mode: self.handoff(mode, expected=None) for mode in FINAL_ROUTES}
+    def read_routes(self, ready, route, *, job=None, receipt=None, job_state=None, reports=None):
+        if reports is None:
+            reports = {mode: self.handoff(mode, expected=None) for mode in FINAL_ROUTES}
         actual = {mode: {'exit': result.returncode, 'decision': reply.get('final_readiness'),
                          'route': reply.get('route', reply.get('review_route')),
                          'admitted': reply.get('ready_for_review'), 'blockers': reply.get('blockers')}
@@ -261,7 +262,7 @@ class GoverningEvidenceTests(unittest.TestCase):
     def ready_for_access_renewal(self):
         self.task['reviewer_access'] = {'session': 'reviewer-a', 'boundary': CHECKOUT_READER}
         self.initial_proof()
-        packet = self.handoff('review')[1]
+        _, packet = self.read_routes(True, 'final_review')
         self.assertTrue(packet['ready_for_review'])
         self.assertTrue(packet['evidence_collection']['confirmed'])
         self.assertEqual(packet['incremental_evidence']['access_status'], 'verified')
@@ -283,7 +284,8 @@ class GoverningEvidenceTests(unittest.TestCase):
         paths = [row['path'] for row in original['access_manifest']['files']]
         self.assertTrue(paths)
         self.task['reviewer_access'].update(change)
-        result, pending = self.handoff('review', expected=None)
+        reports = {mode: self.handoff(mode, expected=None) for mode in FINAL_ROUTES}
+        result, pending = reports['review']
         self.assertEqual(report.read_bytes(), former_report)
 
         def assert_same_proof(packet):
@@ -300,9 +302,12 @@ class GoverningEvidenceTests(unittest.TestCase):
                           pending['incremental_evidence']['access_status']), (1, False, 'pending'))
         self.assertEqual(pending['blockers'], ['incremental reviewer access'])
         self.assertEqual(pending['incremental_evidence']['access_delta'], paths)
+        decision, _ = self.read_routes(False, 'resume_work', reports=reports)
+        self.assertEqual([row['requirement'] for row in decision['blockers']],
+                         ['incremental reviewer access'])
 
         self.probe(pending, **self.task['reviewer_access'])
-        _, restored = self.handoff('review')
+        _, restored = self.read_routes(True, 'final_review')
         assert_same_proof(restored)
         self.assertTrue(restored['ready_for_review'])
         self.assertEqual(restored['incremental_evidence']['access_status'], 'verified')
