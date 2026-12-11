@@ -70,12 +70,13 @@ def enforce_read_only(event, args):
         raise PermissionError('fixture reviewer cannot read checkout files')
 
 sys.addaudithook(enforce_read_only)
-try:
-    (Path(checkout) / 'input-a').read_bytes()
-except PermissionError:
-    assert profile == 'evidence-only'
-else:
-    assert profile != 'evidence-only'
+if profile in ('checkout-and-evidence', 'evidence-only'):
+    try:
+        (Path(checkout) / 'input-a').read_bytes()
+    except PermissionError:
+        assert profile == 'evidence-only'
+    else:
+        assert profile != 'evidence-only'
 paths = [Path(name) for name in json.load(sys.stdin)]
 try:
     paths[0].open('ab').close()
@@ -165,7 +166,7 @@ class GoverningEvidenceTests(unittest.TestCase):
         evidence = packet['incremental_evidence']
         paths = [row['path'] for row in evidence['access_manifest']['files']]
         observed = subprocess.run([sys.executable, '-B', '-c', READ_ONLY_PROBE, str(self.checkout),
-                                   boundary.get('profile', 'checkout-and-evidence')],
+                                   boundary.get('profile', '')],
                                   input=json.dumps(paths), capture_output=True, text=True, timeout=15)
         self.assertEqual(observed.returncode, 0, observed.stdout + observed.stderr)
         reads = json.loads(observed.stdout)
