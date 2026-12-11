@@ -76,8 +76,9 @@ the accepted candidate. The candidate-specific approval for
 `APPROVE_WITH_OBSERVATIONS` remains part of verdict validation. If the candidate
 changes while the same prepared PR is still open and unmerged, record a fresh
 decision with the current validation and the original artifact scope, then
-prepare again. The Registry retains the old preparation. After a verified merge,
-the original preparation and lease stay fixed.
+prepare again. The Registry retains the old preparation. If the merge completes
+during that handoff, closeout uses the approved preparation matching the actual
+merged head. Once verified, that preparation and lease stay fixed.
 
 Verify required CI and protections, then merge with the prepared head as the
 exact subject. For GitHub CLI use `gh pr merge "$pr" --match-head-commit "$head"`

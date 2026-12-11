@@ -62,12 +62,12 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.provider_pr(merged=False)
             yield
 
-    def provider_pr(self, *, merged):
+    def provider_pr(self, *, merged, head=None):
         state = json.loads(self.provider_control.read_text())
         state["pull"] = {
             "number": 181, "state": "closed" if merged else "open", "merged": merged,
             "merge_commit_sha": self.merge or None, "head": {
-                "sha": self.head, "ref": self.topic, "repo": {"full_name": "fixture/repo"},
+                "sha": head or self.head, "ref": self.topic, "repo": {"full_name": "fixture/repo"},
             }, "base": {
                 "sha": self.base, "ref": "trunk", "repo": {"full_name": "fixture/repo"},
             },
@@ -80,11 +80,11 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                                          " elif e=='repos/fixture/repo/pulls/181':v=c['pull']\n"
                                          " else:raise SystemExit('Unexpected provider request: '+e)"))
 
-    def integrate(self, *, publish_target=True):
+    def integrate(self, *, publish_target=True, head=None):
         self.commit(self.root, "unrelated-target.txt")
-        self.git(self.root, "merge", "--no-ff", "--no-edit", self.topic)
+        self.git(self.root, "merge", "--no-ff", "--no-edit", head or self.topic)
         self.merge = self.git(self.root, "rev-parse", "HEAD")
-        self.provider_pr(merged=True)
+        self.provider_pr(merged=True, head=head)
         if publish_target:
             self.publish_target()
 
@@ -500,6 +500,78 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     final = self.registry.get("fixture")
                     self.assertEqual(final["cleanup"]["frozen_binding"]["source_head"], self.head)
                     self.assertIn(original, final["landing"]["preparation_history"])
+
+    def test_reconcile_merge_during_renewal(self):
+        scenarios = ("same-head decision before preparation", "archived exact head", "unapproved head")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), self.landing_world():
+                (output,), outputs = self.outputs("landing-output.zip")
+                decision = self.decision(outputs=outputs)
+                approved_a = self.validation(candidate="review-A")
+                self.record_landing(decision, validation=approved_a)
+                self.prepare(approved_a)
+                initial = self.registry.get("fixture")["landing"]["prepared"]
+                head_a = self.head
+
+                if scenario != "same-head decision before preparation":
+                    self.head = self.commit(self.source, "reviewed-renewal.txt")
+                    self.git(self.source, "push", "--quiet", "origin", "HEAD:" + self.ref)
+                    self.provider_pr(merged=False)
+                new_decision = dict(decision, reference="Fixture owner records renewed landing authority")
+                approved_b = self.validation(candidate="review-B")
+                self.record_landing(new_decision, validation=approved_b)
+                if scenario != "same-head decision before preparation":
+                    self.prepare(approved_b)
+                recorded = self.registry.get("fixture")["landing"]
+                self.assertEqual(recorded["decisions"][-1]["reference"], new_decision["reference"])
+                if scenario == "same-head decision before preparation":
+                    self.assertEqual(recorded["prepared"], initial)
+                else:
+                    self.assertEqual(recorded["prepared"]["head"], self.head)
+                    self.assertIn(initial, recorded["preparation_history"])
+
+                if scenario == "unapproved head":
+                    self.head = self.commit(self.source, "unapproved-delivery.txt")
+                    self.git(self.source, "push", "--quiet", "origin", "HEAD:" + self.ref)
+                    self.assertNotIn(self.head, (head_a, recorded["prepared"]["head"]))
+                    self.integrate()
+                else:
+                    self.integrate(head=head_a)
+                self.assertEqual(self.remote_tip("refs/heads/trunk"), self.merge)
+                self.registry = type(self.registry)(self.registry.directory)
+                report = self.finish()
+                retained = self.registry.get("fixture")
+
+                if scenario == "same-head decision before preparation":
+                    self.assertEqual(report["status"], "cleanup complete", report)
+                    self.assert_worker_absent()
+                    self.assertIsNone(self.remote_tip())
+                    self.assertFalse(output.exists())
+                    request, = self.delete_requests()
+                    self.assertIn("--force-with-lease=" + self.ref + ":" + head_a, request)
+                    self.assertEqual(retained["landing"]["merged_preparation"], initial)
+                    self.assertEqual(retained["lifecycle"]["state"], "closed")
+                    releases = [item for item in retained["checkout_guard"]["history"] if item["action"] == "release"]
+                    release, = releases
+                    self.assertEqual(release["reference"], decision["reference"])
+                    self.assertEqual(self.finish()["status"], "cleanup complete")
+                    self.assertEqual(self.registry.get("fixture"), retained)
+                else:
+                    self.assertEqual(report["status"], "merged with cleanup pending", report)
+                    self.assertNotEqual(retained["lifecycle"]["state"], "closed")
+                    self.assert_worker_present()
+                    self.assertEqual(self.remote_tip(), self.head)
+                    self.assertEqual(self.delete_requests(), [])
+                    if scenario == "archived exact head":
+                        self.assertEqual(retained["landing"]["merged_preparation"], initial)
+                        self.assertEqual(self.row(report, "remote_branch")["expected_oid"], head_a)
+                        self.assertFalse(output.exists())
+                        self.assertEqual(retained["cleanup"]["frozen_binding"]["source_head"], head_a)
+                    else:
+                        self.assertNotIn("merged_preparation", retained["landing"])
+                        self.assertNotIn("verified_delivery", retained["landing"])
+                        self.assertEqual(retained["cleanup"]["operations"], [])
+                        self.assertTrue(output.exists())
 
     def test_protect_sibling_producer_receipt(self):
         with self.subTest("Cross-output producer proof"), self.landing_world():

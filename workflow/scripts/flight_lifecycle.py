@@ -575,9 +575,11 @@ def _landing_grant_scope(decision):
 
 
 def _open_landing_pr(root, record, number, binding, target):
-    provider = _landing_pr(root, record, number, binding["head"], target)
+    provider = _landing_pr(root, record, number, target)
     if provider.get("state") != "open" or provider.get("merged") is not False:
         raise LifecycleError("The exact PR is not open and unmerged; reconcile the actual delivery")
+    if provider["head"].get("sha") != binding["head"]:
+        raise LifecycleError("Actual PR head differs from the approved landing candidate")
 
 
 def record_landing(checkout, registry, flight, decision, *, validation=None):
@@ -635,7 +637,7 @@ def record_landing(checkout, registry, flight, decision, *, validation=None):
     return {"status": "recorded", "choice": choice, "flight": flight}
 
 
-def _landing_pr(root, record, number, head, target):
+def _landing_pr(root, record, number, target):
     import checkout_guard
     repository = record["repository"]["id"]
     if checkout_guard._remote_repository(root).lower() != repository.lower():
@@ -649,8 +651,6 @@ def _landing_pr(root, record, number, head, target):
         name = repo.get("full_name") if isinstance(repo, dict) else None
         if not isinstance(name, str) or name.lower() != repository.lower() or ref.get("ref") != branch:
             raise LifecycleError("Actual PR repository, target or topic differs from the prepared landing")
-    if value["head"].get("sha") != head:
-        raise LifecycleError("Actual PR head differs from the prepared landing")
     return value
 
 
@@ -731,25 +731,37 @@ def _finish_landing(checkout, registry, flight, policy, client_state, preservati
     _, state, record = _read(registry, flight)
     root = _landing_control(checkout, record)
     landing = record.get("landing") or {}
-    prepared = landing.get("prepared")
-    if not prepared:
+    latest = landing.get("prepared")
+    if not latest:
         raise LifecycleError("Landing is not prepared; use retrospective for incomplete historical cleanup")
-    choice = landing["decisions"][-1]["choice"]
     pending = {"flight": flight, "status": "merged with cleanup pending", "ready": False, "complete": False}
     try:
-        provider = _landing_pr(root, record, prepared["pull_request"], prepared["head"], prepared["target"])
+        provider = _landing_pr(root, record, latest["pull_request"], latest["target"])
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         if not landing.get("verified_delivery"):
             raise
         return dict(pending, blockers=[str(error)],
                     next_action="Restore observation of the original merged PR, then resume its recorded cleanup")
     if provider.get("merged") is not True:
+        same_head = provider["head"].get("sha") == latest["head"]
         return {"flight": flight, "status": "landing pending", "ready": False, "complete": False,
-                "blockers": ["The prepared PR is not verified merged"],
-                "next_action": "Observe the exact PR merge, then rerun finish-landing"}
-    if prepared["reference"] != landing["decisions"][-1]["reference"]:
-        return dict(pending, blockers=["The merged PR had no preparation under the latest recorded landing decision"],
-                    next_action="Reconcile the actual merge and its previously prepared authority from stable control")
+                "blockers": ["The prepared PR is not verified merged" if same_head
+                             else "The current PR head differs from its recorded preparation"],
+                "next_action": "Observe the exact PR merge, then rerun finish-landing" if same_head
+                else "Verify the open PR and record a current approved decision before preparing again"}
+    # A renewed owner decision can coexist with an in-flight exact-head merge.
+    # Match the actual delivery to an approved preparation, never to the latest
+    # decision alone. Once selected, resume only the original matched preparation.
+    pinned = landing.get("merged_preparation")
+    preparations = [pinned] if pinned else [latest, *reversed(landing.get("preparation_history", []))]
+    merged_head = provider["head"].get("sha")
+    prepared = next((value for value in preparations if value["head"] == merged_head), None)
+    if prepared is None:
+        return dict(pending, blockers=["The actual merged PR head does not match any eligible recorded preparation"],
+                    merged_head=merged_head,
+                    next_action="Reconcile the actual merge and original approved preparation from stable control")
+    choice = next(decision["choice"] for decision in landing["decisions"]
+                  if decision["reference"] == prepared["reference"])
     try:
         actual = _normalize_delivery(provider, prepared["source_base"])
         endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
@@ -768,6 +780,7 @@ def _finish_landing(checkout, registry, flight, policy, client_state, preservati
         return dict(pending, blockers=["Verified delivery differs from the already recorded merge"],
                     next_action="Reconcile the original merged PR observation without changing the cleanup lease")
     if "verified_delivery" not in landing:
+        landing["merged_preparation"] = prepared
         landing["verified_delivery"] = actual
         record["lifecycle"].update(state="merged", disposition=pending["status"])
         registry.save(record, expected_revision=state["revision"])
@@ -1426,7 +1439,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
     accepted = None
     if grant and "landing_choice" in grant:
         landing = record.get("landing") or {}
-        prepared = landing.get("prepared") or {}
+        prepared = landing.get("merged_preparation") or landing.get("prepared") or {}
         accepted = landing.get("verified_delivery")
         if not accepted or not prepared.get("cleanup_grant_sha256"):
             report["blockers"].append("Combined cleanup awaits the prepared landing's verified merge and integration")

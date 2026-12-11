@@ -493,6 +493,7 @@ class Registry:
                         or landing.get("preparation_history", []) != expected_history
                         or "verified_delivery" in prior_landing and (
                             landing.get("verified_delivery") != prior_landing["verified_delivery"]
+                            or landing.get("merged_preparation") != prior_landing.get("merged_preparation")
                             or landing["decisions"] != decisions)):
                     raise AssociationError("Preserve the original landing decisions, accepted candidate and verified merge")
             if old and isinstance(old.get("cleanup"), dict) and old["cleanup"].get("protocol") == "required-v1":
