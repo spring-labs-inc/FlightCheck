@@ -1,14 +1,17 @@
 """Provider-free post-close grade and public repair evidence."""
 
 import hashlib
+import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
 import pytest
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1]))
 
 
 def _patch(before, after):
@@ -16,7 +19,7 @@ def _patch(before, after):
             f"@@ -1 +1 @@\n-{before}\n+{after}\n")
 
 
-def _run_repair(tmp_path, monkeypatch, first, final):
+def _run_repair(tmp_path, monkeypatch, first, final, *, workflow=ROOT):
     monkeypatch.syspath_prepend(str(ROOT / "src"))
     from flightcheck_cli.benchmark_clients import client, synthetic_transport
     from flightcheck_cli.benchmark_plan import freeze
@@ -32,9 +35,9 @@ def _run_repair(tmp_path, monkeypatch, first, final):
     Path(fixture["grader"][-1]).write_text("from pathlib import Path\n"
                                          "s = Path('message.txt').read_text().strip()\n"
                                          "raise SystemExit(not (s == 'after' or s.startswith('good')))\n")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workflow, text=True).strip()
     plan = freeze({"mode": "synthetic", "profile": "synthetic", "fixtures": [fixture],
-                   "harnesses": ["codex-flightcheck"]}, ROOT, revision)
+                   "harnesses": ["codex-flightcheck"]}, workflow, revision)
     patches = iter((_patch("before", first), _patch(first, final)))
     verdicts = iter(("REVISE", "APPROVE"))
 
@@ -51,7 +54,7 @@ def _run_repair(tmp_path, monkeypatch, first, final):
 
     location = tmp_path / "benchmark"
     clients = {"codex": client("codex", transport=synthetic_transport("codex", response))}
-    state = run(plan, location, ROOT, clients, plan["sha256"], mode="synthetic")
+    state = run(plan, location, workflow, clients, plan["sha256"], mode="synthetic")
     assert state["status"] == "finished" and state["attempts"][0]["candidate_iterations"] == 2
     return plan, state, location
 
@@ -135,3 +138,72 @@ def test_unverified_reviewer_receipt_does_not_attribute_public_repair(tmp_path, 
     evidence, = collect_submission_evidence(plan, state, location, tmp_path / "post-close", ROOT).values()
     assert "public_repair_review" not in evidence
     assert (evidence["public_first"]["status"], evidence["public_final"]["status"]) == ("failed", "passed")
+
+
+def test_report_regrades_with_the_frozen_recorder_after_an_update(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "src"))
+    from flightcheck_cli.benchmark_cli import put_plan
+    from flightcheck_cli.benchmark_report import write_report
+
+    workflow = tmp_path / "workflow-source"
+    for folder in ("src/flightcheck_cli", "workflow/scripts", "workflow/skills/flightcheck"):
+        shutil.copytree(ROOT / folder, workflow / folder, ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("setup/install.py", "docs/benchmark-pins.json"):
+        target = workflow / name
+        target.parent.mkdir()
+        shutil.copyfile(ROOT / name, target)
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull, *args],
+                       cwd=workflow, check=True, capture_output=True)
+
+    git("init", "--quiet", "--template=")
+    git("add", ".")
+    git("commit", "-m", "Freeze recorder and dependencies")
+    plan, state, location = _run_repair(tmp_path, monkeypatch, "bad draft", "good ready", workflow=workflow)
+    put_plan(location, plan)
+    write_report(plan, state, location)
+
+    def hashes():
+        return {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in location.rglob("*") if path.is_file() and not path.is_symlink()}
+
+    original = hashes()
+    recorder = workflow / "workflow/scripts/capture_check.py"
+    recorder.write_text("raise SystemExit('The upgraded recorder must never replay this archive')\n")
+    git("add", str(recorder))
+    git("commit", "-m", "Upgrade recorder")
+    environment = dict(os.environ, PYTHONPATH=str(workflow / "src"), PYTHONDONTWRITEBYTECODE="1")
+
+    def report(output):
+        result = subprocess.run([sys.executable, "-B", "-m", "flightcheck_cli", "benchmark", "report",
+                                 "--run-dir", str(location), "--output-dir", str(output), "--grade-submissions"],
+                                cwd=workflow, env=environment, check=True, capture_output=True, text=True)
+        paths = json.loads(result.stdout)
+        data = json.loads(Path(paths["json"]).read_bytes())
+        html = Path(paths["report"]).read_text()
+        return data["attempts"][0], html
+
+    output = tmp_path / "verified-replay"
+    row, html = report(output)
+    comparison = row["submission_comparison"]
+    assert row["independent_grade"] == "Pass"
+    assert (comparison["first"]["grade"], comparison["final"]["grade"]) == ("Fail", "Pass")
+    assert "First submission Fail" in html and "Final submission Pass" in html
+    assert all(Path(comparison[stage]["evidence"]["receipt"]).is_file() for stage in ("first", "final"))
+    assert hashes() == original
+
+    # A substituted digest must not admit the current recorder or execute grading.
+    state["admitted_readiness"]["inputs"]["recorder_sha256"] = hashlib.sha256(recorder.read_bytes()).hexdigest()
+    (location / "state.json").write_text(json.dumps(state))
+    altered = hashes()
+    rejected = tmp_path / "altered-recorder"
+    row, _ = report(rejected)
+    assert row["independent_grade"] == "Pass"
+    for stage in ("first", "final"):
+        result = row["submission_comparison"][stage]
+        assert result["status"] == "unavailable"
+        assert "recorder inputs could not be verified" in result["reason"]
+    assert not list((rejected / "submission-evidence").iterdir())
+    assert hashes() == altered

@@ -10,11 +10,11 @@ import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from . import benchmark_plan as plans
-from .source import encoded, installer
+from .source import encoded, extract_source, installer
 from .transaction import atomic, no_links
 
 
@@ -448,6 +448,31 @@ def execute(args, source, revision, workflow_revision):
     return benchmark_run.status(plan, run)
 
 
+
+@contextmanager
+def _archived_workflow(plan, source, chosen):
+    if chosen is not None:
+        yield source_term(plan, source, chosen)
+        return
+    from .benchmark_run import _environment
+
+    # Materialize the pinned recorder together with its imported helpers.
+    # A missing local pin leaves replay unavailable without a provider call.
+    revision = plan["workflow_revision"]
+    with tempfile.TemporaryDirectory(prefix="flightcheck-benchmark-recorder-") as folder:
+        frozen = Path(folder)
+        if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision):
+            env = dict(_environment(), GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+            archive = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(source), "archive", "--format=tar",
+                 revision, "--", "workflow/scripts"],
+                capture_output=True, env=env, timeout=15,
+            )
+            if archive.returncode == 0:
+                extract_source(archive.stdout, frozen)
+        yield frozen
+
+
 def archived_report(args, source, run):
     from . import benchmark_report, benchmark_run
     from .benchmark_report_archive import write_derivative, write_historical_report
@@ -456,6 +481,8 @@ def archived_report(args, source, run):
     included = getattr(args, "include_report", ()) or ()
     primary = derivative_output(output / "primary", run, source) if included else output
     historical = getattr(args, "historical_results", None)
+    if args.workflow_source is not None and not args.grade_submissions:
+        raise ValueError("Report --workflow-source requires --grade-submissions")
     if historical is not None:
         if args.annotations or args.grade_submissions:
             raise ValueError("Historical result exports cannot be regraded or annotated by this command")
@@ -468,8 +495,11 @@ def archived_report(args, source, run):
         if snapshot != (state_path.read_bytes() if state_path.is_file() else None):
             raise ValueError("Benchmark state changed while preparing the report. Retry with the current state.")
         state_digest = hashlib.sha256(snapshot).hexdigest() if snapshot is not None else None
-        result = write_derivative(plan, state, run, primary, source, state_digest=state_digest,
-                                  annotations=args.annotations, regrade=args.grade_submissions)
+        workflow = (_archived_workflow(plan, source, args.workflow_source)
+                    if args.grade_submissions else nullcontext(source))
+        with workflow as replay_source:
+            result = write_derivative(plan, state, run, primary, replay_source, state_digest=state_digest,
+                                      annotations=args.annotations, regrade=args.grade_submissions)
     if included:
         return benchmark_report.write_report_collection([Path(result["json"]), *included], output)
     return result
@@ -494,6 +524,7 @@ def main(argv):
             subparser.add_argument("--output-dir", type=Path, help="Separate private derivative output directory")
             subparser.add_argument("--annotations", type=Path, help="Candidate-bound private findings and diagnostic evidence")
             subparser.add_argument("--grade-submissions", action="store_true", help="Replay retained patches and grade after closure")
+            subparser.add_argument("--workflow-source", type=Path, help="Clean checkout of the frozen workflow revision")
             subparser.add_argument("--historical-results", type=Path, help="Paired source results accompanying a retained archive")
             subparser.add_argument("--include-report", action="append", type=Path,
                                    help="Another versioned benchmark JSON to display in the run selector")
