@@ -8,10 +8,12 @@ import os
 import re
 from pathlib import Path
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
 from importlib import metadata
+from itertools import islice
 
 from . import transaction as tx
 from .source import encoded, installer, load_installer, sha
@@ -49,12 +51,16 @@ sys.exit(0 if locations and PathFinder.find_spec(runner + ".__main__", locations
 """
 
 PIN = ".flightcheck/distribution.json"
+CHECK_DECLARATION = ".flightcheck-check.json"
+DEVELOPMENT_DOCS = ("CONTRIBUTING.md", "DEVELOPMENT.md", "docs/development.md", "README.md")
+CONTRIBUTOR_PATHS = ("AGENTS.md", "CONTRIBUTING.md", "pyproject.toml", "setup/install.py",
+                     "src/flightcheck_cli/cli.py", "workflow/skills/flightcheck/SKILL.md")
 ADAPTER_COMPONENTS = (
     "workflow/scripts/project_config.py", "workflow/scripts/status_sync_config.py", "workflow/scripts/flight_associations.py", "workflow/scripts/checkout_guard.py", "workflow/scripts/capture_check.py", "workflow/scripts/handoff.py", "workflow/scripts/flight_lifecycle.py", "setup/install.py",
     "src/flightcheck_cli/__init__.py", "src/flightcheck_cli/cli.py", "src/flightcheck_cli/transaction.py",
     "src/flightcheck_cli/source.py", "src/flightcheck_cli/settings.py",
     "status-card/settings_opener.py", "status-card/connect.py", "status-card/reply.py", "status-card/serve.py", "status-card/settings.html", "status-card/settings.js", "status-card/settings.css", "status-card/card.css", "status-card/shared.css", "status-card/task.html", "status-card/task.js",
-    "docs/settings.md", "docs/settings-external-links.json",
+    "docs/settings.md", "docs/settings-external-links.json", "docs/flightcheck-wordmark-tm-dark.svg",
 )
 
 
@@ -106,17 +112,20 @@ def make_plan(module, source, manifest, bundle_id, root, agent, supplied):
         raise ValueError("Project configuration input must contain only finite JSON values") from error
     if tx.pending(root):
         raise ValueError("An interrupted installation needs flightcheck recover before planning")
+    old, _ = tx.file_state(module, root, PIN)
+    installed = module.read_state(root)
+    if old is not None and not installed:
+        raise ValueError("Preserve and reconcile modified/unmanaged files before applying: " + PIN)
     canonical = module.load_manifest()
     result, config, operations = module.plan_installation(source, root, canonical, agent, configuration_input)
     runtime = runtime_identity(config)
     pin = {"schema": 1, "distribution": manifest["distribution"], "version": manifest["version"],
            "bundle": bundle_id, "source_revision": manifest["source_revision"],
            "development": manifest["development"], "runtime": runtime}
-    old, _ = tx.file_state(module, root, PIN)
     after = encoded(pin)
     operations.append({"path": PIN, "before": old, "after": after,
                        "action": "unchanged" if old == after else "update" if old is not None else "create"})
-    if module.read_state(root) and any(op["action"] != "unchanged" for op in operations):
+    if installed and any(op["action"] != "unchanged" for op in operations):
         raise ValueError("Existing installation differs. This version supports fresh setup and identical repeats; migrations/upgrades are not supported. Existing files were preserved.")
     repository = module.git(root, "rev-parse", "--git-common-dir")
     repo_path = (root / repository).resolve() if not Path(repository).is_absolute() else Path(repository).resolve()
@@ -224,6 +233,214 @@ def test_conventions(path):
     return False, pytest
 
 
+def tracked_regular_files(module, root, *names):
+    candidates = set()
+    for name in names:
+        relative = Path(name)
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        path = root / relative
+        if path.is_file() and not any(part.is_symlink() for part in (path, *path.parents) if part != root):
+            candidates.add(name)
+    if not candidates:
+        return set()
+    rows = module.git(root, "-c", "core.fsmonitor=false", "--literal-pathspecs",
+                      "ls-files", "--stage", "-z", "--", *sorted(candidates))
+    files = set()
+    for row in filter(None, rows.split("\0")):
+        metadata, name = row.split("\t", 1)
+        mode, _, stage = metadata.split()
+        if name in candidates and mode in ("100644", "100755") and stage == "0":
+            files.add(name)
+    return files
+
+
+def discovery_text(path):
+    with path.open("rb") as stream:
+        raw = stream.read(65_537)
+    if len(raw) > 65_536:
+        raise ValueError("Discovery input exceeds the inspection limit")
+    return raw.decode("utf-8")
+
+
+def contributor_checkout(module, root):
+    if tracked_regular_files(module, root, *CONTRIBUTOR_PATHS) != set(CONTRIBUTOR_PATHS):
+        return False
+    try:
+        project = discovery_text(root / "pyproject.toml")
+    except (OSError, ValueError):
+        return False
+    # Match only the two simple, top-level TOML tables needed for identity.
+    # Discovery must also run on Python versions without tomllib.
+    sections = re.split(r"(?m)^\s*\[([^\n]+)\][ \t]*(?:#.*)?$", project)
+    fields = dict(zip(sections[1::2], sections[2::2]))
+    return bool(re.search(r"""(?m)^name\s*=\s*(['"])flightcheck\1\s*(?:#.*)?$""",
+                          fields.get("project", ""))
+                and re.search(r"""(?m)^flightcheck\s*=\s*(['"])flightcheck_cli\.cli:main\1\s*(?:#.*)?$""",
+                              fields.get("project.scripts", "")))
+
+
+def discovered_argv(module, root, python, argv, *, declared):
+    if (not isinstance(argv, list) or not 0 < len(argv) <= 32
+            or any(not isinstance(arg, str) or not arg or re.search(r"[\x00-\x1f;&|<>$`*?~{}]", arg)
+                   for arg in argv)):
+        return None
+    if argv == ["git", "diff", "--check"]:
+        return argv
+    executable, *args = argv
+    if executable == "pytest":
+        args = ["-m", "pytest", *args]
+    elif not re.fullmatch(r"python(?:3(?:\.\d+)?)?", executable):
+        if not declared:
+            return None
+        if executable.startswith("./"):
+            name = executable[2:]
+            if (name in tracked_regular_files(module, root, name)
+                    and os.access(root / name, os.X_OK)):
+                return argv
+        elif re.fullmatch(r"[a-zA-Z0-9_.-]+", executable) and executable not in {
+            "sh", "bash", "dash", "zsh", "fish", "ksh", "env", "sudo",
+        } and shutil.which(executable):
+            return argv
+        return None
+
+    flags = []
+    while args and args[0] in ("-B", "-I", "-O", "-u"):
+        flags.append(args.pop(0))
+    selected_python = str(root / Path(python).expanduser())
+    if len(args) >= 2 and args[:2] in (["-m", "unittest"], ["-m", "pytest"]):
+        if not declared and not documented_test_args(module, root, args[1], args[2:]):
+            return None
+        if runner_available(root, selected_python, args[1]):
+            return [selected_python, *flags, *args]
+    elif args and re.fullmatch(r"(?:[\w.-]+/)*[\w.-]+\.py", args[0]):
+        name = args[0].removeprefix("./")
+        if ((declared or (len(args) == 1 and re.match(r"^(?:check|test|lint|verify)(?:[_.-]|$)", Path(name).name)))
+                and name in tracked_regular_files(module, root, name)):
+            return [selected_python, *flags, *args]
+    return None
+
+
+def ordinary_unittest_package(module, root):
+    initializer = "tests/__init__.py"
+    if not tracked_regular_files(module, root, initializer):
+        return False
+    try:
+        package = ast.parse(discovery_text(root / initializer))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    # Default discovery imports the package before looking for child tests.
+    return not package.body or (len(package.body) == 1 and ast.get_docstring(package) is not None)
+
+
+PYTEST_COMPETING_CONFIGS = (".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg")
+PYTEST_CONFIG_FILES = ("pytest.ini", "pyproject.toml", *PYTEST_COMPETING_CONFIGS)
+
+
+def pytest_collection_supported(root, tracked, paths):
+    if any(os.environ.get(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONHOME", "PYTHONPATH")):
+        return False
+    if any(os.path.lexists(root / name) for name in PYTEST_COMPETING_CONFIGS):
+        return False
+    try:
+        evidence, default_paths = pytest_convention(root, tracked, require_readable=True)
+        if not evidence and any(os.path.lexists(parent / name) for parent in root.parents
+                                for name in (*PYTEST_CONFIG_FILES, "conftest.py")):
+            return False
+        targets = [root / name for name in paths]
+        directories = {parent for target in targets for parent in target.parents if root in parent.parents}
+        if paths == ["tests"]:
+            directories.add(root / "tests")
+        if any(os.path.lexists(directory / name) for directory in directories for name in PYTEST_CONFIG_FILES):
+            return False
+        if any(os.path.lexists(directory / "conftest.py") for directory in directories | {root}):
+            return False
+        if paths and paths != ["tests"]:
+            return True
+        # Directory collection can see hooks below the sampled test files.
+        scan = [root / name for name in (paths or default_paths)] or [root]
+        remaining = 4096
+        while scan:
+            directory = scan.pop()
+            if directory.is_symlink() or os.path.lexists(directory / "conftest.py"):
+                return False
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        return False
+                    if not entry.name.startswith(".") and entry.is_dir():
+                        scan.append(Path(entry.path))
+    except (OSError, ValueError, AttributeError, configparser.Error):
+        return False
+    return True
+
+
+def documented_test_args(module, root, runner, args):
+    if runner == "unittest":
+        if args not in ([], ["discover", "-s", "tests"]):
+            return False
+        if not args and not ordinary_unittest_package(module, root):
+            return False
+        paths = []
+    else:
+        paths = [arg.removeprefix("./") for arg in args if arg not in ("-q", "-v", "-x", "-qq")]
+
+    tracked = tracked_check_files(module, root)
+    if not paths or paths == ["tests"]:
+        tests = sorted(name for name in tracked if name.startswith("tests/"))
+        if runner == "unittest":
+            tests = [name for name in tests if Path(name).stem.isidentifier()]
+        candidates = tracked_regular_files(module, root, *tests[:64])
+    else:
+        if not all(re.fullmatch(r"(?:[\w.-]+/)*test_[\w.-]+\.py", name) for name in paths):
+            return False
+        candidates = tracked_regular_files(module, root, *paths)
+        if candidates != set(paths):
+            return False
+
+    if runner == "pytest" and not pytest_collection_supported(root, tracked, paths):
+        return False
+    convention = 0 if runner == "unittest" else 1
+    return any(test_conventions(root / name)[convention] for name in sorted(candidates))
+
+
+def discover_project_check(module, root, python):
+    tracked = tracked_regular_files(module, root, CHECK_DECLARATION, *DEVELOPMENT_DOCS)
+    if CHECK_DECLARATION in tracked:
+        try:
+            value = json.loads(discovery_text(root / CHECK_DECLARATION))
+            if (isinstance(value, dict) and value.keys() == {"command", "phase"}
+                    and value["phase"] in ("cheap", "authoritative")):
+                command = discovered_argv(module, root, python, value["command"], declared=True)
+                if command:
+                    return command, "tracked " + CHECK_DECLARATION, value["phase"]
+        except (OSError, ValueError):
+            pass
+    # A standalone, single-command shell example is independent of setup
+    # statements in the same block. CI jobs may require their own cwd or setup.
+    for name in DEVELOPMENT_DOCS:
+        if name not in tracked:
+            continue
+        try:
+            content = discovery_text(root / name)
+        except (OSError, ValueError):
+            continue
+        examples = re.finditer(r"(?m)^```(?:sh|bash|shell)[ \t]*\r?\n([^\n]+)\n```[ \t]*$", content)
+        for example in islice(examples, 16):
+            line = example[1].strip()
+            if len(line) > 512 or re.search(r"[\\#()\[\]]", line):
+                continue
+            try:
+                command = discovered_argv(module, root, python, shlex.split(line), declared=False)
+            except ValueError:
+                continue
+            if command:
+                return command, "tracked " + name, "authoritative"
+    inferred = suggest_project_check(root, python, tracked_check_files(module, root))
+    return (*inferred, "authoritative") if inferred else None
+
+
 def tracked_check_files(module, root):
     try:
         files = module.git(root, "-c", "core.fsmonitor=false", "ls-files", "-z", "--",
@@ -233,7 +450,8 @@ def tracked_check_files(module, root):
     return set(files.split("\0")) - {""}
 
 
-def pytest_convention(root, tracked):
+def pytest_convention(root, tracked, *, require_readable=False):
+    """Return inference evidence and any explicit default collection roots."""
     config = root / "pytest.ini"
     if "pytest.ini" in tracked or os.path.lexists(config):
         if "pytest.ini" not in tracked or not config.is_file() or config.is_symlink():
@@ -243,51 +461,61 @@ def pytest_convention(root, tracked):
         if len(content) > 65_536:
             raise ValueError("Pytest configuration exceeds the inspection limit.")
         settings = configparser.ConfigParser(interpolation=None)
+        settings.optionxform = str
         settings.read_string(content.decode("utf-8"))
         if not settings.has_section("pytest"):
             raise ValueError("Missing pytest configuration section.")
         options = settings["pytest"]
-        if set(options) - {"testpaths"} or options.get("testpaths", "tests").split() != ["tests"]:
+        if settings.defaults() or set(options) - {"testpaths"}:
             raise ValueError("Custom pytest settings need a manually confirmed check.")
-        return "tracked pytest.ini and tests/test_*.py"
+        paths = options["testpaths"].split() if "testpaths" in options else []
+        if "testpaths" in options and paths != ["tests"]:
+            raise ValueError("Custom pytest settings need a manually confirmed check.")
+        return "tracked pytest.ini and tests/test_*.py", paths
     config = root / "pyproject.toml"
     if "pyproject.toml" not in tracked or not config.is_file() or config.is_symlink():
-        return None
+        if require_readable and ("pyproject.toml" in tracked or os.path.lexists(config)):
+            raise ValueError("Pytest TOML configuration is unavailable.")
+        return None, []
     try:
         import tomllib
     except ImportError:
-        return None
+        if require_readable:
+            raise ValueError("Pytest TOML configuration requires tomllib.")
+        return None, []
     with config.open("rb") as stream:
         content = stream.read(65_537)
     if len(content) > 65_536:
         raise ValueError("Pytest configuration exceeds the inspection limit.")
     values = tomllib.loads(content.decode())
-    options = values.get("tool", {}).get("pytest", {}).get("ini_options", {})
+    pytest = values.get("tool", {}).get("pytest", {})
+    options = pytest.get("ini_options", {})
+    if require_readable and ("pytest" in values or pytest.keys() - {"ini_options"} or not isinstance(options, dict)):
+        raise ValueError("Custom pytest settings need a manually confirmed check.")
     if options == {"testpaths": ["tests"]}:
-        return "tracked pyproject.toml declares pytest testpaths = [\"tests\"]"
+        return 'tracked pyproject.toml declares pytest testpaths = ["tests"]', options["testpaths"]
     if options:
         raise ValueError("Custom pytest settings need a manually confirmed check.")
-    return None
+    return None, []
 
 
 def suggest_project_check(root, python, tracked):
     """Recognize bounded tracked Python conventions without executing them."""
     if (root / "tests").is_symlink():
         return None
-    competing = (".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg",
-                 "conftest.py", "tests/conftest.py")
+    competing = (*PYTEST_COMPETING_CONFIGS, "conftest.py", "tests/conftest.py")
     if any(os.path.lexists(root / name) for name in competing):
         return None
     tests = [root / name for name in tracked if name.startswith("tests/")]
     if not 0 < len(tests) <= 32 or any(path.is_symlink() or not path.is_file() for path in tests):
         return None
     try:
-        pytest_evidence = pytest_convention(root, tracked)
+        pytest_evidence, _ = pytest_convention(root, tracked)
     except (OSError, ValueError, AttributeError, configparser.Error):
         return None
     unittest_tests, pytest_tests = zip(*(test_conventions(path) for path in tests))
     if pytest_evidence and all(pytest_tests) and not any(unittest_tests):
-        if any(os.environ.get(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")):
+        if not pytest_collection_supported(root, tracked, []):
             return None
         arguments = ["pytest"]
         evidence = pytest_evidence
@@ -299,14 +527,18 @@ def suggest_project_check(root, python, tracked):
     if any(os.environ.get(name) for name in ("PYTHONHOME", "PYTHONPATH")):
         return None
     python = str(root / Path(python).expanduser())
-    try:
-        probe = subprocess.run([python, "-I", "-S", "-B", "-c", CHECK_RUNNER_PROBE, arguments[0]], cwd=root,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if probe.returncode == 0:
+    if runner_available(root, python, arguments[0]):
         return [python, "-B", "-m", *arguments], evidence
     return None
+
+
+def runner_available(root, python, runner):
+    try:
+        probe = subprocess.run([python, "-I", "-S", "-B", "-c", CHECK_RUNNER_PROBE, runner], cwd=root,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
 
 
 def choices(module, root, agent, path, *, interactive):
@@ -343,21 +575,26 @@ def choices(module, root, agent, path, *, interactive):
     }
     preview_configuration(agent, config)
     print("Project check: pending. Setup is incomplete.")
-    suggested = suggest_project_check(root, config["python"], tracked_check_files(module, root))
+    suggested = discover_project_check(module, root, config["python"])
     command = []
+    phase = "authoritative"
     if suggested:
-        argv, evidence = suggested
+        argv, evidence, suggested_phase = suggested
         print("\nDetected project check")
         print("  " + shlex.join(argv))
         print("  Evidence: " + evidence)
+        print("  Check phase: " + suggested_phase)
         if terminal_input("Use this project check? [y/N]: ").strip().lower() in ("y", "yes"):
-            command = argv
+            command, phase = argv, suggested_phase
     if not command:
         command = shlex.split(terminal_input("Existing non-mutating project check command (enter to leave setup pending): "))
-    if not command:
-        raise ValueError("To finish setup, rerun init with the project's real check, use guided flightcheck-init, "
-                         "or pass a private --config file with the check and phase")
-    config["checks"] = [{"name": "Project checks", "command": command, "phase": "authoritative"}]
+        if not command:
+            raise ValueError("Setup is pending. To finish setup, rerun flightcheck init with the project's real check, "
+                             "use guided flightcheck-init, or pass a private --config file with the check and phase")
+        phase = ask("Check phase (cheap or authoritative)", "authoritative", hint="enter to accept")
+        if phase not in ("cheap", "authoritative"):
+            raise ValueError("Choose cheap or authoritative for the check phase")
+    config["checks"] = [{"name": "Project checks", "command": command, "phase": phase}]
     return agent, config
 
 
@@ -394,6 +631,26 @@ def preview(document, operations, json_output):
     for name in document.get("legacy_unmanaged", ()):
         print("  preserved unmanaged legacy skill file " + name)
     print("Plan SHA-256: " + sha(encoded(document)))
+
+
+def recover_installation(module, root, *, first_time_only=False):
+    with tx.locked(root) as state:
+        restored = False
+        try:
+            record = tx.journal(state)
+            if record and record["status"] in ("prepared", "rollback_required"):
+                if first_time_only:
+                    rows = record.get("files")
+                    created = {row["path"] for row in rows or ()
+                               if row["before"] is None and row["after"] is not None}
+                    if not {module.STATE, PIN} <= created:
+                        raise ValueError("Interrupted update; run flightcheck recover before continuing")
+                tx.restore(module, root, state, record)
+                restored = True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise ValueError(str(error) + ". Recovery journal and backups retained in " + str(state)) from error
+        return restored, {"status": record["status"] if record else "nothing_to_recover",
+                          "journal": str(state / "transaction.json")}
 
 
 def doctor(module, root):
@@ -926,14 +1183,19 @@ def main(argv=None):
                 output(doctor(module, root), args.json)
                 return 0
             if args.command == "recover":
-                with tx.locked(root) as state:
-                    record = tx.journal(state)
-                    if record and record["status"] in ("prepared", "rollback_required"):
-                        tx.restore(module, root, state, record)
-                    result = {"status": record["status"] if record else "nothing_to_recover", "journal": str(state / "transaction.json")}
+                _, result = recover_installation(module, root)
                 output(result, args.json)
                 return 0
+            if contributor_checkout(module, root):
+                raise ValueError("FlightCheck contributor checkout: follow AGENTS.md and CONTRIBUTING.md for contributor setup")
             interactive = sys.stdin.isatty() and not args.json
+            if interactive and not args.plan:
+                if tx.directory(root, create=False).exists():
+                    restored, _ = recover_installation(module, root, first_time_only=True)
+                    if restored:
+                        print("Rolled back interrupted first-time setup. Review a fresh preview before applying.")
+            elif tx.pending(root):
+                raise ValueError("Interrupted installation; run flightcheck recover before planning")
             agent, supplied = choices(module, root, args.agent, args.config, interactive=interactive)
             document, operations = make_plan(module, source, manifest, identity, root, agent, supplied)
             if args.plan:
@@ -948,7 +1210,7 @@ def main(argv=None):
             if not args.json:
                 print("Saved plan: " + str(path))
                 print("Apply: flightcheck init " + shlex.quote(str(root)) + " --apply " + shlex.quote(str(path)))
-            if interactive and terminal_input("Apply this complete installation? [y/N]: ").strip().lower() in ("y", "yes"):
+            if interactive and not args.plan and terminal_input("Apply this complete installation? [y/N]: ").strip().lower() in ("y", "yes"):
                 return execute(root, path, False)
             return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

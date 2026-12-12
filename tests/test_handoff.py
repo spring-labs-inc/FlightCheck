@@ -1,8 +1,7 @@
-"""Upstream entry point for the vendored runtime-contract tests."""
+"""Upstream collection entry point for the relocated runtime contracts."""
 
 from pathlib import Path
-import runpy
+from portable_contracts import portable_module
 
-_runtime = Path(__file__).resolve().parents[1] / "workflow/tests/test_handoff.py"
-globals().update({key: value for key, value in runpy.run_path(str(_runtime), run_name=__name__).items()
-                  if not key.startswith("__")})
+
+globals().update(portable_module(Path(__file__).name, __name__))

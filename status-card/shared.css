@@ -54,7 +54,7 @@
 @media (prefers-color-scheme: light) {
  :root { color-scheme:light; --ink:#17262f; --muted:#56646b; --line:#c8d3d8; --frame:#94aab6; --cyan:#006581; --good:#176743; --warn:#805800; --failed:#a92222; --panel:#fff; --raised:#edf3f5; --canvas:#f7f9fa; }
  .task-card .hero { background:var(--raised); }
- .task-card .notice { background:#fff4d4; border-color:#bc9137; }
+ .notice { background:#fff4d4; border-color:#bc9137; }
 }
 
 /* Freshness truth stays in one collapsed bottom surface. */

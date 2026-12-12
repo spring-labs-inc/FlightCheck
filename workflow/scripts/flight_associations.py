@@ -112,6 +112,8 @@ def _resolved_artifact(cleanup, row):
         if (event.get("artifact_id") != row.get("id") or event.get("event") not in ("outcome", "native_ack", "owner_manual")
                 or event.get("state") not in ("removed", "already_absent") or not event.get("operation_id")):
             continue
+        if row.get("method") == "owner_retrospective" and event["state"] == "already_absent":
+            continue  # A later absence observation cannot resolve a historical removal gap.
         intent = next((item for item in events if item.get("event") == "intent"
                        and item.get("artifact_id") == row.get("id")
                        and item.get("operation_id") == event["operation_id"]), None)
@@ -155,7 +157,7 @@ def retained_artifacts(record):
         row = copy.deepcopy(original)
         text(row.get("id"), "retained artifact id")
         text(row.get("identity"), "retained artifact identity")
-        if row.get("kind") not in ("worktree", "local_branch", "remote_branch", "native_operation"):
+        if row.get("kind") not in ("worktree", "local_branch", "remote_branch", "native_operation", "external_output"):
             raise AssociationError("Retained artifact kind is unsupported")
         if row.get("operation_state") not in ("blocked", "failed", "unknown"):
             raise AssociationError("Retained operation outcome must remain blocked, failed or unknown")
@@ -204,7 +206,9 @@ def retained_artifacts(record):
             values = reservations.setdefault(key, [])
             if not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() or "\0" in value for value in values):
                 raise AssociationError("Retained reservation identities must be explicit strings")
-        if row["kind"] == "worktree":
+        if row["kind"] == "external_output":
+            reservations["paths"] = sorted(set([*reservations["paths"], row["identity"]]))
+        elif row["kind"] == "worktree":
             reservations["paths"] = sorted(set([*reservations["paths"], row["identity"]]))
             original = next((item for item in inventory if item.get("id") == row.get("id")), {})
             if original.get("branch"):
@@ -471,6 +475,27 @@ class Registry:
                     raise AssociationError("Configuration changes require explicit reconfigure history and unchanged grants")
             elif old and record["grants"] != old["grants"]:
                 text(record.get("grant_reference"), "explicit grant decision reference")
+            if old and "landing" in old:
+                prior_landing = old["landing"]
+                landing = record.get("landing", {})
+                decisions = prior_landing["decisions"]
+                prior_prepared = prior_landing.get("prepared")
+                history = prior_landing.get("preparation_history", [])
+                prepared = landing.get("prepared")
+                expected_history = history
+                if prior_prepared is not None and prepared != prior_prepared:
+                    if (not prepared or "verified_delivery" in prior_landing
+                            or old["lifecycle"]["state"] not in ("active", "review")
+                            or prepared["reference"] == prior_prepared["reference"]):
+                        raise AssociationError("Verified or unchanged landing authority cannot replace its preparation")
+                    expected_history = [*history, prior_prepared]
+                if (landing.get("decisions", [])[:len(decisions)] != decisions
+                        or landing.get("preparation_history", []) != expected_history
+                        or "verified_delivery" in prior_landing and (
+                            landing.get("verified_delivery") != prior_landing["verified_delivery"]
+                            or landing.get("merged_preparation") != prior_landing.get("merged_preparation")
+                            or landing["decisions"] != decisions)):
+                    raise AssociationError("Preserve the original landing decisions, accepted candidate and verified merge")
             if old and isinstance(old.get("cleanup"), dict) and old["cleanup"].get("protocol") == "required-v1":
                 prior = old["cleanup"]
                 current = record.get("cleanup", {})

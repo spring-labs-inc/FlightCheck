@@ -7,6 +7,8 @@ import signal
 import subprocess
 import time
 import unittest
+from urllib.parse import urljoin
+from urllib.request import urlopen
 
 import test_card_startup as startup
 import test_terminal_installer as terminal
@@ -52,6 +54,11 @@ class CardCliTests(unittest.TestCase):
                           '--details',self.details(),'--execution','local')
         self.assertEqual(prepared['publication'],'verified')
         self.assertIn(prepared['user_url'],prepared['footer'])
+        asset_url = urljoin(prepared['user_url'], '/flightcheck-wordmark.svg')
+        with urlopen(asset_url, timeout=5) as asset:
+            self.assertEqual(asset.headers.get_content_type(), 'image/svg+xml')
+            approved = terminal.PRODUCT / 'docs/flightcheck-wordmark-tm-dark.svg'
+            self.assertEqual(asset.read(), approved.read_bytes())
         self.assertEqual(self.files(),installed)
         draft=self.root/'reply.txt';draft.write_text('Artifact check.\n\n'+prepared['footer'])
         checked=self.cli('card','check','--project',self.project,'--task','test-change','--execution','local','--reply-file',draft)
@@ -60,6 +67,12 @@ class CardCliTests(unittest.TestCase):
         unavailable=self.cli('card','--project',self.project,'--task','test-change',expected=1)
         self.assertEqual(unavailable['publication'],'verified')
         self.assertNotIn('http',unavailable['footer'])
+        installed_logo = self.project / '.flightcheck/docs/flightcheck-wordmark-tm-dark.svg'
+        installed_logo.write_bytes(b'<svg/>')
+        rejected_logo = self.cli('card', '--project', self.project, '--task', 'test-change', expected=1)
+        self.assertIn('Modified required status-card component', rejected_logo['error'])
+        self.assertIn(installed_logo.name, rejected_logo['error'])
+        installed_logo.write_bytes(approved.read_bytes())
         helper=self.project/'.flightcheck/status-card/reply.py'
         helper.write_text(helper.read_text()+"\nraise RuntimeError('must not execute modified helper')\n")
         rejected=self.cli('card','--project',self.project,'--task','test-change',expected=1)

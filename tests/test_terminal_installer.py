@@ -1,7 +1,10 @@
 """Run built terminal artifacts against real disposable Git projects, offline."""
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import select
 import shutil
 import stat
@@ -15,6 +18,14 @@ import zipfile
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1])).resolve()
 BASE_PYTHON = str(Path(getattr(sys, "_base_executable", sys.executable)).resolve())
+MANUAL_CHECK_PHASE = "Check phase (cheap or authoritative) [authoritative] (enter to accept): "
+EXPECTED_TERMINAL_BANNER = """██████  ██      ██████   █████  ██  ██  ██████   █████  ██  ██  ██████   █████  ██  ██
+██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
+██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ████
+█████   ██        ██    ██ ███  ██████    ██    ██      ██████  █████   ██      ███
+██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ████
+██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
+██      ██████  ██████   █████  ██  ██    ██     █████  ██  ██  ██████   █████  ██  ██"""
 
 
 class TerminalInstallerTests(unittest.TestCase):
@@ -203,6 +214,68 @@ class TerminalInstallerTests(unittest.TestCase):
                               env=self.environ, input="\n".join(answers) + "\n", capture_output=True,
                               text=True, timeout=60)
 
+    def terminal_plan(self, transcript):
+        path = next(line.removeprefix("Saved plan: ") for line in transcript.splitlines()
+                    if line.startswith("Saved plan: "))
+        return json.loads(Path(path).read_text())
+
+    @contextmanager
+    def first_time_terminal(self, *args, lock_probe=False):
+        command = [str(self.tool / "bin/flightcheck"), "init", str(self.project), *map(str, args)]
+        if lock_probe:
+            # Signal immediately before waiting on the real OS lock.
+            probe = """
+import fcntl, sys
+from flightcheck_cli.cli import main
+original = fcntl.flock
+def observed(fd, operation):
+    print("waiting on installer lock", flush=True)
+    return original(fd, operation)
+fcntl.flock = observed
+raise SystemExit(main(sys.argv[1:]))
+"""
+            command = [str(self.tool / "bin/python"), "-uB", "-c", probe, *command[1:]]
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen(command, cwd=self.project, env=dict(self.environ, PYTHONUNBUFFERED="1"),
+                                  stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+                os.close(slave)
+                slave = None
+                transcript = bytearray()
+
+                def send(*lines):
+                    os.write(master, ("\n".join(lines) + "\n").encode())
+
+                def wait_for(fragment):
+                    deadline = time.monotonic() + 30
+                    while fragment.encode() not in transcript:
+                        ready, _, _ = select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))
+                        self.assertTrue(ready, transcript.decode(errors="replace"))
+                        chunk = os.read(child.stdout.fileno(), 8192)
+                        self.assertTrue(chunk, transcript.decode(errors="replace"))
+                        transcript.extend(chunk)
+
+                def finish():
+                    output, _ = child.communicate(timeout=30)
+                    transcript.extend(output)
+                    return child.returncode, transcript.decode()
+
+                try:
+                    yield send, wait_for, finish
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        finally:
+            os.close(master)
+            if slave is not None:
+                os.close(slave)
+
+    def first_time_run(self, answers, *args):
+        with self.first_time_terminal(*args) as (send, _, finish):
+            if answers:
+                send(*answers)
+            return finish()
+
     def terminal_at_prompts(self, exchanges, *, options=()):
         trace = self.root / "terminal-processes.jsonl"
         if trace.exists():
@@ -219,8 +292,7 @@ class TerminalInstallerTests(unittest.TestCase):
             "with patch.object(sys.stdin,'isatty',return_value=True), patch.object(subprocess,'Popen',observed):\n"
             "    raise SystemExit(main(sys.argv[1:]))\n"
         )
-        command = [str(self.tool / "bin/python"), "-IBu", "-c", code, "init", str(self.project),
-                   "--plan", str(self.plan_path), *options]
+        command = [str(self.tool / "bin/python"), "-IBu", "-c", code, "init", str(self.project), *options]
         before = self.files()
         transcript = bytearray()
         offset = 0
@@ -276,19 +348,18 @@ class TerminalInstallerTests(unittest.TestCase):
 
     def test_fresh_terminal_interview_previews_defaults_and_apply(self):
         check = "git diff --check"
-        banner = "\n".join((PRODUCT / "README.md").read_text().splitlines()[1:8])
         for approval in ("", "n"):
             with self.subTest(approval=approval):
-                denied = self.terminal(["claude", "", "trunk", "", check, approval],
-                                       "--plan", self.plan_path)
+                denied = self.terminal(["claude", "", "trunk", "", check, "", approval])
                 self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
                 self.assertTrue(denied.stdout.startswith(
-                    banner + "\n\n\nThanks for starting FlightCheck configuration! Crew boards first, let's get started:"))
+                    EXPECTED_TERMINAL_BANNER + "\n\n\nThanks for starting FlightCheck configuration! Crew boards first, let's get started:"))
                 for fragment in ("\n\nClient (codex, claude, or both): ",
                                  "\n\nProject Python (existing environment) [" + BASE_PYTHON + "] (enter to accept): ",
                                  "\n\nActual default branch (suggested: trunk) (type in the branch name): ",
                                  "\n\nPrivate evidence directory outside project [",
                                  "\n\nExisting non-mutating project check command",
+                                 "\n\n" + MANUAL_CHECK_PHASE,
                                  "\n\nApply this complete installation? [y/N]: ",
                                  "(enter to accept): ",
                                  "Activation: opt-in", "Delivery: No provider writes without owner approval",
@@ -298,12 +369,12 @@ class TerminalInstallerTests(unittest.TestCase):
                                  "Status sync: disabled", "Automatic cleanup: Off"):
                     self.assertIn(fragment, denied.stdout)
                 for obsolete in ("Project instructions/configuration", "Confirm project choices together",
-                                 "Project policy/setup decision reference (", "Check phase: cheap or authoritative"):
+                                 "Project policy/setup decision reference ("):
                     self.assertNotIn(obsolete, denied.stdout)
                 self.assertLess(denied.stdout.index("Project checks (authoritative): git diff --check"),
                                 denied.stdout.index("Apply this complete installation? [y/N]"))
                 self.assertEqual(self.files(), self.before)
-        result = self.terminal(["", "trunk", "", check, "yes"], "--agent", "claude", "--plan", self.plan_path)
+        result = self.terminal(["", "trunk", "", check, "", "yes"], "--agent", "claude")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("Client (codex, claude, or both)", result.stdout)
         self.assertIn("Setup verified", result.stdout)
@@ -315,7 +386,7 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertEqual(project["checks"], [
             {"name": "Project checks", "command": ["git", "diff", "--check"], "phase": "authoritative"}])
         self.assertFalse((self.project / ".agents").exists(), "Explicit Claude selection must not install Codex")
-        saved = json.loads(self.plan_path.read_text())
+        saved = self.terminal_plan(result.stdout)
         self.assertEqual(saved["configuration"]["checks"], project["checks"])
 
     def test_terminal_check_suggestion_requires_confirmation(self):
@@ -358,7 +429,7 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertIn("Evidence: tracked pytest.ini and tests/test_*.py", result.stdout)
         plan = json.loads(self.plan_path.read_text())
         self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
-        override = self.terminal([*pytest_answers, "n", "git diff --check", "n"], *args)
+        override = self.terminal([*pytest_answers, "n", "git diff --check", "", "n"], *args)
         self.assertEqual(override.returncode, 0, override.stdout + override.stderr)
         plan = json.loads(self.plan_path.read_text())
         self.assertEqual(plan["configuration"]["checks"][0]["command"], ["git", "diff", "--check"])
@@ -435,10 +506,9 @@ class TerminalInstallerTests(unittest.TestCase):
         ]
         manual = ("Existing non-mutating project check command", "git diff --check")
         apply = ("Apply this complete installation? [y/N]: ", "n")
-        code, output = self.terminal_at_prompts([*startup, manual, apply])
+        code, output = self.terminal_at_prompts([*startup, manual, (MANUAL_CHECK_PHASE, ""), apply])
         self.assertEqual(code, 0, output)
-        banner = "\n".join((PRODUCT / "README.md").read_text().splitlines()[1:8])
-        self.assertTrue(output.startswith(banner + "\n"))
+        self.assertTrue(output.startswith(EXPECTED_TERMINAL_BANNER + "\n"))
         (self.project / "tests").mkdir()
         (self.project / "tests/test_smoke.py").write_text("def test_smoke():\n    raise RuntimeError('never run during setup')\n")
         (self.project / "pytest.ini").write_text("[pytest]\n")
@@ -467,7 +537,8 @@ class TerminalInstallerTests(unittest.TestCase):
                     ("Use this project check? [y/N]: ", response if response != "override" else "n"),
                 ]
                 if response == "override":
-                    prompts.append(("Existing non-mutating project check command", "python -m pytest -q"))
+                    prompts.extend([("Existing non-mutating project check command", "python -m pytest -q"),
+                                    (MANUAL_CHECK_PHASE, "")])
                     expected = ["python", "-m", "pytest", "-q"]
                 prompts.append(("Apply this complete installation? [y/N]: ", "Y"))
                 code, output = self.terminal_at_prompts(prompts, options=("--agent", "codex"))
@@ -532,7 +603,7 @@ class TerminalInstallerTests(unittest.TestCase):
         apply = ("Apply this complete installation? [y/N]: ", "n")
         code, output = self.terminal_at_prompts([*startup, confirm, apply], options=options)
         self.assertEqual(code, 0, output)
-        plan = json.loads(self.plan_path.read_text())
+        plan = self.terminal_plan(output)
         self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
 
     def test_pytest_suggestion_ignores_function_that_opts_out(self):
@@ -560,7 +631,7 @@ class TerminalInstallerTests(unittest.TestCase):
         apply = ("Apply this complete installation? [y/N]: ", "n")
         code, output = self.terminal_at_prompts([*startup, confirm, apply], options=options)
         self.assertEqual(code, 0, output)
-        plan = json.loads(self.plan_path.read_text())
+        plan = self.terminal_plan(output)
         self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
         self.assertFalse(imported.exists())
 
@@ -590,7 +661,7 @@ class TerminalInstallerTests(unittest.TestCase):
         apply = ("Apply this complete installation? [y/N]: ", "n")
         code, output = self.terminal_at_prompts([*startup, confirm, apply], options=options)
         self.assertEqual(code, 0, output)
-        plan = json.loads(self.plan_path.read_text())
+        plan = self.terminal_plan(output)
         self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
         self.assertFalse(imported.exists())
 
@@ -619,7 +690,7 @@ class TerminalInstallerTests(unittest.TestCase):
         apply = ("Apply this complete installation? [y/N]: ", "n")
         code, output = self.terminal_at_prompts([*startup, confirm, apply], options=options)
         self.assertEqual(code, 0, output)
-        plan = json.loads(self.plan_path.read_text())
+        plan = self.terminal_plan(output)
         self.assertEqual(plan["configuration"]["checks"][0]["command"], [sys.executable, "-B", "-m", "pytest"])
         self.assertFalse(marker.exists())
 
@@ -779,7 +850,7 @@ class TerminalInstallerTests(unittest.TestCase):
         self.assertEqual(json.loads(journals[0].read_text())["status"], "rolled_back")
         self.assertEqual(self.cli("recover", self.project)["status"], "rolled_back")
 
-    def test_crash_recovery_refuses_new_owner_edits(self):
+    def interrupt_installation(self):
         self.plan()
         code = """from contextlib import contextmanager
 import os
@@ -799,6 +870,9 @@ raise SystemExit(cli.main(['init',TARGET,'--apply',PLAN,'--json']))
 """.replace("TARGET", repr(str(self.project))).replace("PLAN", repr(str(self.plan_path)))
         r = subprocess.run([str(self.tool / "bin/python"), "-B", "-c", code], cwd=self.project, env=self.environ, capture_output=True)
         self.assertEqual(r.returncode, 77, r.stdout + r.stderr)
+
+    def test_crash_recovery_refuses_new_owner_edits(self):
+        self.interrupt_installation()
         after = self.files()
         self.assertNotEqual(after["CLAUDE.md"], self.before["CLAUDE.md"])
         self.assertIn("recover", self.cli("doctor", self.project, expected=1)["error"])
@@ -809,6 +883,383 @@ raise SystemExit(cli.main(['init',TARGET,'--apply',PLAN,'--json']))
         (self.project / "CLAUDE.md").write_bytes(after["CLAUDE.md"][0])
         self.assertEqual(self.cli("recover", self.project)["status"], "rolled_back")
         self.assertEqual(self.files(), self.before)
+
+    def write_check_fixture(self, name, body):
+        path = self.project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        self.git("add", name)
+        return path
+
+    def marker_check(self, name, marker):
+        return self.write_check_fixture(name, f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+
+    def test_first_time_contributor_checkout_identity(self):
+        renamed = self.root / "renamed-fork"
+        self.project.rename(renamed)
+        self.project = renamed
+        for name in ("AGENTS.md", "CONTRIBUTING.md", "pyproject.toml", "setup/install.py",
+                     "src/flightcheck_cli/cli.py", "workflow/skills/flightcheck/SKILL.md"):
+            self.write_check_fixture(name, (PRODUCT / name).read_text())
+        self.git("remote", "add", "origin", "https://example.invalid/other-org/renamed-fork.git")
+        before = self.files()
+        code, output = self.first_time_run(["", "", "", "", ""])
+        self.assertEqual(code, 1, output)
+        self.assertIn("FlightCheck contributor checkout", output)
+        self.assertIn("AGENTS.md and CONTRIBUTING.md", output)
+        self.assertNotIn("Client (codex", output)
+        self.assertNotIn("Project Python", output)
+        self.assertEqual(self.files(), before)
+        self.assertFalse((self.root / "private-state").exists())
+
+        self.setUp()
+        namesake = self.root / "FlightCheck"
+        self.project.rename(namesake)
+        self.project = namesake
+        code, output = self.first_time_run(["codex", "", "trunk", "", ""])
+        self.assertEqual(code, 1, output)
+        self.assertIn("Client (codex", output)
+        self.assertNotIn("contributor checkout", output)
+
+        for conflict in (".agents/skills/flightcheck/SKILL.md", ".flightcheck/distribution.json"):
+            with self.subTest(conflict=conflict):
+                self.setUp()
+                self.write_check_fixture(conflict, '{"owner": "keep these bytes"}\n')
+                before = self.files()
+                code, output = self.first_time_run(["", "trunk", "", "git diff --check", "", "yes"], "--agent", "codex")
+                self.assertEqual(code, 1, output)
+                self.assertIn("unmanaged", output)
+                self.assertIn(conflict, output)
+                self.assertNotIn("Apply this complete installation?", output)
+                self.assertEqual(self.files(), before)
+
+    def test_first_time_check_discovery_precedence(self):
+        inferred, documented, declared = [self.root / label for label in ("inferred", "documented", "declared")]
+        self.marker_check("scripts/check_declared.py", declared)
+        self.marker_check("scripts/check_documented.py", documented)
+        self.marker_check("scripts/check_untracked.py", self.root / "untracked")
+        self.git("rm", "--cached", "-f", "scripts/check_untracked.py")
+        (self.project / "scripts/check_link.py").symlink_to("check_declared.py")
+        self.git("add", "scripts/check_link.py")
+        test_marker = "from pathlib import Path\n" + f"Path({str(inferred)!r}).touch()\n"
+        unittest_case = ("import unittest\n" + test_marker
+                         + "class Smoke(unittest.TestCase):\n    def test_smoke(self): pass\n")
+        self.write_check_fixture("tests/test_smoke.py", unittest_case)
+        for index in range(120):
+            path = self.project / "web" / f"module_{index}.js"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("export const ready = true;\n")
+        self.git("add", "web")
+        docs = "CONTRIBUTING.md"
+        self.write_check_fixture(docs,
+                                 "You could mention python scripts/check_declared.py in prose.\n\n"
+                                 "```sh\ncd other\npython scripts/check_declared.py\n```\n\n"
+                                 "```sh\npython scripts/check_declared.py && git push\n```\n\n"
+                                 "```sh\npython scripts/check_untracked.py\n```\n\n"
+                                 "```sh\npython scripts/check_link.py\n```\n\n"
+                                 "```sh\npython3 scripts/check_documented.py\n```\n")
+        declaration = ".flightcheck-check.json"
+        self.write_check_fixture(declaration, json.dumps(
+            {"command": ["python", "scripts/check_declared.py"], "phase": "cheap"}))
+        cases = [
+            (None, [BASE_PYTHON, "scripts/check_declared.py"], "tracked " + declaration, "cheap"),
+            (declaration, [BASE_PYTHON, "scripts/check_documented.py"], "tracked " + docs, "authoritative"),
+            (docs, [BASE_PYTHON, "-B", "-m", "unittest", "discover", "-s", "tests"],
+             "tracked unittest TestCase files in tests/", "authoritative"),
+        ]
+        for remove, command, evidence, phase in cases:
+            with self.subTest(source=evidence):
+                if remove:
+                    self.git("rm", "-f", remove)
+                self.assert_check_preview(command, evidence, phase)
+        self.write_check_fixture(docs, "```sh\npython3 -m unittest discover -s tests\n```\n")
+        fallback_doc = "DEVELOPMENT.md"
+        self.write_check_fixture(fallback_doc, "```sh\npython3 scripts/check_documented.py\n```\n")
+        self.write_check_fixture("tests/test_smoke.py", test_marker + "def test_smoke(): pass\n")
+        self.assert_check_preview([BASE_PYTHON, "scripts/check_documented.py"],
+                                  "tracked " + fallback_doc, "authoritative")
+        self.assertFalse(inferred.exists())
+
+        self.write_check_fixture("tests/test_smoke.py", unittest_case)
+        documented_unittest = [BASE_PYTHON, "-m", "unittest", "discover", "-s", "tests"]
+        self.assert_check_preview(documented_unittest, "tracked " + docs, "authoritative")
+        self.assertFalse(inferred.exists())
+
+        for index in range(33):
+            (self.project / "tests" / f"test_extra_{index}.py").write_text("# Mixed test layout\n")
+        self.git("add", "tests")
+        self.assert_check_preview(documented_unittest, "tracked " + docs, "authoritative")
+
+        initializer_marker = self.root / "initializer-executed"
+        self.write_check_fixture(docs, "```sh\npython3 -m unittest\n```\n")
+        self.write_check_fixture("tests/__init__.py",
+                                 "import unittest\nfrom pathlib import Path\n"
+                                 f"Path({str(initializer_marker)!r}).touch()\n"
+                                 "def load_tests(loader, tests, pattern):\n    return unittest.TestSuite()\n")
+        self.assert_check_preview([BASE_PYTHON, "scripts/check_documented.py"],
+                                  "tracked " + fallback_doc, "authoritative")
+        self.assertFalse(initializer_marker.exists())
+        self.assertFalse(inferred.exists())
+
+        self.write_check_fixture("tests/__init__.py", "")
+        self.assert_check_preview([BASE_PYTHON, "-m", "unittest"], "tracked " + docs, "authoritative")
+        self.assertFalse(initializer_marker.exists())
+        self.assertFalse(inferred.exists())
+
+        self.git("rm", "-f", docs)
+        self.assert_check_preview([BASE_PYTHON, "scripts/check_documented.py"],
+                                  "tracked " + fallback_doc, "authoritative")
+        self.write_check_fixture(docs, "```sh\npython3 -m pytest tests/test_smoke.py\n```\n")
+        self.write_check_fixture("tests/test_smoke.py", test_marker + "def helper(): pass\n")
+        self.assert_check_preview([sys.executable, "scripts/check_documented.py"],
+                                  "tracked " + fallback_doc, "authoritative", python=sys.executable)
+        self.write_check_fixture("tests/test_smoke.py", test_marker + "def test_smoke(): pass\n")
+        self.write_check_fixture("pytest.ini", "[pytest]\npython_functions = spec_*\n")
+        self.assert_check_preview([sys.executable, "scripts/check_documented.py"],
+                                  "tracked " + fallback_doc, "authoritative", python=sys.executable)
+        self.assertFalse(inferred.exists())
+        self.assertFalse(documented.exists())
+
+        self.write_check_fixture("pytest.ini", "[pytest]\ntestpaths = tests\n")
+        self.assert_check_preview([sys.executable, "-m", "pytest", "tests/test_smoke.py"],
+                                  "tracked " + docs, "authoritative", python=sys.executable)
+        conftest_marker = self.root / "conftest-executed"
+        conftest = self.project / "tests/conftest.py"
+        conftest.write_text("from pathlib import Path\n"
+                            f"Path({str(conftest_marker)!r}).touch()\n"
+                            "def pytest_collection_modifyitems(items):\n    items.clear()\n")
+        self.assert_check_preview([sys.executable, "scripts/check_documented.py"],
+                                  "tracked " + fallback_doc, "authoritative", python=sys.executable)
+        conftest.unlink()
+        self.environ["PYTEST_ADDOPTS"] = "-k nonexistent_test"
+        self.assert_check_preview([sys.executable, "scripts/check_documented.py"],
+                                  "tracked " + fallback_doc, "authoritative", python=sys.executable)
+        self.assertFalse(conftest_marker.exists())
+        for marker in (inferred, documented, declared, self.root / "untracked"):
+            self.assertFalse(marker.exists())
+
+        for layout in ("nested hook", "small", "large"):
+            with self.subTest(layout=layout):
+                self.setUp()
+                self.write_check_fixture("pytest.ini", "[pytest]\ntestpaths = tests\n")
+                markers = [self.root / name for name in ("smoke-executed", "nested-executed", "hook-executed")]
+                for name, marker in zip(("tests/test_smoke.py", "tests/nested/test_nested.py"), markers):
+                    self.write_check_fixture(name, "from pathlib import Path\n"
+                                             f"Path({str(marker)!r}).touch()\n"
+                                             "def test_smoke(): pass\n")
+                if layout == "large":
+                    web = self.project / "web"
+                    web.mkdir()
+                    for index in range(4097):
+                        (web / f"source_{index}.js").write_text("export const value = 1;\n")
+                if layout == "nested hook":
+                    self.write_check_fixture("tests/nested/conftest.py", "from pathlib import Path\n"
+                                             f"Path({str(markers[2])!r}).touch()\n"
+                                             "def pytest_collection_modifyitems(items):\n    items.clear()\n")
+                    code, output = self.first_time_run([sys.executable, "trunk", "", "", ""], "--agent", "codex")
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("Existing non-mutating project check command", output)
+                    self.assertNotIn("Detected project check", output)
+                    self.assertNotIn("Saved plan:", output)
+                else:
+                    self.assert_check_preview([sys.executable, "-B", "-m", "pytest"],
+                                              "tracked pytest.ini and tests/test_*.py",
+                                              "authoritative", python=sys.executable)
+                if layout == "large":
+                    self.write_check_fixture(docs, "```sh\npython3 -m pytest\n```\n")
+                    self.assert_check_preview([sys.executable, "-m", "pytest"],
+                                              "tracked " + docs, "authoritative", python=sys.executable)
+                    self.git("rm", "-f", docs)
+                    self.write_check_fixture("pytest.ini", "[pytest]\n")
+                    code, output = self.first_time_run([sys.executable, "trunk", "", "", ""], "--agent", "codex")
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("Existing non-mutating project check command", output)
+                    self.assertNotIn("Detected project check", output)
+                    if sys.version_info >= (3, 11):
+                        self.git("rm", "-f", "pytest.ini")
+                        self.write_check_fixture("pyproject.toml", '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+                        self.assert_check_preview([sys.executable, "-B", "-m", "pytest"],
+                                                  'tracked pyproject.toml declares pytest testpaths = ["tests"]',
+                                                  "authoritative", python=sys.executable)
+                for marker in markers:
+                    self.assertFalse(marker.exists())
+
+    def assert_check_preview(self, command, evidence, phase, *, python=BASE_PYTHON):
+        code, output = self.first_time_run([python, "trunk", "", "yes", "no"], "--agent", "codex")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count("Detected project check"), 1, output)
+        self.assertIn("Evidence: " + evidence, output)
+        check, = self.terminal_plan(output)["configuration"]["checks"]
+        self.assertEqual((check["command"], check["phase"]), (command, phase), output)
+        self.assertFalse((self.project / ".flightcheck").exists())
+
+    def test_first_time_check_selection_retains_runtime_and_phase(self):
+        for choice in ("accept", "override", "pending"):
+            with self.subTest(choice=choice):
+                self.setUp()
+                selected = self.root / "selected-python"
+                selected.symlink_to(BASE_PYTHON)
+                suggested_marker, override_marker = self.root / "suggested-marker", self.root / "override-marker"
+                self.marker_check("scripts/check_suggested.py", suggested_marker)
+                self.marker_check("scripts/check_override.py", override_marker)
+                self.write_check_fixture(".flightcheck-check.json", json.dumps(
+                    {"command": ["python3", "scripts/check_suggested.py"], "phase": "cheap"}))
+                command = [str(selected), "scripts/check_suggested.py"]
+                phase = "cheap"
+                answers = ["yes", "no"]
+                if choice == "override":
+                    command = [str(selected), "scripts/check_override.py"]
+                    answers = ["no", " ".join(command), "cheap", "no"]
+                elif choice == "pending":
+                    answers = ["no", ""]
+                code, output = self.first_time_run([str(selected), "trunk", "", *answers], "--agent", "codex")
+                self.assertIn("Use this project check?", output)
+                if choice == "override":
+                    self.assertIn(MANUAL_CHECK_PHASE, output)
+                else:
+                    self.assertNotIn(MANUAL_CHECK_PHASE, output)
+                if choice == "pending":
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("Setup is pending", output)
+                    self.assertNotIn("Saved plan:", output)
+                    self.assertNotIn("Apply this complete installation?", output)
+                    self.assertFalse((self.root / "private-state").exists())
+                else:
+                    self.assertEqual(code, 0, output)
+                    config = self.terminal_plan(output)["configuration"]
+                    self.assertEqual(config["python"], str(selected))
+                    self.assertEqual(config["checks"], [
+                        {"name": "Project checks", "command": command, "phase": phase}])
+                self.assertFalse((self.project / ".flightcheck").exists())
+                self.assertFalse(suggested_marker.exists())
+                self.assertFalse(override_marker.exists())
+
+    def test_first_time_blank_check_retries_without_transaction(self):
+        code, output = self.first_time_run(["", "trunk", "", "", "yes"], "--agent", "codex")
+        self.assertEqual(code, 1, output)
+        self.assertIn("rerun flightcheck init", output)
+        self.assertNotIn("Detected project check", output)
+        self.assertNotIn("Saved plan:", output)
+        self.assertNotIn(MANUAL_CHECK_PHASE, output)
+        self.assertNotIn("Apply this complete installation?", output)
+        self.assertFalse((self.root / "private-state").exists())
+        self.assertEqual(self.files(), self.before)
+
+        self.marker_check("scripts/check_real.py", self.root / "executed")
+        code, output = self.first_time_run(["", "trunk", "", "python3 scripts/check_real.py", "", "no"], "--agent", "codex")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Apply this complete installation?", output)
+        self.assertEqual(self.terminal_plan(output)["configuration"]["checks"][0]["command"],
+                         ["python3", "scripts/check_real.py"])
+        self.assertFalse((self.root / "executed").exists())
+        self.assertFalse(list((self.root / "private-state").rglob("transaction.json")))
+
+    def interruption_snapshot(self, state):
+        private = {}
+        for path in state.rglob("*"):
+            mode = path.lstat().st_mode
+            contents = path.readlink() if stat.S_ISLNK(mode) else None
+            if stat.S_ISREG(mode):
+                contents = path.read_bytes()
+            private[str(path.relative_to(state))] = (mode, contents)
+        return self.files(), private
+
+    def interrupted_state(self):
+        self.interrupt_installation()
+        journal, = (self.root / "private-state").rglob("transaction.json")
+        return journal.parent, journal
+
+    def test_first_time_interactive_recovery(self):
+        for fault in ("owner edit", "corrupt backup", "missing backup", "symlink backup", "fifo backup"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                state, journal = self.interrupted_state()
+                row = next(row for row in reversed(json.loads(journal.read_text())["files"]) if row["backup"])
+                backup = state / row["backup"]
+                if fault == "owner edit":
+                    affected = "CLAUDE.md"
+                    (self.project / affected).write_text("Owner edit made after the interruption\n")
+                else:
+                    affected = backup.name
+                    if fault == "corrupt backup":
+                        backup.write_bytes(b"unexpected backup bytes")
+                    else:
+                        backup.unlink()
+                        if fault == "symlink backup":
+                            backup.symlink_to(self.project / row["path"])
+                        elif fault == "fifo backup":
+                            os.mkfifo(backup)
+                snapshot = self.interruption_snapshot(state)
+                code, output = self.first_time_run(["both", "", "trunk", "", "", "no"])
+                self.assertEqual(code, 1, output)
+                self.assertIn(affected, output)
+                self.assertIn("Recovery journal and backups retained", output)
+                self.assertIn(str(state), output)
+                self.assertNotIn("Project Python", output)
+                self.assertEqual(self.interruption_snapshot(state), snapshot)
+                error = self.cli("recover", self.project, expected=1)["error"]
+                self.assertIn(error, output)
+                self.assertEqual(self.interruption_snapshot(state), snapshot)
+
+        self.setUp()
+        state, journal = self.interrupted_state()
+        interrupted = self.interruption_snapshot(state)
+        self.assertNotEqual(self.files(), self.before)
+        with (state / "lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.first_time_terminal("--agent", "both", lock_probe=True) as (send, wait_for, finish):
+                wait_for("waiting on installer lock")
+                self.assertEqual(self.interruption_snapshot(state), interrupted)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                wait_for("Rolled back interrupted first-time setup")
+                wait_for("Project Python (existing environment)")
+                send("", "trunk", "", "git diff --check", "")
+                wait_for("Apply this complete installation? [y/N]: ")
+                self.assertEqual(self.files(), self.before)
+                self.assertEqual(json.loads(journal.read_text())["status"], "rolled_back")
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                send("yes")
+                code, output = finish()
+        self.assertEqual(code, 0, output)
+        self.assertIn("Setup verified", output)
+        self.assertEqual(json.loads(journal.read_text())["status"], "committed")
+
+    def test_first_time_interruption_read_only_commands(self):
+        for command in ("doctor", "plan", "recover"):
+            with self.subTest(command=command):
+                self.setUp()
+                state, journal = self.interrupted_state()
+                interrupted = self.interruption_snapshot(state)
+                saved = self.plan_path.read_bytes()
+                if command == "doctor":
+                    result = self.cli("doctor", self.project, expected=1)
+                    self.assertIn("flightcheck recover", result["error"])
+                elif command == "plan":
+                    code, output = self.first_time_run(["yes"], "--agent", "both", "--config", self.config,
+                                                       "--plan", self.plan_path)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("flightcheck recover", output)
+                    self.assertNotIn("Apply this complete installation?", output)
+                else:
+                    self.assertEqual(self.cli("recover", self.project)["status"], "rolled_back")
+                    self.assertEqual(self.files(), self.before)
+                    self.assertEqual(json.loads(journal.read_text())["status"], "rolled_back")
+                    continue
+                self.assertEqual(self.interruption_snapshot(state), interrupted)
+                self.assertEqual(self.plan_path.read_bytes(), saved)
+
+        self.setUp()
+        code, output = self.first_time_run(["yes"], "--agent", "both", "--config", self.config,
+                                           "--plan", self.plan_path)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("Apply this complete installation?", output)
+        self.assertEqual(self.files(), self.before)
+        self.assertFalse((self.root / "private-state").exists())
+        self.assertEqual(self.terminal_plan(output)["configuration"]["checks"], self.values["checks"])
+        guide = (PRODUCT / "setup/README.md").read_text().split("### Failure, recovery and version limits", 1)[1]
+        self.assertIn("leave an interrupted installation untouched", guide)
+        self.assertIn("flightcheck recover /path/to/project", guide)
 
     def assert_installed_origin(self, tool):
         self.assertFalse(self.build_source.exists(), "The producing checkout must already be gone")

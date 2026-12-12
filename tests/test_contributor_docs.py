@@ -106,8 +106,15 @@ class ContributorDocsTests(unittest.TestCase):
         self.assertIn(['git', 'diff', '--check'], commands)
         fast = next(argv for argv in commands if argv[:5] == ['python3', '-B', '-m', 'pytest', '-q'])
         self.assertEqual(fast[5:7], ['-p', 'no:cacheprovider'])
-        self.assertEqual(set(fast[7:]), {'tests/test_contributor_efficiency.py', 'tests/test_contributor_docs.py'})
-        self.assertTrue(all((ROOT / path).is_file() for path in fast[7:]))
-        self.assertIn(['python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v', '--durations', '0'], commands)
-        self.assertIn('python3 -B -m unittest discover -s tests', guide)
+        self.assertEqual(fast[7:], [
+            'tests/test_contributor_efficiency.py::ContributorEfficiencyTests::test_native_timing_and_identity_reporting',
+            'tests/test_contributor_docs.py',
+        ])
+        self.assertTrue(all((ROOT / node.split('::')[0]).is_file() for node in fast[7:]))
+        comprehensive = ['python3', '-B', '-m', 'pytest', '-v', '-p', 'no:cacheprovider', '--durations=0', 'tests']
+        self.assertIn(comprehensive, commands)
+        workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
+        checks = next(step for step in workflow['jobs']['prepare']['steps']
+                      if step.get('name') == 'Contributor checks')
+        self.assertEqual(shlex.split(checks['run']), ['python', *comprehensive[1:]])
         self.assertIn('CONTRIBUTING.md', (ROOT / 'AGENTS.md').read_text())

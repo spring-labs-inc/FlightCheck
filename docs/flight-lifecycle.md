@@ -35,6 +35,79 @@ Only a separate standing cleanup policy or scoped owner grant can authorize
 deletion. `lifecycle register` consumes recorded authority.
 Unexpected artifacts require a separate decision instead of a broader inventory.
 
+## Land and clean up
+
+At Plan or when granting landing authority, the owner can choose **Land** or
+**Land and clean up**. Record the choice with `lifecycle record-landing` from
+retained control in the same clone. Keep the decision in private storage.
+It contains `schema: 1`, `authority: "owner"`, the exact `choice`, the owner's
+decision `reference`, the `flight` ID, the Registry `repository` identity
+object, and the delivery `target`. For **Land and clean up** include the
+explicit `inventory`. The command records the merge grant and the distinct
+cleanup grant together with the observed artifact registration. A **Land**
+decision records delivery authority only. Prior grants keep their original
+scope.
+
+Account for the exact PR topic on the local and actual remote repository and
+every disposable flight checkout. Use the existing `git_managed: true` field
+for a verified manually launched Git worker. Record any approved retention
+separately. To include a disposable external file, use `kind: "external_output"`,
+its exact absolute `identity`, and `producer: {reference, sha256}` pointing to
+a private producer receipt. The receipt contains `schema: 1`, `flight`, the
+exact Registry `repository`, and `files` entries with the absolute `path`,
+`sha256`, numeric `mode` and `disposable: true`. Use a directory owned by the
+flight operator and unwritable by other users. Producers must honor the file
+lock while an output is in use. The helper binds the file and parent identity
+and verifies absence after removal. It preserves changed, shared, locked,
+recreated and unowned files, as well as evidence, Registry and card data,
+preservation copies, and files outside the inventory.
+A verified worktree preservation manifest can also protect a scoped external
+path named for retention. FlightCheck records that protection before artifact
+dispatch, including when the worktree is blocked, and honors it on resume.
+
+```sh
+python3 -B setup/install.py lifecycle record-landing --checkout "$control" \
+  --registry "$registry" --flight "$flight" --decision "$private_decision"
+python3 -B setup/install.py lifecycle prepare-landing --checkout "$control" \
+  --registry "$registry" --flight "$flight" --pr "$pr" --validation "$validated_verdict"
+```
+
+Prepare from the current `handoff.py verdict` output for the clean, committed
+source in the recorded worker. When recording a decision at the landing gate,
+also pass that validation to `record-landing`. That decision's grants bind
+the accepted candidate. The candidate-specific approval for
+`APPROVE_WITH_OBSERVATIONS` remains part of verdict validation. If the candidate
+changes while the same prepared PR is still open and unmerged, record a fresh
+decision with the current validation and the original artifact scope, then
+prepare again. The Registry retains the old preparation. If the merge completes
+during that handoff, closeout uses the approved preparation matching the actual
+merged head. Once verified, that preparation and lease stay fixed.
+
+Verify required CI and protections, then merge with the prepared head as the
+exact subject. For GitHub CLI use `gh pr merge "$pr" --match-head-commit "$head"`
+with the authorized merge method. Keep the helper runtime outside the worker.
+Whether the merge response succeeds, fails, or is ambiguous, observe the actual
+PR and continue the same landing from stable control:
+
+```sh
+python3 -B setup/install.py lifecycle finish-landing --checkout "$control" \
+  --registry "$registry" --flight "$flight" --client-state "$safe_leave"
+```
+
+Pass `--preservation` when required. `finish-landing` verifies the exact merged
+PR and actual target integration, drives the existing disposition helpers, and
+releases execution ownership only after verified disposition. Use the existing
+bound native request and `ack-native` if an owning client must perform removal.
+Resume with the same flight and recorded decision. If target objects are missing,
+fetch them from the verified target and retry. Incomplete historical flights use
+the existing retrospective reconciliation path.
+
+Publish the continuation's verified status in the card summary using the usual
+controller card preparation. **Cleanup complete** and **closed with retained
+artifacts** follow verified release. **Merged with cleanup pending** keeps
+execution ownership open and includes the affected artifact, blocker and next
+action in the closeout report. Issue and board changes follow their own grants.
+
 Newly adopted flights carry required cleanup state. Missing authorization remains
 pending. A helper save cannot remove that protocol to obtain legacy closeout.
 Existing markerless records remain readable without reconstructing archives or
@@ -46,7 +119,33 @@ exact file hashes/modes and verified external copies within the authorized ignor
 scope. A prefix alone never proves ownership or preservation. Confirm the native
 client's actual recovery coverage rather than assuming archive preserves every
 kind of file. Keep private evidence, task-card history and necessary helper/card
-runtime assets outside every disposable worktree.
+runtime assets outside every disposable worktree. The existing producer JSON may
+also include a `retained_outputs` list of exact absolute paths outside the
+disposable worktrees. Apply reports these paths as outside scope and identifies
+paths within another active flight's recorded checkout. Those entries describe
+the producer's declared paths and Registry associations. The external Registry
+keeps the verified per-file digests and copy locations
+in the cleanup intent, and the worktree disposition reports their source state.
+
+## Retained closeout after a merge-only landing
+
+After `finish-landing` records the verified merge for a Land-only flight, the owner
+can approve a retention-only disposition if the flight has one recorded
+Git-managed worker and its disposition has no registered inventory or prior grant.
+Pass this decision as a private external JSON file with `finish-landing --decision`
+from stable control. The decision has `schema: 1`, `authority: "owner"`,
+`kind: "post-merge-retention"`, and the owner's `reference`. Bind it to the exact
+`flight`, `repository` identity object, `pull_request`, `target`, `source_head`,
+and `merge_commit` of the recorded delivery. Name `responsible` and `next_action`
+for maintenance. Its `inventory` contains exactly the owned worktree, its local
+topic ref, and the matching `origin` topic ref, each with `retain: true`.
+
+Supply the existing verified external handoff through `--client-state`. The
+command rechecks the merge, exact Git worktree and refs, and that handoff before
+releasing execution ownership. A completed flight reports
+**closed with retained artifacts** and keeps the original landing authority and
+all three artifacts reserved. Release and exact retries use the recorded retention reference.
+A missing or changed artifact leaves closeout pending for reconciliation.
 
 ## Setup-approved retention policy
 
@@ -144,8 +243,16 @@ before removal. Use the supported client operation for a client-managed worktree
 returns a bound native-action request rather than deleting its directory. Retain
 the actual native result and acknowledge it through `ack-native`; client identity
 and observed absence of both the path and Git administrative entry are necessary.
-A success flag alone cannot establish successful cleanup. Separately authorized
-Git-managed workers can use ordinary `git worktree remove` without force only
+A success flag alone cannot establish successful cleanup. A manually created worktree
+can use the native route when the owning client independently confirms current
+management of that exact registration. Supply the usual matching client,
+availability and safe-leave observations in `--client-state`. Add
+`native_management` with `managed: true`, the exact `flight`, `client`, `session`,
+`path`, `git_dir` and a `reference` to the observation. The session must belong
+to the flight. The owning client must establish current management independently
+of the directory location or chat attachment. An affirmative client protection
+flag holds the worktree while the owning client resolves the protection, including
+when its reference is missing. Separately authorized Git-managed workers can use ordinary `git worktree remove` without force only
 when their recorded manual provenance, explicit `git_managed` grant and all
 current checks permit it. This is not a fallback for a client-managed worktree;
 never manually remove a Codex-managed artifact. A retained control checkout in
@@ -166,7 +273,28 @@ Attempt every independently eligible authorized action. A blocked worktree must
 not prevent safe remote-ref cleanup. A branch still checked out in a preserved
 worktree remains retained. Global authority, actual merge and integration failures
 still prevent unsafe mutation; all other current preservation checks remain in
-force.
+force. Apply returns all scoped dispositions, including the actual remote ref,
+the worktree path and its Git administrative entry. An undispatched request can
+be returned again with its original operation ID and preservation proof.
+Rejected acknowledgements for another client, path or operation are recorded
+as audit evidence for a pending request. The caller tracks external invocation
+state and supplies the actual result through `ack-native`. If that result is
+lost, reconcile it with the owning client before invoking removal again.
+A refusal or recorded unknown dispatch outcome remains in the record
+and blocks another native attempt. After verified success, conflicting late
+acknowledgements are recorded as rejected. Repeated success still checks current
+absence and the external preservation proof without recording another outcome.
+For a partial removal, the bound pre-action receipt keeps the original output
+inventory visible. Each output's current state comes from the verified checkout
+or an observation that its path is gone. An ambiguous path stays unknown.
+An eligible ordinary Git retry records its refreshed preservation receipt under
+the same authorized operation before dispatch. The report uses the latest proof
+for changed files and still accounts for verified outputs from earlier attempts.
+Older Git intents without a recorded route require the original frozen operation,
+explicit ordinary Git authority, and verified management before retry.
+When only the Git administration remains, resolve the exact registration from
+stable control through the owning client or the separately scoped owner
+reconciliation route below.
 
 The required close gate belongs to **PR & Merge**, not a tenth stage. Its outcomes
 are **closed—cleanup complete** or **closed with retained artifacts**. Every scoped
@@ -263,6 +391,104 @@ integration evidence at its actual scope; refresh the current authorization,
 identity, protection, activity, preservation and old-OID checks needed for the
 selected action. A real new implementation change still uses the normal nine
 stages. No new cleanup skill, Registry or worktree manager is introduced.
+
+### Retrospective closeout when cleanup history is incomplete
+
+Use `lifecycle retrospective` when a flight has an existing registered cleanup
+inventory but an original removal intent or result is missing. Run it from a
+stable checkout in the same clone. The preview and decision route both read
+current artifacts and perform no deletion. The decision records the owner's
+acceptance of the exact observed disposition in the existing Registry. Original
+cleanup grants, leases, and operation history stay in the record.
+
+```sh
+python3 -B setup/install.py lifecycle retrospective --checkout "$control" \
+  --registry "$registry" --flight "$flight" --result "$evidence"
+```
+
+Use a private JSON object for `--result`. Include `handoff` with the existing
+accountable source acceptance, helper runtime, card history, and private
+preservation receipts described above. Give each reference an absolute path to
+its actual private external location and its SHA-256 digest. Optionally set
+`tracked_source_archive` to such a pointer for a tar archive whose member bytes,
+Git types, and executable modes match the accepted tracked tree. This evidence
+covers tracked source. Worktree state and private files need worktree evidence.
+
+To reference an independent original-worktree snapshot, set
+`worktree_preservation` to a map from the registered worktree artifact ID to an
+external receipt pointer. The receipt names `schema: 1`, `kind:
+"original-worktree"`, `flight`, `artifact_id`, `source_head`, `path`, `git_dir`,
+`observed_before_removal: true`, the `capture_reference`, and external `archive`
+and `manifest` pointers. The source-bound manifest must account for the original
+files, modes, symlinks, and `.git` pointer. The command checks it against the
+archive and independently verifies the accepted tracked source. Give only
+records that actually establish the original worktree before its removal.
+
+An existing worktree intent's known output obligations still require their
+producer receipt and copied bytes and modes. To use an equivalent copy at a
+different location, set `output_copies` to a map from the registered worktree
+artifact ID to an object mapping the recorded output's relative path to its
+absolute private external copy path. When multiple recorded attempts bind the
+same output path, use an object keyed by the reported output `binding_id`, with
+each value giving that binding's absolute private copy path. Each binding keeps
+its original producer, bytes, and mode. The latest binding includes the current
+path observation. The disposition report identifies each unverified historical
+copy and the proof needed to retry.
+
+Read `artifacts`, `gaps`, and `global_blockers` in the preview. It verifies the
+worktree path and Git administrative entry independently, observes the actual
+remote endpoint, and identifies current output states where observable. A prior
+verified operation plus fresh readback can establish removal. Absence without
+that history is reported as `currently_absent`. Unavailable observations remain
+unknown. Changed and reappearing identities block the decision and need their
+own resolution. A recycled administrative entry is occupied by its current
+checkout and must be handled by that checkout's owner through its authorized
+lifecycle. Leave it in place while that different flight is active.
+
+Once the only open facts are the preview's `acknowledgeable_gaps`, get the
+owner's explicit decision in a private JSON object:
+
+```json
+{
+  "schema": 1,
+  "authority": "owner",
+  "reference": "Exact owner decision reference",
+  "scope": "Copy the complete decision_scope object from the preview here",
+  "acknowledge": ["Copy the exact acknowledgeable_gaps IDs in their reported order"]
+}
+```
+
+Submit the decision and same evidence, then use the usual execution release
+from stable control after the result reports complete disposition:
+
+```sh
+python3 -B setup/install.py lifecycle retrospective --checkout "$control" \
+  --registry "$registry" --flight "$flight" --result "$evidence" --decision "$decision"
+python3 -B setup/install.py lifecycle status --checkout "$control" \
+  --registry "$registry" --flight "$flight"
+python3 -B setup/install.py checkout release --control-checkout "$control" \
+  --registry "$registry" --flight "$flight" --reference "$release_reference"
+```
+
+The saved decision binds the accepted source, registered inventory, current
+observations, and evidence references. `status` and `checkout release` recheck
+those facts. Repeat the same decision under the same reference for an idempotent
+retry. If facts have changed, preview again and obtain a fresh scoped decision
+before execution release. Closeout with acknowledged historical gaps keeps the
+corresponding reservations and records retained disposition. It grants no cleanup
+authority and records no new removal, preservation, or native archive success.
+
+For the historical WSL setup guide flight, use `wsl-guide-20261208` in its
+original private Registry from same-clone stable control. Use the retained
+post-removal tracked-source archive as `tracked_source_archive` for the accepted
+PR #190 head, alongside an accountable handoff grounded in the surviving source,
+review, card, runtime, and private preservation evidence. The archive does not
+substitute for the original worktree snapshot. Preview the missing worktree
+intent and the local-ref intent without a result as separate gaps. A prior
+remote-ref outcome can count as verified removal only with current endpoint
+readback. Resolve any occupied Git administrative entry or unavailable provider
+observation before obtaining retrospective owner approval and releasing the
+flight. A WSL reconciliation requires its own owner decision.
 
 ## Optional on-demand audit
 

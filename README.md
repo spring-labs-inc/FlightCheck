@@ -1,13 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flightcheck-wordmark-tm-dark.svg">
+  <img src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/5ddad56976bff3286ba8495fbc52b9db7ba69d63/assets/flightcheck-wordmark-tm.png" width="440" alt="FlightCheck™">
+</picture>
+
 ```text
-██████  ██      ██████   █████  ██  ██  ██████   █████  ██  ██  ██████   █████  ██  ██
-██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
-██      ██        ██    ██      ██  ██    ██    ██      ██  ██  ██      ██      ████
-█████   ██        ██    ██ ███  ██████    ██    ██      ██████  █████   ██      ███
-██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ████
-██      ██        ██    ██  ██  ██  ██    ██    ██      ██  ██  ██      ██      ██ ██
-██      ██████  ██████   █████  ██  ██    ██     █████  ██  ██  ██████   █████  ██  ██
-
-
     01 PLAN
     02 UI APPROVAL
     03 IMPLEMENT
@@ -19,9 +15,7 @@
     09 PR & MERGE
 ```
 
-# FlightCheck
-
-<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/3af087f7891a3fca1651f1fa1730b5d6e864d9ba/docs/status-card-preview.png" alt="Synthetic FlightCheck task status card with Work Links, workflow stages, local checks, CI observations and checkout identity">
+<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/0a03a64c1f2030fc4ca3f9422c5b63ec36bb0911/docs/status-card-preview.png" alt="Example task status card at Final Verdict with an APPROVE verdict and six passing local checks">
 
 FlightCheck is a development harness for AI coding agents, guiding changes through testing and independent review before clearing them to land.
 
@@ -55,11 +49,11 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 ## Get started
 
-**Supported environments:** Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI.
+**Supported environments:** Claude Desktop, Claude Code TUI, Codex Desktop, and Codex TUI. Windows WSL use is experimental; the guide below starts with Linux CLI clients.
 
 [Latest stable release](https://github.com/spring-labs-inc/FlightCheck/releases/latest)
 
-**Windows.** FlightCheck requires a POSIX environment. WSL 2 is an experimental option for Windows users.
+**Windows.** FlightCheck requires a POSIX environment. WSL 2 is an experimental option for Windows users; see the [experimental WSL setup guide](docs/wsl-setup.md).
 
 1. **Check your GitHub connection.** In a standalone terminal, change directory to your project’s top-level folder. Run this check:
 
@@ -125,6 +119,25 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 | `flightcheck-card` | Reopen or recover an existing flight's status card. | `$flightcheck-card` | `/flightcheck-card` |
 
 If the skills are missing, see [setup troubleshooting](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#troubleshooting).
+
+## Update FlightCheck
+
+Update the CLI using the same method you used to install it.
+
+**PyPI** — use the Python from your FlightCheck tool environment.
+
+```sh
+"$HOME/.local/share/flightcheck/tool/bin/python" -m pip install --upgrade flightcheck
+```
+
+**Homebrew**
+
+```sh
+brew update
+brew upgrade spring-labs-inc/tap/flightcheck
+```
+
+Run `flightcheck --version` to confirm the CLI version.
 
 ## Guides
 

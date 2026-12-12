@@ -168,7 +168,7 @@ def test_independent_review_routing():
     guide = read(GUIDE)
     assert "conditional early CODE and one independent final skeptical code-and-evidence review" in skill
     assert "material risk" in skill
-    assert "ask one independent final reviewer to inspect the current diff and evidence" in guide
+    assert "ask one independent final reviewer to inspect the current diff and evidence" in guide.lower()
 
 
 def test_default_repair_guidance():
@@ -189,7 +189,10 @@ def test_explicit_repair_boundary_guidance():
 
 def test_gate_wait_guidance():
     guide = read(GUIDE)
-    assert "one controller launches the due gate in the background through the existing recorder" in guide
+    assert (
+        "one controller registers the due gate before launching it in the background through the existing recorder"
+        in guide
+    )
     assert "Park the implementation worker" in guide
     assert "existing recorder completion and card heartbeat" in guide
     assert "completion, failure, stale heartbeat or owner input" in guide
@@ -368,7 +371,7 @@ def test_installed_handoff_guidance():
 
 def test_receipt_fidelity_and_landing():
     guide = read(GUIDE)
-    assert "Only successful verdict validation permits authorized landing" in guide
+    assert "Only successful current verdict validation permits authorized landing" in guide
     assert "Keep failures and interrupted results" in guide
     with fixture(test_repair_loop.RepairLoopTests) as case:
         case.test_repair_reopens_only_affected_claim()

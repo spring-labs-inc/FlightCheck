@@ -23,6 +23,15 @@ a:focus-visible { outline: 2px solid var(--cyan); outline-offset: 4px; }
 .masthead { justify-content: space-between; margin-bottom: 30px; }
 .identity { font-family: var(--mono); font-weight: 730; }
 .mark { display: grid; width: 34px; height: 34px; place-items: center; color: var(--cyan); background: var(--raised); border: 1px solid var(--frame); border-radius: 4px; text-shadow: 0 0 10px #79ecff60; }
+.wordmark {
+  display: block;
+  flex: 0 0 auto;
+  width: clamp(126px, 42vw, 170px);
+  aspect-ratio: 2350 / 481;
+  background: var(--cyan);
+  mask: url("/flightcheck-wordmark.svg") center / contain no-repeat;
+}
+.identity > .muted { white-space: nowrap; }
 .issue { font-size: .875rem; font-weight: 670; }
 .hero {
   display: grid; grid-template-columns: 1.5fr 1fr; gap: 24px; align-items: end;
@@ -66,7 +75,6 @@ dd { margin: 1px 0 0; font-size: .85rem; }
 
 .shell.task-card { max-width: 880px; padding: 12px 14px 18px; }
 .task-card .masthead { margin-bottom: 8px; }
-.task-card .mark { width: 26px; height: 26px; }
 .task-card .hero { padding: 10px 12px; gap: 10px; grid-template-columns: minmax(0, 1fr) minmax(0, max-content); }
 .task-card h1 { font-size: clamp(1.25rem, 4vw, 1.65rem); overflow-wrap: anywhere; }
 .task-card h2, .task-card summary { font-size: .88rem; }

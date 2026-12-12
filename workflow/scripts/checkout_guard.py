@@ -1,8 +1,7 @@
-"""Verify selected native checkouts using the shared private flight associations.
+"""Launch and verify checkouts using the shared private flight associations.
 
-This module never creates, switches, moves or removes a Git checkout. Native
-clients and owners perform those actions; reconciliation records their observed
-results. Provider reads and checkout observations are bounded and read-only.
+An explicit Git launch creates a linked worker. Other checkout operations
+observe native or owner actions. Provider operations are bounded and read-only.
 """
 
 import argparse
@@ -21,7 +20,9 @@ import time
 from urllib.parse import urlparse
 
 import launch_detection
-from flight_associations import AssociationError, Registry, encoded, repository_identity, validate_record, reservation_conflicts
+from flight_associations import (
+    AssociationError, Registry, encoded, no_links, repository_identity, reservation_conflicts, validate_record,
+)
 from project_config import META, normalize, protected, dependency_paths
 
 
@@ -39,12 +40,12 @@ def _digest(value):
     return hashlib.sha256(encoded(value)).hexdigest()
 
 
-def _git(checkout, *args, allow_failure=False):
+def _git(checkout, *args, allow_failure=False, timeout=10):
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(checkout), *args],
             stdin=subprocess.DEVNULL, capture_output=True,
-            env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0"), timeout=10)
+            env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0"), timeout=timeout)
     except (OSError, subprocess.SubprocessError) as error:
         raise CheckoutError("Git checkout observation unavailable: " + str(error)) from error
     if result.returncode and not allow_failure:
@@ -534,6 +535,31 @@ def _execution_policy(record, state, policy):
             "applied_rulesets": sorted(set(rulesets))}
 
 
+def _execution_grants(record):
+    """Keep separately bound landing decisions out of tracked check identity."""
+    grants = record["grants"]
+    landing = record.get("landing") or {}
+    projection = landing.get("evidence_grant_projection")
+    if projection is None:
+        return grants
+    from flight_lifecycle import _landing_grant_scope
+
+    decisions = [decision for decision in landing["decisions"] if decision["reference"] in projection["references"]]
+    delivery = [dict(_landing_grant_scope(decision), operation="merge") for decision in decisions]
+    cleanup = [dict(_landing_grant_scope(decision),
+                    inventory=[item for item in decision["inventory"] if not item.get("retain")])
+               for decision in decisions if decision["choice"] == "Land and clean up"]
+    execution_grants = dict(grants)
+    for kind, scoped in (("delivery", delivery), ("cleanup", cleanup)):
+        if isinstance(grants.get(kind), list):
+            remaining = [grant for grant in grants[kind] if grant not in scoped]
+            if remaining or kind in projection["keep_empty"]:
+                execution_grants[kind] = remaining
+            else:
+                execution_grants.pop(kind)
+    return execution_grants
+
+
 def _report(registry, revision, record, state, phase, policy):
     guard = record["checkout_guard"]
     main = state["path"] == record["checkout"]["path"]
@@ -545,7 +571,7 @@ def _report(registry, revision, record, state, phase, policy):
                 "classification": {key: next(item for item in [record["checkout"], *record["children"]]
                                               if item["path"] == state["path"])[key] for key in ("kind", "management")},
                 "configuration": record["configuration"],
-                "grants": record["grants"], "delivery": record["delivery"], "base": guard["base"],
+                "grants": _execution_grants(record), "delivery": record["delivery"], "base": guard["base"],
                 "client": guard["client_observation"], "generation": guard["generation"],
                 "policy": policy, "execution_open": record["lifecycle"]["state"] in ("active", "review")}
     binding_digest = _digest(identity)
@@ -716,7 +742,119 @@ def settings_execution(checkout, task=None, *, adopt=False):
         os.close(descriptor)
 
 
-def adopt(checkout, registry, record, *, base, client_observation, decision=None, policy=None):
+@contextmanager
+def _git_launch_lock(registry):
+    # Serialize creation and adoption without holding the Registry's save lock.
+    directory = registry._private(create=True)
+    descriptor = os.open(no_links(directory / "git-launch.lock"),
+                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise CheckoutError("Another Git worktree launch is in progress; retry the same launch after it finishes") from error
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def launch(control_checkout, registry, record, *, base, client_observation, decision=None):
+    """Create and adopt one explicitly authorized ordinary Git worktree."""
+    proposed = record
+    record = validate_record(proposed)
+    target = no_links(proposed["checkout"]["path"])
+    item = record["checkout"]
+    branch = item["branch"]
+    if (str(target) != item["path"] or item["kind"] != "disposable-temporary" or item["management"] != "manual"
+            or not branch or record["children"] or record["lifecycle"]["state"] != "active"
+            or "checkout_guard" in record or "cleanup" in record):
+        raise CheckoutError("Git launch requires one exact new manual, disposable, active branch checkout")
+
+    registry = _registry(registry)
+    control = observe(control_checkout)
+    root = Path(control["path"])
+    identity = repository_identity(root, record["repository"]["id"])
+    if identity != record["repository"]:
+        raise CheckoutError("Stable control must belong to the proposed worker's repository and clone")
+    config = _configuration(root, record)
+    fallback = config["checkout_policy"]
+    confirmed = config[META]["fields"]["checkout_policy"]["confirmed"]
+    if not confirmed or fallback["mode"] != "worktree-required" or fallback["git_fallback"] is not True:
+        raise CheckoutError("Git launch requires confirmed worktree-required policy and scoped Git authorization")
+    if any(path.is_relative_to(target) for path in (registry.directory, Path(config["evidence_dir"]))):
+        raise CheckoutError("Keep the Registry and evidence outside the disposable execution checkout")
+    protected_roots = (Path.home() / ".codex/worktrees", Path.home() / ".claude/worktrees",
+                       root / ".claude/worktrees")
+    if any(target.is_relative_to(path.resolve()) for path in protected_roots):
+        raise CheckoutError("Git launch requires a destination outside client-managed worktree directories")
+
+    pinned = _base(root, base)
+    if item["commit"] != pinned["commit"]:
+        raise CheckoutError("The proposed worker commit must match the pinned Git launch base")
+    _git(root, "check-ref-format", "--branch", branch)
+    client = _client(client_observation, record["client"])
+    if client["name"] != record["client"]["name"]:
+        raise CheckoutError("Observed client does not match the proposed flight client")
+    decision = _decision(decision)
+    launch_binding = {"control_checkout": str(root),
+                      "request_sha256": _digest({"record": record, "base": pinned, "client": client, "decision": decision})}
+
+    def overlaps(path):
+        other = Path(path)
+        return target.is_relative_to(other) or other.is_relative_to(target)
+
+    with _git_launch_lock(registry):
+        previous = registry.read()
+        existing = next((row for row in previous["records"] if row["flight"] == record["flight"]), None)
+        if existing is not None:
+            guard = existing.get("checkout_guard", {})
+            if (guard.get("git_launch") != launch_binding or guard.get("base") != pinned
+                    or existing["repository"] != identity or existing["configuration"] != record["configuration"]
+                    or any(existing["checkout"][key] != item[key] for key in ("path", "branch", "kind", "management"))):
+                raise CheckoutError("Flight already exists with a different launch binding; verify or reconcile its recorded checkout")
+            result = verify(target, registry, record["flight"],
+                            session={"client": client["name"], "session": client["sessions"][0]})
+            return dict(result, launch={"route": "git", "created": False, "control_checkout": str(root)})
+
+        if os.path.lexists(target) or any(overlaps(row["path"]) for row in launch_detection._worktrees(root)):
+            raise CheckoutError("Git launch destination exists or overlaps a worktree; preserve and reconcile the exact path")
+        for owner in previous["records"]:
+            if owner["lifecycle"]["state"] == "closed":
+                continue
+            for owned in [owner["checkout"], *owner["children"]]:
+                if overlaps(owned["path"]) or owner["repository"] == identity and branch == owned["branch"]:
+                    raise CheckoutError("Git launch destination or branch already has an unfinished flight owner")
+        _reserved_checkout(item, previous["records"], record)
+        report = launch_detection.detect(root, registry, identity["id"], record["issues"], record["pull_requests"],
+                                         current_flight=record["flight"])
+        if report["related"] and not decision.get("dependent_flight"):
+            raise CheckoutError("Related unfinished flight requires explicit resume/reuse/wait or deliberate dependent-flight decision")
+        policy = resolve_policy(root, identity["id"], branch_names=[branch])
+        prospective = dict(control, isolated=True, branch=branch, commit=pinned["commit"])
+        _validate_checkout(prospective, item, record, pinned, policy, "implementation", check_identity=False)
+        local = _git(root, "show-ref", "--verify", "--quiet", "refs/heads/" + branch, allow_failure=True)
+        if local.returncode != 1:
+            raise CheckoutError("Git launch requires an unused local branch; verify existing refs before retrying")
+        if registry.read()["revision"] != previous["revision"]:
+            raise CheckoutError("Flight associations changed before Git launch; refresh the proposed worker")
+        if os.path.lexists(target):
+            raise CheckoutError("Git launch destination appeared; preserve and reconcile the exact path")
+
+        try:
+            _git(root, "worktree", "add", "--no-track", "-b", branch, "--", str(target), pinned["commit"], timeout=120)
+        except CheckoutError as error:
+            raise CheckoutError(f"Git launch failed for {target} on {branch}. Preserve any resulting path or ref; "
+                                f"inspect its actual state before retrying. {error}") from error
+        try:
+            result = adopt(target, registry, record, base=pinned, decision=decision or None,
+                           client_observation=dict(client_observation, selection="manual"), launch_binding=launch_binding)
+        except (AssociationError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            raise CheckoutError(f"Git created {target} on {branch}, but checkout adoption failed. Preserve the worker "
+                                f"and ref, inspect the Registry, then reconcile or use checkout adopt for the exact worker. {error}") from error
+        return dict(result, launch={"route": "git", "created": True, "control_checkout": str(root)})
+
+
+def adopt(checkout, registry, record, *, base, client_observation, decision=None, policy=None, launch_binding=None):
     registry = _registry(registry)
     record = validate_record(record)
     previous = registry.read()
@@ -779,6 +917,8 @@ def adopt(checkout, registry, record, *, base, client_observation, decision=None
                                 "client_observation": client, "anchors": anchors,
                                 "history": [{"action": "adopt", "decision": decision, "checkout": copy.deepcopy(record["checkout"]),
                                              "children": copy.deepcopy(record["children"]), "client": client}]}
+    if launch_binding is not None:
+        record["checkout_guard"]["git_launch"] = launch_binding
     saved = registry.save(record, expected_revision=previous["revision"])
     return _report(registry, saved["revision"], saved["record"], state, "implementation", main_policy)
 
@@ -933,6 +1073,9 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
     record = next((item for item in previous["records"] if item["flight"] == flight), None)
     if record is None:
         raise CheckoutError("Flight is missing")
+    retention = record.get("cleanup", {}).get("registration", {}).get("post_merge_retention")
+    if retention and reference != retention["reference"]:
+        raise CheckoutError("Release must use the recorded post-merge retention reference")
     if record["lifecycle"]["state"] == "closed":
         releases = [x for x in record.get("checkout_guard", {}).get("history", []) if x.get("action") == "release"]
         if not releases or releases[-1].get("reference") != reference:
@@ -974,6 +1117,8 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
     record["lifecycle"]["state"] = "closed"
     if record.get("cleanup", {}).get("state") == "closed_with_retained_artifacts":
         record["lifecycle"]["disposition"] = "closed with retained artifacts"
+    elif record.get("landing", {}).get("verified_delivery") and record.get("cleanup", {}).get("state") == "complete":
+        record["lifecycle"]["disposition"] = "cleanup complete"
     saved = registry.save(record, expected_revision=previous["revision"])
     return {"schema": 1, "status": "released", "flight": flight, "registry": str(registry.directory),
             "registry_revision": saved["revision"], "record": saved["record"],
@@ -1031,7 +1176,7 @@ def guard_context(checkout, task=None, phase="implementation", *, policy=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("adopt", "verify", "reconcile", "release"))
+    parser.add_argument("action", choices=("launch", "adopt", "verify", "reconcile", "release"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path)
     parser.add_argument("--flight")
@@ -1051,11 +1196,12 @@ def main(argv=None):
     try:
         registry = _registry(args.registry) if args.registry else default_registry(args.checkout)
         read = lambda path: json.loads(path.read_bytes()) if path else None
-        if args.action == "adopt":
+        if args.action in ("launch", "adopt"):
             if not args.record or not args.base or not args.client_observation:
-                raise CheckoutError("adopt requires --record, --base and --client-observation")
-            result = adopt(args.checkout, registry, read(args.record), base=args.base,
-                           client_observation=read(args.client_observation), decision=read(args.decision))
+                raise CheckoutError(args.action + " requires --record, --base and --client-observation")
+            operation = launch if args.action == "launch" else adopt
+            result = operation(args.checkout, registry, read(args.record), base=args.base,
+                               client_observation=read(args.client_observation), decision=read(args.decision))
         elif args.action == "verify":
             result = verify(args.checkout, registry, args.flight, phase=args.phase, session=args.session)
         elif args.action == "reconcile":

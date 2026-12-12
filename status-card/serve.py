@@ -16,9 +16,10 @@ ASSETS = {
     "/card.css": ("card.css", "text/css; charset=utf-8"),
     "/shared.css": ("shared.css", "text/css; charset=utf-8"),
     "/card.js": ("card.js", "text/javascript; charset=utf-8"),
+    "/flightcheck-wordmark.svg": ("../docs/flightcheck-wordmark-tm-dark.svg", "image/svg+xml"),
 }
 CSP = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 )
 
@@ -73,6 +74,7 @@ class StatusHandler(BaseHTTPRequestHandler):
                 "/task.js": ("task.js", "text/javascript; charset=utf-8"),
                 "/card.css": ASSETS["/card.css"],
                 "/shared.css": ASSETS["/shared.css"],
+                "/flightcheck-wordmark.svg": ASSETS["/flightcheck-wordmark.svg"],
                 route + "settings/": ("settings.html", "text/html; charset=utf-8"),
                 route + "settings/settings.js": ("settings.js", "text/javascript; charset=utf-8"),
                 route + "settings/card.css": ASSETS["/card.css"],
@@ -86,9 +88,14 @@ class StatusHandler(BaseHTTPRequestHandler):
             assets = ASSETS
         if path in assets:
             filename, content_type = assets[path]
-            self.reply(200, (ROOT / filename).read_bytes(), content_type)
-        else:
-            self.reply(404, b"Not found.\n", "text/plain; charset=utf-8")
+            try:
+                body = (ROOT / filename).read_bytes()
+            except FileNotFoundError:
+                pass
+            else:
+                self.reply(200, body, content_type)
+                return
+        self.reply(404, b"Not found.\n", "text/plain; charset=utf-8")
 
     do_HEAD = do_GET
 

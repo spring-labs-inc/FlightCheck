@@ -13,6 +13,7 @@ import tarfile
 import unittest
 from unittest.mock import patch
 
+from contributor_driver import invalidated_proof
 from deferred_disposition_cases import DeferredDispositionCases
 
 
@@ -209,94 +210,114 @@ class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
             'next_action': 'Owner revalidates ordinary observation uncertainty', 'responsible': 'Fixture owner'}
         self.deferred = retention
         try:
-            matrix = [(kind, defect) for kind in ('local_branch', 'remote_branch')
-                      for defect in (None, 'observation', 'archive', 'bundle', 'manifest')]
-            matrix += [('worktree', None), ('native_success', 'copy'), ('native_unknown', 'copy'),
-                       ('native_success', None), ('native_unknown', None)]
-            for kind, defect in matrix:
-                with self.subTest(kind=kind, defect=defect), self.world(kinds=(kind if kind in ('local_branch', 'remote_branch') else 'worktree',)):
-                    if kind in ('local_branch', 'remote_branch'):
-                        result, _ = self.ref_only_manual_fixture(kind)
-                    elif kind == 'worktree':
-                        _, result, _ = self.manual_fixture(); self.reconcile(result)
+            for kind in ('local_branch', 'remote_branch'):
+                with self.world(kinds=(kind,)):
+                    result, _ = self.ref_only_manual_fixture(kind)
+                    before = self._ref_only_state()
+                    for defect in ('observation', 'archive', 'bundle', 'manifest', None):
+                        pointer = self._observation_proof_pointer(result, defect)
+                        path = Path(pointer['reference']) if pointer else None
+                        saved_bytes = path.read_bytes() if path else None
+                        with self.subTest(kind=kind, defect=defect):
+                            self._check_observation_order(kind, defect, pointer)
+                        if path:
+                            self.assertEqual(path.read_bytes(), saved_bytes)
+                        self.assertEqual(self._ref_only_state(), before)
+
+            # These transitions can close or reserve a worktree and therefore
+            # each require an independently prepared fixture.
+            for kind, defect in (('worktree', None), ('native_success', 'copy'), ('native_unknown', 'copy'),
+                                 ('native_success', None), ('native_unknown', None)):
+                with self.subTest(kind=kind, defect=defect), self.world(kinds=('worktree',)):
+                    if kind == 'worktree':
+                        _, result, _ = self.manual_fixture()
+                        self.reconcile(result)
                     else:
                         self.client_state['handoff'] = self.handoff()
+
                         def native_fixture(request):
                             value = self.remove_native(request)
                             if kind == 'native_unknown':
                                 raise OSError('Unit-only native result unavailable after fixture removal')
                             return value
+
                         self.apply(self.plan(), native_cleanup=native_fixture)
-                    retainable = kind.startswith('native_') and defect is None
-                    saved = self.plan()
-                    self.assertTrue(saved['disposition_complete'])
-                    original = self.registry.get('fixture')
-                    item = original['cleanup']['inventory'][0]
-                    if defect:
-                        pointer = self.saved_assets['files'][0]['copy'] if defect == 'copy' else (
-                            result['observation'] if defect == 'observation' else result['recovery'][defect])['reference']
-                        path = Path(pointer); path.write_bytes(path.read_bytes() + b'invalidated-required-proof')
-                    self.registry = self.associations.Registry(self.registry.directory)
-                    if kind in ('local_branch', 'remote_branch'):
-                        observer_name = '_local_ref' if kind == 'local_branch' else '_advertised'
-                        actual = getattr(self.life, observer_name)
-                        def unavailable(*args, **kwargs):
-                            if args[-1] == item['identity']:
-                                raise self.life.LifecycleError('Only the scoped artifact ref read is unavailable')
-                            return actual(*args, **kwargs)
-                        observer = patch.object(self.life, observer_name, side_effect=unavailable)
-                    else:
-                        actual_lstat, actual_stat = os.lstat, os.stat
-                        def unreadable_lstat(path, *args, **kwargs):
-                            if os.fspath(path) == str(self.source):
-                                raise PermissionError('Only scoped worktree metadata is unreadable')
-                            return actual_lstat(path, *args, **kwargs)
-                        def unreadable_stat(path, *args, **kwargs):
-                            if os.fspath(path) == str(self.source) and kind != 'worktree':
-                                raise PermissionError('Early native worktree observation unavailable')
-                            return actual_stat(path, *args, **kwargs)
-                        observer = contextlib.ExitStack()
-                        observer.enter_context(patch.object(os, 'lstat', side_effect=unreadable_lstat))
-                        observer.enter_context(patch.object(os, 'stat', side_effect=unreadable_stat))
-                    with observer, patch.object(self.life, '_git', wraps=self.life._git) as calls:
-                        with self.subTest(call='status'):
-                            status = self.plan()
-                            self.assertEqual(status['disposition_complete'], retainable, status)
-                            row = status['artifacts'][0]
-                            self.assertEqual(bool(row.get('verification_blocked')), not retainable, row)
-                            if retainable:
-                                self.assertEqual(row['disposition'], 'retained_accepted')
-                            namespace = 'refs' if kind in ('local_branch', 'remote_branch') else 'paths'
-                            self.assertIn(item['identity'], row['reservations'][namespace])
-                        with self.subTest(call='saved_apply'):
-                            self.assertEqual(self.apply(saved, native_cleanup=lambda request: self.fail('No cleanup dispatch'))['disposition_complete'], retainable)
-                        with self.subTest(call='first_release'):
-                            with patch.object(self.guard, '_gh', return_value=self.delivery):
-                                if retainable:
-                                    closed = self.guard.release(self.registry, 'fixture', 'Required verification precedes every retention route',
-                                        policy=self.policy, control_checkout=self.root, client_state=self.client_state)['record']
-                                    self.assertEqual(closed['lifecycle']['state'], 'closed')
-                                    self.assertTrue(self.associations.reservation_conflicts(closed, path=item['identity']))
-                                else:
-                                    with self.assertRaises(ValueError):
-                                        self.guard.release(self.registry, 'fixture', 'Required verification precedes every retention route',
-                                            policy=self.policy, control_checkout=self.root, client_state=self.client_state)
-                        self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
-                            or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
-                    current = self.registry.get('fixture')
-                    self.assertEqual(current['cleanup']['operations'], original['cleanup']['operations'])
-                    self.assertEqual(current['grants'], original['grants'])
-                    for field in ('inventory', 'registration', 'frozen_binding', 'frozen_delivery', 'grant_sha256'):
-                        self.assertEqual(current['cleanup'][field], original['cleanup'][field])
-                    if not retainable:
-                        self.assertEqual(current, original)
-                    if kind in ('local_branch', 'remote_branch'):
-                        self.assertEqual(self.guard.verify(self.source, self.registry, policy=self.policy,
-                            session={'client': 'codex', 'session': 'session-1'})['flight'], 'fixture')
-            # T09's intact-manual and no-recorded-proof observation-uncertainty
-            # controls remain in the exact same full lifecycle overlay.
+                        result = None
+                    self._check_observation_order(kind, defect, self._observation_proof_pointer(result, defect))
         finally:
             self.deferred = None
+
+    def _observation_proof_pointer(self, result, defect):
+        if defect == 'copy':
+            return {'reference': self.saved_assets['files'][0]['copy']}
+        if defect == 'observation':
+            return result['observation']
+        return result['recovery'][defect] if defect else None
+
+    def _check_observation_order(self, kind, defect, pointer):
+        retainable = kind.startswith('native_') and defect is None
+        saved = self.plan()
+        self.assertTrue(saved['disposition_complete'])
+        original = self.registry.get('fixture')
+        item = original['cleanup']['inventory'][0]
+        with invalidated_proof(pointer):
+            self.registry = self.associations.Registry(self.registry.directory)
+            if kind in ('local_branch', 'remote_branch'):
+                observer_name = '_local_ref' if kind == 'local_branch' else '_advertised'
+                actual = getattr(self.life, observer_name)
+                def unavailable(*args, **kwargs):
+                    if args[-1] == item['identity']:
+                        raise self.life.LifecycleError('Only the scoped artifact ref read is unavailable')
+                    return actual(*args, **kwargs)
+                observer = patch.object(self.life, observer_name, side_effect=unavailable)
+            else:
+                actual_lstat, actual_stat = os.lstat, os.stat
+                def unreadable_lstat(path, *args, **kwargs):
+                    if os.fspath(path) == str(self.source):
+                        raise PermissionError('Only scoped worktree metadata is unreadable')
+                    return actual_lstat(path, *args, **kwargs)
+                def unreadable_stat(path, *args, **kwargs):
+                    if os.fspath(path) == str(self.source) and kind != 'worktree':
+                        raise PermissionError('Early native worktree observation unavailable')
+                    return actual_stat(path, *args, **kwargs)
+                observer = contextlib.ExitStack()
+                observer.enter_context(patch.object(os, 'lstat', side_effect=unreadable_lstat))
+                observer.enter_context(patch.object(os, 'stat', side_effect=unreadable_stat))
+            with observer, patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                with self.subTest(call='status'):
+                    status = self.plan()
+                    self.assertEqual(status['disposition_complete'], retainable, status)
+                    row = status['artifacts'][0]
+                    self.assertEqual(bool(row.get('verification_blocked')), not retainable, row)
+                    if retainable:
+                        self.assertEqual(row['disposition'], 'retained_accepted')
+                    namespace = 'refs' if kind in ('local_branch', 'remote_branch') else 'paths'
+                    self.assertIn(item['identity'], row['reservations'][namespace])
+                with self.subTest(call='saved_apply'):
+                    self.assertEqual(self.apply(saved, native_cleanup=lambda request: self.fail('No cleanup dispatch'))['disposition_complete'], retainable)
+                with self.subTest(call='first_release'):
+                    with patch.object(self.guard, '_gh', return_value=self.delivery):
+                        if retainable:
+                            closed = self.guard.release(self.registry, 'fixture', 'Required verification precedes every retention route',
+                                policy=self.policy, control_checkout=self.root, client_state=self.client_state)['record']
+                            self.assertEqual(closed['lifecycle']['state'], 'closed')
+                            self.assertTrue(self.associations.reservation_conflicts(closed, path=item['identity']))
+                        else:
+                            with self.assertRaises(ValueError):
+                                self.guard.release(self.registry, 'fixture', 'Required verification precedes every retention route',
+                                    policy=self.policy, control_checkout=self.root, client_state=self.client_state)
+                self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
+                    or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
+            current = self.registry.get('fixture')
+            self.assertEqual(current['cleanup']['operations'], original['cleanup']['operations'])
+            self.assertEqual(current['grants'], original['grants'])
+            for field in ('inventory', 'registration', 'frozen_binding', 'frozen_delivery', 'grant_sha256'):
+                self.assertEqual(current['cleanup'][field], original['cleanup'][field])
+            if not retainable:
+                self.assertEqual(current, original)
+            if kind in ('local_branch', 'remote_branch'):
+                self.assertEqual(self.guard.verify(self.source, self.registry, policy=self.policy,
+                    session={'client': 'codex', 'session': 'session-1'})['flight'], 'fixture')
 
     def test_request09_integrity_cannot_be_approved_as_uncertainty(self):
         retention = DeferredDispositionCases.policy()
@@ -480,69 +501,87 @@ class DeferredDispositionTests(DeferredDispositionCases, unittest.TestCase):
         finally:
             self.deferred = None
 
+    def _ref_only_state(self):
+        return (
+            self.registry.path.read_bytes(),
+            self.snapshot([self.source, self.root / '.git' / 'worktrees']),
+            self.git(self.root, 'show-ref'),
+            self.git(self.root, '--git-dir', str(self.remote), 'show-ref'),
+        )
+
     def test_request08_ref_only_manual_revalidates_proof(self):
         for kind in ('local_branch', 'remote_branch'):
-            for defect in (None, 'observation', 'archive', 'bundle', 'manifest'):
-                with self.subTest(kind=kind, defect=defect), self.world(kinds=(kind,)):
-                    result, eligible = self.ref_only_manual_fixture(kind)
-                    original = self.registry.get('fixture')
-                    item = original['cleanup']['inventory'][0]
-                    self.assertEqual(len(original['cleanup']['inventory']), 1)
-                    self.assertEqual(item['kind'], kind)
-                    history = copy.deepcopy(original['cleanup']['operations'])
-                    self.assertEqual(history[-1]['event'], 'owner_manual')
-                    self.assertFalse(history[-1]['native_archive_success'])
-                    if defect:
-                        pointer = result['observation'] if defect == 'observation' else result['recovery'][defect]
-                        path = Path(pointer['reference']); path.write_bytes(path.read_bytes() + b'changed-after-reconciliation')
-                    self.registry = self.associations.Registry(self.registry.directory)
-                    with patch.object(self.life, '_git', wraps=self.life._git) as calls:
-                        with self.subTest(call='status'):
-                            status = self.life.closure_status(self.root, self.registry, 'fixture',
-                                delivery=self.delivery, policy=self.policy)
-                            self.assertEqual(status['cleanup_complete'], defect is None, status)
-                            self.assertEqual(status['disposition_complete'], defect is None, status)
-                            row = status['artifacts'][0]
-                            self.assertEqual(row['method'], 'owner_cli')
-                            self.assertFalse(row['native_archive_success'])
-                            if defect:
-                                self.assertEqual(row['state'], 'retained')
-                                self.assertEqual(row['reservations']['refs'], [item['identity']])
-                        with self.subTest(call='apply_saved_eligible_plan'):
-                            applied = self.apply(eligible, native_cleanup=lambda request: self.fail('No native call is authorized'))
-                            self.assertEqual(applied['cleanup_complete'], defect is None, applied)
-                            self.assertEqual(self.registry.get('fixture')['cleanup']['operations'], history)
-                        with self.subTest(call='first_release'):
-                            with patch.object(self.guard, '_gh', return_value=self.delivery):
+            with self.world(kinds=(kind,)):
+                result, eligible = self.ref_only_manual_fixture(kind)
+                original = self.registry.get('fixture')
+                item = original['cleanup']['inventory'][0]
+                self.assertEqual(len(original['cleanup']['inventory']), 1)
+                self.assertEqual(item['kind'], kind)
+                history = copy.deepcopy(original['cleanup']['operations'])
+                self.assertEqual(history[-1]['event'], 'owner_manual')
+                self.assertFalse(history[-1]['native_archive_success'])
+                before = self._ref_only_state()
+                # A successful release closes the flight, so it runs last.
+                for defect in ('observation', 'archive', 'bundle', 'manifest', None):
+                    pointer = (result['observation'] if defect == 'observation'
+                               else result['recovery'][defect] if defect else None)
+                    restored = Path(pointer['reference']) if pointer else None
+                    pristine = restored.read_bytes() if restored else None
+                    with self.subTest(kind=kind, defect=defect), invalidated_proof(pointer):
+                        self.registry = self.associations.Registry(self.registry.directory)
+                        with patch.object(self.life, '_git', wraps=self.life._git) as calls:
+                            with self.subTest(call='status'):
+                                status = self.life.closure_status(self.root, self.registry, 'fixture',
+                                    delivery=self.delivery, policy=self.policy)
+                                self.assertEqual(status['cleanup_complete'], defect is None, status)
+                                self.assertEqual(status['disposition_complete'], defect is None, status)
+                                row = status['artifacts'][0]
+                                self.assertEqual(row['method'], 'owner_cli')
+                                self.assertFalse(row['native_archive_success'])
                                 if defect:
-                                    with self.assertRaises(ValueError):
-                                        self.guard.release(self.registry, 'fixture', 'Ref-only verified owner release',
+                                    self.assertEqual(row['state'], 'retained')
+                                    self.assertEqual(row['reservations']['refs'], [item['identity']])
+                            with self.subTest(call='apply_saved_eligible_plan'):
+                                applied = self.apply(eligible, native_cleanup=lambda request: self.fail('No native call is authorized'))
+                                self.assertEqual(applied['cleanup_complete'], defect is None, applied)
+                                self.assertEqual(self.registry.get('fixture')['cleanup']['operations'], history)
+                            with self.subTest(call='first_release'):
+                                with patch.object(self.guard, '_gh', return_value=self.delivery):
+                                    if defect:
+                                        with self.assertRaises(ValueError):
+                                            self.guard.release(self.registry, 'fixture', 'Ref-only verified owner release',
+                                                policy=self.policy, control_checkout=self.root)
+                                    else:
+                                        released = self.guard.release(self.registry, 'fixture', 'Ref-only verified owner release',
                                             policy=self.policy, control_checkout=self.root)
-                                else:
-                                    released = self.guard.release(self.registry, 'fixture', 'Ref-only verified owner release',
-                                        policy=self.policy, control_checkout=self.root)
-                                    self.assertEqual(released['record']['lifecycle']['state'], 'closed')
-                                    self.assertTrue(self.guard.release(self.registry, 'fixture', 'Ref-only verified owner release',
-                                        policy=self.policy, control_checkout=self.root)['idempotent'])
-                        self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
-                            or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
-                    current = self.registry.get('fixture')
-                    self.assertEqual(current['cleanup']['operations'], history)
-                    self.assertFalse(any(x.get('event') == 'native_ack' for x in history))
-                    for key in ('inventory', 'registration', 'frozen_binding', 'frozen_delivery', 'grant_sha256'):
-                        self.assertEqual(current['cleanup'][key], original['cleanup'][key])
-                    self.assertEqual(current['grants'], original['grants'])
-                    if defect:
-                        self.assertEqual(current, original)
-                        # Exercise the actual active-ownership verifier, including
-                        # its caller guard, rather than asserting inventory labels.
-                        owner = self.guard.verify(self.source, self.registry, policy=self.policy,
-                            session={'client': 'codex', 'session': 'session-1'})
-                        self.assertEqual(owner['flight'], 'fixture')
-                        with self.assertRaisesRegex(ValueError, 'Native session is not associated'):
-                            self.guard.verify(self.source, self.registry, policy=self.policy,
-                                session={'client': 'codex', 'session': 'attached-unowned-session'})
-                    self.assertTrue(self.source.exists(), 'Ref-only maintenance never removes the original checkout')
+                                        self.assertEqual(released['record']['lifecycle']['state'], 'closed')
+                                        self.assertTrue(self.guard.release(self.registry, 'fixture', 'Ref-only verified owner release',
+                                            policy=self.policy, control_checkout=self.root)['idempotent'])
+                            self.assertFalse(any(call.args[1] in ('push', 'update-ref', 'fetch', 'prune')
+                                or call.args[1] == 'worktree' and call.args[2] != 'list' for call in calls.call_args_list))
+                        current = self.registry.get('fixture')
+                        self.assertEqual(current['cleanup']['operations'], history)
+                        self.assertFalse(any(x.get('event') == 'native_ack' for x in history))
+                        for key in ('inventory', 'registration', 'frozen_binding', 'frozen_delivery', 'grant_sha256'):
+                            self.assertEqual(current['cleanup'][key], original['cleanup'][key])
+                        self.assertEqual(current['grants'], original['grants'])
+                        if defect:
+                            self.assertEqual(current, original)
+                            # Exercise the actual active-ownership verifier, including
+                            # its caller guard, rather than asserting inventory labels.
+                            owner = self.guard.verify(self.source, self.registry, policy=self.policy,
+                                session={'client': 'codex', 'session': 'session-1'})
+                            self.assertEqual(owner['flight'], 'fixture')
+                            with self.assertRaisesRegex(ValueError, 'Native session is not associated'):
+                                self.guard.verify(self.source, self.registry, policy=self.policy,
+                                    session={'client': 'codex', 'session': 'attached-unowned-session'})
+                        self.assertTrue(self.source.exists(), 'Ref-only maintenance never removes the original checkout')
+
+                    if pointer:
+                        # Fail before reusing the fixture if either the proof
+                        # restoration or anything outside the fault changed.
+                        self.assertEqual(restored.read_bytes(), pristine)
+                        self.assertEqual(self._ref_only_state(), before)
 
     def test_deferred_policy(self):
         # A fresh adoption captures confirmed persistent owner choice. Reloading
@@ -1250,7 +1289,7 @@ print(json.dumps({'configuration':snapshot,'registry':registry}))
                     self.assertEqual(events[0]['operation_state'], 'failed')
                     self.assertEqual(events[0]['result']['caller_session'], 'attached-task')
                     self.assertEqual(self.life._local_ref(self.root, 'refs/heads/' + self.topic), self.head)
-                    self.assertEqual(self.remote_tip(), self.head)
+                    self.assertIsNone(self.remote_tip(), 'Native ownership protection leaves independent remote cleanup eligible')
                     self.assertEqual(self.guard.verify(self.source, self.registry, 'fixture', policy=self.policy)['flight'], 'fixture')
                 else:
                     self.assertEqual(removals, [str(self.source)])
