@@ -333,7 +333,8 @@ available so it can receive the current card over the restored route.
 In a local terminal on the browser Mac, set `PROFILE` to that ID, then register
 this per-user LaunchAgent. It polls every 15 seconds while the Mac is awake and
 starts at login. The job uses the absolute path of the installed CLI and the
-same profile state location as the current shell.
+same profile state location as the current shell. The connector and SSH child
+continue serving the route after the one-shot poll exits.
 
 ```sh
 PROFILE=YOUR_SAVED_PROFILE_ID
@@ -360,6 +361,7 @@ job = {
                          "--profile", profile, "--resume-once", "--json"],
     "RunAtLoad": True,
     "StartInterval": 15,
+    "AbandonProcessGroup": True,
     "EnvironmentVariables": env,
 }
 os.umask(0o077)

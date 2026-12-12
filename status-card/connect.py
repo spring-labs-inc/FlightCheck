@@ -540,11 +540,8 @@ def establish(args, directory, allow_start=True):
                 "supervisor_pid": saved.get("supervisor_pid"),
                 "helper_directory": saved.get("helper_directory"),
                 "confirmation": route_confirmation,
+                "request_at": saved.get("request_at", 0),
             }
-            # Keep the worker's request clock in worker time. A borrowed route
-            # cannot consume a pending request before the old owner releases it.
-            requested_at = getattr(args, "request_at", 0) if allow_start else 0
-            current["request_at"] = max(saved.get("request_at", 0), requested_at)
             opening = saved.get("opening")
             if (saved.get("task") == args.task and isinstance(opening, dict)
                     and opening.get("url") == url and opening.get("candidate") == remote["candidate"]
@@ -555,11 +552,11 @@ def establish(args, directory, allow_start=True):
                 # Every card connection writer uses connection.lock. This is
                 # the current intent, not a stale pre-opening manifest copy.
                 current["opening"] = opening
-            maintainer.write_json(directory / "connection.json", current)
             confirmed.update(status="published", user_url=url, footer="FlightCheck: [&lt; status /&gt;](" + url + ")",
                              browser_reachability="verified", browser_rendering="unobserved",
                              guidance="Forwarded task and candidate verified on this machine. Open the status link in your regular browser.")
             remember_profile(args, confirmed)
+            maintainer.write_json(directory / "connection.json", current)
             if isinstance(confirmed.get("context"), dict):
                 args.profile_context = {key: confirmed["context"].get(key) for key in ("host", "repository")}
             return confirmed, process
@@ -1254,10 +1251,21 @@ def supervise(args):
                 with (directory / "connection.lock").open("a") as connection_lock:
                     fcntl.flock(connection_lock, fcntl.LOCK_EX)
                     saved = maintainer.read_json(directory / "connection.json")
+                    previous_request = saved.get("request_at", 0)
+                    # The worker's request clock is independent of browser
+                    # time. A request is consumed only when its new owner is ready.
+                    saved["request_at"] = max(previous_request, getattr(args, "request_at", 0))
                     saved["supervisor_pid"] = os.getpid()
                     saved["helper_directory"] = str(Path(__file__).resolve().parent)
                     maintainer.write_json(directory / "connection.json", saved)
-            print(json.dumps(result), flush=True)
+                    try:
+                        print(json.dumps(result), flush=True)
+                    except OSError:
+                        saved["request_at"] = previous_request
+                        maintainer.write_json(directory / "connection.json", saved)
+                        raise
+            else:
+                print(json.dumps(result), flush=True)
             sys.stdout.close()
             if owns_monitor:
                 final = monitor(args, directory, result, process)
@@ -1760,19 +1768,30 @@ def resume_once(args):
         except BlockingIOError:
             return outcome
         observed = resume_targets(args)
+        failures = []
         for target in observed["targets"][:32]:
-            child = target_args(args, target, watch=False)
-            owned = connection_directory(child, create=False)
-            if owned is None:
-                continue
-            result = restart_connection(child, target, owned)
+            try:
+                child = target_args(args, target, watch=False)
+                owned = connection_directory(child, create=False)
+                if owned is None:
+                    continue
+                result = restart_connection(child, target, owned)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                result = {"status": "unavailable", "failed_layer": getattr(error, "layer", "connector"),
+                          "error": str(error)}
             if not result or result["status"] == "deferred":
                 continue
             if result["status"] != "published":
-                raise ConnectionUnavailable(result.get("failed_layer", "connector"), result["error"])
-            outcome["connections"].append({key: result[key] for key in ("task", "candidate", "user_url")})
+                failures.append({"task": target.get("task"), "failed_layer": result.get("failed_layer", "connector"),
+                                 "error": result["error"]})
+            else:
+                outcome["connections"].append({key: result[key] for key in ("task", "candidate", "user_url")})
+        if failures:
+            outcome["failures"] = failures
         if outcome["connections"]:
             outcome.update(status="resumed", browser_reachability="verified")
+        elif failures:
+            outcome.update(status="blocked", failed_layer=failures[0]["failed_layer"], error=failures[0]["error"])
     return outcome
 
 
