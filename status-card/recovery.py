@@ -18,6 +18,7 @@ import time
 import maintainer
 
 LIMIT = 32
+RESUME_REQUEST_LIFETIME = 120
 
 
 def private_object(path):
@@ -152,13 +153,21 @@ def automatic(checkout, state, args, result):
         binding = declared or binding
     selected = owner(checkout, binding,
                      session=getattr(args, "session", None))
-    request = {"task": args.task, "checkout": str(Path(checkout).resolve()),
-               "context": result.get("context"), "candidate": result.get("candidate"),
-               "requested_at": time.time(), "execution": result.get("execution", "remote")}
-    if selected:
-        request["checkout_binding"] = selected["binding"]
-    monitor["recovery"] = request
-    maintainer.write_json(directory / "monitor.json", monitor)
+    # Browser transport preparation is not a worker resume. Keep its locator
+    # support without allowing the connector to generate its own next request.
+    adapter = getattr(args, "connection_adapter", False)
+    request = monitor.get("recovery")
+    if not adapter or not request:
+        verified = (result.get("publication") == "verified" and result.get("completeness", {}).get("ready")
+                    and isinstance(result.get("context"), dict))
+        request = {"task": args.task, "checkout": str(Path(checkout).resolve()),
+                   "context": result.get("context"), "candidate": result.get("candidate"),
+                   "requested_at": time.time(), "execution": result.get("execution", "remote"),
+                   "source": "worker" if verified and not adapter else "other"}
+        if selected:
+            request["checkout_binding"] = selected["binding"]
+        monitor["recovery"] = request
+        maintainer.write_json(directory / "monitor.json", monitor)
     indexed = progress.register_locator(checkout, state, directory, args.task,
                                         selected["binding"] if selected else None,
                                         selected["record"]["configuration"]["values"]["python"] if selected else None)
@@ -177,7 +186,8 @@ def automatic(checkout, state, args, result):
             result["next_action"]["selection"] = {"checkout": request["checkout"], "task": request["task"]}
         diagnostic = result.get("native_diagnostic") or (result.get("guidance") if result.get("status") == "incomplete" else None)
         next_step = ("Card published on " + socket.gethostname() + ". Attempt supported native preview opening independently of browser inspection. "
-                     "If the browser-machine connector is stopped, run $flightcheck-card in Codex or /flightcheck-card in Claude "
+                     "A surviving watcher or an opted-in browser-machine startup job can restore the existing route. "
+                     "For on-demand recovery, run $flightcheck-card in Codex or /flightcheck-card in Claude "
                      "in a local session on the machine displaying the browser. An SSH-backed desktop chat still runs on this worker.")
         result["guidance"] = (diagnostic + " " if diagnostic else "") + next_step
     return result
@@ -229,11 +239,17 @@ def targets(checkout):
             if data.get("candidate") != candidate or request.get("candidate") != candidate:
                 continue
             card_dir = ".flightcheck/status-card" if (root / ".flightcheck/status-card/reply.py").is_file() else "status-card"
+            requested_at = request["requested_at"]
+            resume_eligible = bool(selected and request.get("checkout_binding") == selected["binding"]
+                                   and request.get("source") == "worker" and request.get("execution") == "remote"
+                                   and observed["state"] == "active"
+                                   and 0 <= time.time() - requested_at <= RESUME_REQUEST_LIFETIME)
             found.append({"task": row["task"], "title": data.get("title", row["task"]),
                           "checkout": str(root), "candidate": candidate, "card_dir": card_dir,
                           "remote_state_dir": str(state.parent), "context": request["context"],
                           "remote_python": selected["record"]["configuration"]["values"]["python"] if selected else row.get("remote_python"),
-                          "requested_at": request["requested_at"], "producer_state": observed["state"]})
+                          "requested_at": requested_at, "producer_state": observed["state"],
+                          "resume_eligible": resume_eligible})
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             continue
     return {"status": "recovery-targets", "context": expected, "targets": found}
@@ -314,6 +330,8 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--task")
     parser.add_argument("--profile")
+    parser.add_argument("--resume-once", action="store_true",
+                        help="Poll a saved browser-machine profile for a verified resume of an existing connection")
     parser.add_argument("--ssh")
     parser.add_argument("--checkout")
     parser.add_argument("--card-dir")
@@ -342,7 +360,14 @@ def main(argv=None):
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 pass
     try:
-        if machine == "browser":
+        if args.resume_once:
+            if (args.machine != "browser" or not args.profile
+                    or any((args.ssh, args.checkout, args.task, args.card_dir, args.remote_python,
+                            args.remote_state_dir, args.local_port, args.reconcile_route, args.browser_observation))):
+                raise ValueError("Use --resume-once with --machine browser and one saved --profile, without route overrides")
+            import connect
+            result = connect.resume_once(args)
+        elif machine == "browser":
             import connect
             result = connect.recover_browser(args)
         else:
@@ -371,7 +396,7 @@ def main(argv=None):
         if result.get("error") or result.get("guidance"):
             print(result.get("error") or result["guidance"])
         print(result["footer"])
-    return 0 if result["status"] in ("recovered", "already-connected") else 1
+    return 0 if result["status"] in ("recovered", "already-connected", "resumed", "idle") else 1
 
 
 if __name__ == "__main__":

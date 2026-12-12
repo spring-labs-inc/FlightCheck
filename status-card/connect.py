@@ -424,12 +424,18 @@ def remember_profile(args, remote):
         maintainer.write_json(path, value)
 
 
-def connection_directory(args):
+def connection_directory(args, *, create=True):
     validate(args)
     base = connection_state()
     key = hashlib.sha256(json.dumps([args.ssh, args.checkout, args.card_dir, args.remote_state_dir, args.task]).encode()).hexdigest()[:24]
-    directory = maintainer.private_dir(maintainer.private_dir(maintainer.private_dir(base) / "connections") / key)
-    return directory
+    root = base / "connections"
+    if not create:
+        if not root.exists():
+            return None
+        maintainer.private_dir(root)
+        if not (root / key).exists():
+            return None
+    return maintainer.private_dir(maintainer.private_dir(root) / key)
 
 
 def identify_remote(args):
@@ -458,6 +464,9 @@ def establish(args, directory, allow_start=True):
         remote = prepare_remote(args)
         if expected is not None and {key: remote.get("context", {}).get(key) for key in ("host", "repository")} != expected:
             raise ValueError("Saved connection belongs to another host or repository; no forward was started")
+        resume = getattr(args, "resume_request", None)
+        if resume and any(remote.get(key) != resume[key] for key in ("candidate", "context")):
+            raise ConnectionUnavailable("worker-candidate", "The current card changed after resume discovery; no forward was started")
         remote_port = urlsplit(remote["host_url"]).port
         local_port = args.local_port or saved.get("local_port") or remote_port
         port(local_port)
@@ -532,6 +541,10 @@ def establish(args, directory, allow_start=True):
                 "helper_directory": saved.get("helper_directory"),
                 "confirmation": route_confirmation,
             }
+            # Keep the worker's request clock in worker time. A borrowed route
+            # cannot consume a pending request before the old owner releases it.
+            requested_at = getattr(args, "request_at", 0) if allow_start else 0
+            current["request_at"] = max(saved.get("request_at", 0), requested_at)
             opening = saved.get("opening")
             if (saved.get("task") == args.task and isinstance(opening, dict)
                     and opening.get("url") == url and opening.get("candidate") == remote["candidate"]
@@ -1210,9 +1223,14 @@ def supervise(args):
         retained = False
         stop_watching = threading.Event()
         watcher = None
+        resume = getattr(args, "resume_request", None)
         try:
+            if resume and (not owns_monitor or not pending_resume(args, directory)):
+                print(json.dumps({"status": "deferred", "task": args.task}), flush=True)
+                return 0
             result, process = establish(args, directory, allow_start=owns_monitor)
-            open_card(args, directory, result)
+            if not resume:
+                open_card(args, directory, result)
             if getattr(args, "watch_cards", False):
                 ready = threading.Event()
                 watcher = threading.Thread(target=watch_requests, args=(args, stop_watching, ready), daemon=True)
@@ -1221,7 +1239,7 @@ def supervise(args):
                 result["discovery"] = "active" if watcher.is_alive() else "existing"
             # Settings has its own project supervisor/forward lifetime. Closing
             # this card monitor never keeps or tears down a Settings lease.
-            if result.get("settings", {}).get("status") == "available":
+            if not resume and result.get("settings", {}).get("status") == "available":
                 card_url = urlsplit(result["user_url"])
                 settings_args = argparse.Namespace(**dict(vars(args), settings=True, open_settings=False,
                     settings_entry_origin=card_url.scheme + "://" + card_url.netloc))
@@ -1616,10 +1634,40 @@ def open_card(args, directory, result):
         result["browser_rendering"] = "unobserved"
 
 
-def watch_requests(args, stop, ready):
-    """Extend the existing bounded connector supervisor to later flights."""
+def discovery_directory(args):
     identity = hashlib.sha256(json.dumps([args.ssh, args.profile_context], sort_keys=True).encode()).hexdigest()[:24]
-    directory = maintainer.private_dir(maintainer.private_dir(connection_state() / "connection-profiles") / identity)
+    return maintainer.private_dir(maintainer.private_dir(connection_state() / "connection-profiles") / identity)
+
+
+def pending_resume(args, directory):
+    """Check the retained exact route and request under the monitor lock."""
+    saved = maintainer.read_json(directory / "connection.json")
+    context = saved.get("confirmation", {}).get("context", {})
+    return (saved.get("task") == args.task and saved.get("user_url")
+            and all(context.get(key) == args.resume_request["context"].get(key)
+                    for key in ("host", "repository"))
+            and saved.get("request_at", 0) < args.request_at)
+
+
+def restart_connection(args, target, directory):
+    if not target.get("resume_eligible"):
+        return None
+    args.resume_request = {key: target[key] for key in ("candidate", "context")}
+    # Avoid launching a supervisor every time we poll a busy owner. The
+    # supervisor repeats the same decision while holding the authoritative lock.
+    with (directory / "monitor.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        if not pending_resume(args, directory):
+            return None
+    return connect(args, resolved=True)
+
+
+def watch_requests(args, stop, ready):
+    """Watch verified flight requests for this authenticated project."""
+    directory = discovery_directory(args)
     with (directory / "discovery.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1632,15 +1680,21 @@ def watch_requests(args, stop, ready):
         seen = {(args.checkout, args.task): getattr(args, "request_at", 0)}
         while not stop.wait(MONITOR_INTERVAL) and time.monotonic() < deadline:
             try:
-                observed = remote_targets(args, timeout=4.5)
+                observed = resume_targets(args, timeout=4.5)
                 failures = 0
                 for row in observed["targets"][:32]:
                     key = row["checkout"], row["task"]
-                    if key == (args.checkout, args.task) or seen.get(key, 0) >= row["requested_at"]:
+                    if seen.get(key, 0) >= row["requested_at"]:
                         continue
                     child = target_args(args, row, watch=False)
-                    result = connect(child)
-                    if result.get("status") == "published":
+                    owned = connection_directory(child, create=False)
+                    if owned and (owned / "connection.json").is_file():
+                        result = restart_connection(child, row, owned)
+                    elif key != (args.checkout, args.task):
+                        result = connect(child)
+                    else:
+                        continue
+                    if result and result.get("status") == "published":
                         seen[key] = row["requested_at"]
                 maintainer.write_json(directory / "discovery.json", {"status": "observed", "at": time.time(),
                                       "host": observed["context"].get("host")})
@@ -1663,6 +1717,63 @@ def target_args(args, target, watch=True):
     if getattr(args, "task", None) not in (None, target["task"]):
         values["browser_observation"] = None
     return argparse.Namespace(**values)
+
+
+def resume_targets(args, timeout=8):
+    """Check project identity and preserve the authenticated host key."""
+    profile = getattr(args, "ssh_profile", None)
+    if profile is None:
+        return remote_targets(args, timeout=timeout)
+    probe = argparse.Namespace(**dict(vars(args), ssh_profile=dict(profile)))
+    expected = getattr(args, "expected_ssh_profile", None) or profile
+    probe.expected_ssh_profile = expected
+    observed = remote_targets(probe, timeout=timeout)
+    fingerprint = expected.get("host_key_fingerprint")
+    if fingerprint not in (None, "unavailable", probe.ssh_profile["host_key_fingerprint"]):
+        raise ConnectionUnavailable("ssh-host-trust", "The authenticated SSH host key differs from the saved profile")
+    args.ssh_profile = probe.ssh_profile
+    return observed
+
+
+def resume_once(args):
+    """One browser-machine polling cycle for a previously connected profile."""
+    if any(os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        raise ConnectionUnavailable("browser-machine-execution", "Run the resume poll on the machine displaying the browser")
+    try:
+        args = resolve_profile(argparse.Namespace(**dict(vars(args), recovery=True)))
+        saved = args.expected_ssh_profile
+        if not args.discovery or not saved or any(saved.get(key) != "verified" for key in ("authentication", "host_trust")):
+            raise ValueError("The selected profile needs an existing authenticated browser connection")
+        args.ssh_profile = qualify_profile(args)
+        if any(args.ssh_profile[key] != saved.get(key) for key in ("hostname", "user", "port")):
+            raise ValueError("The saved SSH profile destination changed; reconcile it explicitly before automatic resume")
+    except ConnectionUnavailable:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        raise ConnectionUnavailable("ssh-profile", str(error)) from None
+    directory = discovery_directory(args)
+    outcome = {"status": "idle", "footer": "FlightCheck: &lt; status /&gt;", "connections": [],
+               "browser_reachability": "unobserved", "browser_rendering": "unobserved"}
+    with (directory / "discovery.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return outcome
+        observed = resume_targets(args)
+        for target in observed["targets"][:32]:
+            child = target_args(args, target, watch=False)
+            owned = connection_directory(child, create=False)
+            if owned is None:
+                continue
+            result = restart_connection(child, target, owned)
+            if not result or result["status"] == "deferred":
+                continue
+            if result["status"] != "published":
+                raise ConnectionUnavailable(result.get("failed_layer", "connector"), result["error"])
+            outcome["connections"].append({key: result[key] for key in ("task", "candidate", "user_url")})
+        if outcome["connections"]:
+            outcome.update(status="resumed", browser_reachability="verified")
+    return outcome
 
 
 def recovery_choices(args, targets):

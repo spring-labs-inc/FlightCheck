@@ -317,7 +317,74 @@ gh skill install spring-labs-inc/FlightCheck workflow/skills/flightcheck-card --
 
 Replace `REVIEWED_COMMIT` with that reviewed commit; a published tag predating the skill cannot supply it. Confirm your client's options with `gh skill install --help`. The built-in Codex `$skill-installer` can install the same repository/path. This is a one-time owner-approved skill setup and needs no local source checkout. Keep an existing conflicting skill and reconcile it explicitly; do not use `--force`. The skill's instructions are self-contained; the installed CLI supplies the helper. Installing the CLI does not silently install user-scope skills.
 
-A live connector can recover its interrupted owned SSH child. A fully stopped connector requires observed browser-machine native startup or the local skill invocation; a saved profile or HTTP check alone cannot start it. The result distinguishes helper availability, execution context, authenticated profile/project, connector process, endpoint task/candidate and actual rendering. If native local execution, inspection or authentication is unavailable, retain the existing flight and report that exact failed layer and supported next action. A queued native open is not rendering proof. Repeated invocations preserve the route and other flights; restoring transport does not renew revoked/expired Settings authorization or bypass disabled Settings.
+A live connector can recover its interrupted owned SSH child. A surviving discovery watcher can restart an existing flight's monitor after it releases ownership and the worker registers a fresh, verified resume request. For a fully stopped connector, macOS browser machines can opt in to the startup path below. The result distinguishes browser-machine execution, authenticated profile/project, connector startup, verified endpoint and actual rendering.
+
+#### Opt in to automatic SSH resume on macOS
+
+On the Mac displaying the browser, install a reviewed CLI version with
+`card recover --resume-once` and use an existing authenticated connection profile
+that has already opened the flight's card. The worker needs the matching resume
+protocol. The profile ID is the 24-character filename stem in the browser
+machine's private FlightCheck `connection-profiles` directory. For the default
+state location, this is `~/.local/state/flightcheck/connection-profiles`.
+Choose the profile for the same worker and repository. Keep its original tab
+available so it can receive the current card over the restored route.
+
+In a local terminal on the browser Mac, set `PROFILE` to that ID, then register
+this per-user LaunchAgent. It polls every 15 seconds while the Mac is awake and
+starts at login. The job uses the absolute path of the installed CLI and the
+same profile state location as the current shell.
+
+```sh
+PROFILE=YOUR_SAVED_PROFILE_ID
+python3 - "$PROFILE" "$(command -v flightcheck)" <<'PY'
+import os
+import plistlib
+import re
+import sys
+from pathlib import Path
+
+profile, cli = sys.argv[1:]
+if not re.fullmatch(r"[0-9a-f]{24}", profile) or not Path(cli).is_absolute():
+    raise SystemExit("Supply the saved profile ID and ensure the installed flightcheck CLI is on PATH.")
+label = "io.flightcheck.card-resume." + profile
+agents = Path.home() / "Library/LaunchAgents"
+env = {key: os.environ[key] for key in ("FLIGHTCHECK_STATE_DIR", "XDG_STATE_HOME") if key in os.environ}
+state = Path(env.get("FLIGHTCHECK_STATE_DIR") or
+             Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "flightcheck")
+if not state.is_absolute() or not (state / "connection-profiles" / (profile + ".json")).is_file():
+    raise SystemExit("The selected saved profile is unavailable in this FlightCheck state directory.")
+job = {
+    "Label": label,
+    "ProgramArguments": [cli, "card", "recover", "--machine", "browser",
+                         "--profile", profile, "--resume-once", "--json"],
+    "RunAtLoad": True,
+    "StartInterval": 15,
+    "EnvironmentVariables": env,
+}
+os.umask(0o077)
+agents.mkdir(parents=True, exist_ok=True)
+with (agents / (label + ".plist")).open("xb") as stream:
+    plistlib.dump(job, stream)
+PY
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/io.flightcheck.card-resume.$PROFILE.plist"
+```
+
+Resume the flight in the existing SSH desktop chat. The browser Mac can then
+restore the forward through its saved profile and let the existing card tab
+poll again. The job verifies the forwarded task and current candidate. Actual
+rendering still needs an observation in the browser. First connection and
+on-demand recovery use the existing local recovery path.
+
+If the job fails, check
+`launchctl print "gui/$(id -u)/io.flightcheck.card-resume.$PROFILE"`.
+For a precise SSH profile, worker, or connector diagnosis, run
+`flightcheck card recover --machine browser --profile "$PROFILE" --resume-once --json`
+locally. The agent needs noninteractive SSH access under the logged-in user's
+existing profile. To opt out, run
+`launchctl bootout "gui/$(id -u)/io.flightcheck.card-resume.$PROFILE"`
+and remove that profile's LaunchAgent plist. Removing the job preserves the
+saved profile and the flight's card.
 
 ### Before a project is configured
 
