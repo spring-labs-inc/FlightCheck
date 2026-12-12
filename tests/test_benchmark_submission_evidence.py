@@ -174,12 +174,13 @@ def test_report_regrades_with_the_frozen_recorder_after_an_update(tmp_path, monk
     recorder.write_text("raise SystemExit('The upgraded recorder must never replay this archive')\n")
     git("add", str(recorder))
     git("commit", "-m", "Upgrade recorder")
-    environment = dict(os.environ, PYTHONPATH=str(workflow / "src"), PYTHONDONTWRITEBYTECODE="1")
-
-    def report(output):
-        result = subprocess.run([sys.executable, "-B", "-m", "flightcheck_cli", "benchmark", "report",
-                                 "--run-dir", str(location), "--output-dir", str(output), "--grade-submissions"],
-                                cwd=workflow, env=environment, check=True, capture_output=True, text=True)
+    def report(output, runtime=workflow, frozen_source=None):
+        environment = dict(os.environ, PYTHONPATH=str(runtime / "src"), PYTHONDONTWRITEBYTECODE="1")
+        command = [sys.executable, "-B", "-m", "flightcheck_cli", "benchmark", "report",
+                   "--run-dir", str(location), "--output-dir", str(output), "--grade-submissions"]
+        if frozen_source is not None:
+            command += ["--workflow-source", str(frozen_source)]
+        result = subprocess.run(command, cwd=runtime, env=environment, check=True, capture_output=True, text=True)
         paths = json.loads(result.stdout)
         data = json.loads(Path(paths["json"]).read_bytes())
         html = Path(paths["report"]).read_text()
@@ -194,12 +195,28 @@ def test_report_regrades_with_the_frozen_recorder_after_an_update(tmp_path, monk
     assert all(Path(comparison[stage]["evidence"]["receipt"]).is_file() for stage in ("first", "final"))
     assert hashes() == original
 
+    shallow, sparse = tmp_path / "shallow-runtime", tmp_path / "sparse-workflow"
+    git("clone", "--quiet", "--depth", "1", "--no-tags", workflow.as_uri(), str(shallow))
+    old_commit = plan["workflow_revision"]
+    assert subprocess.run(["git", "-C", str(shallow), "cat-file", "-e", old_commit],
+                          capture_output=True).returncode != 0
+    git("clone", "--quiet", "--no-checkout", workflow.as_uri(), str(sparse))
+    git("-C", str(sparse), "sparse-checkout", "set", "src")
+    git("-C", str(sparse), "checkout", "--quiet", "--detach", old_commit)
+    assert not (sparse / "workflow/scripts/capture_check.py").exists()
+
+    row, html = report(tmp_path / "explicit-replay", shallow, sparse)
+    comparison = row["submission_comparison"]
+    assert (comparison["first"]["grade"], comparison["final"]["grade"]) == ("Fail", "Pass")
+    assert "First submission Fail" in html and "Final submission Pass" in html
+    assert row["independent_grade"] == "Pass" and hashes() == original
+
     # A substituted digest must not admit the current recorder or execute grading.
     state["admitted_readiness"]["inputs"]["recorder_sha256"] = hashlib.sha256(recorder.read_bytes()).hexdigest()
     (location / "state.json").write_text(json.dumps(state))
     altered = hashes()
     rejected = tmp_path / "altered-recorder"
-    row, _ = report(rejected)
+    row, _ = report(rejected, shallow, sparse)
     assert row["independent_grade"] == "Pass"
     for stage in ("first", "final"):
         result = row["submission_comparison"][stage]

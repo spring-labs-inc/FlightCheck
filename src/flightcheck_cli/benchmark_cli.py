@@ -452,8 +452,7 @@ def execute(args, source, revision, workflow_revision):
 @contextmanager
 def _archived_workflow(plan, source, chosen):
     if chosen is not None:
-        yield source_term(plan, source, chosen)
-        return
+        source = source_term(plan, source, chosen)
     from .benchmark_run import _environment
 
     # Materialize the pinned recorder together with its imported helpers.
