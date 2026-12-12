@@ -6,8 +6,10 @@ browser-machine execution, native client or actual two-sided skill journey.
 FLIGHTCHECK_PRODUCT_ROOT selects the original or current product unchanged.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
+import fcntl
 import hashlib
 import importlib.util
 from http.client import HTTPConnection
@@ -15,14 +17,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from checkout_guard_cases import CheckoutCases, PRODUCT
 
@@ -102,6 +107,9 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
                     " yield source.load_installer(Path(" + repr(str(PRODUCT / "setup/install.py")) + ")),"
                     "Path(" + repr(str(PRODUCT)) + "),None,None\n"
                     "card.installer=pinned_source\nraise SystemExit(card.main(sys.argv[1:]))\n")
+
+                (self.area / "ssh-admission.lock").write_bytes(b"open\n")
+                (self.area / "ssh-probes.lock").touch()
                 try:
                     if prepare:
                         self.prepared = self.prepare(execution)
@@ -111,6 +119,17 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
                     self.stop_owned_services()
 
     def stop_owned_services(self):
+        # Fence new fixture SSH processes before stopping any of their owners.
+        with (self.area / "ssh-admission.lock").open("r+b") as admission:
+            fcntl.flock(admission, fcntl.LOCK_EX)
+            admission.write(b"closed\n")
+            admission.truncate()
+
+        # Short-lived SSH processes keep a shared lock until exit, including
+        # their final log write. Forwarding relays are stopped separately.
+        with (self.area / "ssh-probes.lock").open("rb") as probes:
+            fcntl.flock(probes, fcntl.LOCK_EX)
+
         # Stop supervisors before producers/listeners so no owned watchdog can
         # recreate resources while TemporaryDirectory removes fixture files.
         records = []
@@ -212,10 +231,22 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
         binary.mkdir(exist_ok=True)
         self.ssh_records = self.area / "ssh-records.jsonl"
         ssh = binary / "ssh"
-        ssh.write_text("#!" + sys.executable + "\n" + r'''import json,os,socket,socketserver,subprocess,sys,threading
+        ssh.write_text("#!" + sys.executable + "\n" + r'''import fcntl,json,os,socket,socketserver,subprocess,sys,threading
 from pathlib import Path
 args=sys.argv[1:]
-with Path(os.environ['SSH_RECORDS']).open('a') as stream:stream.write(json.dumps({'pid':os.getpid(),'args':args})+'\n')
+try:
+ admission=Path(os.environ['SSH_ADMISSION']).open('r+b')
+except FileNotFoundError:
+ raise SystemExit(255)
+with admission:
+ fcntl.flock(admission,fcntl.LOCK_EX)
+ if admission.read()!=b'open\n':
+  print('Fixture SSH admission closed',file=sys.stderr);raise SystemExit(255)
+ if '-N' not in args:
+  # Keep this descriptor alive through process exit and all fixture writes.
+  active_probe=os.open(os.environ['SSH_PROBES'],os.O_RDONLY)
+  fcntl.flock(active_probe,fcntl.LOCK_SH)
+ with Path(os.environ['SSH_RECORDS']).open('a') as stream:stream.write(json.dumps({'pid':os.getpid(),'args':args})+'\n')
 if '-G' in args:
  print('hostname fixture-worker\nuser fixture-user\nport '+os.environ.get('SSH_EFFECTIVE_PORT','2222'));raise SystemExit(0)
 if os.environ.get('SSH_FAILURE')=='auth':
@@ -274,6 +305,8 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                           "stream.write(json.dumps(sys.argv[1:])+'\\n')\n")
         opener.chmod(0o700)
         env = dict(self.env, PATH=str(binary) + os.pathsep + self.env["PATH"],
+                   SSH_ADMISSION=str(self.area / "ssh-admission.lock"),
+                   SSH_PROBES=str(self.area / "ssh-probes.lock"),
                    SSH_RECORDS=str(self.ssh_records), BROWSER_REQUESTS=str(self.area / "browser-requests.jsonl"),
                    SSH_RESULTS=str(self.area / "ssh-results.jsonl"),
                    BROWSER=str(opener), FLIGHTCHECK_STATE_DIR=str(self.area / "browser-state"))
@@ -1682,6 +1715,67 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.assertEqual(json.loads(requests[0]), [card["user_url"]])
             self.assertNotIn("bootstrap", json.dumps(card))
             self.wait_endpoint(card["user_url"], self.task, card["candidate"])
+
+    def test_fixture_drains_held_identify_before_removing_checkout(self):
+        # The barrier is outside the fixture so it survives even if teardown
+        # incorrectly removes the checkout while identify is still running.
+        with tempfile.TemporaryDirectory() as witness, ThreadPoolExecutor(max_workers=1) as worker:
+            boundary = Path(witness) / "identify"
+            identify = None
+            draining = threading.Event()
+            flock = fcntl.flock
+
+            def observe_drain(lock, operation):
+                if lock.name == str(self.area / "ssh-probes.lock") and operation == fcntl.LOCK_EX:
+                    try:
+                        flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        draining.set()
+                    else:
+                        self.fail("The identify probe did not retain its lifetime lock")
+                    flock(lock, operation)
+                    entry = json.loads((self.area / "ssh-results.jsonl").read_text())
+                    self.assertEqual(entry["returncode"], 0)
+                    return
+                flock(lock, operation)
+
+            def release_held_probe():
+                try:
+                    self.assertTrue(draining.wait(8), "Fixture teardown never waited for the held identify")
+                    self.assertTrue(self.checkout.is_dir())
+                    self.assertIsNone(identify.poll())
+                    before = self.ssh_records.read_bytes()
+                    denied = subprocess.run(["ssh", "-G", "fixture-worker"], cwd=self.checkout, env=env,
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertEqual(denied.returncode, 255, denied.stdout + denied.stderr)
+                    self.assertIn("Fixture SSH admission closed", denied.stderr)
+                    self.assertEqual(self.ssh_records.read_bytes(), before)
+                    self.assertFalse((self.area / "ssh-results.jsonl").exists())
+                    self.assertIsNone(identify.poll())
+                finally:
+                    (boundary / "release").touch()
+
+            try:
+                with patch.object(fcntl, "flock", observe_drain), self.flight("remote", prepare=False):
+                    _, env = self.browser_fixture()
+                    command = shlex.join([sys.executable, "-B", str(self.checkout / "status-card/reply.py"),
+                                          "identify", "--task", self.task])
+                    held = dict(env, SSH_BARRIER=str(boundary), SSH_BARRIER_MATCH=" identify ")
+                    identify = subprocess.Popen(["ssh", "fixture-worker", command], cwd=self.checkout, env=held,
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    self.assertIn(" identify ", self.wait_boundary(boundary, identify)["command"])
+                    released = worker.submit(release_held_probe)
+                self.assertTrue(draining.is_set(), "Teardown removed the fixture before draining identify")
+                released.result(timeout=10)
+                stdout, stderr = identify.communicate(timeout=5)
+                self.assertEqual(identify.returncode, 0, stdout + stderr)
+                self.assertEqual(json.loads(stdout)["status"], "identified")
+                self.assertFalse(self.area.exists())
+            finally:
+                if boundary.exists():
+                    (boundary / "release").touch()
+                if identify is not None and identify.poll() is None:
+                    identify.communicate(timeout=20)
 
     def test_explicit_browser_host_reconciliation_preserves_pending_operation(self):
         with self.flight("remote"):

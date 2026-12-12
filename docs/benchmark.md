@@ -2,6 +2,151 @@
 
 The benchmark answers two questions. Can FlightCheck run and retain evidence from different project-native toolchains? How do two independent Codex attempts on the same task compare when one uses the selected FlightCheck workflow?
 
+## CLI and skill quickstart
+
+Run `flightcheck benchmark smoke --run-dir /absolute/private/smoke` or invoke
+`$flightcheck-benchmark` in Codex and `/flightcheck-benchmark` in Claude. The
+provider-free smoke uses a synthetic transport with the same client adapters,
+runner, native Git checkout, check recorder, grader, and report path as a real
+run. Inspect the printed report path, or generate it again with
+`flightcheck benchmark report --run-dir /absolute/private/smoke`.
+`status` reads the retained state, and `resume` opens or continues its saved
+plan. Keep benchmark progress card-free. Use the benchmark CLI and generated
+reports throughout planning, smoke, execution, and resumption.
+From a FlightCheck source checkout, use
+`PYTHONPATH=src python3 -B -m flightcheck_cli benchmark` in place of the installed
+prefix.
+
+Use a fresh owner-only directory for each plan. In both the CLI and skill, freeze
+selections with `flightcheck benchmark plan --run-dir DIR --selections FILE`.
+Without a selections file, this previews the four source pins, four harnesses,
+and 16 scheduled attempts. Fixtures with missing local inputs appear in
+readiness. Three repetitions schedule 48 attempts. For a single provider effect,
+select both its FlightCheck and ordinary harnesses. The harness IDs are
+`codex-flightcheck`, `codex-ordinary`, `claude-flightcheck`, and
+`claude-ordinary`. Supply an array of IDs or objects with `id`, `model`, and
+`effort`. Model choices use names shown by the native client. Try
+`flightcheck benchmark models codex` or `models claude`; use the client picker
+when account model metadata is unavailable. High is the default effort.
+New plans freeze worker, workflow reviewer, and post-flight auditor identities
+separately. Both FlightCheck arms use a Codex reviewer. Every arm uses a Codex
+auditor, including the Ordinary arms. All reviews and audits use the selected
+Codex worker settings when the plan includes a Codex worker. Claude-only
+plans use GPT 6.2 Sol at High effort for these roles.
+
+For the built-in profile, provide a `fixtures` object keyed by the published fixture
+IDs. Each local binding supplies `checkout` (the path to the exact local Git
+source), a symptom-only `brief`, `allowed_paths`, `checks` (argument arrays),
+`grader` (an argument array for the common private evaluator), and a known-correct
+Git `reference`. The built-in revision and archive identity come from the published
+pins. Explicit external input files can be listed in `input_files` for fingerprinting.
+Stage toolchains and native dependencies independently before measurement.
+
+For **manual recent-issue replay**, prepare a private JSON manifest containing
+the same fixture fields plus `id`, `repository`, and the full pre-fix `revision`.
+In selections, use `{"profile":"replay","manifest":"/absolute/private/replay.json"}`.
+The runner restores that pre-fix Git object independently for each arm. Give the
+worker only the shared brief and allowed source; hold the landed solution,
+known-correct reference, grader source, and solution-revealing discussion
+outside the worker's inputs. Calibrate the grader against the baseline and the
+known-correct reference. The private grader exits 0 for acceptance and 1 only
+for a determinate acceptance failure. Other statuses mean the grade is unavailable.
+
+A live authorization names the exact plan digest. For bounded qualification,
+use the `qualification` profile with either `qualification_fixture` or an owner-only replay-shaped `manifest`, all four
+harnesses, and one repetition. Subsequent measured runs require separate
+approval and `--qualification DIR` pointing to a completed matching block.
+Use `--workflow-source PATH` for a different clean checkout of the pinned
+FlightCheck workflow. The billing label defaults to `user-managed`. The
+owner controls the accounts and any spending settings.
+
+The supervising Codex chat starts the approved runner and uses
+`flightcheck benchmark agent-status --run-dir DIR` to retrieve each Codex role
+request. It claims a pending request with
+`agent-claim --run-dir DIR --request-id ID`, then dispatches the supplied
+message with the native `spawn_agent` tool using the specified model and
+effort and `fork_turns: "none"`. Start a new subagent for each fresh role.
+Continue an existing subagent only when the request identifies its verified
+continuation. Check the request deadline before dispatch. The controller
+submits the original role result through `agent-reply --run-dir DIR --reply FILE`.
+The private reply records `request_id`, `prompt_sha256`, the native
+`agent_id`, launched `model` and `effort`, `started_at` as Unix seconds,
+and the original JSON response as a string in `result`. For a confirmed
+native quota stop, supply `quota` with the original notifications in an
+`events` array in place of `result`. The array needs a `turn/completed`
+notification for the same agent session with a failed turn and Codex's
+`usageLimitExceeded` or `rateLimitExceeded` error code. Preserve any related
+usage and quota events. If the native tool exposes only a warning, a generic
+error, or prose, use the existing claim reconciliation path when needed.
+If the runner rejects a worker submission during validation, continue with the
+same verified worker when it requests a corrected submission. The rejected
+submission and validation reason stay in the attempt record. The retry uses
+the original slot, candidate, and remaining time.
+Keep controller evidence outside the worker checkout. Save the native agent ID
+as soon as the tool returns it. Interrupt any still-running child by the request
+deadline. A timed-out or orphaned claim blocks later slots. After observing
+the native agent stop, use `agent-reconcile --run-dir DIR --reply FILE` with its
+`request_id`, `agent_id`, and `disposition` of `interrupted` or `terminal`.
+When the supervisor observed that no agent was dispatched, submit
+`disposition: "not-dispatched"` with the observed reason and omit the agent ID.
+The expired attempt stays in the record. The live qualification checks the
+actual supervising chat's native role settings and isolation boundary.
+
+Claude workers launch a named native Claude Code agent with `--agents`
+and `--agent`. The FlightCheck worker and workflow reviewer receive the
+pinned instructions. The neutral Codex audit receives the final candidate
+without the workflow instructions.
+Each named agent includes Claude Code's built-in `StructuredOutput` tool so
+the native role schema can reach the model. The top-level tool list stays at
+`Read`, `Glob`, and `Grep`. Each Claude operation requires a validated
+`structured_output.reply`. Plain display text is outside the response
+contract. A schema failure retains its role, operation, reason, and private
+native response receipt. Valid quota stops and authorized tool requests
+retain their existing continuation path.
+Ordinary arms use the worker's submission and the shared native checks.
+Both workflows use the common grader and start each neutral audit in a fresh
+session. The successor gate requires all four terminal slots and their original
+role, native-check, grade, audit, and dispatch evidence. Reading older runs
+preserves the reviewer and auditor that actually ran.
+
+The default measured attempt ceiling is 150 active minutes, excluding observed
+provider quota waits. The default campaign ceiling is eight elapsed hours and
+includes quota waits and post-flight audits. An audit uses the remaining
+campaign time. If the campaign deadline prevents completion of the audit, the
+report retains the measured result and accounts for the unavailable audit.
+
+The frozen schedule fixes arm order. The time check uses the actual remaining
+campaign time for the next slot. An explicit reservation in
+`limits.quota_points_per_attempt` checks observable quota across the remaining
+matched block. It reserves capacity for each participating provider once per
+remaining attempt, including Codex review and audit in Claude worker arms.
+If campaign time runs short, keep the dispatched results and show the
+undispatched slots. Qualification still requires the complete four-arm block.
+
+A confirmed quota rejection from a worker, reviewer, or auditor pauses the
+entire run and immediately publishes partial HTML and JSON in its private run
+directory. Notify the owner which harness, feature and role paused. Include
+whether the candidate was submitted or graded and the provider reset time
+when available. A completed grade stays in the report when the audit pauses.
+Opening the report, restarting the controller, and reaching the reset time
+leave dispatch paused. Use `flightcheck benchmark resume` only after the
+owner explicitly authorizes it. The runner rechecks availability, resumes the
+saved operation with the same candidate, session and prior tool results, and
+retains the checkpoint if quota still prevents progress. Missing quota
+telemetry remains unknown.
+Only attributable account usage is eligible for a per-attempt quota delta.
+
+The report distinguishes reaching the measured endpoint from correctness
+evidence. A completed attempt can have missed defects. When grading or audit
+evidence is unavailable, the report records the gap explicitly. Paired endpoint
+times use only pairs where both arms reached the frozen endpoint. Arm wall
+totals include all started attempts, and the independent post-flight review has
+separate time and usage. Inspect missed defects alongside speed. Native counter
+gaps are explicit.
+Quota movements belong to a single observed plan window, and API-equivalent
+estimates require attributable classified tokens and published rates. Keep the
+rendered report and JSON private until separately approved for publication.
+
 ## Latest benchmark results
 
 [24-attempt paired benchmark: FlightCheck and ordinary Codex](benchmark-paired-20261111.md) — four pins, three repetitions per condition, with timings, repair iterations, retained incomplete outcomes, and defects found after final approval.
@@ -70,7 +215,30 @@ python3 -B -m unittest discover -s tests -p 'test_handoff.py'
 
 The tests create temporary checkouts and private evidence directories. They exercise fresh receipts, reuse, blocked review packets, and frozen coverage baselines using the standard library. For your own project, follow the [task JSON and evidence setup](../workflow/docs/development-workflow.md#resume-summary-and-final-packet).
 
+## Versioned scoring and closeout reports
+
+Use `flightcheck benchmark report --run-dir ORIGINAL --output-dir DERIVATIVE` to render scoring rule `flightcheck.benchmark-scoring/3` in a separate private directory. The export binds the original plan and report hashes. Add `--grade-submissions` after the block closes to reconstruct the retained submissions and replay the frozen grader without disclosing grades to benchmark roles. The original frozen grades remain authoritative. `--annotations FILE` takes owner-verified candidate-bound case evidence. Audit text stays attributed to its audit receipt and never changes grades or defect counts. A verified catch requires a candidate-bound review finding that identifies the failed check and a verified passing receipt after repair.
+
+The report opens on the latest run when you include other versioned exports
+with repeatable `--include-report JSON`. Run selection keeps every cohort's
+results independent. For the retained November paired archive, pass its archive
+directory via `--run-dir` and its paired results via `--historical-results JSON`.
+The renderer reads archived evidence and writes to a separate private output.
+
+Choose a harness to see its features and expand an attempt to see the actual
+role identities, reviewer decision, checks, and receipts. Independent grade
+alone supplies the summary verdict. The report footnotes define worker
+iterations, elapsed time and observable token totals. Follow-up tests and audit
+observations remain unscored. A matched Ordinary finding requires evidence that
+its final candidate failed the same check.
+
+Quality counters distinguish graded passes, failed submissions, and ungraded attempts. A failure after approval requires the reviewer to have approved that exact candidate. Pass rates use graded submissions. Active endpoint timing compares only pairs that both reached the endpoint. Audit and quota waits are accounted for separately.
+
+Use a small pinned fixture for runner qualification. Before proposing a measured fixture, review its frozen brief against the exact behavior being measured. Run `flightcheck benchmark verify-fixture --run-dir PLAN_DIR --fixture FIXTURE --partial-patch PATCH --output-dir EVIDENCE` offline. Keep the reference's public and private passes and the known partial patch's private failure with the plan. For fmt wrapper parity, use a retained candidate that still converts owning insertions differently from direct formatting. Keep the original grader, qualification receipts, and scores in private storage.
+
 ## Versioned qualification after escaped defects
+
+The public [fmt wrapper-copy case](../benchmarks/fmt-wrapper-copy-public.cc) checks positional and named dynamic arguments against direct formatting before and after mutation. Compile it with C++20, `-DFMT_HEADER_ONLY`, and the pinned checkout’s `include` directory, then run the resulting binary. Use it for candidate-correctness regression checks.
 
 The original twelve authoritative attempts, timings, first verdicts, private evaluator, and endpoint decisions are immutable. Post-hoc defects belong in a separately versioned qualification record; they do not retroactively turn a measured APPROVE into a rejection or restart an incomplete attempt. No new measured cohort is implied by maintenance work.
 

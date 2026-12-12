@@ -26,7 +26,8 @@ import yaml
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT") or Path(__file__).resolve().parents[1]).resolve()
 BASE_REVISION = "d7e7c7db3b938c1eae43ff789ee31b50f53f6926"
-SKILLS = ("flightcheck", "flightcheck-audit", "flightcheck-init", "flightcheck-card")
+README_SKILLS = ("flightcheck", "flightcheck-audit", "flightcheck-init", "flightcheck-card")
+INSTALLED_SKILLS = (*README_SKILLS, "flightcheck-benchmark")
 EXPLICIT_ONLY = ("flightcheck-audit", "flightcheck-init", "flightcheck-card")
 LEGACY = "develop-change"
 CLIENT_ROOTS = {"codex": ".agents/skills", "claude": ".claude/skills"}
@@ -407,8 +408,8 @@ class RenameAndRenderTests(Fixture):
             if client not in clients:
                 self.assertFalse(folder.exists(), client + " adapters must not be installed for " + agent)
                 continue
-            self.assertEqual(skill_dirs(folder), sorted(SKILLS))
-            for name in SKILLS:
+            self.assertEqual(skill_dirs(folder), sorted(INSTALLED_SKILLS))
+            for name in INSTALLED_SKILLS:
                 self.assertEqual(frontmatter(folder / name / "SKILL.md").get("name"), name)
             for path in folder.rglob("*"):
                 self.assertNotIn(LEGACY, path.relative_to(project).as_posix())
@@ -530,7 +531,7 @@ class UpdateTests(Fixture):
         project, choices = self.original_install()
         current = self.source(PRODUCT, "current-source")
         self.install(current, project, choices=choices)
-        self.assertEqual(skill_dirs(project / ".claude/skills"), sorted(SKILLS))
+        self.assertEqual(skill_dirs(project / ".claude/skills"), sorted(INSTALLED_SKILLS))
         before = self.tree(project)
         plan = self.install(current, project, choices=choices, command="plan")
         self.assertEqual({op["action"] for op in plan["operations"]}, {"unchanged"}, plan["operations"])
@@ -565,7 +566,7 @@ class UpdateTests(Fixture):
         self.install(self.source(PRODUCT, "current-source"), project, choices=choices)
         for base in CLIENT_ROOTS.values():
             self.assertFalse((project / base / LEGACY).exists(), base)
-            self.assertEqual(skill_dirs(project / base), sorted(SKILLS))
+            self.assertEqual(skill_dirs(project / base), sorted(INSTALLED_SKILLS))
         self.assertEqual([name for name in self.state(project)["files"] if LEGACY in name], [])
         self.assertTrue((project / "AGENTS.md").read_bytes().startswith(OWNER_AGENTS))
         self.assertTrue((project / "CLAUDE.md").read_bytes().startswith(OWNER_CLAUDE))
@@ -830,7 +831,7 @@ class CardRecoverySkillTests(Fixture):
                          prior["_flightcheck"]["browser_settings_generation"])
         self.assertEqual(current["activation"], prior["activation"], "adding recovery does not weaken configured activation")
         for client, base in CLIENT_ROOTS.items():
-            self.assertEqual(skill_dirs(project / base), sorted(SKILLS))
+            self.assertEqual(skill_dirs(project / base), sorted(INSTALLED_SKILLS))
             entry = INSTRUCTIONS[client][1] + "-card"
             self.assertIn(entry, managed_block(project / INSTRUCTIONS[client][0]))
             self.assertIs(frontmatter(project / base / "flightcheck-card/SKILL.md").get("disable-model-invocation"), True)
@@ -1188,7 +1189,7 @@ class DocsPackageTests(Fixture):
         start = next(index for index, line in enumerate(lines) if "Available skills" in line)
         end = next((index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")), len(lines))
         section = "\n".join(lines[start:end])
-        for name in SKILLS:
+        for name in README_SKILLS:
             for prefix in ("$", "/"):
                 self.assertRegex(section, re.escape(prefix + name) + r"(?![\w-])", prefix + name)
         rows = "\n".join(line for line in lines[start:end] if line.startswith("|"))
@@ -1242,11 +1243,11 @@ class DocsPackageTests(Fixture):
         with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
             names = stream.getnames()
             packaged = json.loads(stream.extractfile("setup/manifest.json").read())
-        for name in SKILLS:
+        for name in INSTALLED_SKILLS:
             self.assertIn("workflow/skills/" + name + "/SKILL.md", names)
         self.assertEqual([name for name in names if LEGACY in name], [])
         rows = {row[1]: (row[0], row[2]) for row in packaged["files"]}
-        for name in SKILLS:
+        for name in INSTALLED_SKILLS:
             for client, base in CLIENT_ROOTS.items():
                 self.assertEqual(rows.get(base + "/" + name + "/SKILL.md"), ("workflow/skills/" + name + "/SKILL.md", client))
         for name in EXPLICIT_ONLY:

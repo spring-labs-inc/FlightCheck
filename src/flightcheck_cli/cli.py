@@ -870,6 +870,9 @@ def configuration_main(argv, engine=None):
 def main(argv=None):
     os.umask(0o077)
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "benchmark":
+        from .benchmark_cli import main as benchmark_main
+        return benchmark_main(argv[1:])
     if argv and argv[0] == "config":
         return configuration_main(argv[1:])
     if argv and argv[0] == "settings":

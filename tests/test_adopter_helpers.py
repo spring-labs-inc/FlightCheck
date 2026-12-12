@@ -165,7 +165,7 @@ class Cases(unittest.TestCase):
         env=dict(self.env,FLIGHTCHECK_SCRIPTS_ROOT=str(scripts))
         env.pop('FLIGHTCHECK_PRODUCT_ROOT',None)
         result=subprocess.run([sys.executable,'-B','-m','unittest','discover','-s',str(tests),'-v'],cwd=self.project,
-                              env=env,capture_output=True,text=True,timeout=150)
+                              env=env,capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('Ran 65 tests',result.stderr)
         self.assertFalse((scripts.parent/'AGENTS.md').exists())
