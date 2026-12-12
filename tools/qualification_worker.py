@@ -81,13 +81,18 @@ def observe(directory, request, shard):
     native_started = time.monotonic()
     code = int(pytest.main(options, plugins=[plugin]))
     native_finished = time.monotonic()
+    changes = []
     try:
-        changed = before != source_manifest(Path.cwd(), list(SOURCES)) or effective_inputs(Path.cwd()) != inputs
+        if before != source_manifest(Path.cwd(), list(SOURCES)):
+            changes.append("test and fixture files")
+        current = effective_inputs(Path.cwd())
+        changes.extend(sorted(key for key in inputs.keys() | current.keys() if inputs.get(key) != current.get(key)))
     except (OSError, ValueError):
-        changed = True
+        changes.append("post-run input observation unavailable")
+    changed = bool(changes)
     common = dict(schema=1, attempt=request["attempt"], inputs=inputs,
                   pytest_exit_code=code, plugins=plugin.plugins, spec_sha256=spec_sha,
-                  spec_changed=changed, interrupted=plugin.interrupted,
+                  spec_changed=changed, input_changes=changes, interrupted=plugin.interrupted,
                   native_started_monotonic=native_started, native_finished_monotonic=native_finished)
     if shard is None:
         write_json(directory / "native.json", dict(common, inventory=plugin.selected))

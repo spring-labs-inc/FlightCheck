@@ -90,6 +90,38 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def test_installed_runtime_fingerprint_survives_setuptools_import(tmp_path):
+    repo, _ = create_candidate(tmp_path, "def test_fixture(): pass\n")
+    script = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, 'tools')
+from qualify import effective_inputs, sysconfig
+
+initial = effective_inputs(Path.cwd())
+import setuptools
+assert effective_inputs(Path.cwd()) == initial
+
+site = Path(sys.argv[1])
+package = site / 'pytest-9.2.0.dist-info'
+package.mkdir(parents=True)
+(package / 'METADATA').write_text('Name: pytest\\nVersion: 9.2.0\\n')
+package = site / 'sample-1.dist-info'
+package.mkdir()
+metadata = package / 'METADATA'
+metadata.write_text('Name: sample\\nVersion: 1\\n')
+with patch.object(sysconfig, 'get_path', return_value=str(site)):
+    installed_before = effective_inputs(Path.cwd())['runtime']['packages']
+    metadata.write_text('Name: sample\\nVersion: 2\\n')
+    installed_after = effective_inputs(Path.cwd())['runtime']['packages']
+assert installed_before == {'pytest': '9.2.0', 'sample': '1'}
+assert installed_after == {'pytest': '9.2.0', 'sample': '2'}
+"""
+    run_native(repo, [sys.executable, '-B', '-c', script, str(tmp_path / 'site')], check=True)
+
+
 def latest(evidence):
     return evidence / read(evidence / "gate-contributor-suite.json")
 

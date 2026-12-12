@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import uuid
@@ -58,11 +59,15 @@ def effective_inputs(root):
         raise ValueError("Run qualification from the root of the FlightCheck checkout")
     if git(root, "status", "--porcelain=v1", "--untracked-files=all"):
         raise ValueError("Comprehensive qualification requires a clean, committed candidate")
-    python_packages = {
-        distribution.metadata["Name"]: distribution.version
-        for distribution in importlib.metadata.distributions() if distribution.metadata["Name"]
-    }
-    if importlib.metadata.version("pytest") != "9.2.0":
+    # Tests can extend sys.path in the worker, including setuptools' vendored
+    # imports. Reobserve the same interpreter installation before and after pytest.
+    package_roots = list(dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib")))
+    python_packages = {}
+    for distribution in importlib.metadata.distributions(path=package_roots):
+        name = distribution.metadata["Name"]
+        if name:
+            python_packages.setdefault(name, distribution.version)
+    if python_packages.get("pytest") != "9.2.0":
         raise ValueError("Use the pinned contributor tools in requirements.dev.txt")
     commands = {}
     for name in ("git", "node", "pipx"):
@@ -72,7 +77,8 @@ def effective_inputs(root):
             commands[name] = {"path": str(resolved), "sha256": sha256(resolved)}
     runtime = {"python": sys.version, "interpreter": sys.executable,
                "interpreter_sha256": sha256(Path(sys.executable).resolve()),
-               "platform": platform.platform(), "packages": python_packages, "commands": commands}
+               "platform": platform.platform(), "package_roots": package_roots,
+               "packages": python_packages, "commands": commands}
     return {"candidate": git(root, "rev-parse", "HEAD"),
             "tree": git(root, "rev-parse", "HEAD^{tree}"),
             "runtime": runtime, "policy": POLICY, "environment": ambient(),
