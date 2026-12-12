@@ -524,9 +524,17 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(jobs['prepare']['if'], "${{ inputs.mode == 'prepare' }}")
         prepare = jobs['prepare']['steps']
         qualification = next(step for step in prepare if step.get('name') == 'Contributor checks')
+        evidence = next(step for step in prepare if step.get('name') == 'Retain contributor qualification evidence')
         build = next(step for step in prepare if step.get('name') == 'Prepare exact tagged artifacts')
-        self.assertEqual(qualification['run'], 'python -B -m pytest -v -p no:cacheprovider --durations=0 tests')
-        self.assertLess(prepare.index(qualification), prepare.index(build))
+        self.assertEqual(qualification['run'], 'python -B tools/qualify.py --evidence-dir "$RUNNER_TEMP/flightcheck-qualification"')
+        self.assertNotIn('continue-on-error', qualification)
+        self.assertLess(prepare.index(qualification), prepare.index(evidence))
+        self.assertLess(prepare.index(evidence), prepare.index(build))
+        self.assertEqual(evidence['if'], '${{ always() }}')
+        self.assertEqual(evidence['with']['name'], 'flightcheck-qualification')
+        self.assertEqual(evidence['with']['path'], '${{ runner.temp }}/flightcheck-qualification/')
+        self.assertEqual(evidence['with']['if-no-files-found'], 'error')
+        self.assertNotIn('if', build)
         for name, job in jobs.items():
             if name != 'publish':self.assertNotIn('id-token', job.get('permissions', {}))
             for step in job['steps']:

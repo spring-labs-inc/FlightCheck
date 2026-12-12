@@ -58,28 +58,32 @@ def load_installer(path):
     return module
 
 
+def extract_source(archive, root):
+    with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
+        seen = set()
+        for entry in stream.getmembers():
+            name = str(safe_name(entry.name.rstrip("/")))
+            if name in seen:
+                raise ValueError("Duplicate packaged source path")
+            seen.add(name)
+            dest = root / name
+            if entry.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+            elif entry.isfile():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(stream.extractfile(entry).read())
+                dest.chmod(entry.mode & 0o777)
+            else:
+                raise ValueError("Packaged links/special files are unsupported")
+
+
 @contextmanager
 def installer():
     manifest, identity, archive, commit = bundle()
     with tempfile.TemporaryDirectory(prefix="flightcheck-source-") as scratch:
         root = Path(scratch).resolve() / "source"
         root.mkdir()
-        with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
-            seen = set()
-            for entry in stream.getmembers():
-                name = str(safe_name(entry.name.rstrip("/")))
-                if name in seen:
-                    raise ValueError("Duplicate packaged source path")
-                seen.add(name)
-                dest = root / name
-                if entry.isdir():
-                    dest.mkdir(parents=True, exist_ok=True)
-                elif entry.isfile():
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(stream.extractfile(entry).read())
-                    dest.chmod(entry.mode & 0o777)
-                else:
-                    raise ValueError("Packaged links/special files are unsupported")
+        extract_source(archive, root)
         env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         def git(*args, data=None):
             return subprocess.check_output(["git", "--no-optional-locks", "-C", str(root), *args], input=data, env=env, stderr=subprocess.PIPE).decode().strip()

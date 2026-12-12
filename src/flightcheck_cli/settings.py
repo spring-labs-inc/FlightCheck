@@ -972,38 +972,103 @@ def ensure_settings_listener(engine, status, settings, route):
     observed = urlsplit(route["host_url"])
     if observed.hostname not in ("127.0.0.1", "localhost", "::1") or observed.scheme != "http":
         raise ValueError("Expected the supported task loopback listener")
+    deadline = time.monotonic() + 15
     headers = {"Authorization": "Bearer " + settings.token,
                **{"X-FlightCheck-" + k.title(): v for k, v in settings.context.items()}}
+    request = encoded([observed.hostname, observed.port, observed.path.rstrip("/") + "/settings/api/read", headers])
+    # A socket timeout only bounds inactivity. Keep the authorization on
+    # stdin and bound the elapsed time of the whole read-only probe.
+    probe = """
+import json
+import sys
+from http.client import HTTPConnection
+
+host, port, path, headers = json.load(sys.stdin)
+connection = HTTPConnection(host, port)
+try:
+    connection.request("GET", path, headers=headers)
+    response = connection.getresponse()
+    revision = json.load(response).get("service_revision") if response.status == 200 else None
+    json.dump([response.status, revision], sys.stdout)
+finally:
+    connection.close()
+"""
+    timed_out = "Settings listener refresh timed out on the preserved task route"
+
     def current():
-        connection = HTTPConnection(observed.hostname, observed.port, timeout=2)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(timed_out)
         try:
-            connection.request("GET", observed.path.rstrip("/") + "/settings/api/read", headers=headers)
-            result = connection.getresponse(); raw = result.read()
-            if result.status == 404:
-                return False
-            if result.status != 200:
-                raise ValueError("Settings configuration is unavailable; reconcile its reported conflict before opening it")
-            return json.loads(raw).get("service_revision") == SERVICE_REVISION
-        finally:
-            connection.close()
+            result = subprocess.run([sys.executable, "-I", "-B", "-c", probe], input=request,
+                                    capture_output=True, timeout=remaining)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(timed_out) from error
+        if time.monotonic() >= deadline:
+            raise ValueError(timed_out)
+        if result.returncode:
+            raise ValueError("Settings listener probe failed on the preserved task route")
+        code, revision = json.loads(result.stdout)
+        if code == 404:
+            return False
+        if code != 200:
+            raise ValueError("Settings configuration is unavailable; reconcile its reported conflict before opening it")
+        return revision == SERVICE_REVISION
     if current():
         return
     base = Path(engine.__file__).resolve().parent
     assets = base / "status-card" if base.name == ".flightcheck" else base.parent / "status-card"
     sys.path.insert(0, str(assets))
     import fcntl, maintainer
+    endpoint_path = status.parent / "endpoint.json"
+
+    def read_snapshot():
+        with status.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            return stream.read(), (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
     with (status.parent / "listener.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        endpoint = maintainer.read_json(status.parent / "endpoint.json")
-        data = maintainer.read_json(status)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Settings listener refresh timed out waiting for the recorded listener")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(0.05, remaining))
+        before = read_snapshot()
+        endpoint = maintainer.read_json(endpoint_path)
+        data = json.loads(before[0])
+        changed = "Task listener changed; prepare the exact Settings session again"
         if endpoint.get("port") != observed.port or data.get("task") != settings.task or data.get("candidate") != route.get("candidate"):
-            raise ValueError("Task listener changed; prepare the exact Settings session again")
+            raise ValueError(changed)
+        def confirm():
+            return (maintainer.read_json(endpoint_path) == endpoint
+                    and read_snapshot() == before
+                    and time.monotonic() < deadline)
+
+        def commit_endpoint(replacement):
+            with maintainer.publication_lock(status.parent, immediate=True) as acquired:
+                if not acquired or not confirm():
+                    raise ValueError(changed)
+                maintainer.write_json(endpoint_path, replacement)
+
         if not current():
-            maintainer.stop_outdated_listener(status, data, endpoint)
-            endpoint = maintainer.start_listener(status, data, endpoint["port"])
-            maintainer.write_json(status.parent / "endpoint.json", endpoint)
+            # The stop helper runs confirm under the publication lock, after
+            # inspecting process ownership and immediately before any signal.
+            if not maintainer.stop_outdated_listener(status, data, endpoint, confirm=confirm, deadline=deadline):
+                raise ValueError(changed)
+            if not confirm():
+                raise ValueError(changed)
+            endpoint = maintainer.start_listener(status, data, endpoint["port"], deadline=deadline,
+                                                 commit_endpoint=commit_endpoint)
         if not current():
             raise ValueError("Current Settings handler is unavailable on the preserved task route")
+        with maintainer.publication_lock(status.parent, immediate=True) as acquired:
+            if not acquired or not confirm():
+                raise ValueError(changed)
+
 
 
 def configuration_status(service):

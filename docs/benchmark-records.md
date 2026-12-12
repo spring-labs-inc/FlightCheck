@@ -2,6 +2,41 @@
 
 Copy these fields into the private experiment records. Replace the descriptions with actual values. Freeze the planned manifest and briefs before launch. Keep observations and deviations in the results. Record unavailable observations explicitly.
 
+## CLI outputs
+
+The controller retains `plan.json` with the ordered schedule and approval digest and
+`state.json` with readiness, paired slot outcomes, dispatch events, checkpoints, and
+native check and grader receipt references. Private records retain original provider
+and reviewer outputs where available. An interrupted attempt retains its earlier
+candidate and history, and resumed observations append to the original slot.
+Validation rejections retain the original submission and reason. A corrected
+submission from the same verified worker stays on that slot's clock. If an
+ordered block stops early, retained outcomes and undispatched slots show how
+far the controller got. Status identifies the attempted and pending slots in a
+partial block. The stopped operation and reason explain the interruption.
+Claude schema failures retain the role, operation, validation reason, and
+SHA-256 of the original private response receipt. The report JSON records
+the receipt filename under `provider_failures`; the private state retains its
+full path. The receipt holds the original native response separately from the
+report.
+
+The generated HTML and JSON share a sanitized projection of the same records.
+They show per-arm totals and matched pairs, actual final verdict, independent
+grade, missed defects by source, and a separate independent post-flight review.
+Read completion and correctness separately. A slot can reach the measured
+endpoint and still contain a missed defect. When correctness evidence or an
+audit is unavailable, the report retains the observed completion and records
+that gap.
+Unavailable usage remains explicit. API estimates, where supported by attributed
+billable counters and a documented rate table, stay separate from actual billing.
+
+The JSON retains total quota wait as `quota_wait_minutes`. Each attempt also
+records `measured_quota_wait_minutes` within its wall time and
+`audit_quota_wait_minutes` for the post-flight review. Paired endpoint timing
+ends before the post-flight review begins. The default measured attempt ceiling
+is 150 active minutes excluding quota waits. The default campaign ceiling is
+eight elapsed hours, and the audit uses its remaining time.
+
 ## Manifest
 
 | Field | Planned value |

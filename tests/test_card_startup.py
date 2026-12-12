@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 import shutil
 import tempfile
 
@@ -67,13 +68,27 @@ class StartupTests(unittest.TestCase):
         detail_path=self.root/'fixture-details.json';detail_path.write_text(json.dumps(details))
         return detail_path
 
+    @staticmethod
+    def prepare_fixture(argv, **options):
+        # The fixture's background publisher can briefly hold card.lock. Retry
+        # only that readiness response before testing the configured outcome.
+        result = subprocess.run(argv, **options)
+        deadline = time.monotonic() + 3
+        while (result.returncode == 1
+               and 'Card publication is busy; prepare the current checkout again' in result.stdout
+               and time.monotonic() < deadline):
+            time.sleep(0.05)
+            result = subprocess.run(argv, **options)
+        return result
+
     def api(self, command, *args, expected=0, env=None, cwd=None):
         if command == "prepare" and "--context" not in args:
             args=['--details',str(self.write_details()),*args]
-        result = subprocess.run([sys.executable, "-B", str(self.checkout / "status-card/reply.py"),
-                                 command, "--task", "test-change", *args],
-                                cwd=cwd or self.checkout, env=env or self.env,
-                                capture_output=True, text=True, timeout=20)
+        run = StartupTests.prepare_fixture if command == 'prepare' else subprocess.run
+        result = run([sys.executable, "-B", str(self.checkout / "status-card/reply.py"),
+                      command, "--task", "test-change", *args],
+                     cwd=cwd or self.checkout, env=env or self.env,
+                     capture_output=True, text=True, timeout=20)
         for p in self.state.glob("*/tasks/*/endpoint.json"):
             self.listeners.add(json.loads(p.read_text())["pid"])
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -103,6 +118,31 @@ class StartupTests(unittest.TestCase):
                 return
             time.sleep(.02)
         self.fail("Listener did not stop")
+
+    def test_prepare_fixture_retries_native_publication_contention(self):
+        self.api('prepare')
+        details = self.write_details()
+        argv = [sys.executable, '-B', str(self.checkout / 'status-card/reply.py'),
+                'prepare', '--task', 'test-change', '--details', str(details)]
+        native_run = subprocess.run
+        first = []
+        with (self.directory() / 'card.lock').open('a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+
+            def release_after_observation(*args, **options):
+                result = native_run(*args, **options)
+                if not first:
+                    first.append(result)
+                    fcntl.flock(held, fcntl.LOCK_UN)
+                return result
+
+            with patch.object(subprocess, 'run', side_effect=release_after_observation):
+                prepared = self.prepare_fixture(argv, cwd=self.checkout, env=self.env,
+                                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(first[0].returncode, 1)
+        self.assertIn('Card publication is busy', json.loads(first[0].stdout)['error'])
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        self.assertEqual(json.loads(prepared.stdout)['publication'], 'verified')
 
     def test_local_startup_recovers_and_failure_has_no_clickable_footer(self):
         first = self.api('prepare')
@@ -231,7 +271,8 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
         command=[sys.executable,'-B',str(self.checkout/'status-card/connect.py'),'--ssh','worker-fixture',
                  '--checkout',str(self.checkout),'--card-dir','status-card','--remote-python',sys.executable,
                  '--remote-state-dir',str(self.state),'--task','test-change','--local-port',str(self.local_port),*extra]
-        result=subprocess.run(command,cwd=self.root,env=env or self.connector_env,capture_output=True,text=True,timeout=40)
+        result = StartupTests.prepare_fixture(command, cwd=self.root, env=env or self.connector_env,
+                                              capture_output=True, text=True, timeout=40)
         for p in self.state.glob('*/tasks/*/endpoint.json'):
             self.listeners.add(json.loads(p.read_text())['pid'])
         self.assertEqual(result.returncode,expected,result.stdout+result.stderr)

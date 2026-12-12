@@ -41,7 +41,15 @@ jobs:
       - name: Contributor checks
         env:
           TMPDIR: ${{ runner.temp }}
-        run: python -B -m pytest -v -p no:cacheprovider --durations=0 tests
+        run: python -B tools/qualify.py --evidence-dir "$RUNNER_TEMP/flightcheck-qualification"
+      - name: Retain contributor qualification evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flightcheck-qualification
+          path: ${{ runner.temp }}/flightcheck-qualification/
+          if-no-files-found: error
+          retention-days: 30
       - name: Prepare exact tagged artifacts
         env:
           VERSION_TAG: ${{ inputs.tag }}

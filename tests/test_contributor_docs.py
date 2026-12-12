@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 import yaml
@@ -111,10 +113,39 @@ class ContributorDocsTests(unittest.TestCase):
             'tests/test_contributor_docs.py',
         ])
         self.assertTrue(all((ROOT / node.split('::')[0]).is_file() for node in fast[7:]))
-        comprehensive = ['python3', '-B', '-m', 'pytest', '-v', '-p', 'no:cacheprovider', '--durations=0', 'tests']
+        comprehensive = ['python3', '-B', 'tools/qualify.py', '--evidence-dir', '/private/flightcheck-qualification']
         self.assertIn(comprehensive, commands)
+        self.assertTrue((ROOT / comprehensive[2]).is_file())
         workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
-        checks = next(step for step in workflow['jobs']['prepare']['steps']
-                      if step.get('name') == 'Contributor checks')
-        self.assertEqual(shlex.split(checks['run']), ['python', *comprehensive[1:]])
+        prepare = workflow['jobs']['prepare']
+        steps = prepare['steps']
+        checks = next(step for step in steps if step.get('name') == 'Contributor checks')
+        retained = next(step for step in steps if step.get('name') == 'Retain contributor qualification evidence')
+        build = next(step for step in steps if step.get('name') == 'Prepare exact tagged artifacts')
+        self.assertEqual(shlex.split(checks['run']), ['python', *comprehensive[1:-1],
+                                                   '$RUNNER_TEMP/flightcheck-qualification'])
+        self.assertEqual(prepare['if'], "${{ inputs.mode == 'prepare' }}")
+        self.assertLess(steps.index(checks), steps.index(retained))
+        self.assertLess(steps.index(retained), steps.index(build))
+        self.assertEqual(retained['if'], '${{ always() }}')
+        self.assertNotIn('continue-on-error', checks)
+        self.assertNotIn('if', build)
+
+        with tempfile.TemporaryDirectory(prefix='flightcheck-fast-path-') as folder:
+            fixture = Path(folder) / 'tests'
+            fixture.mkdir()
+            (fixture / 'test_contributor_efficiency.py').write_text(
+                'import unittest\n\n'
+                'class ContributorEfficiencyTests(unittest.TestCase):\n'
+                '    def test_native_timing_and_identity_reporting(self):\n'
+                '        self.fail("fast check fixture failure")\n'
+            )
+            (fixture / 'test_contributor_docs.py').write_text('def test_selected_docs():\n    pass\n')
+            (fixture / 'test_unselected.py').write_text('def test_unselected():\n    raise AssertionError\n')
+            environment = {key: value for key, value in os.environ.items() if not key.startswith('PYTEST_')}
+            result = subprocess.run([sys.executable, *fast[1:]], cwd=folder, env=environment,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(f'FAILED {fast[7]}', result.stdout)
+            self.assertIn('1 failed, 1 passed', result.stdout)
         self.assertIn('CONTRIBUTING.md', (ROOT / 'AGENTS.md').read_text())

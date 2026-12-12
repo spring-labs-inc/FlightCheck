@@ -17,7 +17,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from task_details import task_id
-from task_status import VERDICTS, chat_status, normalize, publish_locked, read_task, task_path, validate_task_url
+from task_status import (VERDICTS, chat_status, normalize, publication_lock, publish_locked, read_task, task_path,
+                         validate_task_url)
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 QUOTE_PREFIX = re.compile(r" {0,3}> ?")
@@ -230,35 +231,46 @@ def card_matches(status, data):
             and list(status.get("stages", {})) == list(data.get("stages", {})))
 
 
-def stop_outdated_listener(snapshot, data, endpoint):
+def stop_outdated_listener(snapshot, data, endpoint, *, confirm, deadline):
     pid, port = endpoint.get("pid"), endpoint["port"]
     if type(pid) is not int or pid < 2:
         raise ValueError("The outdated card listener has no recorded process ID")
-    process = subprocess.run(
-        ["ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "command="],
-        capture_output=True, text=True,
-    )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("Listener recovery authorization expired before process inspection")
+    try:
+        process = subprocess.run(
+            ["ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "command="],
+            capture_output=True, text=True, timeout=remaining,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError("Listener recovery timed out during process inspection") from error
     if process.returncode == 1 and not process.stdout.strip() and not process.stderr.strip():
-        return
+        return True
     process.check_returncode()
     fields = process.stdout.strip().split(maxsplit=1)
     suffixes = tuple(f"/status-card/serve.py --port {argument} --task-status {snapshot}"
                      for argument in (0, port))
     if len(fields) != 2 or fields[0] != str(os.geteuid()) or not fields[1].endswith(suffixes):
         raise ValueError("The recorded process does not match the outdated card listener")
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if current_card(data["task"], port, data["candidate"]) is None:
-            return
-        time.sleep(0.05)
+    # Inspect the process before locking. Only the final snapshot check and
+    # signal need to share the publication lock.
+    with publication_lock(snapshot.parent, immediate=True) as acquired:
+        if not acquired or not confirm():
+            return False
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+    deadline = min(deadline, time.monotonic() + 5)
+    while (remaining := deadline - time.monotonic()) > 0:
+        if current_card(data["task"], port, data["candidate"], timeout=remaining) is None:
+            return True
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
     raise ValueError("The outdated card listener did not stop")
 
 
-def start_listener(snapshot, data, port, deadline=None):
+def start_listener(snapshot, data, port, deadline=None, *, commit_endpoint=None):
     server = Path(__file__).with_name("serve.py")
     if deadline is not None and time.monotonic() >= deadline:
         raise ValueError("Listener recovery authorization expired before startup")
@@ -287,7 +299,11 @@ def start_listener(snapshot, data, port, deadline=None):
                               timeout=min(2, max(0, deadline - time.monotonic())))
         if (port and actual_port != port) or not status or not card_matches(status, data):
             raise ValueError("Card listener did not serve the current task")
-        return {"port": actual_port, "pid": process.pid}
+        endpoint = {"port": actual_port, "pid": process.pid}
+        if commit_endpoint is not None:
+            # A declined publication uses the normal provisional-process cleanup.
+            commit_endpoint(endpoint)
+        return endpoint
     except BaseException:
         process.terminate()
         try:

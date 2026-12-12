@@ -267,6 +267,144 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual((self.directory / "status.json").read_bytes(), before)
         self.assertNotIn(str(self.root), json.dumps(self.observe()))
 
+    def test_healthy_listener_survives_publication_during_probe(self):
+        endpoint = {"port": 31337, "pid": 123456}
+        maintainer.write_json(self.directory / "endpoint.json", endpoint)
+        for boundary in ("publish after GET", "publish before GET", "restore during both probes"):
+            with self.subTest(boundary=boundary):
+                self.publish(self.details)
+                before = self.observe()
+                overlapping = 2 if boundary == "restore during both probes" else 1
+                response = before
+                if boundary == "publish before GET":
+                    response = None
+
+                def probe(*args, **kwargs):
+                    nonlocal response
+                    if probe_mock.call_count <= overlapping:
+                        path = self.directory / "status.json"
+                        saved = self.read()
+                        # The retained HTTP fixture writes malformed details
+                        # directly, preserving the original publication clock.
+                        damaged = {**saved, "checks": []}
+                        maintainer.write_json(path, damaged)
+                        if boundary == "restore during both probes":
+                            response = self.observe()
+                            maintainer.write_json(path, saved)
+                        return response
+                    return self.observe()
+
+                with patch.object(progress.time, "time", return_value=self.clock), \
+                        patch.object(maintainer, "current_card", side_effect=probe) as probe_mock, \
+                        patch.object(maintainer, "stop_outdated_listener") as stop, \
+                        patch.object(maintainer, "start_listener", return_value={**endpoint, "pid": 654321}) as start:
+                    self.assertEqual(progress.recover_listener(self.directory, "test-change"), endpoint)
+                self.assertEqual(probe_mock.call_count, overlapping + 1)
+                stop.assert_not_called()
+                start.assert_not_called()
+                self.assertEqual(maintainer.read_json(self.directory / "endpoint.json"), endpoint)
+
+    def test_stable_stale_listener_is_replaced(self):
+        endpoint = {"port": 31337, "pid": 123456}
+        replacement = {**endpoint, "pid": 123457}
+        maintainer.write_json(self.directory / "endpoint.json", endpoint)
+        stale = self.observe()
+        self.publish({**self.details, "links_unavailable": {"issue": "New publication", "pr": "No PR."}})
+        self.assertFalse(maintainer.card_matches(stale, self.read()))
+        process = subprocess.CompletedProcess(
+            args=[], returncode=0,
+            stdout=f"{os.geteuid()} python /fixture/status-card/serve.py --port {endpoint['port']} "
+                   f"--task-status {self.directory / 'status.json'}\n",
+            stderr="",
+        )
+        with patch.object(progress.time, "time", return_value=self.clock), \
+                patch.object(maintainer, "current_card", side_effect=[stale, stale, None]) as probe, \
+                patch.object(maintainer, "subprocess", wraps=subprocess) as process_api, \
+                patch.object(maintainer.os, "kill") as signal, \
+                patch.object(maintainer, "start_listener", return_value=replacement) as start:
+            process_api.run.return_value = process
+            self.assertEqual(progress.recover_listener(self.directory, "test-change"), replacement)
+        self.assertEqual(probe.call_count, 3)
+        signal.assert_called_once_with(endpoint["pid"], maintainer.signal.SIGTERM)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[2], endpoint["port"])
+        self.assertEqual(maintainer.read_json(self.directory / "endpoint.json"), replacement)
+
+    def test_publication_churn_defers_automatic_listener_recovery(self):
+        endpoint = {"port": 31337, "pid": 123456}
+        for initial_bind_error in (False, True):
+            with self.subTest(initial_bind_error=initial_bind_error):
+                self.publish(self.details)
+                maintainer.write_json(self.directory / "endpoint.json", endpoint)
+                maintainer.write_json(self.directory / "monitor.json", {"token": "fixture"})
+                revisions = []
+
+                def publish_during_probe(*args, **kwargs):
+                    if initial_bind_error and probe.call_count == 1:
+                        return None
+                    observed = self.observe()
+                    self.publish(self.details)
+                    revisions.append((observed["freshness"]["revision"], self.read()["freshness"]["revision"]))
+                    return observed
+
+                recovery = progress.ListenerRecovery(self.directory, "fixture")
+                with patch.object(progress.time, "time", return_value=self.clock), \
+                        patch.object(maintainer, "current_card", side_effect=publish_during_probe) as probe, \
+                        patch.object(maintainer, "stop_outdated_listener") as stop, \
+                        patch.object(maintainer, "start_listener", side_effect=ValueError("port occupied")) as start:
+                    recovery._run("test-change")
+                    self.assertEqual(probe.call_count, progress.RECOVERY_ATTEMPTS)
+                    self.assertFalse(recovery.exhausted)
+                    self.assertNotIn("recovery_error", maintainer.read_json(self.directory / "monitor.json"))
+                    settled = self.observe()
+                    self.assertEqual(settled["freshness"]["state"], "active")
+                    self.assertEqual(settled["freshness"]["revision"], revisions[-1][1])
+                    probe.side_effect = None
+                    probe.return_value = settled
+                    self.assertEqual(progress.recover_listener(self.directory, "test-change"), endpoint)
+                self.assertEqual(len(revisions), progress.RECOVERY_ATTEMPTS - int(initial_bind_error))
+                self.assertTrue(all(served + 1 == committed for served, committed in revisions))
+                stop.assert_not_called()
+                if initial_bind_error:
+                    start.assert_called_once()
+                    self.assertEqual(start.call_args.args[2], endpoint["port"])
+                else:
+                    start.assert_not_called()
+                self.assertEqual(maintainer.read_json(self.directory / "endpoint.json"), endpoint)
+
+    def test_listener_stop_rechecks_snapshot_after_process_inspection(self):
+        endpoint = {"port": 31337, "pid": 123456}
+        maintainer.write_json(self.directory / "endpoint.json", endpoint)
+        stale = self.observe()
+        self.publish({**self.details, "links_unavailable": {"issue": "New publication", "pr": "No PR."}})
+
+        def inspect_process(*args, **kwargs):
+            self.publish(self.details)
+            return subprocess.CompletedProcess(
+                args=[], returncode=0,
+                stdout=f"{os.geteuid()} python /fixture/status-card/serve.py --port {endpoint['port']} "
+                       f"--task-status {self.directory / 'status.json'}\n",
+                stderr="",
+            )
+
+        def probe(*args, **kwargs):
+            if probe_mock.call_count <= 2:
+                return stale
+            return self.observe()
+
+        with patch.object(progress.time, "time", return_value=self.clock), \
+                patch.object(maintainer, "current_card", side_effect=probe) as probe_mock, \
+                patch.object(maintainer, "subprocess", wraps=subprocess) as process_api, \
+                patch.object(maintainer.os, "kill") as signal, \
+                patch.object(maintainer, "start_listener", return_value={**endpoint, "pid": 654321}) as start:
+            process_api.run.side_effect = inspect_process
+            self.assertEqual(progress.recover_listener(self.directory, "test-change"), endpoint)
+        self.assertEqual(probe_mock.call_count, 3)
+        process_api.run.assert_called_once()
+        signal.assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(maintainer.read_json(self.directory / "endpoint.json"), endpoint)
+
     def test_source_publication_during_recovery(self):
         self.clock = time.time()
         self.publish(self.details)

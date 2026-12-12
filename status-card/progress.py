@@ -286,13 +286,22 @@ def selected_activity(checkout, candidate, activity_id, name):
     return Activity(directory, selected, candidate, activity_id, "check", name)
 
 
+class ListenerProbeInconclusive(ValueError):
+    """Publication changed before listener recovery could safely act."""
+
+
 def recover_listener(directory, task, expected_candidate=None, *, allow_incomplete=False):
     """Restore only the recorded endpoint. This never publishes or extends a lease."""
     import maintainer
     directory = Path(directory)
     deadline = time.monotonic() + RECOVERY_SECONDS
+    snapshot_path = directory / "status.json"
     expiry = None
     lease_deadline = None
+
+    def publication_stamp():
+        observation = snapshot_path.stat()
+        return observation.st_dev, observation.st_ino, observation.st_mtime_ns, observation.st_ctime_ns
 
     def authorized():
         nonlocal expiry, lease_deadline
@@ -328,20 +337,41 @@ def recover_listener(directory, task, expected_candidate=None, *, allow_incomple
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("No recorded listener route to recover")
         error = None
+        possible_stale_snapshot = None
+        inconclusive = False
         for _ in range(RECOVERY_ATTEMPTS):
-            data = authorized()
+            authorized()
             if time.monotonic() >= deadline:
                 break
             with locked(directory):
-                data = authorized()
+                probe_stamp = publication_stamp()
+                before = authorized()
                 endpoint = maintainer.read_json(directory / "endpoint.json")
-            current = maintainer.current_card(task, port, data["candidate"],
+            current = maintainer.current_card(task, port, before["candidate"],
                                              timeout=min(2, deadline - time.monotonic(), lease_deadline - time.monotonic()))
             data = authorized()
             if current and maintainer.card_matches(current, data):
                 return endpoint
+            inconclusive = True
+            if before != data or probe_stamp != publication_stamp():
+                possible_stale_snapshot = None
+                continue
             if current:
-                maintainer.stop_outdated_listener(directory / "status.json", data, endpoint)
+                # Confirm two mismatches against the same publication. The
+                # file stamp detects a temporary snapshot whose contents were restored.
+                observation = (probe_stamp, data)
+                if possible_stale_snapshot != observation:
+                    possible_stale_snapshot = observation
+                    continue
+                if not maintainer.stop_outdated_listener(
+                        snapshot_path, data, endpoint,
+                        confirm=lambda: (authorized() == data and publication_stamp() == probe_stamp
+                                         and time.monotonic() < deadline),
+                        deadline=min(deadline, lease_deadline)):
+                    possible_stale_snapshot = None
+                    continue
+            possible_stale_snapshot = None
+            inconclusive = False
             try:
                 data = authorized()
                 # start_listener never kills an existing port owner. A failed
@@ -354,6 +384,8 @@ def recover_listener(directory, task, expected_candidate=None, *, allow_incomple
                 return endpoint
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 error = exc
+        if inconclusive:
+            raise ListenerProbeInconclusive("Card publication did not settle during listener verification. Try again.")
         raise ValueError("Listener recovery needs action on the preserved route: " + str(error or "deadline exceeded"))
 
 
@@ -383,6 +415,9 @@ class ListenerRecovery:
         import maintainer
         try:
             recover_listener(self.directory, task)
+        except ListenerProbeInconclusive:
+            # The next monitor pass can retry once publication settles.
+            return
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.exhausted = True
             with locked(self.directory):
