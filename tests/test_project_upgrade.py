@@ -748,8 +748,8 @@ registry.save(historical, expected_revision=None)
         private_before = snapshot(registry)
         evidence = snapshot(self.evidence)
         command = self.candidate_tool / "bin/flightcheck"
-        preview = self.invoke((command, "upgrade", "preview", self.root, "--registry", registry, "--json"),
-                              timeout=8)
+        preview = self.invoke((command, "upgrade", "preview", self.root, "--registry", registry,
+                               "--plan", self.area / "colliding-registry-preview.json", "--json"), timeout=8)
         report = json.loads(preview.stdout)
         refusal = report
         if preview.returncode == 0 and "plan" in report and not report.get("conflicts"):
