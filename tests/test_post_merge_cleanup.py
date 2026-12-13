@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import stat
+import subprocess
 import tarfile
 import unittest
 from unittest.mock import patch
@@ -70,7 +71,8 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     cleanup = self.registry.get("fixture")["cleanup"]
                     events = cleanup["operations"]
                     dispatch = events[-1]
-                    self.assertEqual(dispatch["event"], "dispatch", events)
+                    self.assertEqual(dispatch["event"], "dispatch_ready", events)
+                    self.assertFalse(dispatch["attempted"])
                     intent = next(event for event in events[:-1] if event["event"] == "intent"
                                   and event["operation_id"] == dispatch["operation_id"])
                     self.assertEqual(intent["expected_oid"], self.head)
@@ -90,6 +92,8 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assert_worker_absent()
             self.assertIsNone(self.remote_tip())
             self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "closed")
+            operations = self.registry.get("fixture")["cleanup"]["operations"]
+            self.assertEqual(sum(event["event"] == "dispatch" and event["attempted"] for event in operations), 3)
             self.assertEqual(self.finish()["status"], "cleanup complete")
 
     def absent_evidence(self):
@@ -110,14 +114,19 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             "archive": {"reference": str(archive), "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()},
             "manifest": manifest})
         readback = self.area / "original-remote-readback.tsv"
-        readback.write_text(self.remote_tip() + "\t" + self.ref + "\n")
+        endpoint = self.git(self.root, "remote", "get-url", "--push", "origin")
+        readback.write_text(self.git(self.root, "ls-remote", "--refs", endpoint, self.ref) + "\n")
         observation = {"reference": str(readback), "sha256": hashlib.sha256(readback.read_bytes()).hexdigest()}
+        repository = self.registry.get("fixture")["repository"]
+        capture = self.evidence("original-endpoint-capture.json", {"schema": 1, "repository": repository,
+            "endpoint": endpoint, "ref": self.ref, "oid": self.head, "exit_code": 0, "cwd": str(self.root),
+            "capture_reference": "Disposable Git observation before removal",
+            "argv": ["git", "ls-remote", "--refs", endpoint, self.ref], "stdout": observation})
         observed = self.evidence("original-observation.json", {"flight": "fixture", "remote_name": "origin",
-            "repository": self.registry.get("fixture")["repository"], "remote_ref": self.ref,
-            "endpoint": self.git(self.root, "remote", "get-url", "--push", "origin"),
+            "repository": repository, "remote_ref": self.ref, "endpoint": endpoint,
             "head": self.head, "local": self.local_tip(),
             "remote": self.remote_tip(), "merge": self.merge, "worktree": str(self.source), "git_admin": str(self.admin),
-            "observations": [observation]})
+            "remote_readback": capture, "observations": [observation]})
         return {"pre_removal": observed, "handoff": self.handoff(), "original_worktree": backup}
 
     def provider_remote_deletion(self):
@@ -322,6 +331,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(result["status"], "merged with cleanup pending", result)
             outcomes = [row for row in self.registry.get("fixture")["cleanup"]["operations"] if row["event"] == "outcome"]
             self.assertEqual([row["state"] for row in outcomes], ["unknown"])
+            self.assertTrue(outcomes[0]["attempted"])
             retry = self.finish()
             self.assertEqual(retry["status"], "cleanup complete", retry)
             outcomes = [row for row in self.registry.get("fixture")["cleanup"]["operations"] if row["event"] == "outcome"]
@@ -335,7 +345,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             persist = self.life._persist
 
             def interrupt_before_dispatch(registry, flight, binding, event=None, *args, **kwargs):
-                if event and event["event"] == "dispatch" and event.get("stage"):
+                if event and event["event"] in ("dispatch_ready", "dispatch") and event.get("stage"):
                     raise KeyboardInterrupt("Fixture stops after staging and before recording dispatch")
                 return persist(registry, flight, binding, event, *args, **kwargs)
 
@@ -351,6 +361,125 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(result["status"], "cleanup complete", result)
             self.assert_worker_absent()
             self.assertFalse(stage.parent.exists())
+
+    def test_ready_marker_guards_the_staged_path_against_a_replacement(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            git = self.life._git
+            spare = self.area / "replacement"
+            displaced = self.area / "displaced-original"
+            self.git(self.root, "worktree", "add", "--detach", str(spare), self.head)
+            spare_admin = Path(self.git(spare, "rev-parse", "--absolute-git-dir"))
+            attempts = []
+
+            def try_swap_after_ready(root, *args, **kwargs):
+                if args[:2] == ("worktree", "remove"):
+                    ready = self.registry.get("fixture")["cleanup"]["operations"][-1]
+                    self.assertEqual(ready["event"], "dispatch_ready")
+                    self.assertFalse(ready["attempted"])
+                    stage = Path(args[-1])
+                    for intervention in (("move", str(stage), str(displaced)),
+                                         ("add", "--detach", str(stage), self.head)):
+                        result = subprocess.run(["git", "-C", str(self.root), "worktree", *intervention],
+                                                env=self.env, capture_output=True, text=True, check=False)
+                        attempts.append(result.returncode)
+                    self.assertEqual(self.git(stage, "rev-parse", "--absolute-git-dir"), str(self.admin))
+                return git(root, *args, **kwargs)
+
+            with patch.object(self.life, "_git", side_effect=try_swap_after_ready):
+                result = self.finish()
+            self.assertEqual(len(attempts), 2)
+            self.assertTrue(all(attempts))
+            self.assertEqual(result["status"], "cleanup complete", result)
+            self.assertTrue(spare_admin.is_dir())
+            self.assertEqual(self.git(spare, "rev-parse", "HEAD"), self.head)
+            self.assertFalse(displaced.exists())
+
+    def test_interruption_after_ready_marker_cannot_claim_external_removal(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            persist = self.life._persist
+
+            def stop_after_ready(registry, flight, binding, event=None, *args, **kwargs):
+                result = persist(registry, flight, binding, event, *args, **kwargs)
+                if event and event["event"] in ("dispatch_ready", "dispatch") and event.get("stage"):
+                    raise KeyboardInterrupt("Fixture stops after durable readiness before process launch")
+                return result
+
+            with patch.object(self.life, "_persist", side_effect=stop_after_ready), self.assertRaises(KeyboardInterrupt):
+                self.finish()
+            events = self.registry.get("fixture")["cleanup"]["operations"]
+            self.git(self.root, "worktree", "remove", events[-1]["stage"]["path"])
+            result = self.finish()
+            self.assertEqual(result["status"], "merged with cleanup pending", result)
+            self.assertIn("without recorded dispatch", " ".join(result["blockers"]))
+            self.assertEqual([event["event"] for event in events], ["intent", "dispatch_ready"])
+            self.assertFalse(events[-1]["attempted"])
+            self.assertEqual(self.local_tip(), self.head)
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "merged")
+
+    def test_recreated_staging_path_after_ready_marker_is_preserved(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            persist = self.life._persist
+            replacement = None
+            detached = self.area / "moved-staging"
+
+            def replace_stage_parent(registry, flight, binding, event=None, *args, **kwargs):
+                nonlocal replacement
+                result = persist(registry, flight, binding, event, *args, **kwargs)
+                if event and event["event"] in ("dispatch_ready", "dispatch") and event.get("stage"):
+                    stage = Path(event["stage"]["path"])
+                    stage.parent.rename(detached)
+                    stage.parent.mkdir(mode=0o700)
+                    self.git(self.root, "worktree", "repair", str(detached / stage.name))
+                    self.git(self.root, "worktree", "add", "--detach", str(stage), self.head)
+                    replacement = stage
+                return result
+
+            with patch.object(self.life, "_persist", side_effect=replace_stage_parent):
+                result = self.finish()
+            self.assertIsNotNone(replacement, result)
+            self.assertTrue(replacement.is_dir())
+            self.assertNotEqual(Path(self.git(replacement, "rev-parse", "--absolute-git-dir")), self.admin)
+            self.assertEqual(Path(self.git(detached / replacement.name, "rev-parse", "--absolute-git-dir")), self.admin)
+            self.assertEqual(result["status"], "merged with cleanup pending", result)
+            events = self.registry.get("fixture")["cleanup"]["operations"]
+            self.assertEqual([event["event"] for event in events], ["intent", "dispatch_ready", "outcome"])
+            self.assertFalse(events[-1]["attempted"])
+            self.assertEqual(self.remote_tip(), self.head)
+
+    def test_invalid_or_protected_direct_apply_cannot_restore_staged_worker(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            persist = self.life._persist
+
+            def stop_before_ready(registry, flight, binding, event=None, *args, **kwargs):
+                if event and event["event"] in ("dispatch_ready", "dispatch") and event.get("stage"):
+                    raise KeyboardInterrupt("Fixture leaves the verified worker staged")
+                return persist(registry, flight, binding, event, *args, **kwargs)
+
+            with patch.object(self.life, "_persist", side_effect=stop_before_ready), self.assertRaises(KeyboardInterrupt):
+                self.finish()
+            events = self.registry.get("fixture")["cleanup"]["operations"]
+            stage = Path(events[0]["stage"]["path"])
+            arguments = {"client_state": self.client_state, "preservation": self.saved_assets}
+            plan = self.life.plan(self.root, self.registry, "fixture", policy=self.policy, **arguments)
+            with self.assertRaisesRegex(ValueError, "plan identities changed"):
+                self.life.apply(self.root, self.registry, "fixture", dict(plan, plan_sha256="0" * 64),
+                                policy=self.policy, **arguments)
+            policy = dict(self.policy, protected_branches=[*self.policy["protected_branches"], self.topic])
+            result = self.life.apply(self.root, self.registry, "fixture", plan, policy=policy, **arguments)
+            self.assertIn("protected", " ".join(result["blockers"]))
+            self.assertFalse(self.source.exists())
+            self.assertEqual(self.git(stage, "rev-parse", "--absolute-git-dir"), str(self.admin))
+            self.assertEqual(self.registry.get("fixture")["cleanup"]["operations"], events)
+            self.assertEqual(self.finish()["status"], "cleanup complete")
 
     def test_registered_replay_rejects_recreated_ref(self):
         with self.landing_world():
@@ -392,6 +521,11 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
         with self.landing_world():
             self.merged_for_retention()
             evidence = self.absent_evidence()
+            named_readback = self.area / "named-origin.tsv"
+            named_readback.write_text(self.git(self.root, "ls-remote", "--refs", "origin", self.ref) + "\n")
+            mirror = self.area / "historical-mirror.git"
+            self.git(self.root, "init", "--bare", str(mirror))
+            self.git(self.root, "push", str(mirror), self.head + ":" + self.ref)
             self.remove_outside_lifecycle()
             original = self.registry.get("fixture")
             start = len(self.git_calls.read_text().splitlines())
@@ -402,12 +536,32 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     evidence["pre_removal"] = self.evidence("wrong-remote.json", dict(observation, **update))
                     result = self.retrospective(evidence, expected=2)
                     self.assertIn("exact remote endpoint/ref", " ".join(result["blockers"]))
-            without_observations = {key: value for key, value in observation.items() if key != "observations"}
-            for missing in (without_observations, dict(observation, observations=[])):
+            endpoint_capture = json.loads(Path(observation["remote_readback"]["reference"]).read_text())
+            mirror_readback = self.area / "historical-mirror.tsv"
+            mirror_readback.write_text(self.git(self.root, "ls-remote", "--refs", str(mirror), self.ref) + "\n")
+            self.assertEqual(self.pointer(mirror_readback)["sha256"], endpoint_capture["stdout"]["sha256"])
+            mirror_capture = self.evidence("mirror-capture.json", dict(endpoint_capture, stdout=self.pointer(mirror_readback),
+                argv=["git", "ls-remote", "--refs", str(mirror), self.ref]))
+            evidence["pre_removal"] = self.evidence("mirror-observation.json", dict(observation, remote_readback=mirror_capture,
+                                                  observations=[self.pointer(mirror_readback)]))
+            self.assertIn("different remote endpoint", " ".join(self.retrospective(evidence, expected=2)["blockers"]))
+            without_observations = {key: value for key, value in observation.items()
+                                    if key not in ("remote_readback", "observations")}
+            for missing in (without_observations, dict(observation, remote_readback=None, observations=[])):
                 with self.subTest(missing=list(missing)):
                     evidence["pre_removal"] = self.evidence("without-remote-readback.json", missing)
                     result = self.retrospective(evidence, expected=2)
                     self.assertIn("original remote ref readback", " ".join(result["blockers"]))
+            origin_binding = self.evidence("original-landing-binding.json", {"repository": original["repository"],
+                "preparation": original["landing"]["merged_preparation"], "delivery": original["landing"]["verified_delivery"]})
+            named = dict(endpoint_capture, argv=["git", "ls-remote", "--refs", "origin", self.ref],
+                         stdout=self.pointer(named_readback), origin_binding=origin_binding)
+            named_capture = self.evidence("named-origin-capture.json", named)
+            evidence["pre_removal"] = self.evidence("named-origin-observation.json", dict(observation, remote_readback=named_capture))
+            named_preview = self.retrospective(evidence)
+            self.assertEqual(named_preview["evidence"]["historical_remote_readback"]["method"], "recorded_origin")
+            self.assertEqual(len(named_preview["acknowledgeable_gaps"]), 7)
+            self.assertTrue(any(gap.endswith(":historical_origin_resolution") for gap in named_preview["acknowledgeable_gaps"]))
             evidence["pre_removal"] = pointer
             backup_pointer = evidence["original_worktree"]
             backup = json.loads(Path(backup_pointer["reference"]).read_text())

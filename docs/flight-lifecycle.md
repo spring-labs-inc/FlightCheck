@@ -163,12 +163,24 @@ JSON document containing `schema: 1`, `authority: "owner"`, the owner's
 reobserves the scope and appends the separate cleanup grant and registration.
 Use `finish-landing` with the actual safe-leave `--client-state` and any required
 `--preservation` receipt. Apply records intent before staging the verified
-worktree into a private sibling directory. It verifies the same Git registration
-and directory identities there before dispatching ordinary Git removal. If
-interrupted after staging, resume from stable control with the same safe-leave
-and preservation evidence. FlightCheck restores a verified staged worktree to
-an unoccupied original path before retry. It preserves conflicting paths for
-reconciliation. Release requires independently verified disposition.
+worktree into a private sibling directory. Before dispatch, it makes the staging
+parent non-writable to prevent concurrent ordinary Git operations from moving or
+replacing that entry. Under this guard, it records readiness and rechecks the
+Git registration, directory identities and preservation before launching `git
+worktree remove` without force. Git removes the checkout contents and
+registration. Once the guard is lifted, FlightCheck can remove only the verified
+empty directory left by Git. This protects against competing Git placement and
+move operations. A process with authority to change permissions or move the
+staging parent can invalidate the guard.
+
+Readiness is recorded with `attempted: false`. The separate dispatch event
+records `attempted: true` only after the Git process starts. If an interruption
+prevents recording the launch, absence on retry needs reconciliation. Resume
+from stable control with the same safe-leave and preservation evidence.
+FlightCheck validates the plan and current policy before restoring a verified
+staged worktree to an unoccupied original path. It preserves conflicting paths
+for reconciliation and verifies the worktree disposition before removing refs.
+Release requires independently verified disposition.
 
 ## Setup-approved retention policy
 
@@ -430,9 +442,16 @@ scope. Supply `pre_removal` as an external evidence pointer to a JSON object
 with `flight`, `repository` (the Registry identity), `remote_name`, `remote_ref`,
 `endpoint`, `head`, `merge`, `local`, `remote`, `worktree`, and `git_admin`. These
 fields bind the observations to the flight, actual remote and ref, accepted
-source, merge commit, both ref OIDs and original worktree registration. Attach
-the original observations as external evidence pointers in `observations`,
-including the archived `git ls-remote` row for the accepted OID and exact ref.
+source, merge commit, both ref OIDs and original worktree registration. Set
+`remote_readback` to a private evidence pointer for one original command
+receipt. The receipt records `schema: 1`, `repository`, `endpoint`, `ref`,
+`oid`, `cwd`, `argv`, `exit_code: 0`, a `capture_reference`, and a `stdout`
+pointer to the archived command output. The `git ls-remote --refs` arguments
+must identify the endpoint and exact ref, and the command output must identify
+the accepted OID. For a historical command that used the name `origin`, also
+include an `origin_binding` pointer with the original Registry `repository`,
+`preparation`, and `delivery`. The decision then discloses the missing URL
+resolution at the time of the original readback.
 Supply `handoff` and an `original_worktree`
 pointer to an `original-worktree` receipt for the complete original archive and
 manifest. The receipt needs the worktree path and administrative entry. Its
