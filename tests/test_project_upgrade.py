@@ -855,6 +855,95 @@ registry.save(historical, expected_revision=None)
         self.assertEqual(self.project_snapshot("unaltered-receipt-restored-original"), original)
         self.assertEqual(self.installed_pin(), initial["installed"])
 
+    def test_preview_cannot_replace_reserved_state(self):
+        initial = self.preview()
+        self.cli(*self.action_args("apply", initial))
+        self.cli(*self.action_args("rollback", self.preview("rollback-preview")))
+        self.assertEqual(self.installed_pin(), initial["installed"])
+
+        base, options, default_registry = self.flight_proposal()
+        activated = self.released_checkout("adopt", "--base", base, *options)
+        self.assertEqual(activated.returncode, 0, activated.stdout + activated.stderr)
+        self.assertEqual(json.loads(activated.stdout)["status"], "verified")
+
+        linked = self.area / "explicit-flight"
+        branch = "case/explicit-flight"
+        self.git("worktree", "add", "-q", "-b", branch, str(linked), base)
+        explicit_registry = self.area / "explicit-registry"
+        record_index = options.index("--record") + 1
+        explicit_record = json.loads(options[record_index].read_text())
+        explicit_record.update(flight="explicit-flight", task="task-explicit-flight", card="card-explicit-flight")
+        explicit_record["checkout"].update(path=str(linked), branch=branch)
+        record_path = self.area / "explicit-record.json"
+        record_path.write_text(json.dumps(explicit_record))
+        record_path.chmod(0o600)
+        explicit_options = options.copy()
+        explicit_options[record_index] = record_path
+        released_checkout = (self.released_tool / "bin/flightcheck", "checkout")
+        explicit_binding = ("--checkout", linked, "--registry", explicit_registry)
+        registered = self.invoke((*released_checkout, "adopt", "--base", base, *explicit_binding, *explicit_options))
+        self.assertEqual(registered.returncode, 0, registered.stdout + registered.stderr)
+        self.assertEqual(json.loads(registered.stdout)["status"], "verified")
+
+        lock_paths = [registry / "lock" for registry in (default_registry, explicit_registry)]
+        for lock in lock_paths:
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+        installer_state = self.state_directory()
+        arbitrary = self.area / "owner-private.txt"
+        arbitrary.write_text("Owner-owned file should survive preview.\n")
+        arbitrary.chmod(0o600)
+        existing = [default_registry / "associations.json", explicit_registry / "associations.json",
+                    *lock_paths, installer_state / "transaction.json", installer_state / "committed-upgrade.json",
+                    arbitrary]
+        for path in existing:
+            self.assertTrue(path.is_file(), path)
+        absent = [directory / "unexpected-preview.json"
+                  for directory in (default_registry, explicit_registry, installer_state)]
+        private_directories = (default_registry, explicit_registry, installer_state)
+        private_before = [snapshot(directory) for directory in private_directories]
+        project_before = snapshot(self.root, omit_git=True)
+        linked_before = snapshot(linked, omit_git=True)
+        evidence_before = snapshot(self.evidence)
+        owner_before = (arbitrary.read_bytes(), stat.S_IMODE(arbitrary.stat().st_mode))
+        lock_identity = [(lock.stat().st_dev, lock.stat().st_ino) for lock in lock_paths]
+
+        def assert_preserved():
+            self.assertEqual([snapshot(directory) for directory in private_directories], private_before)
+            self.assertEqual([(lock.stat().st_dev, lock.stat().st_ino) for lock in lock_paths], lock_identity)
+            self.assertEqual(snapshot(self.root, omit_git=True), project_before)
+            self.assertEqual(snapshot(linked, omit_git=True), linked_before)
+            self.assertEqual(snapshot(self.evidence), evidence_before)
+            self.assertEqual((arbitrary.read_bytes(), stat.S_IMODE(arbitrary.stat().st_mode)), owner_before)
+
+        preview = (self.candidate_tool / "bin/flightcheck", "upgrade", "preview", self.root,
+                   "--registry", explicit_registry, "--json")
+        for destination in [*existing, *absent]:
+            digest_before = sha(destination.read_bytes()) if destination.is_file() else None
+            attempt = self.invoke((*preview, "--plan", destination))
+            digest_after = sha(destination.read_bytes()) if destination.is_file() else None
+            self.record("reserved-preview-destination", path=str(destination), returncode=attempt.returncode,
+                        before_sha256=digest_before, after_sha256=digest_after)
+            self.assertNotEqual(attempt.returncode, 0,
+                                f"Preview accepted reserved output {destination}; content digests {digest_before} -> {digest_after}")
+            self.assertEqual(digest_after, digest_before)
+            assert_preserved()
+
+        plan_path = self.area / "separate-reviewed-preview.json"
+        allowed = self.invoke((*preview, "--plan", plan_path))
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        report = json.loads(allowed.stdout)
+        self.assertEqual(Path(report["plan"]), plan_path)
+        self.assertIn("real-flight", json.dumps(report["conflicts"]))
+        self.assertIn("explicit-flight", json.dumps(report["conflicts"]))
+        self.assertEqual(json.loads(plan_path.read_bytes())["plan_sha256"], report["plan_sha256"])
+        self.assertEqual(stat.S_IMODE(plan_path.stat().st_mode), 0o600)
+        assert_preserved()
+        verified = self.released_checkout("verify", "--flight", "real-flight")
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        verified = self.invoke((*released_checkout, "verify", "--flight", "explicit-flight", *explicit_binding))
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
     def test_exact_candidate_wheel(self):
         expected_path = os.environ.get("ISSUE193_EXPECTED_CANDIDATE")
         self.assertTrue(expected_path, "Supply the controller's independent candidate wheel receipt")

@@ -335,6 +335,27 @@ def show(value, json_output):
     print("Plan SHA-256 " + value["plan_sha256"])
 
 
+def publish_preview(root, state, binding, document, destination):
+    data = encoded(document)
+    if destination:
+        common, registries, _ = binding
+        path = tx.no_links(Path(destination).expanduser().absolute())
+        reserved = (root, common, state.parent, *(registry.directory for registry in registries))
+        if any(base == ancestor or (base.exists() and ancestor.exists() and base.samefile(ancestor))
+               for base in reserved for ancestor in (path, *path.parents)):
+            raise ValueError("Choose a new private preview path outside the project, Registry and installer state")
+        tx.private_dir(path.parent)
+    else:
+        state = tx.directory(root)
+        path = state / ("migration-" + document["plan_sha256"] + ".json")
+    try:
+        tx.atomic(path, data, replace=False)
+    except FileExistsError:
+        if destination or tx.private_file_bytes(path) != data:
+            raise ValueError("Preview path already exists; choose a new private plan file")
+    return path
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description="Explicitly migrate a configured project's pinned installation")
     parser.add_argument("action", choices=("preview", "apply", "recover", "rollback-preview", "rollback"))
@@ -363,12 +384,7 @@ def main(argv):
             if preview:
                 document, _ = plan(engine, root, direction, state, binding)
                 value = cli.with_digest(document)
-                path = (tx.no_links(Path(args.plan).expanduser().absolute()) if args.plan else
-                        tx.directory(root) / ("migration-" + value["plan_sha256"] + ".json"))
-                if root in (path, *path.parents):
-                    raise ValueError("Keep migration plans outside the project")
-                tx.private_dir(path.parent)
-                tx.atomic(path, encoded(value))
+                path = publish_preview(root, state, binding, value, args.plan)
                 value.update(status="upgrade_conflicts" if document["conflicts"] else "migration_preview", plan=str(path))
             else:
                 with tx.locked(root) as state:

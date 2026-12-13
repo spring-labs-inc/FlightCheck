@@ -23,18 +23,6 @@ from .source import encoded, sha
 FENCE_SCHEMA = "flightcheck-project-migration-v1"
 
 
-def _private_bytes(path):
-    try:
-        fd = os.open(tx.no_links(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
-            raise ValueError("Migration requires a private regular file: " + str(path))
-        return stream.read()
-
-
 def _same_clone(record, common_dir):
     return record["repository"]["git_common_dir"] == str(common_dir)
 
@@ -76,7 +64,7 @@ def _conflicts_for(root, common_dir, registry, reservations):
     try:
         records = registry.read()["records"]
     except ValueError:
-        raw = _private_bytes(registry.path)
+        raw = tx.private_file_bytes(registry.path)
         value = json.loads(raw) if raw is not None else None
         if isinstance(value, dict) and value.get("schema") == FENCE_SCHEMA:
             return ["A project migration is reserved; run flightcheck upgrade recover from its original project"]
@@ -122,7 +110,7 @@ def _fence(intent, registry):
 
 
 def _backup(registry):
-    original = _private_bytes(registry.path)
+    original = tx.private_file_bytes(registry.path)
     return {"original": base64.b64encode(original).decode("ascii") if original is not None else None,
             "original_sha256": sha(original) if original is not None else None}
 
@@ -156,7 +144,7 @@ class _Migration:
             return
         released = []
         for registry in self.armed:
-            if _private_bytes(registry.path) != _fence(self.intent, registry):
+            if tx.private_file_bytes(registry.path) != _fence(self.intent, registry):
                 raise ValueError("Migration Registry reservation changed; retain recovery state")
             released.append((registry.path, _released(self.intent, registry)))
         if released and self.intent["phase"] != "releasing":
@@ -172,7 +160,7 @@ class _Migration:
 
 
 def _recovery_intent(path, binding):
-    raw = _private_bytes(path)
+    raw = tx.private_file_bytes(path)
     if raw is None:
         return None
     intent = json.loads(raw)
@@ -195,7 +183,7 @@ def _recover(path, registries, intent):
     armed = []
     release_paths = intent.get("releasing", [])
     for registry in registries:
-        observed = _private_bytes(registry.path)
+        observed = tx.private_file_bytes(registry.path)
         releasing = str(registry.directory) in release_paths
         if observed == _fence(intent, registry) and (intent["phase"] != "releasing" or releasing):
             _released(intent, registry)  # Verify the backup before the caller writes any project files.

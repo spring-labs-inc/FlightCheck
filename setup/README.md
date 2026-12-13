@@ -260,7 +260,7 @@ flightcheck upgrade apply /path/to/project --apply /private/preview.json --confi
 flightcheck doctor /path/to/project
 ```
 
-Review the installed and target versions, source commits and bundle hashes, changed paths, text diffs, file hashes and modes. The owner confirms by passing the digest printed with the private plan. Use the before and after hashes to review binary files. Apply checks the installed pin and plan again and serializes writes with activation through the reviewed Registries. It refuses open flight ownership in the clone, unresolved reservations covering the checkout, conflicting owner edits and paths used by configured resources. Reconcile conflicts and review a fresh preview.
+Review the installed and target versions, source commits and bundle hashes, changed paths, text diffs, file hashes and modes. The owner confirms by passing the digest printed with the private plan. When using a custom plan path, choose a new file in a private directory outside the project, Registries and installer state. Use the before and after hashes to review binary files. Apply checks the installed pin and plan again and serializes writes with activation through the reviewed Registries. It refuses open flight ownership in the clone, unresolved reservations covering the checkout, conflicting owner edits and paths used by configured resources. Reconcile conflicts and review a fresh preview.
 
 The installed workflow and helpers change in place. Settings and their provenance stay byte-for-byte, and managed instruction blocks retain surrounding text. Apply preserves existing modes and stores private before-images outside the checkout. Retain the private installer state and the evidence, worktrees and resources belonging to existing flights.
 

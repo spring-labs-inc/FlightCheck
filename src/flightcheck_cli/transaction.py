@@ -42,7 +42,19 @@ def directory(root, create=True):
     return private_dir(base / sha(str(root).encode())[:24], create)
 
 
-def atomic(path, data):
+def private_file_bytes(path):
+    try:
+        fd = os.open(no_links(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("Migration requires a private regular file: " + str(path))
+        return stream.read()
+
+
+def atomic(path, data, *, replace=True):
     no_links(path)
     fd, pending = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
     try:
@@ -50,10 +62,13 @@ def atomic(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(pending, path)
-        sync_dir(path.parent)
+        if replace:
+            os.replace(pending, path)
+        else:
+            os.link(pending, path)
     finally:
         Path(pending).unlink(missing_ok=True)
+    sync_dir(path.parent)
 
 
 def sync_dir(path):
