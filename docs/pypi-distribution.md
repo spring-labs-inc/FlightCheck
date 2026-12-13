@@ -12,7 +12,7 @@ Issue #88 retired `experiments/pypi-installer`. Its [complete historical source]
 
 Before removal, all eight prototype tests and all files were inventoried. Useful assertion families are maintained in the release/integrity, terminal installer, installation and transaction-recovery suites: exact source/resource/notices integrity; inert package import/help; explicit nonwriting preview/application; owner policy/mode preservation; identical repeat; corruption, unsafe-path and collision refusal; crash/rollback recovery; and installed project verification after global CLI removal. The retired descriptive lock schema was never the authoritative shared flight/evidence schema; the shared Python validation remains canonical.
 
-The prototype's version-directory upgrades and synthetic `.flightcheck/active` marker did not establish production migration or atomic real-flight coordination. Current unsupported requirements are tracked separately:
+The retired prototype used version-directory upgrades and a synthetic `.flightcheck/active` marker. For the production migration procedure, see [Upgrade a configured project](../setup/README.md#upgrade-a-configured-project). The original distribution work tracked follow-ups separately:
 
 | Requirement | Tracking and limit |
 | --- | --- |

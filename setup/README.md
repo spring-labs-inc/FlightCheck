@@ -48,7 +48,7 @@ brew reinstall spring-labs-inc/tap/flightcheck
 brew uninstall spring-labs-inc/tap/flightcheck
 ```
 
-The verified upgrade from `0.1.0` to `0.2.0` preserved the configured test project’s files and recorded FlightCheck version. Tool maintenance does not migrate or remove an existing project's pinned workflow/runtime/evidence. Project migrations remain unsupported; preserve project files and the selected Python. Future formula updates require a separately verified immutable release, synchronized version/URL/SHA-256 and notices, scoped checks/review and explicit publication authority; never move a published tag or replace release assets.
+The verified upgrade from `0.1.0` to `0.2.0` preserved the configured test project’s files and recorded FlightCheck version. Tool maintenance does not migrate or remove an existing project's pinned workflow/runtime/evidence. A CLI with explicit project upgrade support can migrate a project separately using the steps below. Future formula updates require a separately verified immutable release, synchronized version/URL/SHA-256 and notices, scoped checks/review and explicit publication authority; never move a published tag or replace release assets.
 
 ### Other terminal installation methods
 
@@ -216,7 +216,7 @@ flightcheck doctor /path/to/project
 
 Recovery validates all affected files and their backups before restoring anything. If an owner edit or invalid backup makes recovery unsafe, the error identifies the affected path and where the journal and remaining backups are retained. The state location defaults to `$XDG_STATE_HOME/flightcheck/installer` or `~/.local/state/flightcheck/installer`; `FLIGHTCHECK_INSTALLER_STATE_DIR` can select another absolute private directory outside the project. Do not delete it while recovery is pending.
 
-The CLI supports fresh installations and identical repeats. It refuses implicit migrations, configuration changes, client changes and bundle upgrades to an existing installation. It is not a runtime manager or an active-flight upgrade coordinator. Upgrading/removing the global tool does not rewrite installed projects or their selected runtime; a disappeared/changed project interpreter is a blocker, not permission to substitute another. Explicit project removal and upgrades remain separate future work. Keep evidence and backups when uninstalling the tool.
+The initializer supports fresh installations and identical repeats. Existing projects use explicit configuration or upgrade commands. Global tool maintenance leaves the project's installed workflow, runtime selection and evidence in place. Keep the project interpreter and private installer backups available.
 
 Start a fresh client after setup, verify instructions/skill/reviewer discovery, and follow section 6 for a small first flight. [#14](https://github.com/spring-labs-inc/FlightCheck/issues/14) is closed within the [recorded four-interface native scope](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/claude-trial-report.md#accepted-native-app-scope), including the owner's acceptance of the manual prepare/check/footer procedure. Retained bypass failures and runtime, transcript and host limits remain explicit; automatic interception and universal transcript compliance are not promised. Browser publication, effective read-only reviewer boundaries, rendering and repair/resume still need actual observations for a new project/runtime. Those source observations alone do not qualify new release artifact bytes. Version `0.1.0a2` separately passed local and real SSH card startup, recovery and browser rendering with its exact retained wheel; future versions require their own release-byte observations. Python 3.9+/POSIX is the declared compatibility floor, not qualification of every Python/platform combination; native Windows is unsupported. Each version requires its own publication, public-index installation and exact-wheel verification; retained a2 observations are historical, not a pass for other bytes.
 
@@ -249,6 +249,30 @@ refusals; reuse accepted implementation evidence without repeating deletion or
 a development review campaign. See the [lifecycle input and evidence contract](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/flight-lifecycle.md#explicit-owner-amendment-and-manual-reconciliation).
 The audit only reports recommendations and limits; it never performs amendment,
 reconciliation, release or cleanup. No new cleanup skill or manager is installed.
+
+## Upgrade a configured project
+
+Install the target FlightCheck distribution in its tool environment and run its CLI against the configured project. Run these commands on the host that owns the project's Registry and private installer state, using the same state environment as flight activation. Reconcile separate explicit Registry locations before migrating.
+
+```sh
+flightcheck upgrade preview /path/to/project
+flightcheck upgrade apply /path/to/project --apply /private/preview.json --confirm REVIEWED_PLAN_SHA256
+flightcheck doctor /path/to/project
+```
+
+Review the installed and target versions, source commits and bundle hashes, changed paths, text diffs, file hashes and modes. The owner confirms by passing the digest printed with the private plan. Use the before and after hashes to review binary files. Apply checks the installed pin and plan again. It refuses open flight ownership in the clone, unresolved reservations covering the checkout, conflicting owner edits and paths used by configured resources. Reconcile conflicts and review a fresh preview.
+
+The installed workflow and helpers change in place. Settings and their provenance stay byte-for-byte, and managed instruction blocks retain surrounding text. Apply preserves existing modes and stores private before-images outside the checkout. Retain the private installer state and the evidence, worktrees and resources belonging to existing flights.
+
+If Apply or rollback stops, run `flightcheck upgrade recover /path/to/project` using the same tool and state environment. Recovery restores a prepared transaction to its verified pre-operation state. For a committed transaction, recovery verifies the completed state and publishes the receipt. If recovery finds a conflicting edit or damaged backup, it preserves the backup and activation reservation for owner reconciliation. You can safely repeat recovery.
+
+To restore the installation immediately before the last verified upgrade, review and confirm a separate rollback. Rollback checks the upgrade receipt, backup hashes and modes, the current file state and flight ownership.
+
+```sh
+flightcheck upgrade rollback-preview /path/to/project
+flightcheck upgrade rollback /path/to/project --apply /private/rollback.json --confirm REVIEWED_ROLLBACK_SHA256
+flightcheck doctor /path/to/project
+```
 
 ## Choose your coding surface
 

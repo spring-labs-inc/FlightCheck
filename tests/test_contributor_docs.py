@@ -92,7 +92,8 @@ class ContributorDocsTests(unittest.TestCase):
         self.assertIn('macOS 27.2.1 on Apple silicon, Homebrew 7.0.13 and Python 3.13.18', homebrew)
         self.assertIn('upgrade from `0.1.0` to `0.2.0` preserved the configured test project’s '
                       'files and recorded FlightCheck version', homebrew)
-        self.assertIn('Project migrations remain unsupported', homebrew)
+        self.assertIn("Tool maintenance does not migrate", homebrew)
+        self.assertIn('## Upgrade a configured project', setup)
 
     def test_required_content_and_release_holds(self):
         self.test_editorial_docs_and_publication_guard()

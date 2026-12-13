@@ -135,7 +135,7 @@ def operation_state(module, root, operations):
     return rows
 
 
-def snapshot(module, root, state, operations):
+def snapshot(module, root, state, operations, migration=None):
     folder = private_dir(state / ("backup-" + uuid.uuid4().hex))
     records, dirs, removed = [], set(), {}
     for op in operations:
@@ -169,6 +169,8 @@ def snapshot(module, root, state, operations):
     if removed:
         # Recreated shallowest first with their original modes on rollback.
         value["removed_directories"] = sorted(removed.values(), key=lambda row: len(Path(row["path"]).parts))
+    if migration is not None:
+        value["migration"] = migration
     atomic(state / "transaction.json", encoded(value))
     return value
 
@@ -238,6 +240,7 @@ def restore(module, root, state, value):
         directories.append((path, row["mode"]))
     for path in temporaries:
         path.unlink()
+        sync_dir(path.parent)
     for path, mode in sorted(directories, key=lambda item: len(item[0].parts)):
         if not path.exists():
             path.mkdir(mode=mode)
@@ -249,6 +252,7 @@ def restore(module, root, state, value):
         path = module.safe_path(root, row["path"])
         if row["before"] is None:
             path.unlink()
+            sync_dir(path.parent)
         else:
             # Publish original bytes and permissions together. A crash after
             # replacement is already a complete, recognizable restored state.
@@ -259,6 +263,7 @@ def restore(module, root, state, value):
         path = module.safe_path(root, name + "/.recovery-path-check").parent
         try:
             path.rmdir()
+            sync_dir(path.parent)
         except FileNotFoundError:
             pass
         except OSError:
@@ -269,24 +274,32 @@ def restore(module, root, state, value):
     atomic(state / "transaction.json", encoded(value))
 
 
-def apply(module, root, operations, verify, state=None):
+def apply(module, root, operations, verify, state=None, *, migration=None):
     with (locked(root) if state is None else nullcontext(state)) as state:
         existing = journal(state)
         if existing and existing["status"] in ("prepared", "rollback_required"):
             raise ValueError("Interrupted installation; run flightcheck recover first. Journal: " + str(state / "transaction.json"))
         if any(op["action"] == "remove" for op in operations) and not getattr(module, "SUPPORTS_REMOVAL", False):
             raise ValueError("The selected installer cannot apply removals; nothing was changed")
-        record = snapshot(module, root, state, operations)
+        record = snapshot(module, root, state, operations, migration)
         try:
             # The durable transaction owns rollback. The source CLI retains its
             # legacy fallback, but must not restore files before our conflict check.
-            module.apply_plan(root, operations, rollback_on_error=False,
+            extra = {"prune_recorded": True} if migration is not None else {}
+            module.apply_plan(root, operations, rollback_on_error=False, **extra,
                               temporary_paths={row["path"]: row["temporary"] for row in record["files"]})
             # Older pinned installers preserve old modes; the journal also records
             # this intermediate state so interruption remains recoverable.
             for row in record["files"]:
-                if row.get("mode_transition"):
+                if row.get("mode_transition") and migration is None:
                     module.safe_path(root, row["path"]).chmod(row["after_mode"])
+            if migration is not None:
+                directories = {root}
+                for row in record["files"]:
+                    directories.update(parent for parent in (root / row["path"]).parents if root in parent.parents)
+                for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+                    if directory.is_dir():
+                        sync_dir(directory)
             result = verify()
             record["status"] = "committed"
             atomic(state / "transaction.json", encoded(record))
