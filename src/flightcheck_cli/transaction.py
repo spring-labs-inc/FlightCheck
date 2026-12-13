@@ -1,7 +1,7 @@
 """Private, recoverable project writes around the canonical installer.
 
-The lock coordinates this CLI's apply/recover calls. It is not a flight-startup
-lock: init refuses changes to an existing installation in this first version.
+The installer lock coordinates project writes and recovery. The migration
+guard separately reserves the applicable activation Registries.
 """
 from contextlib import contextmanager, nullcontext
 import json
@@ -160,17 +160,23 @@ def snapshot(module, root, state, operations, migration=None):
                 break
             if not parent.exists():
                 dirs.add(str(parent.relative_to(root)))
-        backup = None
+        backups = {"backup": None}
+        stem = str(len(records))
         if before is not None:
-            backup = str((folder / (str(len(records)) + ".bin")).relative_to(state))
-            atomic(state / backup, before)
+            backups["backup"] = str((folder / (stem + ".bin")).relative_to(state))
+            atomic(state / backups["backup"], before)
+        if migration is not None and op["after"] is not None:
+            # An interrupted staging write can be recognized only against the
+            # complete, digest-bound image intended for that file.
+            backups["after_backup"] = str((folder / (stem + ".after.bin")).relative_to(state))
+            atomic(state / backups["after_backup"], op["after"])
         temporary = str(path.with_name(".flightcheck-" + uuid.uuid4().hex + ".tmp").relative_to(root))
         if module.safe_path(root, temporary).exists():
             raise ValueError("Temporary write path already exists")
         records.append({"path": op["path"], "temporary": temporary, "before": sha(before) if before is not None else None,
                         "before_mode": mode, "after": after, "after_mode": after_mode,
                         "mode_transition": after is not None and "after_mode" in op and op["after_mode"] != (mode if mode is not None else 0o644),
-                        "backup": backup})
+                        **backups})
     value = {"schema": 1, "target": str(root), "status": "prepared", "files": records,
              "created_directories": sorted(dirs, key=lambda n: len(Path(n).parts), reverse=True)}
     if removed:
@@ -182,9 +188,10 @@ def snapshot(module, root, state, operations, migration=None):
     return value
 
 
-def recovery_backup(state, row):
-    name = row.get("backup")
-    if not isinstance(name, str) or not re.fullmatch(r"backup-[a-f0-9]{32}/[0-9]+\.bin", name):
+def recovery_backup(state, row, *, after=False):
+    name = row.get("after_backup" if after else "backup")
+    suffix = r"\.after\.bin" if after else r"\.bin"
+    if not isinstance(name, str) or not re.fullmatch(r"backup-[a-f0-9]{32}/[0-9]+" + suffix, name):
         raise ValueError("Unsafe recovery backup path for " + row["path"] + ": " + repr(name))
     path = state / name
     try:
@@ -199,9 +206,22 @@ def recovery_backup(state, row):
     except (OSError, ValueError) as error:
         raise ValueError("Invalid recovery backup for " + row["path"] + " at " + str(path)
                          + ": " + str(error)) from error
-    if sha(data) != row["before"]:
+    if sha(data) != row["after" if after else "before"]:
         raise ValueError("Recovery backup hash mismatch for " + row["path"] + " at " + str(path))
     return data
+
+
+def is_migration_prefix(state, journal, row, original, data, mode):
+    if journal.get("migration") is None or mode != 0o600 or not data:
+        return False
+    # A recovery write can itself be interrupted before it publishes the
+    # original file. Only a strict prefix of a known image is disposable.
+    if original is not None and len(data) < len(original) and original.startswith(data):
+        return True
+    if "after_backup" not in row:
+        return False
+    intended = recovery_backup(state, row, after=True)
+    return len(data) < len(intended) and intended.startswith(data)
 
 
 def restore(module, root, state, value):
@@ -212,28 +232,32 @@ def restore(module, root, state, value):
     originals = {}
     temporaries = []
     for row in value["files"]:
-        temporary = row.get("temporary")
-        if temporary is not None:
-            path = module.safe_path(root, temporary)
-            if (path.parent != module.safe_path(root, row["path"]).parent
-                    or not re.fullmatch(r"\.flightcheck-[a-f0-9]{32}\.tmp", path.name)):
-                raise ValueError("Unsafe journaled temporary path")
-            data, temporary_mode = file_state(module, root, temporary)
-            if data is not None:
-                if (sha(data) not in {sha(b""), row["before"], row["after"]}
-                        or temporary_mode not in {0o600, row["before_mode"], row["after_mode"]}):
-                    raise ValueError("Recovery incomplete: modified or partial temporary write retained at " + str(path)
-                                     + "; inspect it with the original backup and journal at " + str(state))
-                temporaries.append(path)
-        current, mode = file_state(module, root, row["path"])
+        name = row["path"]
+        current, mode = file_state(module, root, name)
         identity = sha(current) if current is not None else None
         allowed = {(row["before"], row["before_mode"]), (row["after"], row["after_mode"])}
         if row.get("mode_transition"):
             allowed.add((row["after"], row["before_mode"] if row["before_mode"] is not None else 0o644))
         if (identity, mode) not in allowed:
-            raise ValueError("Recovery conflict; preserve owner changes at " + row["path"] + ". Original backup retained in " + str(state))
+            raise ValueError("Recovery conflict; preserve owner changes at " + name + ". Original backup retained in " + str(state))
         if row["before"] is not None:
-            originals[row["path"]] = recovery_backup(state, row)
+            originals[name] = recovery_backup(state, row)
+
+        temporary = row.get("temporary")
+        if temporary is not None:
+            path = module.safe_path(root, temporary)
+            if (path.parent != module.safe_path(root, name).parent
+                    or not re.fullmatch(r"\.flightcheck-[a-f0-9]{32}\.tmp", path.name)):
+                raise ValueError("Unsafe journaled temporary path")
+            staged = file_state(module, root, temporary)
+            data, temporary_mode = staged
+            if data is not None:
+                complete = (sha(data) in {sha(b""), row["before"], row["after"]}
+                            and temporary_mode in {0o600, row["before_mode"], row["after_mode"]})
+                if not complete and not is_migration_prefix(state, value, row, originals.get(name), data, temporary_mode):
+                    raise ValueError("Recovery incomplete: modified or partial temporary write retained at " + str(path)
+                                     + "; inspect it with the original backup and journal at " + str(state))
+            temporaries.append((temporary, path, staged))
     # Journals written before removals were supported have no such entry.
     directories = []
     ancestors = {str(parent) for row in value["files"] for parent in Path(row["path"]).parents if str(parent) != "."}
@@ -245,9 +269,13 @@ def restore(module, root, state, value):
         if path.exists() and not path.is_dir():
             raise ValueError("Recovery conflict; preserve owner changes at " + row["path"] + ". Original backup retained in " + str(state))
         directories.append((path, row["mode"]))
-    for path in temporaries:
-        path.unlink()
-        sync_dir(path.parent)
+    for name, path, staged in temporaries:
+        if file_state(module, root, name) != staged:
+            raise ValueError("Recovery conflict; preserve concurrent changes to the temporary at " + str(path))
+    for _, path, (data, _) in temporaries:
+        if data is not None:
+            path.unlink()
+            sync_dir(path.parent)
     for path, mode in sorted(directories, key=lambda item: len(item[0].parts)):
         if not path.exists():
             path.mkdir(mode=mode)

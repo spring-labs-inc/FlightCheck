@@ -66,6 +66,91 @@ transaction.apply = pause_after_write
 raise SystemExit(cli.main(sys.argv[2:]))
 """
 
+PAUSE_BEFORE_RESERVATION = """
+from contextlib import contextmanager
+from pathlib import Path
+import sys
+import time
+
+from flightcheck_cli import cli, migration_guard
+
+original = migration_guard.migration
+
+@contextmanager
+def controlled_migration(*args, **kwargs):
+    marker = Path(sys.argv[1])
+    marker.write_text("{}")
+    while not marker.with_suffix(".resume").exists():
+        time.sleep(0.05)
+    with original(*args, **kwargs) as guard:
+        yield guard
+
+migration_guard.migration = controlled_migration
+raise SystemExit(cli.main(sys.argv[2:]))
+"""
+
+PAUSE_DURING_STAGING = """
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+from flightcheck_cli import cli, transaction
+
+original_apply = transaction.apply
+
+def instrument_staging(module, *args, **kwargs):
+    original_write = module.write_file
+    original_fdopen = os.fdopen
+
+    def controlled_write(root, name, before, after, *args, **kwargs):
+        temporary = kwargs["temporary"]
+
+        class PartialWriter:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *errors):
+                return self.stream.__exit__(*errors)
+
+            def write(self, data):
+                assert len(data) > 1
+                size = len(data) // 2
+                self.stream.write(data[:size])
+                self.stream.flush()
+                os.fsync(self.stream.fileno())
+                marker = Path(sys.argv[1])
+                pending = marker.with_suffix(".pending")
+                pending.write_text(json.dumps({
+                    "path": name, "temporary": str(temporary), "bytes": size, "total": len(data),
+                    "after_sha256": module.sha(data), "prefix_sha256": module.sha(data[:size]),
+                }))
+                os.replace(pending, marker)
+                while True:
+                    time.sleep(0.1)
+
+        def controlled_fdopen(fd, *args, **kwargs):
+            stream = original_fdopen(fd, *args, **kwargs)
+            return PartialWriter(stream)
+
+        os.fdopen = controlled_fdopen
+        try:
+            return original_write(root, name, before, after, *args, **kwargs)
+        finally:
+            os.fdopen = original_fdopen
+
+    module.write_file = controlled_write
+    return original_apply(module, *args, **kwargs)
+
+transaction.apply = instrument_staging
+raise SystemExit(cli.main(sys.argv[2:]))
+"""
+
 PROVIDER_METADATA = """
 import json
 import sys
@@ -140,6 +225,9 @@ class ProjectUpgradeTests(unittest.TestCase):
                 raise AssertionError(result.stdout + result.stderr)
 
     def setUp(self):
+        self.configure_adopter()
+
+    def configure_adopter(self):
         temporary = tempfile.TemporaryDirectory(prefix="flightcheck-upgrade-adopter-")
         self.addCleanup(temporary.cleanup)
         self.area = Path(temporary.name).resolve()
@@ -382,11 +470,11 @@ raise SystemExit(result.returncode)
         self.cli(*self.action_args("apply", clean), expected=1)
         self.assertEqual(self.project_snapshot("conflicting-apply-preserved-owner"), before)
 
-    def pause_after_write(self, action, plan):
-        marker = self.area / (action + "-first-write.json")
+    def pause_upgrade(self, action, plan, script, label, registry_options=()):
+        marker = self.area / (action + "-" + label + ".json")
         marker.unlink(missing_ok=True)
-        argv = [str(self.candidate_tool / "bin/python"), "-B", "-c", PAUSE_AFTER_WRITE,
-                str(marker), *self.action_args(action, plan), "--json"]
+        argv = [str(self.candidate_tool / "bin/python"), "-B", "-c", script, str(marker),
+                *self.action_args(action, plan), *registry_options, "--json"]
         child = subprocess.Popen(argv, cwd=self.area, env=self.env, text=True,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.addCleanup(self.kill_upgrade, child)
@@ -395,9 +483,13 @@ raise SystemExit(result.returncode)
             time.sleep(0.05)
         if not marker.is_file():
             self.kill_upgrade(child)
-            self.fail("The confirmed migration never reached the first durable project write")
+            self.fail("The confirmed migration did not reach " + label)
         row = json.loads(marker.read_text())
-        self.record("first-durable-write", action=action, **row)
+        self.record(label, action=action, **row)
+        return child, marker, row
+
+    def pause_after_write(self, action, plan, registry_options=()):
+        child, _, row = self.pause_upgrade(action, plan, PAUSE_AFTER_WRITE, "first-durable-write", registry_options)
         return child, row["path"]
 
     def kill_upgrade(self, child):
@@ -541,6 +633,176 @@ raise SystemExit(result.returncode)
         self.assertEqual(self.project_snapshot("active-flight-kept-installed-generation"), original)
         self.assertEqual(snapshot(registry), registry_before)
         self.assertEqual(snapshot(self.evidence), evidence)
+
+
+    def selected_registry_preview(self, registry):
+        requested = ("--registry", registry)
+        outcome = self.invoke((self.candidate_tool / "bin/flightcheck", "upgrade", "preview", self.root,
+                               *requested, "--json"))
+        if outcome.returncode and "unrecognized arguments" in outcome.stderr and "--registry" in outcome.stderr:
+            # The previous product has no Registry option. Continue its normal
+            # migration to witness the alternate released activation bypass.
+            return self.preview(), ()
+        self.assertEqual(outcome.returncode, 0, outcome.stdout + outcome.stderr)
+        plan = json.loads(outcome.stdout)
+        self.assertEqual(plan["conflicts"], [])
+        self.assertIn(str(registry), json.dumps(plan))
+        return plan, requested
+
+    def test_explicit_registry_and_late_activation(self):
+        for explicit in (False, True):
+            if explicit:
+                self.configure_adopter()
+            base, options, default = self.flight_proposal()
+            registry = self.area / "owner-registry" if explicit else default
+            activation_options = ("--registry", registry) if explicit else ()
+            if explicit:
+                plan, registry_options = self.selected_registry_preview(registry)
+            else:
+                plan, registry_options = self.preview(), ()
+            before = self.project_snapshot("before-explicit-or-default-activation")
+            evidence = snapshot(self.evidence)
+
+            if explicit:
+                child, path = self.pause_after_write("apply", plan, registry_options)
+                self.verify_interrupted_snapshot(before, path)
+                for locator in (activation_options, ()):
+                    attempt = self.released_checkout("adopt", "--base", base, *options, *locator)
+                    self.assertNotEqual(attempt.returncode, 0, attempt.stdout + attempt.stderr)
+                    self.assertIn("registr", attempt.stdout.lower() + attempt.stderr.lower())
+                self.kill_upgrade(child)
+                self.cli("upgrade", "recover", self.root, *registry_options)
+                self.assertEqual(self.project_snapshot("both-activation-routes-recovered"), before)
+                plan, registry_options = self.selected_registry_preview(registry)
+
+            child, marker, _ = self.pause_upgrade("apply", plan, PAUSE_BEFORE_RESERVATION,
+                                                  "after-early-plan", registry_options)
+            activated = self.released_checkout("adopt", "--base", base, *options, *activation_options)
+            self.assertEqual(activated.returncode, 0, activated.stdout + activated.stderr)
+            self.assertEqual(json.loads(activated.stdout)["status"], "verified")
+            records = snapshot(registry)
+            self.assertEqual(json.loads((registry / "associations.json").read_text())["records"][0]["flight"],
+                             "real-flight")
+
+            marker.with_suffix(".resume").touch()
+            stdout, stderr = child.communicate(timeout=30)
+            self.record("late-flight-first-apply", returncode=child.returncode, stdout=stdout, stderr=stderr)
+            self.assertNotEqual(child.returncode, 0, stdout + stderr)
+            self.assertIn("real-flight", stdout + stderr)
+            self.assertEqual(self.project_snapshot("late-adoption-prevented-every-project-write"), before)
+            self.assertEqual(snapshot(registry), records)
+            self.assertEqual(snapshot(self.evidence), evidence)
+            verified = self.released_checkout("verify", "--flight", "real-flight", *activation_options)
+            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
+    def state_directory(self):
+        return Path(self.env["FLIGHTCHECK_INSTALLER_STATE_DIR"]) / sha(str(self.root).encode())[:24]
+
+    def assert_released_registry_reopened(self, registry):
+        observation = self.released_checkout("verify", "--flight", "real-flight")
+        self.assertNotEqual(observation.returncode, 0, observation.stdout + observation.stderr)
+        # The normal released lookup reached a coherent Registry and found no
+        # record. A fenced or malformed Registry would fail before that lookup.
+        self.assertIn("missing or closed", observation.stdout + observation.stderr)
+        self.assertEqual(json.loads((registry / "associations.json").read_text())["records"], [])
+
+    def test_partial_staging_recovery(self):
+        base, options, registry = self.flight_proposal()
+        original = self.project_snapshot("before-partial-staging-test")
+        evidence = snapshot(self.evidence)
+        for action, preview_action in (("apply", "preview"), ("rollback", "rollback-preview")):
+            before = self.project_snapshot(action + "-pre-operation")
+            pin = self.installed_pin()
+            plan = self.preview(preview_action)
+            child, _, row = self.pause_upgrade(action, plan, PAUSE_DURING_STAGING, "during-staging")
+            temporary = self.root / row["temporary"]
+            staged = temporary.read_bytes()
+            self.assertLess(0, len(staged))
+            self.assertLess(len(staged), row["total"])
+            self.assertEqual(sha(staged), row["prefix_sha256"])
+            self.assertNotEqual(row["prefix_sha256"], row["after_sha256"])
+            journal = json.loads((self.state_directory() / "transaction.json").read_text())
+            planned = next(item for item in journal["files"] if item["path"] == row["path"])
+            self.assertEqual(planned["temporary"], row["temporary"])
+            self.assertEqual(planned["after"], row["after_sha256"])
+            interrupted = self.project_snapshot(action + "-unpublished-prefix")
+            self.assertEqual(interrupted.get(row["path"]), before.get(row["path"]))
+            self.assertIn(row["temporary"], interrupted)
+
+            self.kill_upgrade(child)
+            self.assertEqual(child.returncode, -signal.SIGKILL)
+            attempt = self.released_checkout("adopt", "--base", base, *options)
+            self.assertNotEqual(attempt.returncode, 0, attempt.stdout + attempt.stderr)
+            self.assertIn("registr", attempt.stdout.lower() + attempt.stderr.lower())
+            for retry in range(2):
+                self.cli("upgrade", "recover", self.root)
+                self.assertEqual(self.project_snapshot(action + "-coherent-recovery-" + str(retry)), before)
+                self.assertEqual(self.installed_pin(), pin)
+                self.assertFalse(temporary.exists())
+                self.assert_released_registry_reopened(registry)
+            self.cli(*self.action_args(action, self.preview(preview_action)))
+        self.assertEqual(self.project_snapshot("partial-staging-round-trip"), original)
+        self.assertEqual(snapshot(self.evidence), evidence)
+        activated = self.released_checkout("adopt", "--base", base, *options)
+        self.assertEqual(activated.returncode, 0, activated.stdout + activated.stderr)
+        self.assertEqual(json.loads(activated.stdout)["status"], "verified")
+
+    def test_rollback_receipt_tampering(self):
+        original = self.project_snapshot("before-receipt-test")
+        initial = self.preview()
+        self.cli(*self.action_args("apply", initial))
+        upgraded = self.project_snapshot("verified-before-receipt-tamper")
+        state = self.state_directory()
+        alias = state / "committed-upgrade.json"
+        raw_alias = alias.read_bytes()
+        (retained,) = sorted(state.glob("committed-upgrade-*.json"))
+        raw_retained = retained.read_bytes()
+        changed = json.loads(raw_retained)
+        instruction = next(row for row in changed["files"] if row["path"] == INSTRUCTIONS)
+        self.assertEqual(instruction["before_mode"], 0o640)
+        instruction["before_mode"] = 0o755
+        alias.write_bytes((json.dumps(changed, sort_keys=True, indent=2) + "\n").encode())
+        self.record("rollback-receipt-tampered", retained_sha256=sha(raw_retained),
+                    mutable_receipt_sha256=sha(alias.read_bytes()), forged_mode=0o755)
+        attempt = self.invoke((self.candidate_tool / "bin/flightcheck", "upgrade", "rollback-preview", self.root,
+                               "--json"))
+        self.assertTrue(attempt.stdout, attempt.stderr)
+        value = json.loads(attempt.stdout)
+        if attempt.returncode == 0 and "plan" in value:
+            self.cli(*self.action_args("rollback", value), expected=1)
+        else:
+            self.assertIn("receipt", attempt.stdout.lower() + attempt.stderr.lower())
+        self.assertEqual(self.project_snapshot("altered-receipt-caused-no-writes"), upgraded)
+        self.assertEqual(retained.read_bytes(), raw_retained)
+
+        alias.write_bytes(raw_alias)
+        rollback = self.preview("rollback-preview")
+        self.cli(*self.action_args("rollback", rollback))
+        self.assertEqual(self.project_snapshot("unaltered-receipt-restored-original"), original)
+        self.assertEqual(self.installed_pin(), initial["installed"])
+
+    def test_exact_candidate_wheel(self):
+        expected_path = os.environ.get("ISSUE193_EXPECTED_CANDIDATE")
+        self.assertTrue(expected_path, "Supply the controller's independent candidate wheel receipt")
+        expected = json.loads(Path(expected_path).read_text())
+        self.assertEqual(self.candidate_wheel, Path(expected["path"]).resolve(strict=True))
+        wheel_digest = sha(self.candidate_wheel.read_bytes())
+        self.assertEqual(wheel_digest, expected["sha256"])
+        identity = wheel_identity(self.candidate_wheel)
+        self.assertEqual(identity["source_revision"], expected["source_revision"])
+        self.assertEqual(identity["bundle"], expected["bundle"])
+        with zipfile.ZipFile(self.candidate_wheel) as wheel:
+            embedded = json.loads(wheel.read("flightcheck_cli/manifest.json"))
+        self.assertEqual(embedded["source_tree"], expected["source_tree"])
+        plan = self.preview()
+        self.assertEqual(plan["target_pin"]["source_revision"], expected["source_revision"])
+        self.assertEqual(plan["target_pin"]["bundle"], expected["bundle"])
+        self.cli(*self.action_args("apply", plan))
+        doctor = self.cli("doctor", self.root)
+        self.assertEqual(doctor["distribution"], plan["target_pin"])
+        self.record("independent-candidate-pin-verified", wheel_sha256=wheel_digest,
+                    source_revision=identity["source_revision"], bundle=identity["bundle"],
+                    source_tree=embedded["source_tree"], doctor_pin=doctor["distribution"])
 
 
 if __name__ == "__main__":

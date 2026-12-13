@@ -16,14 +16,17 @@ from .source import encoded, installer, load_installer, sha
 RECEIPT = "committed-upgrade.json"
 
 
-def registry_binding(module, root, source):
+def registry_binding(module, root, source, declared):
     common = Path(module.git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve(strict=True)
-    path = cli.configuration_registry(module, root)
+    paths = {cli.configuration_registry(module, root)}
     selected = os.environ.get("FLIGHTCHECK_REGISTRY")
-    if selected and tx.no_links(Path(selected).expanduser().absolute()) != path:
-        raise ValueError("Use the configured project's clone Registry for activation and upgrade")
+    if selected:
+        declared = [*declared, selected]
+    for value in declared:
+        paths.add(cli.configuration_registry(module, root, value))
     associations = load_installer(source / "workflow/scripts/flight_associations.py")
-    return common, associations.Registry(path), associations.reservation_conflicts
+    registries = tuple(associations.Registry(path) for path in sorted(paths))
+    return common, registries, associations.reservation_conflicts
 
 
 def stored_pin(module, root):
@@ -158,9 +161,24 @@ def rollback_operations(module, root, state, receipt, conflicts):
     return operations
 
 
+def committed_receipt(state):
+    pointer = tx.no_links(state / RECEIPT)
+    if not pointer.is_file():
+        raise ValueError("No verified upgrade receipt available for this project")
+    link = json.loads(pointer.read_bytes())
+    if (not isinstance(link, dict) or set(link) != {"schema", "sha256"} or link["schema"] != 1
+            or not isinstance(link["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", link["sha256"])):
+        raise ValueError("Invalid committed upgrade receipt reference")
+    retained = tx.no_links(state / ("committed-upgrade-" + link["sha256"] + ".json"))
+    raw = retained.read_bytes()
+    if sha(raw) != link["sha256"]:
+        raise ValueError("Retained upgrade receipt hash mismatch")
+    return json.loads(raw), link["sha256"]
+
+
 def plan(engine, root, direction, state, binding):
     module, source, manifest, bundle = engine
-    common, registry, reservations = binding
+    common, registries, reservations = binding
     if tx.pending(root) or tx.pending_migration(state):
         raise ValueError("An interrupted migration needs flightcheck upgrade recover")
     previous = module.read_state(root)
@@ -174,7 +192,7 @@ def plan(engine, root, direction, state, binding):
         cli.configuration_integrity(module, root)
     raw_config, _ = tx.file_state(module, root, module.CONFIG)
     config = json.loads(raw_config) if raw_config is not None else None
-    conflicts.extend(migration_guard.conflicts(root, common, registry, reservations=reservations))
+    conflicts.extend(migration_guard.conflicts(root, common, registries, reservations=reservations))
     receipt_digest = None
     if direction == "upgrade":
         target_pin = candidate_pin(manifest, bundle, pin)
@@ -187,12 +205,7 @@ def plan(engine, root, direction, state, binding):
         if pin == target_pin:
             conflicts.append("The project is already on this exact target pin")
     else:
-        path = tx.no_links(state / RECEIPT)
-        if not path.is_file():
-            raise ValueError("No verified upgrade receipt available for this project")
-        raw_receipt = path.read_bytes()
-        receipt = json.loads(raw_receipt)
-        receipt_digest = sha(raw_receipt)
+        receipt, receipt_digest = committed_receipt(state)
         record = receipt["migration"]
         if (receipt["status"], receipt["target"], record["direction"], record["target"], record["repository"]) != (
                 "committed", str(root), "upgrade", pin, str(common)):
@@ -203,7 +216,7 @@ def plan(engine, root, direction, state, binding):
     if config is not None:
         conflicts.extend(resource_conflicts(root, config, changes))
     document = {"schema": 1, "kind": "project-migration-v1", "direction": direction,
-                "target": str(root), "repository": str(common), "registry": str(registry.directory),
+                "target": str(root), "repository": str(common), "registries": [str(registry.directory) for registry in registries],
                 "installed": pin, "expected_pin_sha256": sha(raw_pin), "target_pin": target_pin,
                 "tool_bundle": bundle, "rollback_receipt_sha256": receipt_digest,
                 "operations": describe(module, root, changes), "conflicts": sorted(set(conflicts))}
@@ -240,7 +253,7 @@ def finish(module, root, state, guard, record):
                 tx.atomic(retained, raw)
             elif retained.read_bytes() != raw:
                 raise ValueError("Retained upgrade receipt has changed")
-            tx.atomic(state / RECEIPT, raw)
+            tx.atomic(state / RECEIPT, encoded({"schema": 1, "sha256": sha(raw)}))
     elif record["status"] == "rolled_back":
         verify(module, root, record["migration"]["installed"], record["files"], restored=True)
     else:
@@ -250,7 +263,7 @@ def finish(module, root, state, guard, record):
 
 def execute(engine, root, direction, args, state, binding):
     module = engine[0]
-    common, registry, reservations = binding
+    common, registries, reservations = binding
     reviewed = cli.read_plan(args.apply)
     expected_digest = sha(encoded(reviewed))
     if not hmac.compare_digest(args.confirm, expected_digest):
@@ -260,8 +273,8 @@ def execute(engine, root, direction, args, state, binding):
         raise ValueError("Resolve migration conflicts before applying: " + "; ".join(actual["conflicts"]))
     if actual != reviewed:
         raise ValueError("Reviewed plan is stale; preview again before confirming")
-    with migration_guard.migration(root, common, registry, state, reservations=reservations) as guard:
-        migration = {"direction": direction, "repository": str(common), "registry": str(registry.directory),
+    with migration_guard.migration(root, common, registries, state, reservations=reservations) as guard:
+        migration = {"direction": direction, "repository": str(common), "registries": [str(registry.directory) for registry in registries],
                      "installed": actual["installed"], "target": actual["target_pin"],
                      "confirmation": expected_digest, "fence": guard.token}
         try:
@@ -283,13 +296,13 @@ def execute(engine, root, direction, args, state, binding):
 
 def recover(engine, root, state, binding):
     module = engine[0]
-    common, registry, reservations = binding
+    common, registries, reservations = binding
     record = tx.journal(state)
     if not tx.pending_migration(state):
         if tx.pending(root):
             raise ValueError("This interrupted transaction needs flightcheck recover")
         return {"status": "nothing_to_recover", "project": str(root)}
-    with migration_guard.migration(root, common, registry, state, recovering=True, reservations=reservations) as guard:
+    with migration_guard.migration(root, common, registries, state, recovering=True, reservations=reservations) as guard:
         if record and record["status"] in ("prepared", "rollback_required"):
             if not matching_record(record, guard):
                 raise ValueError("Unrelated pending transaction requires owner reconciliation")
@@ -309,6 +322,8 @@ def show(value, json_output):
         return
     print("Installed pin " + json.dumps(value["installed"], sort_keys=True))
     print("Target pin " + json.dumps(value["target_pin"], sort_keys=True))
+    for path in value["registries"]:
+        print("Activation Registry " + path)
     for row in value["operations"]:
         print(f'{row["action"]} {row["path"]} {row["before"]} → {row["after"]} '
               f'(modes {row["mode"]} → {row["after_mode"]})')
@@ -324,6 +339,7 @@ def main(argv):
     parser = argparse.ArgumentParser(description="Explicitly migrate a configured project's pinned installation")
     parser.add_argument("action", choices=("preview", "apply", "recover", "rollback-preview", "rollback"))
     parser.add_argument("project", nargs="?", default=".")
+    parser.add_argument("--registry", action="append", default=[], help="Additional Registry used for this clone (repeat for each)")
     parser.add_argument("--plan", help="Save the preview to a private file outside the project")
     parser.add_argument("--apply", metavar="PLAN", help="Reviewed plan file")
     parser.add_argument("--confirm", metavar="PLAN_SHA256", help="Explicit owner confirmation of the reviewed plan digest")
@@ -341,7 +357,7 @@ def main(argv):
             root = cli.target(module, args.project)
             if cli.contributor_checkout(module, root):
                 raise ValueError("FlightCheck contributor checkout; choose a configured adopter project")
-            binding = registry_binding(module, root, source)
+            binding = registry_binding(module, root, source, args.registry)
             if preview:
                 state = tx.directory(root, create=False)
                 document, _ = plan(engine, root, direction, state, binding)

@@ -6,7 +6,7 @@ migration keeps that envelope in place until the project is verified and gives
 waiting writers a new revision when the normal Registry is restored.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import base64
 import fcntl
 import json
@@ -52,8 +52,16 @@ def _ownership_conflicts(records, root, common_dir, reservations):
     return blockers
 
 
-def conflicts(root, common_dir, registry, *, reservations=None):
-    """Report conflicts without creating a Registry or taking write authority."""
+def _ordered(registries):
+    if hasattr(registries, "directory"):
+        registries = (registries,)
+    by_path = {registry.directory: registry for registry in registries}
+    if not by_path:
+        raise ValueError("Project migration needs at least the clone Registry")
+    return [by_path[path] for path in sorted(by_path, key=os.fsencode)]
+
+
+def _conflicts_for(root, common_dir, registry, reservations):
     try:
         records = registry.read()["records"]
     except ValueError:
@@ -65,42 +73,65 @@ def conflicts(root, common_dir, registry, *, reservations=None):
     return _ownership_conflicts(records, root, common_dir, reservations)
 
 
+def conflicts(root, common_dir, registries, *, reservations=None):
+    """Report conflicts without creating a Registry or taking write authority."""
+    return [f"{conflict} ({registry.directory})" for registry in _ordered(registries)
+            for conflict in _conflicts_for(root, common_dir, registry, reservations)]
+
+
 @contextmanager
-def _registry_lock(registry):
+def _registry_lock_file(registry):
     directory = registry._private(create=True)
     path = tx.no_links(directory / "lock")
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "a+b") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1):
             raise ValueError("Migration requires the private regular Registry lock")
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield (info.st_dev, info.st_ino), stream
+
+
+@contextmanager
+def _registry_locks(registries):
+    with ExitStack() as stack:
+        locks = [stack.enter_context(_registry_lock_file(registry)) for registry in registries]
+        if len({identity for identity, _ in locks}) != len(locks):
+            raise ValueError("Use a single path per Registry; declared paths refer to the same lock")
+        # Order by file identity so lexical aliases cannot invert the lock order
+        # between two migrations with overlapping Registry sets.
+        for _, stream in sorted(locks):
+            fcntl.flock(stream, fcntl.LOCK_EX)
         yield
 
 
-def _fence(intent):
-    return encoded({"schema": FENCE_SCHEMA, "migration": intent["migration"]})
+def _fence(intent, registry):
+    return encoded({"schema": FENCE_SCHEMA, "migration": intent["migration"],
+                    "registry": str(registry.directory)})
 
 
-def _original(intent):
-    value = intent["original"]
-    raw = None if value is None else base64.b64decode(value, validate=True)
-    if (sha(raw) if raw is not None else None) != intent["original_sha256"]:
+def _backup(registry):
+    original = _private_bytes(registry.path)
+    return {"original": base64.b64encode(original).decode("ascii") if original is not None else None,
+            "original_sha256": sha(original) if original is not None else None}
+
+
+def _released(intent, registry):
+    backup = intent["backups"][str(registry.directory)]
+    original = backup["original"]
+    raw = None if original is None else base64.b64decode(original, validate=True)
+    if (sha(raw) if raw is not None else None) != backup["original_sha256"]:
         raise ValueError("Migration Registry backup digest mismatch; retain recovery state")
-    return raw
-
-
-def _released(intent):
-    raw = _original(intent)
     document = json.loads(raw) if raw is not None else {"schema": 1, "records": []}
+    if not isinstance(document, dict) or document.get("schema") != 1 or not isinstance(document.get("records"), list):
+        raise ValueError("Migration Registry backup has an invalid envelope; retain recovery state")
     document["project_migration_generation"] = intent["migration"]
     return encoded(document)
 
 
 class _Migration:
-    def __init__(self, path, registry, intent=None, armed=False):
+    def __init__(self, path, intent=None, armed=()):
         self.path = path
-        self.registry = registry
         self.intent = intent
         self.armed = armed
 
@@ -112,63 +143,87 @@ class _Migration:
         """Reopen activation only after the caller verifies a coherent project."""
         if self.intent is None:
             return
-        if self.armed:
-            if _private_bytes(self.registry.path) != _fence(self.intent):
+        released = []
+        for registry in self.armed:
+            if _private_bytes(registry.path) != _fence(self.intent, registry):
                 raise ValueError("Migration Registry reservation changed; retain recovery state")
+            released.append((registry.path, _released(self.intent, registry)))
+        if released and self.intent["phase"] != "releasing":
             self.intent["phase"] = "releasing"
+            self.intent["releasing"] = [str(registry.directory) for registry in self.armed]
             tx.atomic(self.path, encoded(self.intent))
-            tx.atomic(self.registry.path, _released(self.intent))
-            self.armed = False
+        for path, raw in released:
+            tx.atomic(path, raw)
         self.path.unlink()
         tx.sync_dir(self.path.parent)
         self.intent = None
+        self.armed = ()
 
 
-def _recover(path, registry, binding):
+def _recovery_intent(path, binding):
     raw = _private_bytes(path)
     if raw is None:
-        registry.read()
-        return _Migration(path, registry)
+        return None
     intent = json.loads(raw)
-    if (not isinstance(intent, dict) or intent.get("schema") != 1 or intent.get("binding") != binding
+    if (not isinstance(intent, dict) or intent.get("schema") != 2 or intent.get("binding") != binding
             or not isinstance(intent.get("migration"), str) or not re.fullmatch(r"[0-9a-f]{32}", intent["migration"])
             or intent.get("phase") not in ("arming", "guarded", "releasing")):
-        raise ValueError("Migration recovery must use its recorded project, clone and Registry")
-    registry_bytes = _private_bytes(registry.path)
-    if registry_bytes == _fence(intent):
-        _released(intent)  # Validate the retained original envelope before any recovery writes.
-        return _Migration(path, registry, intent, armed=True)
-    if intent["phase"] == "guarded" or (intent["phase"] == "releasing" and registry_bytes is None):
-        raise ValueError("Migration Registry reservation is missing or changed; retain recovery state")
-    # A crash before arming reserved nothing. A crash after reopening may have
-    # been followed by a normal Registry save. Preserve the live Registry.
-    registry.read()
-    return _Migration(path, registry, intent)
+        raise ValueError("Migration recovery must use its recorded project, clone and exact Registry set")
+    release_paths = intent.get("releasing", [])
+    if (not isinstance(release_paths, list) or any(path not in binding["registries"] for path in release_paths)
+            or (intent["phase"] == "releasing") != bool(release_paths)):
+        raise ValueError("Invalid migration Registry release intent; retain recovery state")
+    return intent
+
+
+def _recover(path, registries, intent):
+    if intent is None:
+        for registry in registries:
+            registry.read()
+        return _Migration(path)
+    armed = []
+    release_paths = intent.get("releasing", [])
+    for registry in registries:
+        observed = _private_bytes(registry.path)
+        releasing = str(registry.directory) in release_paths
+        if observed == _fence(intent, registry) and (intent["phase"] != "releasing" or releasing):
+            _released(intent, registry)  # Verify the backup before the caller writes any project files.
+            armed.append(registry)
+            continue
+        if intent["phase"] == "guarded" or (releasing and observed is None):
+            raise ValueError("Migration Registry reservation is missing or changed; retain recovery state")
+        # An unarmed or reopened Registry may already have committed a normal
+        # save. Validate and preserve those live bytes.
+        registry.read()
+    return _Migration(path, intent, armed)
 
 
 @contextmanager
-def migration(root, common_dir, registry, state, *, recovering=False, reservations=None):
-    """Hold the released activation lock and maintain the durable write fence."""
+def migration(root, common_dir, registries, state, *, recovering=False, reservations=None):
+    """Hold the released activation locks and maintain the durable write fence."""
     root, common_dir = Path(root), Path(common_dir)
-    if any(parent in (root, common_dir) for parent in (registry.directory, *registry.directory.parents)):
+    registries = _ordered(registries)
+    if any(root in registry.directory.parents or common_dir in registry.directory.parents
+           or registry.directory in (root, common_dir) for registry in registries):
         raise ValueError("Keep the migration Registry outside the project and Git administrative directory")
     path = tx.no_links(Path(state) / tx.MIGRATION_INTENT)
-    binding = {"project": str(root), "git_common_dir": str(common_dir), "registry": str(registry.directory)}
-    with _registry_lock(registry):
+    binding = {"project": str(root), "git_common_dir": str(common_dir),
+               "registries": [str(registry.directory) for registry in registries]}
+    intent = _recovery_intent(path, binding) if recovering else None
+    with _registry_locks(registries):
         if recovering:
-            yield _recover(path, registry, binding)
+            yield _recover(path, registries, intent)
             return
         if tx.pending_migration(state):
             raise ValueError("A project migration is reserved; run flightcheck upgrade recover first")
-        blockers = conflicts(root, common_dir, registry, reservations=reservations)
+        blockers = conflicts(root, common_dir, registries, reservations=reservations)
         if blockers:
             raise ValueError("; ".join(blockers))
-        original = _private_bytes(registry.path)
-        intent = {"schema": 1, "binding": binding, "migration": uuid.uuid4().hex, "phase": "arming",
-                  "original": base64.b64encode(original).decode("ascii") if original is not None else None,
-                  "original_sha256": sha(original) if original is not None else None}
+        intent = {"schema": 2, "binding": binding, "migration": uuid.uuid4().hex, "phase": "arming",
+                  "backups": {str(registry.directory): _backup(registry) for registry in registries}}
         tx.atomic(path, encoded(intent))
-        tx.atomic(registry.path, _fence(intent))
+        for registry in registries:
+            tx.atomic(registry.path, _fence(intent, registry))
         intent["phase"] = "guarded"
         tx.atomic(path, encoded(intent))
-        yield _Migration(path, registry, intent, armed=True)
+        yield _Migration(path, intent, registries)
