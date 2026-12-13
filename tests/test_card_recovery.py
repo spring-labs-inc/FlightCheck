@@ -257,7 +257,8 @@ if os.environ.get('SSH_FAILURE')=='trust':
 if '-N' not in args:
  print('debug1: Server host key: ssh-ed25519 SHA256:FixtureTrustedHost',file=sys.stderr)
  monitor_exit=os.environ.get('SSH_MONITOR_EXIT')
- if monitor_exit and ' observe --task ' in args[-1] and Path(monitor_exit).exists():
+ monitor_task=os.environ.get('SSH_MONITOR_EXIT_TASK','')
+ if monitor_exit and ' observe --task '+monitor_task in args[-1] and Path(monitor_exit).exists():
   try:Path(monitor_exit).unlink()
   except FileNotFoundError:pass
   else:
@@ -774,6 +775,76 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                 self.wait_discovered_resume(request["requested_at"], observations=3)
                 self.assertEqual(self.ssh_forwards(), [forward, forward])
                 self.assertEqual(requests_path.read_bytes(), opening)
+
+    def test_watcher_restores_saved_route_after_neighbor_state_denial(self):
+        with self.flight("remote"), contextlib.ExitStack() as cleanup:
+            browser, env = self.browser_fixture()
+            leave_monitor = self.area / "end-correct-monitor"
+            env.update(SSH_MONITOR_EXIT=str(leave_monitor), SSH_MONITOR_EXIT_TASK=self.task,
+                       SSH_TARGET_ORDER="reverse")
+            code, first = self.recover("browser", browser, env, ("--ssh", "fixture-worker"))
+            self.assertEqual((code, first.get("discovery")), (0, "active"), first)
+            record, = (self.area / "browser-state/connections").glob("*/connection.json")
+            original = json.loads(record.read_text())
+            cleanup.callback(self.stop_owned_pid, original["supervisor_pid"])
+            neighbor, second = self.second_live_flight(env["FLIGHTCHECK_STATE_DIR"])
+            neighbor_record = Path(second["connection_path"])
+            neighbor_bytes = neighbor_record.read_bytes()
+            neighbor_route = second["connection"]["user_url"]
+            neighbor_record.parent.chmod(0o750)
+            cleanup.callback(neighbor_record.parent.chmod, 0o700)
+
+            neighbor_env = dict(self.env, FLIGHTCHECK_FLIGHT="flight-b",
+                                FLIGHTCHECK_STATE_DIR=str(self.area / "neighbor-state"))
+            moved = subprocess.run(
+                [sys.executable, "-B", str(neighbor / "status-card/reply.py"), "prepare",
+                 "--task", "flight-b", "--details", str(self.area / "neighbor-details.json"),
+                 "--session", "session-1", "--execution", "remote"],
+                cwd=neighbor, env=neighbor_env, capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(json.loads(moved.stdout)["publication"], "verified", moved.stdout)
+            starts = self.ssh_forwards()
+            self.assertEqual(len(starts), 2)
+            opening_path = self.area / "browser-requests.jsonl"
+            opening = opening_path.read_bytes()
+            result = self.prepare("remote")
+            request = json.loads((self.directory / "monitor.json").read_text())["recovery"]
+            results_path = self.area / "ssh-results.jsonl"
+            self.wait_discovered_resume(request["requested_at"])
+            observations = (json.loads(line) for line in results_path.read_text().splitlines())
+            matching = [
+                [target["task"] for target in poll["targets"]]
+                for observation in observations
+                if "recovery-targets" in observation["args"][-1] and observation["returncode"] == 0
+                for poll in (json.loads(observation["stdout"]),)
+                if any(target["task"] == self.task and target["requested_at"] == request["requested_at"]
+                       for target in poll["targets"])
+            ]
+            self.assertIn(["flight-b", self.task], matching)
+            with (record.parent / "monitor.lock").open("a") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.ssh_forwards(), starts)
+            self.assertEqual(json.loads(record.read_text()), original)
+
+            leave_monitor.touch()
+            deadline = time.monotonic() + 18
+            while time.monotonic() < deadline:
+                replacement = json.loads(record.read_text())
+                if replacement["supervisor_pid"] != original["supervisor_pid"]:
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("The healthy retained request was starved by the earlier nonprivate neighbor")
+            self.assertEqual(replacement["request_at"], request["requested_at"])
+            self.wait_endpoint(first["user_url"], self.task, result["candidate"])
+            after = results_path.stat().st_size
+            self.wait_discovered_resume(request["requested_at"], observations=2, after=after)
+            self.assertEqual(self.ssh_forwards(), [*starts, starts[0]])
+            self.assertEqual(opening_path.read_bytes(), opening)
+            self.assertEqual(neighbor_record.parent.stat().st_mode & 0o777, 0o750)
+            self.assertEqual(neighbor_record.read_bytes(), neighbor_bytes)
+            self.wait_endpoint(neighbor_route, "flight-b", second["candidate"])
 
     def test_manual_route_reconciliation_does_not_authorize_later_watcher(self):
         with self.flight("remote"), contextlib.ExitStack() as cleanup:

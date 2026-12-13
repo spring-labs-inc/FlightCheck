@@ -1690,22 +1690,29 @@ def watch_requests(args, stop, ready):
             try:
                 observed = resume_targets(args, timeout=4.5)
                 failures = 0
+                target_failures = []
                 for row in observed["targets"][:32]:
                     key = row["checkout"], row["task"]
                     if seen.get(key, 0) >= row["requested_at"]:
                         continue
-                    child = target_args(args, row, automatic=True)
-                    owned = connection_directory(child, create=False)
-                    if owned and (owned / "connection.json").is_file():
-                        result = restart_connection(child, row, owned)
-                    elif key != (args.checkout, args.task):
-                        result = connect(child)
-                    else:
+                    try:
+                        child = target_args(args, row, automatic=True)
+                        owned = connection_directory(child, create=False)
+                        if owned and (owned / "connection.json").is_file():
+                            result = restart_connection(child, row, owned)
+                        elif key != (args.checkout, args.task):
+                            result = connect(child)
+                        else:
+                            continue
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                        target_failures.append({"task": row["task"], "reason": str(error)})
                         continue
                     if result and result.get("status") == "published":
                         seen[key] = row["requested_at"]
-                maintainer.write_json(directory / "discovery.json", {"status": "observed", "at": time.time(),
-                                      "host": observed["context"].get("host")})
+                snapshot = {"status": "observed", "at": time.time(), "host": observed["context"].get("host")}
+                if target_failures:
+                    snapshot["target_failures"] = target_failures
+                maintainer.write_json(directory / "discovery.json", snapshot)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 failures += 1
                 maintainer.write_json(directory / "discovery.json", {"status": "unavailable", "reason": str(error), "at": time.time()})
