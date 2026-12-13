@@ -67,10 +67,16 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
 
             def verify_intent(root, *args, **kwargs):
                 if args[:2] in (("worktree", "remove"), ("update-ref", "--no-deref")) or args[0] == "push":
-                    events = self.registry.get("fixture")["cleanup"]["operations"]
+                    cleanup = self.registry.get("fixture")["cleanup"]
+                    events = cleanup["operations"]
                     intent = events[-1]
                     self.assertEqual(intent["event"], "intent", events)
                     self.assertEqual(intent["expected_oid"], self.head)
+                    binding = cleanup["frozen_binding"]
+                    self.assertEqual(binding["source_head"], self.head)
+                    self.assertEqual(binding["grant_sha256"], cleanup["grant_sha256"])
+                    self.assertEqual(binding["inventory"], cleanup["inventory"])
+                    self.assertIn(intent["artifact_id"], {item["id"] for item in binding["inventory"]})
                     mutations.append(args[0])
                 return git(root, *args, **kwargs)
 
