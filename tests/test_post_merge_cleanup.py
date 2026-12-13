@@ -69,8 +69,10 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                 if args[:2] in (("worktree", "remove"), ("update-ref", "--no-deref")) or args[0] == "push":
                     cleanup = self.registry.get("fixture")["cleanup"]
                     events = cleanup["operations"]
-                    intent = events[-1]
-                    self.assertEqual(intent["event"], "intent", events)
+                    dispatch = events[-1]
+                    self.assertEqual(dispatch["event"], "dispatch", events)
+                    intent = next(event for event in events[:-1] if event["event"] == "intent"
+                                  and event["operation_id"] == dispatch["operation_id"])
                     self.assertEqual(intent["expected_oid"], self.head)
                     binding = cleanup["frozen_binding"]
                     self.assertEqual(binding["source_head"], self.head)
@@ -107,11 +109,15 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             "observed_before_removal": True, "capture_reference": "Fixture Git and filesystem readback",
             "archive": {"reference": str(archive), "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()},
             "manifest": manifest})
+        readback = self.area / "original-remote-readback.tsv"
+        readback.write_text(self.remote_tip() + "\t" + self.ref + "\n")
+        observation = {"reference": str(readback), "sha256": hashlib.sha256(readback.read_bytes()).hexdigest()}
         observed = self.evidence("original-observation.json", {"flight": "fixture", "remote_name": "origin",
             "repository": self.registry.get("fixture")["repository"], "remote_ref": self.ref,
             "endpoint": self.git(self.root, "remote", "get-url", "--push", "origin"),
             "head": self.head, "local": self.local_tip(),
-            "remote": self.remote_tip(), "merge": self.merge, "worktree": str(self.source), "git_admin": str(self.admin)})
+            "remote": self.remote_tip(), "merge": self.merge, "worktree": str(self.source), "git_admin": str(self.admin),
+            "observations": [observation]})
         return {"pre_removal": observed, "handoff": self.handoff(), "original_worktree": backup}
 
     def provider_remote_deletion(self):
@@ -249,6 +255,45 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertFalse(outcomes[0]["attempted"])
             replay = self.cli_lifecycle("post-merge-cleanup", "--decision", decision, expected=2)
             self.assertEqual(replay["status"], "blocked")
+            self.git(self.root, "worktree", "remove", str(self.source))
+            self.git(self.root, "worktree", "remove", str(displaced))
+            self.git(self.root, "update-ref", "-d", self.ref, self.head)
+            self.git(self.root, "push", "--quiet", "origin", ":" + self.ref)
+            result = self.finish()
+            self.assertEqual(result["status"], "merged with cleanup pending", result)
+            self.assertIn("without recorded dispatch", " ".join(result["blockers"]))
+            self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "merged")
+
+    def test_staging_preserves_replacement_after_last_original_path_check(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            git = self.life._git
+            displaced = self.area / "original-after-swap"
+            replacement_admin = None
+            removed_paths = []
+
+            def replace_before_native_move(root, *args, **kwargs):
+                nonlocal replacement_admin
+                touches_original = ((args[:2] == ("worktree", "move") and args[-2] == str(self.source))
+                                    or (args[:2] == ("worktree", "remove") and args[-1] == str(self.source)))
+                if touches_original and replacement_admin is None:
+                    self.git(self.root, "worktree", "move", str(self.source), str(displaced))
+                    self.git(displaced, "switch", "--detach", self.head)
+                    self.git(self.root, "worktree", "add", str(self.source), self.topic)
+                    replacement_admin = self.git(self.source, "rev-parse", "--absolute-git-dir")
+                if args[:2] == ("worktree", "remove"):
+                    removed_paths.append(args[-1])
+                return git(root, *args, **kwargs)
+
+            with patch.object(self.life, "_git", side_effect=replace_before_native_move):
+                result = self.finish()
+            self.assertEqual(result["status"], "merged with cleanup pending", result)
+            self.assertIsNotNone(replacement_admin)
+            self.assertFalse(removed_paths)
+            self.assertTrue(displaced.is_dir())
+            self.assertEqual(self.git(self.source, "rev-parse", "--absolute-git-dir"), replacement_admin)
+            self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "merged")
 
     def test_unavailable_dispatch_readback_requires_verified_retry(self):
         with self.landing_world():
@@ -283,6 +328,30 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual([row["state"] for row in outcomes if row["artifact_id"] == outcomes[0]["artifact_id"]],
                              ["unknown", "already_absent"])
 
+    def test_retry_restores_verified_staging_after_interruption(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            persist = self.life._persist
+
+            def interrupt_before_dispatch(registry, flight, binding, event=None, *args, **kwargs):
+                if event and event["event"] == "dispatch" and event.get("stage"):
+                    raise KeyboardInterrupt("Fixture stops after staging and before recording dispatch")
+                return persist(registry, flight, binding, event, *args, **kwargs)
+
+            with patch.object(self.life, "_persist", side_effect=interrupt_before_dispatch), self.assertRaises(KeyboardInterrupt):
+                self.finish()
+            events = self.registry.get("fixture")["cleanup"]["operations"]
+            self.assertEqual([event["event"] for event in events], ["intent"])
+            stage = Path(events[0]["stage"]["path"])
+            self.assertTrue(stage.is_dir())
+            self.assertFalse(self.source.exists())
+            self.assertEqual(Path(self.git(stage, "rev-parse", "--absolute-git-dir")), self.admin)
+            result = self.finish()
+            self.assertEqual(result["status"], "cleanup complete", result)
+            self.assert_worker_absent()
+            self.assertFalse(stage.parent.exists())
+
     def test_registered_replay_rejects_recreated_ref(self):
         with self.landing_world():
             self.merged_for_retention()
@@ -294,6 +363,29 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertIn("reappeared", " ".join(replay["blockers"]))
             self.assertEqual(self.finish()["status"], "merged with cleanup pending")
             self.assertEqual(self.remote_tip(), self.head)
+            self.assert_no_disposition_commands(start)
+
+    def test_registered_replay_reports_unknown_or_missing_remote_ref(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            decision = self.register_exact()
+            self.assertTrue(self.cli_lifecycle("post-merge-cleanup", "--decision", decision)["idempotent"])
+            advertised = self.life._advertised
+
+            def unavailable(root, endpoint, reference):
+                if reference == self.ref:
+                    raise self.life.LifecycleError("Fixture remote topic is unavailable")
+                return advertised(root, endpoint, reference)
+
+            with patch.object(self.life, "_advertised", side_effect=unavailable):
+                result = self.life.post_merge_cleanup(self.root, self.registry, "fixture")
+            self.assertEqual(result["status"], "blocked", result)
+            self.assertIn("remote topic is unavailable", " ".join(result["blockers"]))
+            self.git(self.root, "push", "--quiet", "origin", ":" + self.ref)
+            start = len(self.git_calls.read_text().splitlines())
+            result = self.cli_lifecycle("post-merge-cleanup", "--decision", decision, expected=2)
+            self.assertIn("without recorded dispatch", " ".join(result["blockers"]))
+            self.assertFalse(self.registry.get("fixture")["cleanup"]["operations"])
             self.assert_no_disposition_commands(start)
 
     def test_historical_remote_provenance_and_event_limits(self):
@@ -310,6 +402,12 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     evidence["pre_removal"] = self.evidence("wrong-remote.json", dict(observation, **update))
                     result = self.retrospective(evidence, expected=2)
                     self.assertIn("exact remote endpoint/ref", " ".join(result["blockers"]))
+            without_observations = {key: value for key, value in observation.items() if key != "observations"}
+            for missing in (without_observations, dict(observation, observations=[])):
+                with self.subTest(missing=list(missing)):
+                    evidence["pre_removal"] = self.evidence("without-remote-readback.json", missing)
+                    result = self.retrospective(evidence, expected=2)
+                    self.assertIn("original remote ref readback", " ".join(result["blockers"]))
             evidence["pre_removal"] = pointer
             backup_pointer = evidence["original_worktree"]
             backup = json.loads(Path(backup_pointer["reference"]).read_text())

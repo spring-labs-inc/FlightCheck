@@ -18,6 +18,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tarfile
 
@@ -615,17 +616,54 @@ def _post_merge_worker(root, item, head):
         raise LifecycleError("Worktree registration is locked, ambiguous, absent or changed")
 
 
-def _post_merge_worker_dispatch(root, record, item, event, preservation):
+def _post_merge_worker_dispatch(root, record, item, event, preservation, path=None):
     decision = record["cleanup"]["registration"]["post_merge_cleanup"]
     scope = decision["scope"]
-    _post_merge_worker(root, item, event["expected_oid"])
-    files = _post_merge_file_scope(item["identity"])
+    path = path or item["identity"]
+    _post_merge_worker(root, dict(item, identity=path), event["expected_oid"])
+    files = _post_merge_file_scope(path)
     if (files != scope["ignored_files"]
-            or _preserved(record, item, [entry["path"] for entry in files], preservation) != event["preservation"]):
+            or _preserved(record, item, [entry["path"] for entry in files], preservation,
+                          source_root=path) != event["preservation"]):
         raise LifecycleError("Approved ignored outputs or their verified copies changed before dispatch")
-    for path, identity in scope["directories"].items():
-        if _post_merge_directory_identity(path) != identity:
+    for original, identity in scope["directories"].items():
+        if _post_merge_directory_identity(path if original == item["identity"] else original) != identity:
             raise LifecycleError("Approved worktree or Git administration was replaced before dispatch")
+
+
+def _post_merge_stage(item):
+    parent = Path(item["identity"]).parent
+    owner = parent.stat()
+    if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
+        raise LifecycleError("Worktree dispatch requires an owner-controlled sibling staging location")
+    directory = Path(tempfile.mkdtemp(prefix=".flightcheck-cleanup-", dir=parent))
+    return {"path": str(directory / "worker"), "parent_identity": _post_merge_directory_identity(directory)}
+
+
+def _post_merge_stage_parent(item, stage):
+    path = Path(stage["path"])
+    parent = no_links(path.parent)
+    if (path.name != "worker" or not parent.name.startswith(".flightcheck-cleanup-")
+            or parent.parent != Path(item["identity"]).parent or _post_merge_directory_identity(parent) != stage["parent_identity"]
+            or parent.stat().st_uid != os.geteuid() or parent.stat().st_mode & 0o077):
+        raise LifecycleError("The recorded private worktree staging directory changed")
+    return parent
+
+
+def _restore_post_merge_stage(root, record, preservation):
+    cleanup = record.get("cleanup", {})
+    if not cleanup.get("registration", {}).get("post_merge_cleanup"):
+        return
+    item = next(row for row in cleanup["inventory"] if row["kind"] == "worktree")
+    for event in reversed(_events(record, item["id"])):
+        stage = event.get("stage") if event["event"] == "intent" else None
+        if stage and _lexists(stage["path"]):
+            _post_merge_stage_parent(item, stage)
+            if _lexists(item["identity"]):
+                raise LifecycleError("Both original and staged paths exist; preserve both registrations for reconciliation")
+            _post_merge_worker_dispatch(root, record, item, event, preservation, stage["path"])
+            _git(root, "worktree", "move", "--", stage["path"], item["identity"])
+            return
 
 
 def post_merge_cleanup(control_checkout, registry, flight, *, decision=None, policy=None):
@@ -646,11 +684,13 @@ def _post_merge_cleanup(control_checkout, registry, flight, decision, policy):
         if (decision is not None and saved != decision) or any(saved["scope"][key] != value for key, value in scope.items()):
             raise LifecycleError("Post-merge cleanup is already registered under a different scope or decision")
         current = _build_plan(root, registry, flight, policy=policy)
-        changed = {"unfinished_work", "reappeared", "locked"}
+        changed = {"unfinished_work", "reappeared", "locked", "operation_unknown"}
         blockers = list(current["global_blockers"])
         if not current.get("binding"):
             blockers.extend(current["blockers"])
-        blockers.extend(reason for row in current["artifacts"] if row.get("reason_code") in changed
+        blockers.extend(reason for row in current["artifacts"]
+                        if row.get("reason_code") in changed
+                        or row.get("reason_code") == "uncertain" and (row["kind"] != "worktree" or not row.get("observed_oid"))
                         for reason in row["blockers"])
         if blockers:
             return {"status": "blocked", "ready": False, "flight": flight, "blockers": blockers}
@@ -1452,7 +1492,7 @@ def _current_output_preservation(record, preservation):
     return protected
 
 
-def _preserved(record, item, files, preservation):
+def _preserved(record, item, files, preservation, *, source_root=None):
     if not files:
         return {"verified": True, "files": []}
     roots = [Path(row["identity"]) for row in record["cleanup"]["inventory"] if row["kind"] == "worktree"]
@@ -1477,7 +1517,7 @@ def _preserved(record, item, files, preservation):
         if not any(name == prefix.rstrip("/") or prefix.endswith("/") and name.startswith(prefix)
                    for prefix in item.get("owned_ignored_prefixes", [])):
             raise LifecycleError("Ignored file is outside the launch-authorized owned scope: " + name)
-        source = Path(item["identity"]) / name
+        source = Path(source_root or item["identity"]) / name
         if source.is_symlink() or not source.is_file():
             raise LifecycleError("Ignored source type is uncertain: " + name)
         target = _private_file(row.get("copy", ""), roots)
@@ -2189,9 +2229,11 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
         if item["kind"] != "worktree" and row["state"] == "already_absent":
             row["existence"] = "absent"
         if post_merge_cleanup and row["state"] == "already_absent" and not completed:
-            if not any(event["event"] == "intent" for event in _events(record, item["id"])):
+            dispatched = next((event.get("attempted") for event in reversed(_events(record, item["id"]))
+                               if event["event"] in ("dispatch", "outcome") and "attempted" in event), False)
+            if dispatched is not True:
                 row.update(state="retained", reason_code="operation_unknown", operation_state="unknown")
-                row["blockers"].append("Artifact disappeared without a recorded intent; reconcile through retrospective")
+                row["blockers"].append("Artifact disappeared without recorded dispatch; reconcile through retrospective")
             else:
                 row["outcome_readback_pending"] = True
                 row["blockers"].append("Record the freshly observed absence against the original cleanup intent")
@@ -2309,14 +2351,23 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
 
 def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_cleanup=None,
           delivery=None, policy=None, client_state=None, preservation=None):
+    registry, _, original = _read(registry, flight)
+    root = _root(control_checkout, original)
+    saved_cleanup = original.get("cleanup", {})
+    if (saved_cleanup.get("registration", {}).get("post_merge_cleanup") and saved_cleanup.get("frozen_binding")
+            and saved_cleanup["frozen_binding"] == plan.get("binding")
+            and isinstance(client_state, dict) and client_state.get("safely_left") is True
+            and client_state.get("client") == original["client"]["name"] and client_state.get("available") is True
+            and not client_state.get("protected")):
+        worktree_row = next(row for row in saved_cleanup["inventory"] if row["kind"] == "worktree")
+        if artifact_id in (None, worktree_row["id"]):
+            _restore_post_merge_stage(root, original, preservation)
     fresh = _build_plan(control_checkout, registry, flight, delivery=delivery, policy=policy,
                         client_state=client_state, preservation=preservation)
     if not fresh.get("binding") or fresh.get("global_blockers"):
         return fresh
     if fresh.get("plan_sha256") != plan.get("plan_sha256") or fresh["binding"] != plan.get("binding"):
         raise LifecycleError("Cleanup plan identities changed; no deletion is authorized")
-    registry = _registry(registry)
-    root = Path(control_checkout).resolve()
     selected = [row for row in fresh["artifacts"] if artifact_id is None or row["id"] == artifact_id]
     if not selected:
         raise LifecycleError("Artifact is outside the frozen authorized inventory")
@@ -2357,6 +2408,7 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
         if state["revision"] != current["registry_revision"]:
             raise LifecycleError("Registry changed before cleanup dispatch; reapply the frozen scope")
         item = next(x for x in record["cleanup"]["inventory"] if x["id"] == row["id"])
+        post_merge = record["cleanup"].get("registration", {}).get("post_merge_cleanup")
         if item.get("retain"):
             continue
         existing = next((x for x in reversed(_events(record, row["id"]))
@@ -2365,7 +2417,15 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
         if git_retry and not _git_cleanup_intent(record, item, existing):
             continue
         refreshed_git_proof = git_retry and existing.get("preservation") != event["preservation"]
-        if existing is None or refreshed_git_proof:
+        new_stage = False
+        if post_merge and row["kind"] == "worktree" and event.get("route") == "git":
+            event["attempted"] = False
+            if existing and existing.get("stage") and _lexists(Path(existing["stage"]["path"]).parent):
+                event["stage"] = existing["stage"]
+            else:
+                event["stage"] = _post_merge_stage(item)
+                new_stage = True
+        if existing is None or refreshed_git_proof or new_stage:
             _persist(registry, flight, current["binding"], event, current["delivery"],
                      expected_revision=current["registry_revision"])
         elif external_request and native_cleanup is not None:
@@ -2373,6 +2433,10 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
                      expected_revision=current["registry_revision"])
         if row["state"] == "already_absent":
             _persist(registry, flight, current["binding"], dict(event, event="outcome", state="already_absent"), current["delivery"])
+            if post_merge and existing and existing.get("stage"):
+                stage = existing["stage"]
+                if _lexists(Path(stage["path"]).parent):
+                    _post_merge_stage_parent(item, stage).rmdir()
             continue
         if row["kind"] == "external_output":
             try:
@@ -2409,15 +2473,33 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
             # Only the launch-authorized ordinary-Git worker has this path.
             if not item.get("git_managed") or item["management"] != "manual":
                 continue
-            if record["cleanup"]["registration"].get("post_merge_cleanup"):
+            remove_path = row["identity"]
+            if post_merge:
+                stage = event["stage"]
+                moved = False
                 try:
+                    _post_merge_stage_parent(item, stage)
+                    if _lexists(stage["path"]):
+                        raise LifecycleError("Private worktree staging path is already occupied")
                     _post_merge_worker_dispatch(root, record, item, event, preservation)
+                    _git(root, "worktree", "move", "--", row["identity"], stage["path"])
+                    moved = True
+                    _post_merge_worker_dispatch(root, record, item, event, preservation, stage["path"])
+                    if _lexists(row["identity"]):
+                        raise LifecycleError("Original worktree path changed while the approved identity was staged")
+                    remove_path = stage["path"]
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    if moved and not _lexists(row["identity"]):
+                        try:
+                            _post_merge_stage_parent(item, stage)
+                            _git(root, "worktree", "move", "--", stage["path"], row["identity"])
+                        except (OSError, ValueError, subprocess.SubprocessError) as restore_error:
+                            error = LifecycleError(str(error) + "; staged checkout could not be restored: " + str(restore_error))
                     _persist(registry, flight, current["binding"],
                              dict(event, event="outcome", state="unknown", attempted=False, error=str(error)),
                              current["delivery"])
                     continue
-            command = ("worktree", "remove", "--", row["identity"])
+            command = ("worktree", "remove", "--", remove_path)
         elif row["kind"] == "local_branch":
             if any(x.get("branch") == row["identity"][len("refs/heads/"):]
                    for x in launch_detection._worktrees(root)):
@@ -2426,6 +2508,9 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
         else:
             command = ("push", "--force-with-lease=" + row["identity"] + ":" + row["expected_oid"],
                        row["endpoint"], ":" + row["identity"])
+        if post_merge:
+            _persist(registry, flight, current["binding"], dict(event, event="dispatch", attempted=True), current["delivery"])
+            event["attempted"] = True
         try:
             result = _git(root, *command, required=False, timeout=30)
             exit_code, stderr = result.returncode, os.fsdecode(result.stderr)
@@ -2434,8 +2519,9 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
         readback_failed = False
         try:
             if row["kind"] == "worktree":
-                after = any(x["path"] == row["identity"] for x in launch_detection._worktrees(root))
-                absent = not after and not _lexists(row["identity"]) and not _lexists(item["git_dir"])
+                paths = {row["identity"], remove_path}
+                after = any(x["path"] in paths for x in launch_detection._worktrees(root))
+                absent = not after and not any(_lexists(path) for path in paths) and not _lexists(item["git_dir"])
             else:
                 after = (_local_ref(root, row["identity"]) if row["kind"] == "local_branch" else
                          _advertised(root, row["endpoint"], row["identity"]))
@@ -2444,13 +2530,15 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
             after, absent = None, False
             readback_failed = True
             stderr += "; readback unavailable: " + str(error)
-        if readback_failed and record["cleanup"]["registration"].get("post_merge_cleanup"):
+        if readback_failed and post_merge:
             exit_code = None
         outcome = dict(event, event="outcome", state=("removed" if exit_code == 0 else "already_absent") if absent else
                        "failed" if exit_code is not None else "unknown", exit_code=exit_code, observed_oid=after,
                        stderr=stderr[-4000:], stderr_sha256=hashlib.sha256(stderr.encode()).hexdigest(),
                        output_truncated=len(stderr) > 4000)
         _persist(registry, flight, current["binding"], outcome, current["delivery"])
+        if absent and post_merge and row["kind"] == "worktree":
+            _post_merge_stage_parent(item, event["stage"]).rmdir()
     result = _build_plan(root, registry, flight, delivery=delivery, policy=policy,
                          client_state=client_state, preservation=preservation, after_apply=True)
     if pending_requests and not result.get("global_blockers"):
@@ -3286,11 +3374,13 @@ def _unregistered_retrospective(root, state, record, evidence, report, policy):
                 "worktree": worker["identity"], "git_admin": worker["git_dir"]}
     if any(original.get(key) != value for key, value in expected.items()):
         raise LifecycleError("Pre-removal evidence must bind the flight, original worktree, exact remote endpoint/ref and both OIDs to the accepted source")
-    observations = original.get("observations", [])
-    if not isinstance(observations, list):
-        raise LifecycleError("Pre-removal observations must be a list of external evidence pointers")
-    for pointer in observations:
-        _evidence_file(record, pointer)
+    observations = original.get("observations")
+    expected_remote = os.fsencode(head + "\t" + scope["topic"])
+    if not isinstance(observations, list) or not observations:
+        raise LifecycleError("Pre-removal observations must include the original remote ref readback")
+    originals = [_evidence_file(record, pointer) for pointer in observations]
+    if not any(expected_remote in path.read_bytes().splitlines() for path in originals):
+        raise LifecycleError("Original observations do not contain the exact historical remote ref and OID")
     preservation = _retro_worktree_proof(root, record, worker, head, evidence, unregistered=True)
     handoff = verify_handoff(record, evidence["handoff"], head)
     event = _remote_deletion_observation(scope)

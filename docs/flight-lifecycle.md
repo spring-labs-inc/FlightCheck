@@ -162,8 +162,13 @@ JSON document containing `schema: 1`, `authority: "owner"`, the owner's
 `reference`, and `scope` copied exactly from `decision_scope`. The command
 reobserves the scope and appends the separate cleanup grant and registration.
 Use `finish-landing` with the actual safe-leave `--client-state` and any required
-`--preservation` receipt. The existing Apply route records intent and verifies
-disposition before release. Retry with the saved scope and original ref leases.
+`--preservation` receipt. Apply records intent before staging the verified
+worktree into a private sibling directory. It verifies the same Git registration
+and directory identities there before dispatching ordinary Git removal. If
+interrupted after staging, resume from stable control with the same safe-leave
+and preservation evidence. FlightCheck restores a verified staged worktree to
+an unoccupied original path before retry. It preserves conflicting paths for
+reconciliation. Release requires independently verified disposition.
 
 ## Setup-approved retention policy
 
@@ -426,7 +431,8 @@ with `flight`, `repository` (the Registry identity), `remote_name`, `remote_ref`
 `endpoint`, `head`, `merge`, `local`, `remote`, `worktree`, and `git_admin`. These
 fields bind the observations to the flight, actual remote and ref, accepted
 source, merge commit, both ref OIDs and original worktree registration. Attach
-the original observations as external evidence pointers in `observations`.
+the original observations as external evidence pointers in `observations`,
+including the archived `git ls-remote` row for the accepted OID and exact ref.
 Supply `handoff` and an `original_worktree`
 pointer to an `original-worktree` receipt for the complete original archive and
 manifest. The receipt needs the worktree path and administrative entry. Its
