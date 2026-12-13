@@ -1694,7 +1694,7 @@ def watch_requests(args, stop, ready):
                     key = row["checkout"], row["task"]
                     if seen.get(key, 0) >= row["requested_at"]:
                         continue
-                    child = target_args(args, row, watch=False)
+                    child = target_args(args, row, automatic=True)
                     owned = connection_directory(child, create=False)
                     if owned and (owned / "connection.json").is_file():
                         result = restart_connection(child, row, owned)
@@ -1713,11 +1713,12 @@ def watch_requests(args, stop, ready):
                     return
 
 
-def target_args(args, target, watch=True):
+def target_args(args, target, *, automatic=False):
     values = dict(vars(args), checkout=target["checkout"], task=target["task"],
                   card_dir=target["card_dir"], remote_state_dir=target["remote_state_dir"],
                   remote_python=target.get("remote_python") or args.remote_python,
-                  settings=False, open_settings=False, open_card=True, watch_cards=watch,
+                  settings=False, open_settings=False, open_card=True, watch_cards=not automatic,
+                  reconcile_route=not automatic and getattr(args, "reconcile_route", False),
                   request_at=target["requested_at"], title=None, details=None, local_port=None,
                   settings_local_port=None, recovery=False)
     if isinstance(values.get("browser_observation"), Path):
@@ -1771,7 +1772,7 @@ def resume_once(args):
         failures = []
         for target in observed["targets"][:32]:
             try:
-                child = target_args(args, target, watch=False)
+                child = target_args(args, target, automatic=True)
                 owned = connection_directory(child, create=False)
                 if owned is None:
                     continue
