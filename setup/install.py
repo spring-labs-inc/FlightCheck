@@ -543,6 +543,12 @@ def plan_installation(source, root, manifest, agent, supplied):
     return result, config, operations
 
 
+def reject_packaged_update(root, operations):
+    if safe_path(root, ".flightcheck/distribution.json").exists() and any(
+            operation["action"] != "unchanged" for operation in operations):
+        raise SetupError("Configured packaged project needs a confirmed flightcheck upgrade or config operation")
+
+
 def interrupt_probe(signum, frame):
     raise SetupError("Runtime verification interrupted at its overall deadline")
 
@@ -795,11 +801,13 @@ def main():
                             raise SetupError("Interrupted installation; run this source's config recover first. Journal: "
                                              + str(state / "transaction.json"))
                         result, config, operations = plan_installation(source, root, manifest, args.agent, supplied)
+                        reject_packaged_update(root, operations)
                         verified = tx.apply(sys.modules[__name__], root, operations,
                                             lambda: verify(root, manifest), state=state)
                         result = {**verified, **{k: result[k] for k in ("legacy_unmanaged",) if k in result}}
                 else:
                     result, config, operations = plan_installation(source, root, manifest, args.agent, supplied)
+                    reject_packaged_update(root, operations)
         print(json.dumps(result, indent=2))
         return 0
     except (SetupError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

@@ -635,8 +635,7 @@ def preview(document, operations, json_output):
 
 def recover_installation(module, root, *, first_time_only=False):
     with tx.locked(root) as state:
-        from .migration_guard import pending as pending_migration
-        if pending_migration(state):
+        if tx.pending_migration(state):
             raise ValueError("Interrupted project migration; run flightcheck upgrade recover")
         restored = False
         try:

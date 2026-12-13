@@ -20,12 +20,7 @@ from . import transaction as tx
 from .source import encoded, sha
 
 
-INTENT = "project-migration.json"
 FENCE_SCHEMA = "flightcheck-project-migration-v1"
-
-
-def pending(state):
-    return tx.no_links(Path(state) / INTENT).exists()
 
 
 def _private_bytes(path):
@@ -157,13 +152,13 @@ def migration(root, common_dir, registry, state, *, recovering=False, reservatio
     root, common_dir = Path(root), Path(common_dir)
     if any(parent in (root, common_dir) for parent in (registry.directory, *registry.directory.parents)):
         raise ValueError("Keep the migration Registry outside the project and Git administrative directory")
-    path = tx.no_links(Path(state) / INTENT)
+    path = tx.no_links(Path(state) / tx.MIGRATION_INTENT)
     binding = {"project": str(root), "git_common_dir": str(common_dir), "registry": str(registry.directory)}
     with _registry_lock(registry):
         if recovering:
             yield _recover(path, registry, binding)
             return
-        if pending(state):
+        if tx.pending_migration(state):
             raise ValueError("A project migration is reserved; run flightcheck upgrade recover first")
         blockers = conflicts(root, common_dir, registry, reservations=reservations)
         if blockers:

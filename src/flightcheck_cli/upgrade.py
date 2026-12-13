@@ -161,7 +161,7 @@ def rollback_operations(module, root, state, receipt, conflicts):
 def plan(engine, root, direction, state, binding):
     module, source, manifest, bundle = engine
     common, registry, reservations = binding
-    if tx.pending(root) or migration_guard.pending(state):
+    if tx.pending(root) or tx.pending_migration(state):
         raise ValueError("An interrupted migration needs flightcheck upgrade recover")
     previous = module.read_state(root)
     if previous is None:
@@ -285,7 +285,7 @@ def recover(engine, root, state, binding):
     module = engine[0]
     common, registry, reservations = binding
     record = tx.journal(state)
-    if not migration_guard.pending(state):
+    if not tx.pending_migration(state):
         if tx.pending(root):
             raise ValueError("This interrupted transaction needs flightcheck recover")
         return {"status": "nothing_to_recover", "project": str(root)}

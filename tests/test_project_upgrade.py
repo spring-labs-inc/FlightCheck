@@ -278,6 +278,24 @@ class ProjectUpgradeTests(unittest.TestCase):
         self.cli("init", self.root, "--agent", "both", "--config", config, expected=1)
         self.assertEqual(self.project_snapshot("inert-tool-maintenance"), before)
 
+        source_command = """
+import subprocess
+import sys
+
+from flightcheck_cli.source import installer
+
+with installer() as (_, source, _, _):
+    result = subprocess.run([sys.executable, "-B", str(source / "setup/install.py"),
+                             "apply", "--target", sys.argv[1], "--agent", "both",
+                             "--config", sys.argv[2]])
+raise SystemExit(result.returncode)
+"""
+        source_entry = self.invoke((self.candidate_tool / "bin/python", "-B", "-c",
+                                    source_command, self.root, config))
+        self.assertEqual(source_entry.returncode, 1, source_entry.stdout + source_entry.stderr)
+        self.assertIn("confirmed flightcheck upgrade", source_entry.stdout)
+        self.assertEqual(self.project_snapshot("source-apply-cannot-upgrade-packaged-project"), before)
+
         plan = self.preview()
         self.assertEqual(self.project_snapshot("preview-is-read-only"), before)
         self.assertEqual(plan["installed"], self.installed_pin())

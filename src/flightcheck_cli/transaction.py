@@ -84,6 +84,13 @@ def journal(state):
     return value
 
 
+MIGRATION_INTENT = "project-migration.json"
+
+
+def pending_migration(state):
+    return no_links(Path(state) / MIGRATION_INTENT).exists()
+
+
 def pending(root):
     state = directory(root, False)
     value = journal(state)
@@ -276,6 +283,8 @@ def restore(module, root, state, value):
 
 def apply(module, root, operations, verify, state=None, *, migration=None):
     with (locked(root) if state is None else nullcontext(state)) as state:
+        if migration is None and pending_migration(state):
+            raise ValueError("Interrupted project migration; run flightcheck upgrade recover")
         existing = journal(state)
         if existing and existing["status"] in ("prepared", "rollback_required"):
             raise ValueError("Interrupted installation; run flightcheck recover first. Journal: " + str(state / "transaction.json"))
