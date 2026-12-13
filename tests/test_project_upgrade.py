@@ -295,9 +295,9 @@ class ProjectUpgradeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
 
-    def invoke(self, command):
+    def invoke(self, command, *, timeout=60):
         result = subprocess.run([str(arg) for arg in command], cwd=self.area, env=self.env, capture_output=True,
-                                text=True, timeout=60)
+                                text=True, timeout=timeout)
         self.record("command", command=[str(arg) for arg in command], returncode=result.returncode,
                     stdout=result.stdout, stderr=result.stderr)
         return result
@@ -505,6 +505,7 @@ raise SystemExit(result.returncode)
         return interrupted
 
     def test_interruption_and_rollback(self):
+        base, options, registry = self.flight_proposal()
         original = self.project_snapshot("before-interrupted-apply")
         evidence = snapshot(self.evidence)
         plan = self.preview()
@@ -543,14 +544,23 @@ raise SystemExit(result.returncode)
         rollback = self.preview("rollback-preview")
         rollback_operations = self.changed_operations(rollback)
         child, written = self.pause_after_write("rollback", rollback)
-        self.verify_interrupted_snapshot(applied, written)
+        mixed = self.verify_interrupted_snapshot(applied, written)
+        self.assert_rollback_fences_released_activation(base, options)
         self.kill_upgrade(child)
         self.assertEqual(child.returncode, -signal.SIGKILL)
+        self.assert_rollback_fences_released_activation(base, options)
+        self.assertEqual(self.project_snapshot("released-activation-kept-mixed-rollback"), mixed)
+
         self.cli("upgrade", "recover", self.root)
         recovered = self.project_snapshot("recovered-interrupted-rollback")
         self.assertIn(recovered, (original, applied))
+        recovered_pin = plan["installed"] if recovered == original else reviewed["target_pin"]
+        self.assertEqual(self.installed_pin(), recovered_pin)
+        self.assert_released_registry_reopened(registry)
         self.cli("upgrade", "recover", self.root)
         self.assertEqual(self.project_snapshot("repeat-rollback-recovery"), recovered)
+        self.assertEqual(self.installed_pin(), recovered_pin)
+        self.assert_released_registry_reopened(registry)
         if recovered == applied:
             self.cli(*self.action_args("rollback", self.preview("rollback-preview")))
         rolled_back = self.project_snapshot("rollback-restored-published-release")
@@ -559,6 +569,15 @@ raise SystemExit(result.returncode)
         self.assertEqual(snapshot(self.evidence), evidence)
         doctor = self.cli("doctor", self.root, tool=self.released_tool)
         self.assertEqual(doctor["distribution"], plan["installed"])
+        self.assert_released_registry_reopened(registry)
+        activated = self.released_checkout("adopt", "--base", base, *options)
+        self.assertEqual(activated.returncode, 0, activated.stdout + activated.stderr)
+        self.assertEqual(json.loads(activated.stdout)["status"], "verified")
+
+    def assert_rollback_fences_released_activation(self, base, options):
+        attempt = self.released_checkout("adopt", "--base", base, *options)
+        self.assertNotEqual(attempt.returncode, 0, attempt.stdout + attempt.stderr)
+        self.assertIn("registr", attempt.stdout.lower() + attempt.stderr.lower())
 
     def flight_proposal(self):
         tools = self.area / "provider-fixture"
@@ -697,6 +716,61 @@ raise SystemExit(result.returncode)
 
     def state_directory(self):
         return Path(self.env["FLIGHTCHECK_INSTALLER_STATE_DIR"]) / sha(str(self.root).encode())[:24]
+
+    def test_registry_installer_lock_collision(self):
+        _, options, _ = self.flight_proposal()
+        record_path = options[options.index("--record") + 1]
+        registry = self.state_directory()
+        lock = registry / "lock"
+        lock_stat = lock.stat()
+        self.assertEqual(stat.S_IMODE(lock_stat.st_mode), 0o600)
+        # Exercise the published Registry writer with a closed, unreserved
+        # historical record. It acquires the same existing 0600 inode.
+        seed_registry = """
+import json
+from pathlib import Path
+import runpy
+import sys
+
+module, directory, record_path = map(Path, sys.argv[1:])
+registry = runpy.run_path(str(module))["Registry"](directory)
+historical = json.loads(record_path.read_text())
+historical["lifecycle"] = {"state": "closed", "disposition": "released"}
+registry.save(historical, expected_revision=None)
+"""
+        seeded = self.invoke((PROJECT_PYTHON, "-B", "-c", seed_registry,
+                              self.root / ".flightcheck/scripts/flight_associations.py", registry, record_path))
+        self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+        self.assertEqual(lock.stat().st_ino, lock_stat.st_ino)
+        self.assertEqual(json.loads((registry / "associations.json").read_text())["records"][0]["lifecycle"]["state"],
+                         "closed")
+        before = self.project_snapshot("before-registry-installer-lock-collision")
+        private_before = snapshot(registry)
+        evidence = snapshot(self.evidence)
+        command = self.candidate_tool / "bin/flightcheck"
+        preview = self.invoke((command, "upgrade", "preview", self.root, "--registry", registry, "--json"),
+                              timeout=8)
+        report = json.loads(preview.stdout)
+        refusal = report
+        if preview.returncode == 0 and "plan" in report and not report.get("conflicts"):
+            try:
+                result = self.invoke((command, *self.action_args("apply", report), "--registry", registry, "--json"),
+                                     timeout=8)
+            except subprocess.TimeoutExpired as error:
+                self.record("registry-installer-lock-collision-timed-out", timeout=error.timeout)
+                self.assertEqual(self.project_snapshot("project-preserved-after-collision-timeout"), before)
+                self.assertEqual(snapshot(registry), private_before)
+                self.fail("Confirmed Apply blocked for eight seconds while reacquiring the installer lock as a Registry lock")
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            refusal = json.loads(result.stdout)
+        else:
+            self.assertTrue(preview.returncode != 0 or report.get("conflicts"), report)
+        diagnostic = json.dumps(refusal).lower()
+        self.assertIn("registry", diagnostic)
+        self.assertTrue("separate" in diagnostic or "installer state" in diagnostic, diagnostic)
+        self.assertEqual(self.project_snapshot("registry-installer-lock-collision-preserved-project"), before)
+        self.assertEqual(snapshot(registry), private_before)
+        self.assertEqual(snapshot(self.evidence), evidence)
 
     def assert_released_registry_reopened(self, registry):
         observation = self.released_checkout("verify", "--flight", "real-flight")

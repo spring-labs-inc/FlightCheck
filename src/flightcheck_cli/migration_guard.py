@@ -61,6 +61,17 @@ def _ordered(registries):
     return [by_path[path] for path in sorted(by_path, key=os.fsencode)]
 
 
+def verify_lock_layout(state, registries):
+    """Keep the installer lock and every Registry lock independently owned."""
+    state = Path(state)
+    for registry in _ordered(registries):
+        directory = registry.directory
+        if (directory == state or state in directory.parents
+                or state.is_dir() and directory.is_dir() and state.samefile(directory)):
+            raise ValueError("Use a separate Registry directory outside the project's private installer state: "
+                             + str(directory))
+
+
 def _conflicts_for(root, common_dir, registry, reservations):
     try:
         records = registry.read()["records"]
@@ -203,6 +214,7 @@ def migration(root, common_dir, registries, state, *, recovering=False, reservat
     """Hold the released activation locks and maintain the durable write fence."""
     root, common_dir = Path(root), Path(common_dir)
     registries = _ordered(registries)
+    verify_lock_layout(state, registries)
     if any(root in registry.directory.parents or common_dir in registry.directory.parents
            or registry.directory in (root, common_dir) for registry in registries):
         raise ValueError("Keep the migration Registry outside the project and Git administrative directory")

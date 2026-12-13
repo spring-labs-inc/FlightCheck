@@ -358,8 +358,9 @@ def main(argv):
             if cli.contributor_checkout(module, root):
                 raise ValueError("FlightCheck contributor checkout; choose a configured adopter project")
             binding = registry_binding(module, root, source, args.registry)
+            state = tx.directory(root, create=False)
+            migration_guard.verify_lock_layout(state, binding[1])
             if preview:
-                state = tx.directory(root, create=False)
                 document, _ = plan(engine, root, direction, state, binding)
                 value = cli.with_digest(document)
                 path = (tx.no_links(Path(args.plan).expanduser().absolute()) if args.plan else
