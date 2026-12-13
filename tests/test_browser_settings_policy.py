@@ -449,7 +449,8 @@ class BrowserSettingsPolicyTests(Fixture, unittest.TestCase):
         # The #135 supported source-upgrade path and #136 browser policy share
         # one monotonic generation, even for choices without trusted metadata.
         import copy, subprocess, sys
-        with self.config_fixture() as (area,root,engine,installed,cli,supplied):
+        with self.config_fixture(distribution_pin=False) as (area,root,engine,installed,cli,supplied):
+            self.assertFalse((root / cli.PIN).exists())
             service=self.service(engine,root);origin="http://127.0.0.1:49100"
             owner,editor=self.editor(service,origin)
             unused,_=service.authority.mint("trusted-connection-136",origin)
