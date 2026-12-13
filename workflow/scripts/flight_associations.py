@@ -149,6 +149,17 @@ def retained_artifacts(record):
         return []
     inventory = cleanup.get("inventory", [])
     closure = cleanup.get("closure", {})
+    historical = (closure.get("binding") or {}).get("historical_artifacts") if isinstance(closure, dict) else None
+    if historical is not None:
+        accepted = next((item for item in cleanup.get("owner_amendments", [])
+                         if ("pre_removal" in item.get("evidence", {})
+                             and item["decision"].get("kind") == "retrospective-closeout"
+                             and item["decision"]["input"].get("scope") == closure.get("decision_scope")
+                             and item["decision"].get("reference") == closure.get("owner_reference"))), None)
+        if (not accepted or inventory or closure["binding"] != cleanup.get("frozen_binding")
+                or not isinstance(historical, list)):
+            raise AssociationError("Historical reservations require the frozen owner-accepted retrospective scope")
+        inventory = historical
     rows = []
     seen = set()
     for original in closure.get("artifacts", []) if isinstance(closure, dict) else []:

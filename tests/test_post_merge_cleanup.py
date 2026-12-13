@@ -1,0 +1,335 @@
+"""Public cleanup recovery witnesses against disposable Git and GitHub fixtures."""
+
+import hashlib
+import io
+import json
+from pathlib import Path
+import stat
+import tarfile
+import unittest
+from unittest.mock import patch
+
+from deferred_disposition_cases import DeferredDispositionCases
+import test_landing_cleanup as landing
+
+
+class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
+    landing_world = landing.LandingCleanupTests.landing_world
+    provider_pr = landing.LandingCleanupTests.provider_pr
+    publish_target = landing.LandingCleanupTests.publish_target
+    integrate = landing.LandingCleanupTests.integrate
+    decision = landing.LandingCleanupTests.decision
+    validation = landing.LandingCleanupTests.validation
+    record_landing = landing.LandingCleanupTests.record_landing
+    prepare = landing.LandingCleanupTests.prepare
+    finish = landing.LandingCleanupTests.finish
+    merged_for_retention = landing.LandingCleanupTests.merged_for_retention
+    local_tip = landing.LandingCleanupTests.local_tip
+    assert_worker_present = landing.LandingCleanupTests.assert_worker_present
+    assert_worker_absent = landing.LandingCleanupTests.assert_worker_absent
+    assert_no_disposition_commands = landing.LandingCleanupTests.assert_no_disposition_commands
+
+    def present_preview(self):
+        return self.cli_lifecycle("post-merge-cleanup")
+
+    @staticmethod
+    def owner(scope, reference):
+        return {"schema": 1, "authority": "owner", "scope": scope, "reference": reference}
+
+    def test_present_preview_and_cleanup(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            original = self.registry.get("fixture")
+            start = len(self.git_calls.read_text().splitlines())
+            preview = self.present_preview()
+            scope = preview["decision_scope"]
+            self.assertEqual(preview["status"], "review_required")
+            self.assertEqual(scope["worktree"]["git_dir"], str(self.admin))
+            self.assertEqual(scope["topic"], self.ref)
+            self.assertEqual(scope["delivery"]["head"], self.head)
+            self.assertEqual(scope["endpoint"], "https://github.com/fixture/repo.git")
+            self.assertEqual(self.registry.get("fixture"), original)
+            owner = self.owner(scope, "Owner grants only this exact merged cleanup")
+            path = self.cli_input("owner-cleanup.json", owner)
+            registered = self.cli_lifecycle("post-merge-cleanup", "--decision", path)
+            self.assertEqual(registered["status"], "registered")
+            self.assertTrue(self.cli_lifecycle("post-merge-cleanup", "--decision", path)["idempotent"])
+            self.assert_no_disposition_commands(start)
+            self.assert_worker_present()
+            self.assertEqual(self.remote_tip(), self.head)
+            recorded = self.registry.get("fixture")
+            self.assertEqual(recorded["grants"]["delivery"], original["grants"]["delivery"])
+            self.assertEqual(recorded["landing"], original["landing"])
+            self.assertEqual(recorded["cleanup"]["operations"], [])
+
+            git = self.life._git
+            mutations = []
+
+            def verify_intent(root, *args, **kwargs):
+                if args[:2] in (("worktree", "remove"), ("update-ref", "--no-deref")) or args[0] == "push":
+                    events = self.registry.get("fixture")["cleanup"]["operations"]
+                    intent = events[-1]
+                    self.assertEqual(intent["event"], "intent", events)
+                    self.assertEqual(intent["expected_oid"], self.head)
+                    mutations.append(args[0])
+                return git(root, *args, **kwargs)
+
+            with patch.object(self.life, "_git", side_effect=verify_intent):
+                result = self.finish()
+            self.assertEqual(set(mutations), {"worktree", "update-ref", "push"}, result)
+            self.assertEqual(result["status"], "cleanup complete", result)
+            self.assertEqual(result["release"], "verified")
+            self.assert_worker_absent()
+            self.assertIsNone(self.remote_tip())
+            self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "closed")
+            self.assertEqual(self.finish()["status"], "cleanup complete")
+
+    def absent_evidence(self):
+        archive = self.area / "original-worktree.tar"
+        files = []
+        with tarfile.open(archive, "w") as stream:
+            for path in sorted(self.source.rglob("*")):
+                if path.is_file():
+                    name = str(path.relative_to(self.source))
+                    stream.add(path, arcname=name, recursive=False)
+                    files.append({"path": name, "mode": stat.S_IMODE(path.stat().st_mode),
+                                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+        manifest = self.evidence("original-manifest.json", {"flight": "fixture", "source_head": self.head,
+                                                            "files": files})
+        backup = self.evidence("original-backup.json", {"schema": 1, "kind": "original-worktree", "flight": "fixture",
+            "source_head": self.head, "path": str(self.source), "git_dir": str(self.admin),
+            "observed_before_removal": True, "capture_reference": "Fixture Git and filesystem readback",
+            "archive": {"reference": str(archive), "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()},
+            "manifest": manifest})
+        observed = self.evidence("original-observation.json", {"flight": "fixture", "remote_name": "origin",
+            "repository": self.registry.get("fixture")["repository"], "remote_ref": self.ref,
+            "endpoint": self.git(self.root, "remote", "get-url", "--push", "origin"),
+            "head": self.head, "local": self.local_tip(),
+            "remote": self.remote_tip(), "merge": self.merge, "worktree": str(self.source), "git_admin": str(self.admin)})
+        return {"pre_removal": observed, "handoff": self.handoff(), "original_worktree": backup}
+
+    def provider_remote_deletion(self):
+        gh = self.area / "tools" / "gh"
+        pull = {"headRefOid": self.head, "mergeCommit": {"oid": self.merge}, "mergedAt": "2026-12-11T00:00:00Z",
+                "timelineItems": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                    {"__typename": "HeadRefDeletedEvent", "createdAt": "2026-12-12T00:00:00Z",
+                     "actor": {"login": "provider-user"}, "headRefName": self.topic}]}}
+        answer = {"data": {"repository": {"nameWithOwner": "fixture/repo", "pullRequest": pull}}}
+        self.deletion_timeline = self.area / "history.json"
+        self.deletion_timeline.write_text(json.dumps(answer))
+        content = gh.read_text()
+        marker = "if 'graphql' in a:"
+        inserted = ("if any(x.startswith('query=query FlightCheckRemoteDeletion(') for x in a):\n"
+                    " assert 'owner=fixture' in a and 'repo=repo' in a and 'number=181' in a,a\n"
+                    f" print(Path({str(self.deletion_timeline)!r}).read_text());sys.exit(0)\n")
+        gh.write_text(content.replace(marker, inserted + marker, 1))
+
+    def remove_outside_lifecycle(self):
+        self.git(self.root, "worktree", "remove", str(self.source))
+        self.git(self.root, "update-ref", "-d", self.ref, self.head)
+        self.git(self.root, "push", "--quiet", "origin", ":" + self.ref)
+        self.provider_remote_deletion()
+
+    def retrospective(self, evidence, decision=None, expected=0):
+        options = ["--result", self.cli_input("historical-proof.json", evidence)]
+        if decision is not None:
+            options += ["--decision", self.cli_input("historical-decision.json", decision)]
+        return self.cli_lifecycle("retrospective", *options, expected=expected)
+
+    def test_absent_reconciliation_and_release(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            self.remove_outside_lifecycle()
+            original = self.registry.get("fixture")
+            start = len(self.git_calls.read_text().splitlines())
+            preview = self.retrospective(evidence)
+            self.assertEqual(self.registry.get("fixture"), original)
+            self.assertEqual(preview["status"], "review_required")
+            self.assertEqual(len(preview["acknowledgeable_gaps"]), 6)
+            worker, local, remote = preview["artifacts"]
+            self.assertTrue(all(row["state"] == "currently_absent" for row in (worker, local, remote)))
+            self.assertNotIn("provider_deletion", local)
+            self.assertEqual(remote["provider_deletion"], {"provider": "github", "pull_request": 181,
+                "ref": self.ref, "created_at": "2026-12-12T00:00:00Z", "actor": "provider-user"})
+            owner = dict(self.owner(preview["decision_scope"], "Owner accepts the six historical gaps"),
+                         acknowledge=preview["acknowledgeable_gaps"])
+            result = self.retrospective(evidence, owner)
+            self.assertTrue(result["disposition_complete"], result)
+            self.assertFalse(result["cleanup_complete"])
+            self.assertTrue(self.retrospective(evidence, owner)["idempotent"])
+            self.assert_no_disposition_commands(start)
+            with self.assertRaisesRegex(ValueError, "recorded post-merge owner decision"):
+                self.guard.release(self.registry, "fixture", "wrong", policy=self.policy, control_checkout=self.root)
+            released = self.guard.release(self.registry, "fixture", owner["reference"], policy=self.policy,
+                                          control_checkout=self.root)
+            record = released["record"]
+            self.assertEqual(record["grants"], original["grants"])
+            self.assertEqual(record["landing"], original["landing"])
+            self.assertEqual(record["checkout"], original["checkout"])
+            self.assertFalse(record["cleanup"]["inventory"])
+            self.assertFalse(record["cleanup"]["operations"])
+            self.assertTrue(self.associations.reservation_conflicts(record, path=str(self.admin)))
+            self.assertEqual(record["lifecycle"]["state"], "closed")
+            self.assertTrue(self.guard.release(self.registry, "fixture", owner["reference"], policy=self.policy,
+                                              control_checkout=self.root)["idempotent"])
+            self.assert_no_disposition_commands(start)
+
+    def test_changed_identity_or_evidence_blocks(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            scope = self.present_preview()["decision_scope"]
+            self.git(self.root, "update-ref", self.ref, self.merge, self.head)
+            blocked = self.cli_lifecycle("post-merge-cleanup", "--decision",
+                self.cli_input("stale-owner.json", self.owner(scope, "Owner grants original scope")), expected=2)
+            self.assertIn("match the merged head", " ".join(blocked["blockers"]))
+            self.git(self.root, "update-ref", self.ref, self.head, self.merge)
+            evidence = self.absent_evidence()
+            self.remove_outside_lifecycle()
+            original = self.registry.get("fixture")
+            start = len(self.git_calls.read_text().splitlines())
+            pointer = evidence["pre_removal"]
+            evidence["pre_removal"] = dict(pointer, sha256="0" * 64)
+            blocked = self.retrospective(evidence, expected=2)
+            self.assertIn("digest differs", " ".join(blocked["blockers"]))
+            evidence["pre_removal"] = pointer
+            self.assert_no_disposition_commands(start)
+            # Git reused this administrative pathname for some other checkout.
+            other = self.area / "elsewhere" / self.source.name
+            other.parent.mkdir()
+            self.git(self.root, "worktree", "add", "--detach", str(other), self.base)
+            self.assertEqual(Path(self.git(other, "rev-parse", "--absolute-git-dir")), self.admin)
+            start = len(self.git_calls.read_text().splitlines())
+            blocked = self.retrospective(evidence, expected=2)
+            self.assertIn("requires fresh absence", " ".join(blocked["blockers"]))
+            self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_no_disposition_commands(start)
+
+    def register_exact(self):
+        scope = self.present_preview()["decision_scope"]
+        owner = self.owner(scope, "Owner grants only the original merged artifacts")
+        path = self.cli_input("registered-owner.json", owner)
+        self.cli_lifecycle("post-merge-cleanup", "--decision", path)
+        return path
+
+    def test_dispatch_rechecks_identity_after_persisting_intent(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            decision = self.register_exact()
+            worktree_id = self.registry.get("fixture")["cleanup"]["inventory"][0]["id"]
+            persist = self.life._persist
+            git_start = None
+            displaced = self.area / "displaced-original"
+
+            def replace_after_intent(registry, flight, binding, event=None, *args, **kwargs):
+                nonlocal git_start
+                result = persist(registry, flight, binding, event, *args, **kwargs)
+                if event and event["event"] == "intent" and event["artifact_id"] == worktree_id:
+                    self.git(self.root, "worktree", "move", str(self.source), str(displaced))
+                    self.git(displaced, "switch", "--detach", self.head)
+                    self.git(self.root, "worktree", "add", str(self.source), self.topic)
+                    git_start = len(self.git_calls.read_text().splitlines())
+                return result
+
+            with patch.object(self.life, "_persist", side_effect=replace_after_intent):
+                result = self.finish()
+            self.assertIsNotNone(git_start, result)
+            self.assertTrue(self.source.is_dir())
+            self.assertTrue(displaced.is_dir())
+            self.assert_no_disposition_commands(git_start)
+            self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "merged")
+            outcomes = [row for row in self.registry.get("fixture")["cleanup"]["operations"] if row["event"] == "outcome"]
+            self.assertEqual([row["state"] for row in outcomes], ["unknown"])
+            self.assertFalse(outcomes[0]["attempted"])
+            replay = self.cli_lifecycle("post-merge-cleanup", "--decision", decision, expected=2)
+            self.assertEqual(replay["status"], "blocked")
+
+    def test_unavailable_dispatch_readback_requires_verified_retry(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            git = self.life._git
+            worktrees = self.life.launch_detection._worktrees
+            unavailable = False
+
+            def remove_without_response(root, *arguments, **options):
+                nonlocal unavailable
+                result = git(root, *arguments, **options)
+                if arguments[:2] == ("worktree", "remove"):
+                    unavailable = True
+                    raise self.life.LifecycleError("Fixture loses the native command response")
+                return result
+
+            def observe(root):
+                if unavailable:
+                    raise self.life.LifecycleError("Fixture cannot observe Git registrations")
+                return worktrees(root)
+
+            with (patch.object(self.life, "_git", side_effect=remove_without_response),
+                  patch.object(self.life.launch_detection, "_worktrees", side_effect=observe)):
+                result = self.finish()
+            self.assertEqual(result["status"], "merged with cleanup pending", result)
+            outcomes = [row for row in self.registry.get("fixture")["cleanup"]["operations"] if row["event"] == "outcome"]
+            self.assertEqual([row["state"] for row in outcomes], ["unknown"])
+            retry = self.finish()
+            self.assertEqual(retry["status"], "cleanup complete", retry)
+            outcomes = [row for row in self.registry.get("fixture")["cleanup"]["operations"] if row["event"] == "outcome"]
+            self.assertEqual([row["state"] for row in outcomes if row["artifact_id"] == outcomes[0]["artifact_id"]],
+                             ["unknown", "already_absent"])
+
+    def test_registered_replay_rejects_recreated_ref(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            decision = self.register_exact()
+            self.assertEqual(self.finish()["status"], "cleanup complete")
+            self.git(self.root, "push", "--quiet", "origin", self.head + ":" + self.ref)
+            start = len(self.git_calls.read_text().splitlines())
+            replay = self.cli_lifecycle("post-merge-cleanup", "--decision", decision, expected=2)
+            self.assertIn("reappeared", " ".join(replay["blockers"]))
+            self.assertEqual(self.finish()["status"], "merged with cleanup pending")
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assert_no_disposition_commands(start)
+
+    def test_historical_remote_provenance_and_event_limits(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            self.remove_outside_lifecycle()
+            original = self.registry.get("fixture")
+            start = len(self.git_calls.read_text().splitlines())
+            pointer = evidence["pre_removal"]
+            observation = json.loads(Path(pointer["reference"]).read_text())
+            for update in ({"endpoint": "https://github.com/mirror/repo.git"}, {"remote_ref": "refs/heads/same-oid"}):
+                with self.subTest(update=update):
+                    evidence["pre_removal"] = self.evidence("wrong-remote.json", dict(observation, **update))
+                    result = self.retrospective(evidence, expected=2)
+                    self.assertIn("exact remote endpoint/ref", " ".join(result["blockers"]))
+            evidence["pre_removal"] = pointer
+            backup_pointer = evidence["original_worktree"]
+            backup = json.loads(Path(backup_pointer["reference"]).read_text())
+            wrong_git = b"gitdir: /different/worktree\n"
+            archive = self.area / "wrong-worktree.tar"
+            entry = tarfile.TarInfo(".git")
+            entry.size = len(wrong_git)
+            with tarfile.open(archive, "w") as stream:
+                stream.addfile(entry, io.BytesIO(wrong_git))
+            manifest = self.evidence("wrong-git-manifest.json", {"flight": "fixture", "source_head": self.head,
+                "files": [{"path": ".git", "mode": entry.mode, "sha256": hashlib.sha256(wrong_git).hexdigest()}]})
+            wrong_backup = dict(backup, manifest=manifest, archive={"reference": str(archive),
+                "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()})
+            evidence["original_worktree"] = self.evidence("wrong-worktree.json", wrong_backup)
+            self.assertIn("captured .git pointer", " ".join(self.retrospective(evidence, expected=2)["blockers"]))
+            evidence["original_worktree"] = backup_pointer
+            timeline = json.loads(self.deletion_timeline.read_text())
+            items = timeline["data"]["repository"]["pullRequest"]["timelineItems"]
+            items["pageInfo"]["hasNextPage"] = True
+            self.deletion_timeline.write_text(json.dumps(timeline))
+            self.assertIn("remote deletion history is unavailable", " ".join(self.retrospective(evidence, expected=2)["blockers"]))
+            items["pageInfo"]["hasNextPage"] = False
+            self.deletion_timeline.write_text(json.dumps(timeline))
+            self.assertEqual(self.retrospective(evidence)["artifacts"][2]["provider_deletion"]["actor"], "provider-user")
+            items["nodes"].append({"__typename": "HeadRefRestoredEvent", "createdAt": "2026-12-13T00:00:00Z"})
+            self.deletion_timeline.write_text(json.dumps(timeline))
+            self.assertIsNone(self.retrospective(evidence)["artifacts"][2]["provider_deletion"])
+            self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_no_disposition_commands(start)
