@@ -409,12 +409,14 @@ evidence pointer to a JSON object with `flight`, `repository`, `remote_name`,
 `remote_ref`, `endpoint`, `head`, `merge`, `local`, `remote`, `worktree`,
 `git_admin`, and `remote_readback`. The remote readback receipt binds the
 repository, endpoint, exact ref, OID, successful `git ls-remote --refs` command,
-working directory and archived output. For an explicit endpoint, `command_log`
-points to the original `git-ls-remote-capture` receipt. Its schema-1 record
-includes the original `argv`, `cwd`, `exit_code` and exact `stdout` attachment.
-A historical command that used the
-name `origin` also needs the original same-clone merge preparation. The preview
-then discloses the gap in evidence about the URL resolved at readback.
+working directory and archived output. For both a named remote and an explicit
+endpoint, `command_log` points to a schema-1 `git-ls-remote-capture` receipt.
+The receipt carries the captured `argv`, `cwd`, `exit_code` and exact `stdout`
+attachment. When transcribing an archived execution into this format, retain
+the original execution as the receipt's `source` evidence pointer. A historical
+command that used the name `origin` also needs the original same-clone merge
+preparation. The preview discloses the gap in evidence about the URL resolved
+at readback.
 
 Supply the accountable `handoff` and an `original_worktree` pointer to a
 verified original-worktree archive and manifest that cover the original Git

@@ -3320,19 +3320,18 @@ def _historical_remote_readback(record, scope, pointer):
                 or binding.get("preparation") != record["landing"]["merged_preparation"]
                 or Path(cwd) != Path(scope["repository"]["git_common_dir"]).parent):
             raise LifecycleError("Named historical origin readback lacks its original same-clone endpoint binding")
-        if "command_log" in capture:
-            _evidence_file(record, capture["command_log"])
         method = "recorded_origin"
     elif supplied != scope["endpoint"]:
         raise LifecycleError("Original Git readback names a different remote endpoint")
-    else:
-        if not capture.get("command_log"):
-            raise LifecycleError("Explicit-endpoint readback requires an original capture binding execution and output")
-        execution = _evidence_object(record, capture["command_log"])
-        expected_execution = {"schema": 1, "kind": "git-ls-remote-capture", "argv": command, "cwd": cwd,
-                              "exit_code": 0, "stdout": capture.get("stdout")}
-        if any(execution.get(key) != value for key, value in expected_execution.items()):
-            raise LifecycleError("Original execution and stdout do not match the explicit-endpoint readback")
+    if not capture.get("command_log"):
+        raise LifecycleError("Remote readback requires an original capture binding execution and output")
+    execution = _evidence_object(record, capture["command_log"])
+    expected_execution = {"schema": 1, "kind": "git-ls-remote-capture", "argv": command, "cwd": cwd,
+                          "exit_code": 0, "stdout": capture.get("stdout")}
+    if any(execution.get(key) != value for key, value in expected_execution.items()):
+        raise LifecycleError("Original execution and stdout do not match the remote readback")
+    if "source" in execution:
+        _evidence_file(record, execution["source"])
     stdout = _evidence_file(record, capture.get("stdout"))
     matches = [line for line in stdout.read_bytes().splitlines() if line.endswith(b"\t" + os.fsencode(branch))]
     if matches != [os.fsencode(expected["oid"] + "\t" + branch)]:
