@@ -34,7 +34,10 @@ development flight or changing its stages/evidence. See the
 for installed helper discovery and the supported two-sided worker/local skill
 journey. An SSH-backed desktop chat executes on the worker; the browser-side
 invocation must execute on the machine displaying the browser. The installed
-browser-machine CLI needs no FlightCheck source checkout.
+browser-machine CLI needs no FlightCheck source checkout. On macOS, a
+[per-user LaunchAgent](../setup/README.md#opt-in-to-automatic-ssh-resume-on-macos)
+can restore a previously connected flight when both browser-side processes
+have stopped.
 
 The agent-facing entry points are `flightcheck card recover --json --project .
 --machine worker` in the confirmed project and `flightcheck card recover --json
@@ -190,6 +193,13 @@ replacement `--local-port`. A saved occupied/mismatched port is never reclaimed
 from an unrelated process. For a new connection only, an occupied initial port
 can use one OS-assigned loopback port without scanning. Existing owned-process
 recovery, bounded attempts and authentication remain unchanged.
+
+A surviving discovery watcher waits for the old monitor to release the flight
+before attempting its pending resume. The browser-machine startup poll and
+watcher share the existing route and monitor locks. Recovery consumes a
+verified worker resume request once and uses the recorded loopback route.
+Automatic resume leaves the existing tab in place. Verify the current card's
+render separately in the browser.
 
 Some desktop APIs return only a queued request; browser inventory or browser
 machine execution can also be unavailable. Evaluate native opening independently
