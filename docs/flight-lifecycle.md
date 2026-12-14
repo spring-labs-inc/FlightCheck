@@ -147,43 +147,6 @@ releasing execution ownership. A completed flight reports
 all three artifacts reserved. Release and exact retries use the recorded retention reference.
 A missing or changed artifact leaves closeout pending for reconciliation.
 
-## Cleanup approval after a merge-only landing
-
-From retained same-clone control, preview the exact still-present scope with
-`lifecycle post-merge-cleanup`. This requires a recorded verified Land-only
-merge and one Git-managed disposable worker with no previous disposition
-registration. FlightCheck checks the original worktree and Git registration,
-the accepted source at the actual target, both topic refs at the merged head,
-and ignored output bytes and modes. The preview leaves the Registry and Git
-artifacts alone.
-
-After the owner approves the preview, pass `--decision` with a private external
-JSON document containing `schema: 1`, `authority: "owner"`, the owner's
-`reference`, and `scope` copied exactly from `decision_scope`. The command
-reobserves the scope and appends the separate cleanup grant and registration.
-Use `finish-landing` with the actual safe-leave `--client-state` and any required
-`--preservation` receipt. Apply records intent before staging the verified
-worktree into a private sibling directory. Before dispatch, it makes the staging
-parent non-writable to prevent concurrent ordinary Git operations from moving or
-replacing that entry. Under this guard it records readiness and rechecks the
-Git registration, directory identities and preservation. The post-merge route
-opens the staged worker and its exact Git administrative directory without
-following links, checks each open directory against the approved identity, and
-removes their contents relative to those open descriptors. It removes directory
-names only when empty. A replacement at the old path therefore cannot redirect
-recursive removal. A normal Git index with no submodule worktrees is required
-to use this route. An unsupported descriptor API leaves disposition pending.
-
-Readiness is recorded with `attempted: false`. The separate dispatch event
-records `attempted: true` after a worktree disposition call has been made or a
-ref deletion process starts. If an interruption prevents recording that attempt,
-absence on retry needs reconciliation. Resume
-from stable control with the same safe-leave and preservation evidence.
-FlightCheck validates the plan and current policy before restoring a verified
-staged worktree to an unoccupied original path. It preserves conflicting paths
-for reconciliation and verifies the worktree disposition before removing refs.
-Release requires independently verified disposition.
-
 ## Setup-approved retention policy
 
 Cleanup authority and retention approval are separate. A flight may declare an
@@ -438,32 +401,27 @@ current artifacts and perform no deletion. The decision records the owner's
 acceptance of the exact observed disposition in the existing Registry. Original
 cleanup grants, leases, and operation history stay in the record.
 
+
 For a verified Land-only merge with one recorded manually managed worker and
 empty cleanup history, `retrospective --result` also supports an already-absent
-scope. Supply `pre_removal` as an external evidence pointer to a JSON object
-with `flight`, `repository` (the Registry identity), `remote_name`, `remote_ref`,
-`endpoint`, `head`, `merge`, `local`, `remote`, `worktree`, and `git_admin`. These
-fields bind the observations to the flight, actual remote and ref, accepted
-source, merge commit, both ref OIDs and original worktree registration. Set
-`remote_readback` to a private evidence pointer for one original command
-receipt. The receipt records `schema: 1`, `repository`, `endpoint`, `ref`,
-`oid`, `cwd`, `argv`, `exit_code: 0`, a `capture_reference`, and a `stdout`
-pointer to the archived command output. The `git ls-remote --refs` arguments
-must identify the endpoint and exact ref, and the command output must identify
-the accepted OID. For a historical command that used the name `origin`, also
-include an `origin_binding` pointer with the original Registry `repository`,
-`preparation`, and `delivery`. The decision then discloses the missing URL
-resolution at the time of the original readback.
-Supply `handoff` and an `original_worktree`
-pointer to an `original-worktree` receipt for the complete original archive and
-manifest. The receipt needs the worktree path and administrative entry. Its
-artifact ID is optional for unregistered reconciliation. The preview verifies the
-original records and backup, observes current absence of the worktree, its
-registration and both refs, and queries the GitHub PR timeline for remote
-deletion evidence. A timeline event establishes the remote actor if available,
-the event time and the ref. The command, lease use and deleted OID remain
-unverified. Use the exact preview and its ordered `acknowledgeable_gaps` in the
-owner decision. The historical reservations survive Registry release.
+scope. Use retained same-clone control. Supply `pre_removal` as an external
+evidence pointer to a JSON object with `flight`, `repository`, `remote_name`,
+`remote_ref`, `endpoint`, `head`, `merge`, `local`, `remote`, `worktree`,
+`git_admin`, and `remote_readback`. The remote readback receipt binds the
+repository, endpoint, exact ref, OID, successful `git ls-remote --refs` command,
+working directory and archived output. A historical command that used the
+name `origin` also needs the original same-clone merge preparation. The preview
+then discloses the gap in evidence about the URL resolved at readback.
+
+Supply the accountable `handoff` and an `original_worktree` pointer to a
+verified original-worktree archive and manifest that cover the original Git
+pointer and source. The preview rechecks both the original path and Git
+administrative entry, the exact local ref, and the ref at the actual remote
+endpoint. A matching GitHub PR deletion event establishes the provider's event
+time, ref, and actor when available. The removed OID, removal command and use of
+a lease remain historical gaps. Pass the preview's exact `decision_scope`
+and ordered `acknowledgeable_gaps` in the owner decision. Release preserves the
+accepted historical reservations and records the observed absence.
 
 ```sh
 python3 -B setup/install.py lifecycle retrospective --checkout "$control" \
