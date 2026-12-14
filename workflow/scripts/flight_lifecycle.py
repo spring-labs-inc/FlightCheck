@@ -93,9 +93,10 @@ def _registry(value):
     return value if isinstance(value, Registry) else Registry(Path(value).expanduser().resolve())
 
 
-def _git(root, *args, required=True, timeout=10):
+def _git(root, *args, required=True, timeout=10, settings=()):
     try:
-        result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+        options = [argument for setting in settings for argument in ("-c", setting)]
+        result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *options, "-C", str(root), *args],
                                 stdin=subprocess.DEVNULL, capture_output=True,
                                 env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1"), timeout=timeout)
     except (OSError, subprocess.SubprocessError) as error:
@@ -402,8 +403,16 @@ def _required_remote_endpoint(root, record, item):
     return endpoint
 
 
-def _advertised(root, endpoint, ref):
-    result = _git(root, "ls-remote", "--refs", endpoint, ref)
+def _advertised(root, endpoint, ref, *, pin_endpoint=False):
+    settings = ()
+    remote = endpoint
+    if pin_endpoint:
+        # Git applies one longest-prefix rewrite to ls-remote's input. Resolve
+        # a fresh, fully matched alias directly to the already verified URL.
+        # Passing that URL as input would let Git rewrite it a second time.
+        remote = "flightcheck-" + os.urandom(16).hex() + ":"
+        settings = (f"url.{endpoint}.insteadOf={remote}", f"http.{endpoint}.followRedirects=false")
+    result = _git(root, "ls-remote", "--refs", remote, ref, settings=settings)
     rows = [row.split("\t") for row in os.fsdecode(result.stdout).splitlines()]
     if any(len(row) != 2 or row[1] != ref for row in rows) or len(rows) > 1:
         raise LifecycleError("Ambiguous actual remote ref observation")
@@ -3224,7 +3233,7 @@ def _post_merge_scope(root, record, policy):
     if (actual != delivery or actual.get("head_ref") != topic or actual["head"] != prepared["head"]
             or endpoint != prepared["endpoint"]):
         raise LifecycleError("The original merged source, PR topic or actual target endpoint changed")
-    tip = _advertised(root, endpoint, "refs/heads/" + prepared["target"])
+    tip = _advertised(root, endpoint, "refs/heads/" + prepared["target"], pin_endpoint=True)
     proof = integration_status(root, actual["head"], prepared["target"], delivery=actual,
                                remote_observation={"available": True, "target_tip": tip})
     if not proof["verified"]:
@@ -3439,7 +3448,7 @@ def _unregistered_retrospective(root, state, record, evidence, report, policy):
     observed_worker = {"expected_oid": head}
     absent = _retro_worktree(worker, observed_worker, listing) == "currently_absent"
     local_oid = _local_ref(root, scope["topic"])
-    remote_oid = _advertised(root, scope["endpoint"], scope["topic"])
+    remote_oid = _advertised(root, scope["endpoint"], scope["topic"], pin_endpoint=True)
     if not absent or local_oid is not None or remote_oid is not None:
         raise LifecycleError("Unregistered retrospective requires fresh absence of the original worktree, administration and both refs")
     if any(_conflicting_reservations(state["records"], record, item) for item in items):

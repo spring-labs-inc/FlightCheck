@@ -429,9 +429,10 @@ Supply the accountable `handoff` and an `original_worktree` pointer to a
 verified original-worktree archive and manifest that cover the original Git
 pointer and source. The preview rechecks both the original path and Git
 administrative entry, the exact local ref, and the ref at the actual remote
-endpoint. A matching GitHub PR deletion event establishes the provider's event
-time, ref, and actor when available. The removed OID, removal command and use of
-a lease remain historical gaps. Pass the preview's exact `decision_scope`
+endpoint. The fresh Git reads use the verified push URL without applying a
+second URL rewrite. A matching GitHub PR deletion event establishes the
+provider's event time, ref, and actor when available. The removed OID, removal
+command and use of a lease remain historical gaps. Pass the preview's exact `decision_scope`
 and ordered `acknowledgeable_gaps` in the owner decision. Release preserves the
 accepted historical reservations and records the observed absence.
 If a provider observation changes before release, obtain another preview and

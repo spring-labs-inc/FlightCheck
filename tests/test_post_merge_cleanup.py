@@ -222,7 +222,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             wrapper = self.area / "tools" / "git"
             script = wrapper.read_text()
             marker = "if op in ('ls-remote','push'):\n"
-            alternate = (f"if op=='ls-remote' and {endpoint_a!r} in a: "
+            alternate = (f"if op=='ls-remote' and ({endpoint_a!r} in a or pinned_endpoint=={endpoint_a!r}): "
                          "print('Fixture original origin unavailable', file=sys.stderr); sys.exit(75)\n"
                          f"if op=='ls-remote': a=[{str(mirror)!r} if x=={endpoint_b!r} else x for x in a]\n")
             self.assertIn(marker, script)
@@ -241,6 +241,65 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertIn("Fixture original origin unavailable", " ".join(blocked["blockers"]))
             self.assertEqual(self.registry.get("fixture"), original)
             self.assert_no_disposition_commands(start)
+
+    def test_actual_endpoint_survives_a_second_git_url_rewrite(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            self.remove_outside_lifecycle()
+            preview = self.retrospective(evidence)
+            owner = dict(self.owner(preview["decision_scope"], "Owner accepts the exact absence preview"),
+                         acknowledge=preview["acknowledgeable_gaps"])
+            self.assertTrue(self.retrospective(evidence, owner)["disposition_complete"])
+            accepted = self.registry.get("fixture")
+            endpoint = self.git(self.root, "remote", "get-url", "--push", "origin")
+            mirror = self.area / "alternate-origin.git"
+            self.git(self.root, "clone", "--bare", str(self.remote), str(mirror))
+            self.git(self.root, "push", "--quiet", "origin", self.head + ":" + self.ref)
+            configured_url = endpoint.removesuffix(".git")
+            self.git(self.root, "remote", "set-url", "origin", configured_url)
+            self.git(self.root, "config", "url." + endpoint + ".pushInsteadOf", configured_url)
+            self.git(self.root, "config", "url." + str(mirror) + ".insteadOf", endpoint)
+            # Let the disposable Git read the original canonical argument under
+            # the active rewrite. No fixture command accesses the network.
+            shim = self.area / "tools" / "git"
+            marker = "if op in ('ls-remote','push'):\n"
+            body = shim.read_text()
+            self.assertIn(marker, body)
+            shim.write_text(body.replace(marker, "if op=='ls-remote' and " + repr(endpoint) + " in a:\n"
+                                        " os.execv(" + repr(self.real_git) + ",[" + repr(self.real_git) + ",*a])\n" + marker, 1))
+            self.assertEqual(self.git(self.root, "remote", "get-url", "--push", "--all", "origin"), endpoint)
+            self.assertEqual(self.git(self.root, "ls-remote", "--get-url", endpoint), str(mirror))
+            self.assertEqual(self.git(self.root, "ls-remote", "--refs", endpoint, "refs/heads/trunk"),
+                             self.merge + "\trefs/heads/trunk")
+            self.assertEqual(self.git(self.root, "ls-remote", "--refs", endpoint, self.ref), "")
+            self.assertEqual(self.remote_tip(), self.head)
+            start = len(self.git_calls.read_text().splitlines())
+            with self.subTest(gate="preview"):
+                blocked = self.retrospective(evidence, expected=2)
+                self.assertIn("requires fresh absence", " ".join(blocked["blockers"]))
+                self.assertEqual(self.registry.get("fixture"), accepted)
+            with self.subTest(gate="release"):
+                with self.assertRaisesRegex(ValueError, "requires fresh absence"):
+                    self.guard.release(self.registry, "fixture", owner["reference"], policy=self.policy,
+                                       control_checkout=self.root)
+                self.assertEqual(self.registry.get("fixture"), accepted)
+            self.assertEqual(self.remote_tip(), self.head)
+            amendment = self.registry.get("fixture")["cleanup"]["owner_amendments"][-1]
+            self.assertIn(str(self.admin), amendment["observations"][0]["reservations"]["paths"])
+            self.assertEqual(amendment["observations"][2]["reservations"]["refs"], [self.ref])
+            self.assert_no_disposition_commands(start)
+
+            # The recorded endpoint can still provide genuine absence while
+            # the default literal Git read continues to resolve to the mirror.
+            self.git(self.remote, "update-ref", "-d", self.ref, self.head)
+            fresh = self.retrospective(evidence)
+            self.assertEqual(fresh["decision_scope"], preview["decision_scope"])
+            release = self.guard.release(self.registry, "fixture", owner["reference"], policy=self.policy,
+                                         control_checkout=self.root)
+            self.assertEqual(release["record"]["lifecycle"]["state"], "closed")
+            self.assertEqual(release["record"]["cleanup"]["owner_amendments"], accepted["cleanup"]["owner_amendments"])
+            self.assertTrue(self.associations.reservation_conflicts(release["record"], path=str(self.admin)))
 
     def test_renew_stale_owner_decision_before_release(self):
         with self.landing_world():
