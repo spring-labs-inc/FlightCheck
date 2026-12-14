@@ -401,6 +401,45 @@ current artifacts and perform no deletion. The decision records the owner's
 acceptance of the exact observed disposition in the existing Registry. Original
 cleanup grants, leases, and operation history stay in the record.
 
+
+For a verified Land-only merge with one recorded manually managed worker and
+empty cleanup history, `retrospective --result` also supports an already-absent
+scope. Use retained same-clone control. Supply `pre_removal` as an external
+evidence pointer to a JSON object with `flight`, `repository`, `remote_name`,
+`remote_ref`, `endpoint`, `head`, `merge`, `local`, `remote`, `worktree`,
+`git_admin`, and `remote_readback`. The remote readback receipt binds the
+repository, endpoint, exact ref, OID, successful `git ls-remote --refs` command,
+working directory and archived output. For both a named remote and an explicit
+endpoint, `command_log` points to a schema-1 `git-ls-remote-capture` receipt.
+The receipt carries the captured `argv`, `cwd`, `exit_code` and exact `stdout`
+attachment. Retain the original completed command event as the receipt's
+`source` evidence pointer. For new shell captures, use `/usr/bin/env -i
+PATH=/usr/bin:/bin /bin/bash --noprofile --norc -c` and supply the complete
+readback sequence. Make a fresh output directory, run the exact `/usr/bin/git`
+command from the recorded checkout, and derive the JSON OIDs from that same
+redirected file. The original issue-177 compound capture is identified by the
+digest of its complete archived native event. FlightCheck checks the redirected
+path and every Git output row against the recorded topic OID and any requested
+delivery target OID. Supply the original same-clone merge preparation for either
+form of command. The preview identifies whether the command used `origin` or a
+literal URL. Both forms carry a historical endpoint-resolution gap because
+Git can rewrite the URL and the archived command does not establish where
+Git connected.
+
+Supply the accountable `handoff` and an `original_worktree` pointer to a
+verified original-worktree archive and manifest that cover the original Git
+pointer and source. The preview rechecks both the original path and Git
+administrative entry, the exact local ref, and the ref at the actual remote
+endpoint. The fresh Git reads use the verified push URL without applying a
+second URL rewrite. A matching GitHub PR deletion event establishes the
+provider's event time, ref, and actor when available. The removed OID, removal
+command and use of a lease remain historical gaps. Pass the preview's exact `decision_scope`
+and ordered `acknowledgeable_gaps` in the owner decision. Release preserves the
+accepted historical reservations and records the observed absence.
+If a provider observation changes before release, obtain another preview and
+owner decision with a new reference. The new decision keeps the original scope
+and records which earlier decision it supersedes.
+
 ```sh
 python3 -B setup/install.py lifecycle retrospective --checkout "$control" \
   --registry "$registry" --flight "$flight" --result "$evidence"
