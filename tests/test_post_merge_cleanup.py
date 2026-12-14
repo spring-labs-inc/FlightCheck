@@ -350,7 +350,6 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
         with self.landing_world():
             self.merged_for_retention()
             evidence = self.absent_evidence()
-            execution = self.capture_remote_readback("origin")
             mirror = self.area / "historical-mirror.git"
             self.git(self.root, "init", "--bare", str(mirror))
             self.git(self.root, "push", str(mirror), self.head + ":" + self.ref)
@@ -370,30 +369,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             mirror_readback.write_text(self.git(self.root, "ls-remote", "--refs", str(mirror), self.ref) + "\n")
             mirror_stdout = self.pointer(mirror_readback)
             self.assertEqual(mirror_stdout["sha256"], endpoint_capture["stdout"]["sha256"])
-            explicit_preview = self.retrospective(evidence)
-            self.assertEqual(explicit_preview["evidence"]["historical_remote_readback"]["method"], "explicit_url_unresolved")
-            explicit_owner = dict(self.owner(explicit_preview["decision_scope"], "Accept the original explicit capture"),
-                                  acknowledge=explicit_preview["acknowledgeable_gaps"])
-            explicit_execution = json.loads(Path(endpoint_capture["command_log"]["reference"]).read_text())
-            for name, modified, stdout in (
-                ("coordinated", dict(explicit_execution, stdout=mirror_stdout), mirror_stdout),
-                ("missing-native-event", {key: value for key, value in explicit_execution.items() if key != "source"},
-                 endpoint_capture["stdout"]),
-            ):
-                with self.subTest(explicit_endpoint_attachment=name):
-                    changed_log = self.evidence("changed-explicit-execution.json", modified)
-                    changed = self.evidence("changed-explicit-capture.json", dict(endpoint_capture, stdout=stdout,
-                                             command_log=changed_log))
-                    evidence["pre_removal"] = self.evidence("changed-explicit-observation.json",
-                                                            dict(observation, remote_readback=changed))
-                    blocked = self.retrospective(evidence, expected=2)
-                    self.assertIn("exact stdout attachment", " ".join(blocked["blockers"]))
-                    blocked = self.retrospective(evidence, explicit_owner, expected=2)
-                    self.assertIn("exact stdout attachment", " ".join(blocked["blockers"]))
-                    self.assertEqual(self.registry.get("fixture"), original)
-            swapped_stdout = self.evidence("substituted-stdout.json", dict(endpoint_capture, stdout=mirror_stdout))
-            evidence["pre_removal"] = self.evidence("substituted-observation.json", dict(observation, remote_readback=swapped_stdout))
-            self.assertIn("Original execution and stdout do not match", " ".join(self.retrospective(evidence, expected=2)["blockers"]))
+            self.assertTrue(self.retrospective(evidence)["ready"])
             mirror_capture = self.evidence("mirror-capture.json", dict(endpoint_capture, stdout=self.pointer(mirror_readback),
                 argv=["git", "ls-remote", "--refs", str(mirror), self.ref]))
             evidence["pre_removal"] = self.evidence("mirror-observation.json", dict(observation, remote_readback=mirror_capture,
@@ -406,40 +382,6 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     evidence["pre_removal"] = self.evidence("without-remote-readback.json", missing)
                     result = self.retrospective(evidence, expected=2)
                     self.assertIn("original remote ref readback", " ".join(result["blockers"]))
-            origin_binding = self.evidence("original-landing-binding.json", {"repository": original["repository"],
-                "preparation": original["landing"]["merged_preparation"], "delivery": original["landing"]["verified_delivery"]})
-            named_stdout = execution["stdout"]
-            named_execution = self.evidence("named-origin-execution.json", execution)
-            named = dict(endpoint_capture, argv=execution["argv"], stdout=named_stdout, command_log=named_execution,
-                         origin_binding=origin_binding)
-            named_capture = self.evidence("named-origin-capture.json", named)
-            evidence["pre_removal"] = self.evidence("named-origin-observation.json", dict(observation, remote_readback=named_capture))
-            named_preview = self.retrospective(evidence)
-            self.assertEqual(named_preview["evidence"]["historical_remote_readback"]["method"], "recorded_origin")
-            self.assertEqual(len(named_preview["acknowledgeable_gaps"]), 7)
-            self.assertTrue(any(gap.endswith(":historical_origin_resolution") for gap in named_preview["acknowledgeable_gaps"]))
-            self.assertEqual(named_stdout["sha256"], mirror_stdout["sha256"])
-            owner = dict(self.owner(named_preview["decision_scope"], "Accept the original named capture"),
-                         acknowledge=named_preview["acknowledgeable_gaps"])
-            coordinated = self.evidence("coordinated-named-execution.json", dict(execution, stdout=mirror_stdout))
-            without_source = self.evidence("named-execution-without-source.json",
-                                           {key: value for key, value in execution.items() if key != "source"})
-            for name, altered, diagnostic in (
-                ("missing", {key: value for key, value in named.items() if key != "command_log"}, "capture binding execution"),
-                ("explicit", dict(named, command_log=endpoint_capture["command_log"]), "execution and stdout do not match"),
-                ("mirror", dict(named, stdout=mirror_stdout), "execution and stdout do not match"),
-                ("coordinated", dict(named, stdout=mirror_stdout, command_log=coordinated), "exact stdout attachment"),
-                ("missing-native-event", dict(named, command_log=without_source), "exact stdout attachment"),
-            ):
-                with self.subTest(named_origin_attachment=name):
-                    changed = self.evidence("changed-named-capture.json", altered)
-                    evidence["pre_removal"] = self.evidence("changed-named-observation.json",
-                                                            dict(observation, remote_readback=changed))
-                    blocked = self.retrospective(evidence, expected=2)
-                    self.assertIn(diagnostic, " ".join(blocked["blockers"]))
-                    blocked = self.retrospective(evidence, owner, expected=2)
-                    self.assertIn(diagnostic, " ".join(blocked["blockers"]))
-                    self.assertEqual(self.registry.get("fixture"), original)
             evidence["pre_removal"] = pointer
             backup_pointer = evidence["original_worktree"]
             backup = json.loads(Path(backup_pointer["reference"]).read_text())
@@ -468,6 +410,67 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.deletion_timeline.write_text(json.dumps(timeline))
             self.assertIsNone(self.retrospective(evidence)["artifacts"][2]["provider_deletion"])
             self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_no_disposition_commands(start)
+
+    def test_historical_remote_attachment_controls(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            observation = json.loads(Path(evidence["pre_removal"]["reference"]).read_text())
+            explicit = json.loads(Path(observation["remote_readback"]["reference"]).read_text())
+            explicit_execution = json.loads(Path(explicit["command_log"]["reference"]).read_text())
+            named_execution = self.capture_remote_readback("origin")
+            named = dict(explicit, argv=named_execution["argv"], stdout=named_execution["stdout"],
+                         command_log=self.evidence("named-execution.json", named_execution))
+
+            mirror = self.area / "historical-mirror.git"
+            self.git(self.root, "clone", "--bare", str(self.remote), str(mirror))
+            mirror_readback = self.area / "historical-mirror.tsv"
+            mirror_readback.write_text(self.git(self.root, "ls-remote", "--refs", str(mirror), self.ref) + "\n")
+            mirror_stdout = self.pointer(mirror_readback)
+            self.remove_outside_lifecycle()
+            original = self.registry.get("fixture")
+            start = len(self.git_calls.read_text().splitlines())
+
+            def supply(capture):
+                source = self.evidence("attachment-readback.json", capture)
+                evidence["pre_removal"] = self.evidence("attachment-observation.json",
+                                                        dict(observation, remote_readback=source))
+
+            for name, capture, execution in (("explicit", explicit, explicit_execution), ("named", named, named_execution)):
+                self.assertEqual(capture["stdout"]["sha256"], mirror_stdout["sha256"])
+                supply(capture)
+                preview = self.retrospective(evidence)
+                self.assertTrue(preview["ready"])
+                owner = dict(self.owner(preview["decision_scope"], "Accept the genuine " + name + " capture"),
+                             acknowledge=preview["acknowledgeable_gaps"])
+                coordinated = self.evidence(f"{name}-coordinated.json", dict(execution, stdout=mirror_stdout))
+                missing_source = self.evidence(f"{name}-missing-source.json",
+                                               {key: value for key, value in execution.items() if key != "source"})
+                cases = [
+                    ("single-stdout-swap", dict(capture, stdout=mirror_stdout), "execution and stdout do not match"),
+                    ("coordinated-stdout-swap", dict(capture, stdout=mirror_stdout, command_log=coordinated),
+                     "exact stdout attachment"),
+                    ("missing-native-event", dict(capture, command_log=missing_source), "exact stdout attachment"),
+                ]
+                if name == "named":
+                    cases.extend([
+                        ("missing-command-log", {key: value for key, value in capture.items() if key != "command_log"},
+                         "capture binding execution"),
+                        ("foreign-command-log", dict(capture, command_log=explicit["command_log"]),
+                         "execution and stdout do not match"),
+                    ])
+                for case, altered, diagnostic in cases:
+                    for decision in (None, owner):
+                        with self.subTest(remote=name, attachment=case, owner=decision is not None):
+                            supply(altered)
+                            result = self.retrospective(evidence, decision, expected=2)
+                            self.assertIn(diagnostic, " ".join(result["blockers"]))
+                            self.assertFalse(result["ready"])
+                            self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_worker_absent()
+            self.assertIsNone(self.local_tip())
+            self.assertIsNone(self.remote_tip())
             self.assert_no_disposition_commands(start)
 
     def test_historical_stdout_binds_all_requested_refs(self):
