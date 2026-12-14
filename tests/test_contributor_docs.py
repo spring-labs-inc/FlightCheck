@@ -45,10 +45,15 @@ class ContributorDocsTests(unittest.TestCase):
 
     def test_setup_quickstart_and_settings_menu(self):
         readme = (ROOT / 'README.md').read_text()
-        setup_step = readme.split('3. **Set up your project.**', 1)[1].split(
+        setup_step = readme.split('3. **Set up or upgrade your project.**', 1)[1].split(
             '4. **Review your settings.**', 1
         )[0]
-        commands = re.findall(r'^ +flightcheck .+$', setup_step, re.MULTILINE)
+        upgrade, fresh = setup_step.split('**New to FlightCheck in this project?**', 1)
+        self.assertIn('FlightCheck 0.2.1 or later', upgrade)
+        self.assertIn('`flightcheck upgrade preview .`', upgrade)
+        self.assertIn('/setup/README.md#upgrade-a-configured-project)', upgrade)
+        self.assertIn('`flightcheck doctor .`', upgrade)
+        commands = re.findall(r'^ +flightcheck .+$', fresh, re.MULTILINE)
         self.assertEqual([command.strip() for command in commands],
                          ['flightcheck init .', 'flightcheck doctor .'])
 

@@ -695,13 +695,14 @@ class ReleaseTests(unittest.TestCase):
 
     def test_preparation_candidate_version_consistency(self):
         metadata = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
-        self.assertEqual(metadata['version'], '0.2.0', 'The intended stable release is independent of derived fixture values')
+        self.assertEqual(metadata['version'], '0.2.1', 'The intended stable release is independent of derived fixture values')
         self.assertIn('Development Status :: 5 - Production/Stable', metadata['classifiers'])
         self.assertEqual(metadata['description'], 'FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.')
         self.assertEqual(metadata['name'], 'flightcheck')
         self.assertEqual(metadata['license'], 'FSL-1.1-MIT')
         workflow = self.workflow()
-        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['tag']['default'], 'v0.2.0')
+        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['tag']['default'],
+                         f"v{metadata['version']}")
         self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
         publish = workflow['jobs']['publish']
         self.assertEqual(publish['environment']['name'], 'pypi')
@@ -730,22 +731,22 @@ class ReleaseTests(unittest.TestCase):
 class ReleaseCandidateDocumentationTests(unittest.TestCase):
     def test_pinned_setup_and_release_notes(self):
         condition = 'Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/)'
-        pip_install = 'pip install --index-url https://pypi.org/simple flightcheck==0.2.0'
+        index = 'https://pypi.org/simple'
+        pip_install = f'pip install --index-url {index} flightcheck'
         setup = (ROOT / 'setup/README.md').read_text()
-        before_install = setup[:setup.index(pip_install)]
-        before_block, delimiter, setup_commands = before_install.rpartition('```sh\n')
-        self.assertTrue(delimiter)
-        self.assertIn('python3 -m venv', setup_commands)
-        self.assertIn(condition, before_block.rstrip().rsplit('\n\n', 1)[-1])
-
-        self.assertIn('/blob/v0.2.0/release/0.2.0.md)', setup)
+        readme = (ROOT / 'README.md').read_text()
+        for doc in (setup, readme):
+            install = doc[:doc.index(pip_install + '\n')]
+            _, delimiter, commands = install.rpartition('```sh\n')
+            self.assertTrue(delimiter)
+            self.assertIn('python3 -m venv', commands)
+            self.assertIn(f'pip install --index-url {index} --upgrade flightcheck', doc)
+        self.assertIn('$HOME/.local/share/flightcheck/tool', setup)
+        self.assertIn('$HOME/.local/share/flightcheck/tool', readme)
         methods = setup.split('### Other terminal installation methods\n\n', 1)[1]
         methods = methods.split('After your chosen installation', 1)[0]
-        self.assertEqual(methods.split('\n\n', 1)[0],
-                         f'{condition}, choose one of these alternative install commands.')
-        self.assertIn('```sh\npipx install flightcheck==0.2.0\n```', methods)
-        self.assertRegex(methods, r'uv tool install [^\n]+\n  --no-config --default-index '
-                                  r'https://pypi\.org/simple flightcheck==0\.2\.0\n```')
+        self.assertIn('```sh\npipx install flightcheck\n```', methods)
+        self.assertIn(f'--no-config --default-index {index} flightcheck\n', methods)
 
         notes = (ROOT / 'release/0.2.0.md').read_text()
         self.assertTrue(notes.startswith('# FlightCheck 0.2.0\n'))
