@@ -415,9 +415,11 @@ The receipt carries the captured `argv`, `cwd`, `exit_code` and exact `stdout`
 attachment. Retain the original completed command event as the receipt's
 `source` evidence pointer. FlightCheck checks the redirected path and the
 complete Git output against the recorded topic OID and any requested delivery
-target OID. If the command used the name `origin`, also
-supply the original same-clone merge preparation. The preview discloses the gap
-in evidence about the URL resolved at readback.
+target OID. Supply the original same-clone merge preparation for either form
+of command. The preview identifies whether the command used `origin` or a
+literal URL. Both forms carry a historical endpoint-resolution gap because
+Git can rewrite the URL and the archived command does not establish where
+Git connected.
 
 Supply the accountable `handoff` and an `original_worktree` pointer to a
 verified original-worktree archive and manifest that cover the original Git

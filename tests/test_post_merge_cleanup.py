@@ -62,8 +62,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
         native = subprocess.run(invocation, cwd=self.root, env=self.env, check=True, text=True,
                                 capture_output=True, timeout=15)
         output = Path(native.stdout.splitlines()[0].removeprefix("Evidence: ")) / "live-refs.tsv"
-        name = ("named" if remote == "origin" else "explicit") + ("-target" if include_target else "")
-        source = self.evidence(f"{name}-origin-native-event.json", {"type": "event_msg",
+        source = self.evidence(f"{output.parent.name}-native-event.json", {"type": "event_msg",
             "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "status": "completed",
                 "exit_code": native.returncode, "cwd": self.root.as_uri(),
                 "command": invocation, "aggregated_output": native.stdout}}})
@@ -90,12 +89,15 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
         endpoint = self.git(self.root, "remote", "get-url", "--push", "origin")
         captured = self.capture_remote_readback(endpoint)
         observation = captured["stdout"]
-        repository = self.registry.get("fixture")["repository"]
+        original = self.registry.get("fixture")
+        repository = original["repository"]
+        binding = self.evidence("recorded-readback-landing.json", {"repository": repository,
+            "preparation": original["landing"]["merged_preparation"], "delivery": original["landing"]["verified_delivery"]})
         execution = self.evidence("original-remote-execution.json", captured)
         capture = self.evidence("original-endpoint-capture.json", {"schema": 1, "repository": repository,
             "endpoint": endpoint, "ref": self.ref, "oid": self.head, "exit_code": 0, "cwd": str(self.root),
             "capture_reference": "Disposable Git observation before removal",
-            "argv": captured["argv"], "stdout": observation, "command_log": execution})
+            "argv": captured["argv"], "stdout": observation, "command_log": execution, "origin_binding": binding})
         observed = self.evidence("original-observation.json", {"flight": "fixture", "remote_name": "origin",
             "repository": repository, "remote_ref": self.ref, "endpoint": endpoint,
             "head": self.head, "local": self.local_tip(),
@@ -141,13 +143,13 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             preview = self.retrospective(evidence)
             self.assertEqual(self.registry.get("fixture"), original)
             self.assertEqual(preview["status"], "review_required")
-            self.assertEqual(len(preview["acknowledgeable_gaps"]), 6)
+            self.assertEqual(len(preview["acknowledgeable_gaps"]), 7)
             worker, local, remote = preview["artifacts"]
             self.assertTrue(all(row["state"] == "currently_absent" for row in (worker, local, remote)))
             self.assertNotIn("provider_deletion", local)
             self.assertEqual(remote["provider_deletion"], {"provider": "github", "pull_request": 181,
                 "ref": self.ref, "created_at": "2026-12-12T00:00:00Z", "actor": "provider-user"})
-            owner = dict(self.owner(preview["decision_scope"], "Owner accepts the six historical gaps"),
+            owner = dict(self.owner(preview["decision_scope"], "Owner accepts the seven historical gaps"),
                          acknowledge=preview["acknowledgeable_gaps"])
             incomplete = dict(owner, acknowledge=owner["acknowledge"][:-1])
             blocked = self.retrospective(evidence, incomplete, expected=2)
@@ -300,7 +302,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             mirror_stdout = self.pointer(mirror_readback)
             self.assertEqual(mirror_stdout["sha256"], endpoint_capture["stdout"]["sha256"])
             explicit_preview = self.retrospective(evidence)
-            self.assertEqual(explicit_preview["evidence"]["historical_remote_readback"]["method"], "explicit_endpoint")
+            self.assertEqual(explicit_preview["evidence"]["historical_remote_readback"]["method"], "explicit_url_unresolved")
             explicit_owner = dict(self.owner(explicit_preview["decision_scope"], "Accept the original explicit capture"),
                                   acknowledge=explicit_preview["acknowledgeable_gaps"])
             explicit_execution = json.loads(Path(endpoint_capture["command_log"]["reference"]).read_text())
@@ -429,7 +431,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                                                             dict(observation, remote_readback=accepted_capture))
                     preview = self.retrospective(evidence)
                     self.assertEqual(preview["status"], "review_required")
-                    self.assertEqual(len(preview["acknowledgeable_gaps"]), 7 if remote == "origin" else 6)
+                    self.assertEqual(len(preview["acknowledgeable_gaps"]), 7)
                     owner = dict(self.owner(preview["decision_scope"], "Accept the original readback"),
                                  acknowledge=preview["acknowledgeable_gaps"])
                     changed_bytes = captured.replace(target, f"{self.base}\trefs/heads/trunk".encode(), 1)
@@ -448,6 +450,67 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     finally:
                         stdout.write_bytes(captured)
             self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_worker_absent()
+            self.assert_no_disposition_commands(start)
+
+    def test_literal_historical_url_requires_resolution_acknowledgment(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            observation = json.loads(Path(evidence["pre_removal"]["reference"]).read_text())
+            template = json.loads(Path(observation["remote_readback"]["reference"]).read_text())
+            endpoint = observation["endpoint"]
+            mirror = self.area / "url-rewrite-mirror.git"
+            self.git(self.root, "clone", "--bare", str(self.remote), str(mirror))
+            self.assertEqual(self.git(self.root, "ls-remote", "--get-url", endpoint), str(self.remote))
+            direct = self.capture_remote_readback(endpoint, include_target=True)
+            rewrite = "url." + str(mirror) + ".insteadOf"
+            self.git(self.root, "config", rewrite, str(self.remote))
+            try:
+                self.assertEqual(self.git(self.root, "ls-remote", "--get-url", endpoint), str(mirror))
+                redirected = self.capture_remote_readback(endpoint, include_target=True)
+            finally:
+                self.git(self.root, "config", "--unset-all", rewrite)
+            self.assertEqual(self.git(self.root, "ls-remote", "--get-url", endpoint), str(self.remote))
+            self.assertEqual(direct["stdout"]["sha256"], redirected["stdout"]["sha256"])
+            self.remove_outside_lifecycle()
+            original = self.registry.get("fixture")
+            start = len(self.git_calls.read_text().splitlines())
+
+            def supply(execution, **overrides):
+                log = self.evidence("literal-execution.json", execution)
+                capture = self.evidence("literal-readback.json", dict(template, argv=execution["argv"],
+                                        stdout=execution["stdout"], cwd=execution["cwd"], command_log=log, **overrides))
+                evidence["pre_removal"] = self.evidence("literal-observation.json", dict(observation, remote_readback=capture))
+
+            for execution in (redirected, direct):
+                supply(execution)
+                preview = self.retrospective(evidence)
+                self.assertEqual(preview["status"], "review_required")
+                self.assertEqual(preview["evidence"]["historical_remote_readback"]["method"], "explicit_url_unresolved")
+                gap, = [gap for gap in preview["acknowledgeable_gaps"] if gap.endswith(":historical_explicit_url_resolution")]
+                owner = dict(self.owner(preview["decision_scope"], "Accept the unresolved effective endpoint"),
+                             acknowledge=preview["acknowledgeable_gaps"])
+                incomplete = dict(owner, acknowledge=[item for item in owner["acknowledge"] if item != gap])
+                rejected = self.retrospective(evidence, incomplete, expected=2)
+                self.assertIn("exact acknowledgeable gaps", " ".join(rejected["blockers"]))
+                self.assertEqual(self.registry.get("fixture"), original)
+            bad_binding = self.evidence("other-landing-preparation.json", {"repository": original["repository"]})
+            supply(direct, origin_binding=bad_binding)
+            rejected = self.retrospective(evidence, expected=2)
+            self.assertIn("original same-clone endpoint binding", " ".join(rejected["blockers"]))
+            supply(dict(direct, cwd=str(self.area)))
+            rejected = self.retrospective(evidence, expected=2)
+            self.assertIn("original same-clone endpoint binding", " ".join(rejected["blockers"]))
+            self.assertEqual(self.registry.get("fixture"), original)
+            supply(redirected)
+            preview = self.retrospective(evidence)
+            owner = dict(owner, scope=preview["decision_scope"], acknowledge=preview["acknowledgeable_gaps"])
+            accepted = self.retrospective(evidence, owner)
+            self.assertTrue(accepted["disposition_complete"])
+            final = self.registry.get("fixture")
+            self.assertIn(gap, final["cleanup"]["owner_amendments"][-1]["decision"]["input"]["acknowledge"])
+            self.assertEqual(final["cleanup"]["operations"], [])
             self.assert_worker_absent()
             self.assert_no_disposition_commands(start)
 

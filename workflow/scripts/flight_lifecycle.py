@@ -3368,19 +3368,16 @@ def _historical_remote_readback(record, scope, pointer):
             or command[4:] not in ([branch], ["refs/heads/" + scope["delivery"]["target"], branch])):
         raise LifecycleError("Original remote ref readback must identify the successful Git command and exact topic")
     supplied = command[3]
-    method = "explicit_endpoint"
-    if supplied == "origin":
-        # Historical commands sometimes kept the remote name in the command
-        # log. Verify the actual same-clone landing binding separately and
-        # disclose that the capture cannot show origin configuration at that instant.
-        binding = _evidence_object(record, capture.get("origin_binding"))
-        if (binding.get("repository") != scope["repository"] or binding.get("delivery") != scope["delivery"]
-                or binding.get("preparation") != record["landing"]["merged_preparation"]
-                or Path(cwd) != Path(scope["repository"]["git_common_dir"]).parent):
-            raise LifecycleError("Named historical origin readback lacks its original same-clone endpoint binding")
-        method = "recorded_origin"
-    elif supplied != scope["endpoint"]:
+    if supplied not in ("origin", scope["endpoint"]):
         raise LifecycleError("Original Git readback names a different remote endpoint")
+    # The landing preparation binds the recorded endpoint. Neither a remote
+    # name nor a literal URL establishes Git's historical transport resolution.
+    binding = _evidence_object(record, capture.get("origin_binding"))
+    if (binding.get("repository") != scope["repository"] or binding.get("delivery") != scope["delivery"]
+            or binding.get("preparation") != record["landing"]["merged_preparation"]
+            or Path(cwd) != Path(scope["repository"]["git_common_dir"]).parent):
+        raise LifecycleError("Historical remote readback lacks its original same-clone endpoint binding")
+    method = "recorded_origin" if supplied == "origin" else "explicit_url_unresolved"
     if not capture.get("command_log"):
         raise LifecycleError("Remote readback requires an original capture binding execution and output")
     execution = _evidence_object(record, capture["command_log"])
@@ -3448,6 +3445,12 @@ def _unregistered_retrospective(root, state, record, evidence, report, policy):
                    "The historical command names origin. The recorded same-clone preparation identifies its endpoint, "
                    "but no captured URL resolution establishes the configuration at the instant of readback",
                    "Accept the distinction between the recorded endpoint and the captured command.", acknowledgeable=True)
+    else:
+        _retro_gap(report, remote, "historical_explicit_url_resolution",
+                   "The historical command names the recorded URL, but no contemporaneous transport evidence "
+                   "verifies the effective endpoint after Git URL rewriting",
+                   "Accept the distinction between the captured URL argument and the endpoint actually contacted.",
+                   acknowledgeable=True)
     report["acknowledgeable_gaps"] = sorted(gap["id"] for gap in report["gaps"])
     report["decision_scope"] = dict(scope, source_head=head, plan_sha256=report["plan_sha256"],
                                     observed_disposition_sha256=_hash({"artifacts": report["artifacts"],
