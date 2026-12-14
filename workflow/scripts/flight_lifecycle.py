@@ -3296,13 +3296,19 @@ def _remote_deletion_observation(scope):
                      "created_at": node["createdAt"], "actor": (node.get("actor") or {}).get("login")}
     return event
 
+# The original issue-177 event predates the bounded capture recipe. Pin its
+# complete native event so no other compound shell program can use this route.
+_LEGACY_READBACK_EVENT = "cd6f46e9455d0364cd936ff9bbaa35f908cc6385ef53be9a7fbd648bf4bff93d"
+
+
 def _verify_original_readback_execution(record, execution, branch, oid, stdout):
-    """Check the retained command event for the legacy redirected readback."""
+    """Check the retained command event and every redirected ref row."""
     error = "Retained native execution does not establish the command and exact stdout attachment"
     if not execution.get("source"):
         raise LifecycleError(error)
     original = _evidence_file(record, execution["source"]).read_bytes()
-    if hashlib.sha256(original).hexdigest() != execution["source"]["sha256"]:
+    source_digest = hashlib.sha256(original).hexdigest()
+    if source_digest != execution["source"]["sha256"]:
         raise LifecycleError(error)
     event = json.loads(original)
     if not isinstance(event, dict):
@@ -3317,21 +3323,38 @@ def _verify_original_readback_execution(record, execution, branch, oid, stdout):
             or item.get("cwd") != Path(cwd).as_uri()):
         raise LifecycleError(error)
     invocation = item.get("command")
-    if (not isinstance(invocation, list) or len(invocation) != 3 or not all(isinstance(x, str) for x in invocation)
-            or Path(invocation[0]).name != "bash" or invocation[1] != "-lc"):
+    if (not isinstance(invocation, list) or len(invocation) != 3
+            or invocation[0] not in ("/bin/bash", "/opt/homebrew/bin/bash")
+            or invocation[1] != "-lc" or not isinstance(invocation[2], str)):
         raise LifecycleError(error)
     lines = invocation[2].splitlines()
     output_assignment = [line for line in lines if line.startswith("out=")]
-    template = (re.fullmatch(r"out=\$\(mktemp -d (/[^\s()]+\.)(X{6,})\)", output_assignment[0])
+    template = (re.fullmatch(r"out=\$\(mktemp -d (/[A-Za-z0-9_./-]+\.)(X{6,})\)", output_assignment[0])
                 if len(output_assignment) == 1 else None)
     redirect = shlex.join(execution["argv"][:-1]) + ' "$ref" > "$out/live-refs.tsv"'
     required = ['printf \'Evidence: %s\\n\' "$out"', "root=" + shlex.quote(cwd),
                 "ref=" + shlex.quote(branch), 'cd "$root"', redirect]
-    if (not lines or lines[0] != "set -eu" or template is None or any(lines.count(line) != 1 for line in required)
-            or sum('> "$out/live-refs.tsv"' in line for line in lines) != 1):
+    if template is None:
         raise LifecycleError(error)
-    positions = [lines.index(line) for line in (output_assignment[0], *required)]
-    if positions != sorted(positions):
+    argv = execution["argv"]
+    target = argv[4] if len(argv) == 6 else None
+    legacy_event = source_digest == _LEGACY_READBACK_EVENT
+    if not legacy_event:
+        # Match the entire sequence, including which file produces the summary.
+        # A line inside a partial program is not proof the readback executed.
+        expected_lines = ["set -eu", output_assignment[0], *required,
+                          'oid=$(awk -v ref="$ref" \'$2 == ref { print $1 }\' "$out/live-refs.tsv")']
+        if target is None:
+            expected_lines.append('printf \'{"remote":"%s"}\\n\' "$oid"')
+        else:
+            expected_lines.extend([
+                "main=$(awk -v ref=" + shlex.quote(target) + " '$2 == ref { print $1 }' \"$out/live-refs.tsv\")",
+                'printf \'{"remote":"%s","main":"%s"}\\n\' "$oid" "$main"',
+            ])
+        expected_script = "\n".join(expected_lines)
+        if argv[0] != "/usr/bin/git" or invocation[2].removesuffix("\n") != expected_script:
+            raise LifecycleError("Native shell readback lacks execution provenance for the exact stdout attachment")
+    elif any(lines.count(line) != 1 for line in required):
         raise LifecycleError(error)
     output = item.get("aggregated_output")
     if not isinstance(output, str):
@@ -3341,12 +3364,12 @@ def _verify_original_readback_execution(record, execution, branch, oid, stdout):
     if (directory == first or not re.fullmatch(re.escape(template[1]) + r"[A-Za-z0-9]{" + str(len(template[2])) + "}", directory)
             or execution["stdout"]["reference"] != str(Path(directory) / "live-refs.tsv")):
         raise LifecycleError(error)
-    observation, _ = json.JSONDecoder().raw_decode(remainder)
-    if not isinstance(observation, dict) or observation.get("remote") != oid:
+    observation, consumed = json.JSONDecoder().raw_decode(remainder)
+    if (not isinstance(observation, dict) or observation.get("remote") != oid
+            or (not legacy_event and remainder[consumed:] != "\n")):
         raise LifecycleError(error)
     rows = {branch: oid}
-    if len(execution["argv"]) == 6:
-        target = execution["argv"][4]
+    if target is not None:
         rows[target] = _oid(observation.get("main"), "captured delivery target OID")
     expected = b"".join(os.fsencode(rows[ref] + "\t" + ref + "\n") for ref in sorted(rows, key=os.fsencode))
     if stdout != expected:

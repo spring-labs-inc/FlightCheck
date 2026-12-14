@@ -37,29 +37,39 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
     def owner(scope, reference):
         return {"schema": 1, "authority": "owner", "scope": scope, "reference": reference}
 
-    def capture_remote_readback(self, remote, *, include_target=False):
-        command = ["git", "ls-remote", "--refs", remote]
+    def capture_remote_readback(self, remote, *, include_target=False, mirror_stdout=None):
+        command = ["/usr/bin/git", "ls-remote", "--refs", remote]
         if include_target:
             command.append("refs/heads/trunk")
         command.append(self.ref)
         summary = ['oid=$(awk -v ref="$ref" \'$2 == ref { print $1 }\' "$out/live-refs.tsv")']
         if include_target:
-            summary.extend(('main=$(awk \'$2 == "refs/heads/trunk" { print $1 }\' "$out/live-refs.tsv")',
+            summary.extend(('main=$(awk -v ref=refs/heads/trunk \'$2 == ref { print $1 }\' "$out/live-refs.tsv")',
                             'printf \'{"remote":"%s","main":"%s"}\\n\' "$oid" "$main"'))
         else:
             summary.append('printf \'{"remote":"%s"}\\n\' "$oid"')
+        redirect = shlex.join(command[:-1]) + ' "$ref" > "$out/live-refs.tsv"'
+        readback = [redirect] if mirror_stdout is None else [
+            'if false; then', redirect, 'fi',
+            '/bin/cp ' + shlex.quote(str(mirror_stdout)) + ' "$out/live-refs.tsv"',
+        ]
         invocation = ["/bin/bash", "-lc", "\n".join((
             "set -eu",
-            "export PATH=" + shlex.quote(self.env["PATH"]),
             f"out=$(mktemp -d {self.area / 'remote-readback.XXXXXXXX'})",
             'printf \'Evidence: %s\\n\' "$out"',
             "root=" + shlex.quote(str(self.root)),
             "ref=" + shlex.quote(self.ref),
             'cd "$root"',
-            shlex.join(command[:-1]) + ' "$ref" > "$out/live-refs.tsv"',
+            *readback,
             *summary,
         ))]
-        native = subprocess.run(invocation, cwd=self.root, env=self.env, check=True, text=True,
+        # The actual Git command must stay in the disposable fixture. Translate
+        # its canonical provider URL to the bare repo selected by fixture Git.
+        endpoint = self.git(self.root, "remote", "get-url", "--push", "origin")
+        effective = self.git(self.root, "ls-remote", "--get-url", str(self.remote))
+        env = dict(self.env, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="url." + effective + ".insteadOf",
+                   GIT_CONFIG_VALUE_0=endpoint)
+        native = subprocess.run(invocation, cwd=self.root, env=env, check=True, text=True,
                                 capture_output=True, timeout=15)
         output = Path(native.stdout.splitlines()[0].removeprefix("Evidence: ")) / "live-refs.tsv"
         source = self.evidence(f"{output.parent.name}-native-event.json", {"type": "event_msg",
@@ -451,6 +461,53 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                         stdout.write_bytes(captured)
             self.assertEqual(self.registry.get("fixture"), original)
             self.assert_worker_absent()
+            self.assert_no_disposition_commands(start)
+
+    def test_native_redirect_must_have_executed(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            evidence_pointer = evidence["pre_removal"]
+            observation = json.loads(Path(evidence_pointer["reference"]).read_text())
+            template = json.loads(Path(observation["remote_readback"]["reference"]).read_text())
+            mirror = self.area / "readback-mirror.git"
+            self.git(self.root, "clone", "--bare", str(self.remote), str(mirror))
+            mirror_stdout = self.area / "mirror.tsv"
+            result = subprocess.run(["/usr/bin/git", "ls-remote", "--refs", str(mirror), "refs/heads/trunk", self.ref],
+                                    cwd=self.root, env=self.env, check=True, capture_output=True, timeout=15)
+            mirror_stdout.write_bytes(result.stdout)
+            captures = [(self.capture_remote_readback(remote, include_target=True),
+                         self.capture_remote_readback(remote, include_target=True, mirror_stdout=mirror_stdout))
+                        for remote in ("origin", observation["endpoint"])]
+            self.remove_outside_lifecycle()
+            original = self.registry.get("fixture")
+            start = len(self.git_calls.read_text().splitlines())
+
+            def supply(execution):
+                log = self.evidence("readback-native-execution.json", execution)
+                capture = self.evidence("readback-native-capture.json", dict(template, argv=execution["argv"],
+                                        stdout=execution["stdout"], command_log=log))
+                evidence["pre_removal"] = self.evidence("readback-native-observation.json",
+                                                        dict(observation, remote_readback=capture))
+
+            for genuine, bypassed in captures:
+                with self.subTest(remote=genuine["argv"][3]):
+                    self.assertEqual(genuine["stdout"]["sha256"], bypassed["stdout"]["sha256"])
+                    supply(genuine)
+                    preview = self.retrospective(evidence)
+                    self.assertTrue(preview["ready"])
+                    self.assertEqual(len(preview["acknowledgeable_gaps"]), 7)
+                    owner = dict(self.owner(preview["decision_scope"], "Accept observed absence"),
+                                 acknowledge=preview["acknowledgeable_gaps"])
+                    supply(bypassed)
+                    for decision in (None, owner):
+                        blocked = self.retrospective(evidence, decision, expected=2)
+                        self.assertIn("execution provenance", " ".join(blocked["blockers"]))
+                        self.assertFalse(blocked["ready"])
+                        self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_worker_absent()
+            self.assertIsNone(self.local_tip())
+            self.assertIsNone(self.remote_tip())
             self.assert_no_disposition_commands(start)
 
     def test_literal_historical_url_requires_resolution_acknowledgment(self):

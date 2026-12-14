@@ -413,10 +413,14 @@ working directory and archived output. For both a named remote and an explicit
 endpoint, `command_log` points to a schema-1 `git-ls-remote-capture` receipt.
 The receipt carries the captured `argv`, `cwd`, `exit_code` and exact `stdout`
 attachment. Retain the original completed command event as the receipt's
-`source` evidence pointer. FlightCheck checks the redirected path and the
-complete Git output against the recorded topic OID and any requested delivery
-target OID. Supply the original same-clone merge preparation for either form
-of command. The preview identifies whether the command used `origin` or a
+`source` evidence pointer. For shell captures, FlightCheck requires the complete
+readback sequence: make a fresh output directory, run the exact `/usr/bin/git`
+command from the recorded checkout, and derive the JSON OIDs from that same
+redirected file. The original issue-177 compound capture is identified by the
+digest of its complete archived native event. FlightCheck checks the redirected
+path and every Git output row against the recorded topic OID and any requested
+delivery target OID. Supply the original same-clone merge preparation for either
+form of command. The preview identifies whether the command used `origin` or a
 literal URL. Both forms carry a historical endpoint-resolution gap because
 Git can rewrite the URL and the archived command does not establish where
 Git connected.
