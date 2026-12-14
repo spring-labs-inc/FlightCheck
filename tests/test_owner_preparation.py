@@ -9,24 +9,24 @@ import tarfile
 import unittest
 
 from deferred_disposition_cases import DeferredDispositionCases
-from test_landing_cleanup import LandingCleanupTests as Landing
+import test_landing_cleanup as landing
 
 
 class OwnerPreparationTests(DeferredDispositionCases, unittest.TestCase):
-    landing_world = Landing.landing_world
-    provider_pr = Landing.provider_pr
-    integrate = Landing.integrate
-    publish_target = Landing.publish_target
-    decision = Landing.decision
-    validation = Landing.validation
-    record_landing = Landing.record_landing
-    prepare = Landing.prepare
-    finish = Landing.finish
-    merged_for_retention = Landing.merged_for_retention
-    assert_no_disposition_commands = Landing.assert_no_disposition_commands
-    assert_worker_present = Landing.assert_worker_present
-    assert_worker_absent = Landing.assert_worker_absent
-    local_tip = Landing.local_tip
+    landing_world = landing.LandingCleanupTests.landing_world
+    provider_pr = landing.LandingCleanupTests.provider_pr
+    integrate = landing.LandingCleanupTests.integrate
+    publish_target = landing.LandingCleanupTests.publish_target
+    decision = landing.LandingCleanupTests.decision
+    validation = landing.LandingCleanupTests.validation
+    record_landing = landing.LandingCleanupTests.record_landing
+    prepare = landing.LandingCleanupTests.prepare
+    finish = landing.LandingCleanupTests.finish
+    merged_for_retention = landing.LandingCleanupTests.merged_for_retention
+    assert_no_disposition_commands = landing.LandingCleanupTests.assert_no_disposition_commands
+    assert_worker_present = landing.LandingCleanupTests.assert_worker_present
+    assert_worker_absent = landing.LandingCleanupTests.assert_worker_absent
+    local_tip = landing.LandingCleanupTests.local_tip
 
     def preparation(self):
         original = self.merged_for_retention()
