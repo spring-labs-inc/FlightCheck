@@ -58,10 +58,13 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
         readback.write_text(self.git(self.root, "ls-remote", "--refs", endpoint, self.ref) + "\n")
         observation = {"reference": str(readback), "sha256": hashlib.sha256(readback.read_bytes()).hexdigest()}
         repository = self.registry.get("fixture")["repository"]
+        command = ["git", "ls-remote", "--refs", endpoint, self.ref]
+        execution = self.evidence("original-remote-execution.json", {"schema": 1, "kind": "git-ls-remote-capture",
+            "argv": command, "cwd": str(self.root), "exit_code": 0, "stdout": observation})
         capture = self.evidence("original-endpoint-capture.json", {"schema": 1, "repository": repository,
             "endpoint": endpoint, "ref": self.ref, "oid": self.head, "exit_code": 0, "cwd": str(self.root),
             "capture_reference": "Disposable Git observation before removal",
-            "argv": ["git", "ls-remote", "--refs", endpoint, self.ref], "stdout": observation})
+            "argv": command, "stdout": observation, "command_log": execution})
         observed = self.evidence("original-observation.json", {"flight": "fixture", "remote_name": "origin",
             "repository": repository, "remote_ref": self.ref, "endpoint": endpoint,
             "head": self.head, "local": self.local_tip(),
@@ -171,6 +174,8 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             endpoint_b = "https://github.com/fixture/repo"
             mirror = self.area / "alternate-origin.git"
             self.git(self.root, "init", "--bare", str(mirror))
+            target = "refs/heads/trunk"
+            self.git(self.root, "push", "--quiet", str(mirror), self.merge + ":" + target)
             wrapper = self.area / "tools" / "git"
             script = wrapper.read_text()
             marker = "if op in ('ls-remote','push'):\n"
@@ -181,6 +186,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             wrapper.write_text(script.replace(marker, alternate + marker, 1))
             self.git(self.root, "remote", "set-url", "origin", endpoint_b)
             self.assertEqual(self.git(self.root, "ls-remote", "--refs", endpoint_b, self.ref), "")
+            self.assertEqual(self.git(self.root, "ls-remote", "--refs", endpoint_b, target), self.merge + "\t" + target)
             start = len(self.git_calls.read_text().splitlines())
             blocked = self.retrospective(evidence, expected=2)
             self.assertIn("actual target endpoint changed", " ".join(blocked["blockers"]))
@@ -191,6 +197,51 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             blocked = self.retrospective(evidence, expected=2)
             self.assertIn("Fixture original origin unavailable", " ".join(blocked["blockers"]))
             self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_no_disposition_commands(start)
+
+    def test_renew_stale_owner_decision_before_release(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            self.remove_outside_lifecycle()
+            before = self.registry.get("fixture")
+            preview = self.retrospective(evidence)
+            owner = dict(self.owner(preview["decision_scope"], "Owner accepts original provider observations"),
+                         acknowledge=preview["acknowledgeable_gaps"])
+            first = self.retrospective(evidence, owner)
+            original_amendment = self.registry.get("fixture")["cleanup"]["owner_amendments"][-1]
+            timeline = json.loads(self.deletion_timeline.read_text())
+            nodes = timeline["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"]
+            nodes.append({"__typename": "HeadRefRestoredEvent", "createdAt": "2026-12-13T00:00:00Z"})
+            self.deletion_timeline.write_text(json.dumps(timeline))
+            start = len(self.git_calls.read_text().splitlines())
+
+            blocked = self.retrospective(evidence, owner, expected=2)
+            self.assertIn("fresh retrospective preview", " ".join(blocked["blockers"]))
+            with self.assertRaisesRegex(ValueError, "Owner decision does not match"):
+                self.guard.release(self.registry, "fixture", owner["reference"], policy=self.policy,
+                                   control_checkout=self.root)
+
+            fresh = self.retrospective(evidence)
+            self.assertIsNone(fresh["artifacts"][2]["provider_deletion"])
+            renewed = dict(self.owner(fresh["decision_scope"], "Owner accepts current provider observations"),
+                           acknowledge=fresh["acknowledgeable_gaps"])
+            second = self.retrospective(evidence, renewed)
+            self.assertNotEqual(first["amendment"], second["amendment"])
+            with self.assertRaisesRegex(ValueError, "recorded post-merge owner decision"):
+                self.guard.release(self.registry, "fixture", owner["reference"], policy=self.policy,
+                                   control_checkout=self.root)
+            released = self.guard.release(self.registry, "fixture", renewed["reference"], policy=self.policy,
+                                          control_checkout=self.root)["record"]
+            self.assertEqual(released["grants"], before["grants"])
+            amendments = released["cleanup"]["owner_amendments"]
+            self.assertEqual(amendments[0], original_amendment)
+            self.assertEqual(amendments[1]["supersedes"], first["amendment"])
+            self.assertTrue(self.associations.reservation_conflicts(released, path=str(self.admin)))
+            self.assertTrue(self.guard.release(self.registry, "fixture", renewed["reference"], policy=self.policy,
+                                              control_checkout=self.root)["idempotent"])
+            history = self.registry.get("fixture")["checkout_guard"]["history"]
+            self.assertEqual([entry["reference"] for entry in history if entry["action"] == "release"], [renewed["reference"]])
             self.assert_no_disposition_commands(start)
 
     def test_historical_remote_provenance_and_event_limits(self):
@@ -212,10 +263,16 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     evidence["pre_removal"] = self.evidence("wrong-remote.json", dict(observation, **update))
                     result = self.retrospective(evidence, expected=2)
                     self.assertIn("exact remote endpoint/ref", " ".join(result["blockers"]))
+            evidence["pre_removal"] = pointer
             endpoint_capture = json.loads(Path(observation["remote_readback"]["reference"]).read_text())
             mirror_readback = self.area / "historical-mirror.tsv"
             mirror_readback.write_text(self.git(self.root, "ls-remote", "--refs", str(mirror), self.ref) + "\n")
             self.assertEqual(self.pointer(mirror_readback)["sha256"], endpoint_capture["stdout"]["sha256"])
+            self.assertEqual(self.retrospective(evidence)["evidence"]["historical_remote_readback"]["method"],
+                             "explicit_endpoint")
+            swapped_stdout = self.evidence("substituted-stdout.json", dict(endpoint_capture, stdout=self.pointer(mirror_readback)))
+            evidence["pre_removal"] = self.evidence("substituted-observation.json", dict(observation, remote_readback=swapped_stdout))
+            self.assertIn("Original execution and stdout do not match", " ".join(self.retrospective(evidence, expected=2)["blockers"]))
             mirror_capture = self.evidence("mirror-capture.json", dict(endpoint_capture, stdout=self.pointer(mirror_readback),
                 argv=["git", "ls-remote", "--refs", str(mirror), self.ref]))
             evidence["pre_removal"] = self.evidence("mirror-observation.json", dict(observation, remote_readback=mirror_capture,

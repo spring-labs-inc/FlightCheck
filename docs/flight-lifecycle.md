@@ -409,7 +409,10 @@ evidence pointer to a JSON object with `flight`, `repository`, `remote_name`,
 `remote_ref`, `endpoint`, `head`, `merge`, `local`, `remote`, `worktree`,
 `git_admin`, and `remote_readback`. The remote readback receipt binds the
 repository, endpoint, exact ref, OID, successful `git ls-remote --refs` command,
-working directory and archived output. A historical command that used the
+working directory and archived output. For an explicit endpoint, `command_log`
+points to the original `git-ls-remote-capture` receipt. Its schema-1 record
+includes the original `argv`, `cwd`, `exit_code` and exact `stdout` attachment.
+A historical command that used the
 name `origin` also needs the original same-clone merge preparation. The preview
 then discloses the gap in evidence about the URL resolved at readback.
 
@@ -422,6 +425,9 @@ time, ref, and actor when available. The removed OID, removal command and use of
 a lease remain historical gaps. Pass the preview's exact `decision_scope`
 and ordered `acknowledgeable_gaps` in the owner decision. Release preserves the
 accepted historical reservations and records the observed absence.
+If a provider observation changes before release, obtain another preview and
+owner decision with a new reference. The new decision keeps the original scope
+and records which earlier decision it supersedes.
 
 ```sh
 python3 -B setup/install.py lifecycle retrospective --checkout "$control" \

@@ -1077,8 +1077,9 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
     if retention and reference != retention["reference"]:
         raise CheckoutError("Release must use the recorded post-merge retention reference")
     cleanup = record.get("cleanup", {})
-    recovered = next((entry for entry in cleanup.get("owner_amendments", [])
-                      if "pre_removal" in entry.get("evidence", {})), None)
+    recovered = next((entry for entry in reversed(cleanup.get("owner_amendments", []))
+                      if entry["decision"].get("kind") == "retrospective-closeout"
+                      and "pre_removal" in entry.get("evidence", {})), None)
     if recovered and reference != recovered["decision"]["reference"]:
         raise CheckoutError("Release must use the recorded post-merge owner decision reference")
     if record["lifecycle"]["state"] == "closed":

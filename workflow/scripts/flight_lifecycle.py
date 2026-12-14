@@ -3136,13 +3136,18 @@ def retrospective(control_checkout, registry, flight, *, evidence=None, decision
     registry, state, record = _read(registry, flight)
     root = _root(control_checkout, record)
     amendments = record.get("cleanup", {}).get("owner_amendments", [])
+    prior_unregistered = next((entry for entry in reversed(amendments)
+                               if entry["decision"].get("kind") == _RETRO_KIND
+                               and "pre_removal" in entry.get("evidence", {})), None)
     saved = None
     if isinstance(decision, dict):
         saved = next((entry for entry in amendments if entry["decision"].get("reference") == decision.get("reference")), None)
         if saved and (saved["decision"].get("kind") != _RETRO_KIND or saved["decision"].get("input") != decision):
             raise LifecycleError("The same owner decision reference cannot replay a changed scope or payload")
-        if not saved and any("pre_removal" in entry.get("evidence", {}) for entry in amendments):
-            raise LifecycleError("Unregistered reconciliation already has an accepted owner decision")
+        if saved and prior_unregistered and saved != prior_unregistered:
+            raise LifecycleError("This owner decision was superseded by the latest accepted reconciliation")
+        if not saved and prior_unregistered and "pre_removal" not in (evidence or {}):
+            raise LifecycleError("Renewal requires the original unregistered reconciliation evidence")
     proof = copy.deepcopy(evidence if evidence is not None else saved["evidence"] if saved else {})
     report = _retrospective_report(root, registry, state, record, proof,
                                    delivery=delivery or (saved or {}).get("delivery"), policy=policy)
@@ -3154,11 +3159,20 @@ def retrospective(control_checkout, registry, flight, *, evidence=None, decision
     if not saved:
         if record["lifecycle"]["state"] == "closed":
             raise LifecycleError("Closed flight cannot replace its accepted release with a new retrospective decision")
+        if prior_unregistered:
+            prior_scope = prior_unregistered["decision"]["input"]["scope"]
+            if prior_scope["plan_sha256"] != report["decision_scope"]["plan_sha256"]:
+                raise LifecycleError("Renewal must preserve the original reconciliation identities")
+            if prior_scope == report["decision_scope"]:
+                raise LifecycleError("Replay the existing owner decision for the unchanged reconciliation scope")
         identifier = "owner-" + _hash({"kind": _RETRO_KIND, "input": decision})[:24]
-        record["cleanup"].setdefault("owner_amendments", []).append({"id": identifier,
+        amendment = {"id": identifier,
             "decision": {"kind": _RETRO_KIND, "reference": decision["reference"], "input": copy.deepcopy(decision)},
             "evidence": proof, "delivery": report["delivery"], "observations": copy.deepcopy(report["artifacts"]),
-            "gaps": copy.deepcopy(report["gaps"]), "native_archive_success": False})
+            "gaps": copy.deepcopy(report["gaps"]), "native_archive_success": False}
+        if prior_unregistered:
+            amendment["supersedes"] = prior_unregistered["id"]
+        record["cleanup"].setdefault("owner_amendments", []).append(amendment)
         registry.save(record, expected_revision=state["revision"])
     else:
         identifier = saved["id"]
@@ -3297,8 +3311,6 @@ def _historical_remote_readback(record, scope, pointer):
         raise LifecycleError("Original remote ref readback must identify the successful Git command and exact topic")
     supplied = command[3]
     method = "explicit_endpoint"
-    if "command_log" in capture:
-        _evidence_file(record, capture["command_log"])
     if supplied == "origin":
         # Historical commands sometimes kept the remote name in the command
         # log. Verify the actual same-clone landing binding separately and
@@ -3308,9 +3320,19 @@ def _historical_remote_readback(record, scope, pointer):
                 or binding.get("preparation") != record["landing"]["merged_preparation"]
                 or Path(cwd) != Path(scope["repository"]["git_common_dir"]).parent):
             raise LifecycleError("Named historical origin readback lacks its original same-clone endpoint binding")
+        if "command_log" in capture:
+            _evidence_file(record, capture["command_log"])
         method = "recorded_origin"
     elif supplied != scope["endpoint"]:
         raise LifecycleError("Original Git readback names a different remote endpoint")
+    else:
+        if not capture.get("command_log"):
+            raise LifecycleError("Explicit-endpoint readback requires an original capture binding execution and output")
+        execution = _evidence_object(record, capture["command_log"])
+        expected_execution = {"schema": 1, "kind": "git-ls-remote-capture", "argv": command, "cwd": cwd,
+                              "exit_code": 0, "stdout": capture.get("stdout")}
+        if any(execution.get(key) != value for key, value in expected_execution.items()):
+            raise LifecycleError("Original execution and stdout do not match the explicit-endpoint readback")
     stdout = _evidence_file(record, capture.get("stdout"))
     matches = [line for line in stdout.read_bytes().splitlines() if line.endswith(b"\t" + os.fsencode(branch))]
     if matches != [os.fsencode(expected["oid"] + "\t" + branch)]:
