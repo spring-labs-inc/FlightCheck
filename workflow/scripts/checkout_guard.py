@@ -1073,6 +1073,9 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
     record = next((item for item in previous["records"] if item["flight"] == flight), None)
     if record is None:
         raise CheckoutError("Flight is missing")
+    manual = record.get("cleanup", {}).get("registration", {}).get("post_merge_manual")
+    if manual and reference != manual["reference"]:
+        raise CheckoutError("Release must use the recorded post-merge owner decision reference")
     retention = record.get("cleanup", {}).get("registration", {}).get("post_merge_retention")
     if retention and reference != retention["reference"]:
         raise CheckoutError("Release must use the recorded post-merge retention reference")

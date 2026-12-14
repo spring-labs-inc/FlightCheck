@@ -332,6 +332,11 @@ def _grant(record, reference):
 
 
 def _disposition_grant(record, reference, requested):
+    manual = record.get("cleanup", {}).get("registration", {}).get("post_merge_manual")
+    if manual is not None:
+        if reference != manual["reference"]:
+            raise LifecycleError("Owner-performed cleanup requires its exact recorded authorization")
+        return manual
     if all(row.get("retain") for row in requested):
         retention = _approved_retention(record)
         if retention is None or retention["reference"] != reference:
@@ -429,7 +434,7 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
     return {"schema": 1, "status": "registered", "flight": flight, "record": saved["record"], "registry_revision": saved["revision"]}
 
 
-def _register_cleanup(root, registry, state, record, inventory, reference, *, after_merge=False):
+def _register_cleanup(root, registry, state, record, inventory, reference, *, after_merge=False, manual_grant=None):
     flight = record["flight"]
     lifecycle = record["lifecycle"]["state"]
     if lifecycle not in ("active", "review") and not (after_merge and lifecycle == "merged"):
@@ -438,13 +443,13 @@ def _register_cleanup(root, registry, state, record, inventory, reference, *, af
     if not isinstance(inventory, list) or not inventory:
         raise LifecycleError("Cleanup inventory must be concrete and nonempty")
     requested = [_artifact(row) for row in inventory]
-    if after_merge and not all(row.get("retain") for row in requested):
+    if after_merge and manual_grant is None and not all(row.get("retain") for row in requested):
         raise LifecycleError("Post-merge registration is retention-only")
     existing = record.get("cleanup", {})
     if existing.get("inventory") and (existing.get("registration", {}).get("requested") != requested
                                       or existing["reference"] != reference):
         raise LifecycleError("Registered cleanup scope is frozen; a later inventory requires an explicit separate decision")
-    grant = _disposition_grant(record, reference, requested)
+    grant = manual_grant if manual_grant is not None else _disposition_grant(record, reference, requested)
     authorized = [_artifact(row) for row in grant["inventory"]] if grant else []
     if (len({_key(row) for row in requested}) != len(requested)
             or len({row["id"] for row in requested}) != len(requested)
@@ -503,6 +508,8 @@ def _register_cleanup(root, registry, state, record, inventory, reference, *, af
     record["cleanup"].update(state="registered", inventory=requested, reference=reference,
                              grant_sha256=_hash(grant), registration={"requested": [_artifact(row) for row in inventory],
                                                                     "repository": record["repository"]})
+    if manual_grant is not None:
+        record["cleanup"]["registration"]["post_merge_manual"] = copy.deepcopy(manual_grant)
     if any(row["kind"] == "remote_branch" for row in requested):
         record["cleanup"]["registration"]["require_remote_head_ref"] = True
     if retention is not None:
@@ -1605,8 +1612,11 @@ def _dispositions(report, retention):
 
 
 def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, client_state=None,
-                preservation=None, after_apply=False):
-    registry, state, record = _read(registry, flight)
+                preservation=None, after_apply=False, preparing_owner=None):
+    if preparing_owner is None:
+        registry, state, record = _read(registry, flight)
+    else:
+        state, record = preparing_owner
     root = _root(checkout, record)
     cleanup = record.get("cleanup")
     report = {"schema": 1, "flight": flight, "status": "blocked", "ready": False, "complete": False,
@@ -1623,7 +1633,10 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
         return report
     accepted = None
     post_merge_retention = cleanup.get("registration", {}).get("post_merge_retention")
-    if post_merge_retention:
+    post_merge_manual = cleanup.get("registration", {}).get("post_merge_manual")
+    if post_merge_manual:
+        report["owner_manual_only"] = True
+    if post_merge_retention or post_merge_manual:
         landing = record["landing"]
         prepared = landing["merged_preparation"]
         accepted = landing["verified_delivery"]
@@ -1640,7 +1653,7 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             report["blockers"].append("Prepared cleanup authority no longer matches the exact registered inventory")
             return report
     try:
-        retention = _retention_policy(record)
+        retention = None if post_merge_manual else _retention_policy(record)
         current_policy = _current_policy(root, record, policy)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         report["blockers"].append(str(error))
@@ -1725,6 +1738,8 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             manual = _manual_done(root, record, item, head)
             if manual is None and any(event.get("event") == "owner_manual" for event in previous_outcomes):
                 raise _RequiredVerification("Recorded owner manual cleanup requires its exact current verification evidence")
+            if post_merge_manual and preparing_owner is None and manual is None:
+                raise _Preserve("owner_pending", "Await independently verified owner action and current absence", "pending")
             # The manual verifier includes fresh named endpoint identity. Keep
             # its result internal and reuse it instead of observing it again
             # through a later, retainable uncertainty path.
@@ -2112,6 +2127,8 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
           delivery=None, policy=None, client_state=None, preservation=None):
     fresh = _build_plan(control_checkout, registry, flight, delivery=delivery, policy=policy,
                         client_state=client_state, preservation=preservation)
+    if fresh.get("owner_manual_only"):
+        raise LifecycleError("Prepared cleanup may only proceed through the owner manual reconciliation route")
     if not fresh.get("binding") or fresh.get("global_blockers"):
         return fresh
     if fresh.get("plan_sha256") != plan.get("plan_sha256") or fresh["binding"] != plan.get("binding"):
@@ -2407,6 +2424,8 @@ def amend_owner(control_checkout, registry, flight, decision):
         raise LifecycleError("The same owner decision reference cannot replay a changed scope or payload")
     if saved:
         return {"schema": 1, "status": "amended", "flight": flight, "amendment": identifier, "idempotent": True}
+    if record["cleanup"].get("registration", {}).get("post_merge_manual"):
+        raise LifecycleError("Prepared owner cleanup must use the original exact amendment")
     amendments.append({"id": identifier, "decision": copy.deepcopy(decision), "original_binding_sha256": _hash(binding)})
     registry.save(record, expected_revision=state["revision"])
     return {"schema": 1, "status": "amended", "flight": flight, "amendment": identifier, "idempotent": False,
@@ -2456,6 +2475,7 @@ def _verify_archived_source(root, archive, head, *, tracked_only=False):
             raise LifecycleError("Tracked-source archive carries a different Git commit identity")
         if tracked_only and any(name not in verified and not member.isdir() for name, member in members.items()):
             raise LifecycleError("Tracked-source archive includes entries outside the accepted source tree")
+    return verified
 
 
 def _verify_recovery_manifest(record, archive, manifest, head, *, complete=False):
@@ -2498,21 +2518,7 @@ def _verify_recovery_manifest(record, archive, manifest, head, *, complete=False
     return expected
 
 
-def _verify_manual(root, record, amendment, result):
-    decision = amendment["decision"]
-    binding = _amendment_scope(record, decision)
-    if decision["kind"] != "manual-removal" or not isinstance(result, dict):
-        raise LifecycleError("Manual reconciliation requires a manual-removal owner amendment and result")
-    if (result.get("schema") != 1 or result.get("flight") != record["flight"]
-            or result.get("amendment") != amendment["id"] or result.get("method") != "owner_cli"
-            or result.get("native_archive_performed") is not False):
-        raise LifecycleError("Manual result must name exact amendment and truthful owner_cli method")
-    observation = _evidence_object(record, result.get("observation"))
-    if (observation.get("flight") != record["flight"] or observation.get("source_head") != binding["source_head"]
-            or observation.get("artifacts") != decision["artifacts"] or observation.get("removed_by_owner") is not True
-            or observation.get("preservation_verified") is not True or not observation.get("owner_action_reference")):
-        raise LifecycleError("Independent owner-action provenance and exact preservation observation are required; absence alone is insufficient")
-    recovery = result.get("recovery", {})
+def _verify_manual_recovery(root, record, binding, recovery, *, complete=False):
     if not isinstance(recovery, dict):
         raise LifecycleError("Manual recovery requires bundle, archive and manifest references")
     bundle = _evidence_file(record, recovery.get("bundle"))
@@ -2528,9 +2534,170 @@ def _verify_manual(root, record, amendment, result):
         raise LifecycleError("Recovery bundle advertises a changed scoped source ref; preserve its new work")
     archive = _evidence_file(record, recovery.get("archive"))
     manifest = _evidence_object(record, recovery.get("manifest"))
-    expected = _verify_recovery_manifest(record, archive, manifest, binding["source_head"])
+    expected = _verify_recovery_manifest(record, archive, manifest, binding["source_head"], complete=complete)
     # Check both the source tree and the independent private-file baseline.
-    _verify_archived_source(root, archive, binding["source_head"])
+    tracked = _verify_archived_source(root, archive, binding["source_head"])
+    return expected, tracked
+
+
+def _directory_identities(paths):
+    identities = {}
+    for path in paths:
+        info = Path(path).lstat()
+        if not stat.S_ISDIR(info.st_mode) or Path(path).resolve(strict=True) != Path(path):
+            raise LifecycleError("Approved worktree or Git administrative directory changed")
+        identities[path] = [info.st_dev, info.st_ino]
+    return identities
+
+
+def _verify_owner_preparation(worker, proof, recovery):
+    root = Path(worker["identity"])
+    roots = [root]
+    if not proof.get("verified") or not isinstance(proof.get("files"), list):
+        raise LifecycleError("Owner cleanup needs exact private preservation before intent")
+    _verify_saved_copies(proof, proof["files"], roots)
+    expected, tracked = recovery
+    ignored = {row["path"]: row for row in proof["files"]}
+    if expected.keys() != tracked | {".git"} | ignored.keys():
+        raise LifecycleError("Owner recovery must cover exactly the tracked source, original Git pointer and approved ignored files")
+    pointer = hashlib.sha256(("gitdir: " + worker["git_dir"] + "\n").encode()).hexdigest()
+    if expected[".git"].get("sha256") != pointer or any(
+            expected[name].get(key) != row[key] for name, row in ignored.items() for key in ("sha256", "mode")):
+        raise LifecycleError("Owner recovery differs from the Git identity or approved private copies")
+
+
+def prepare_owner_removal(checkout, registry, flight, decision, *, client_state, preservation, evidence, policy=None):
+    """Freeze one exact post-merge owner action without granting native cleanup."""
+    registry, state, record = _read(registry, flight)
+    root = _landing_control(checkout, record)
+    cleanup = record["cleanup"]
+    prior = cleanup.get("registration", {}).get("post_merge_manual")
+    landing = record.get("landing", {})
+    delivery = landing.get("verified_delivery")
+    prepared = landing.get("merged_preparation")
+    worker = record["checkout"]
+    guard = record["checkout_guard"]
+    launch = guard.get("git_launch", {})
+    if (record["lifecycle"]["state"] != "merged" or not delivery or not prepared or record["children"]
+            or cleanup["protocol"] != PROTOCOL or worker["kind"] != "disposable-temporary"
+            or worker["management"] != "manual" or not worker["branch"] or launch.get("control_checkout") != str(root)
+            or not any(row["reference"] == prepared["reference"] and row["choice"] == "Land"
+                       for row in landing["decisions"])):
+        raise LifecycleError("Owner preparation requires the original Git-managed worker and verified Land-only merge")
+    if not prior and (cleanup["inventory"] or cleanup["operations"] or cleanup.get("registration")
+                      or cleanup.get("frozen_binding") or cleanup.get("owner_amendments")
+                      or record["grants"].get("cleanup") or record["grants"].get("retention") is not None):
+        raise LifecycleError("Owner preparation requires a merged record with unregistered disposition")
+    if (not isinstance(decision, dict) or set(decision) != {"schema", "authority", "reference", "scope"}
+            or decision["schema"] != 1 or decision["authority"] != "owner" or not isinstance(decision["scope"], dict)):
+        raise LifecycleError("Owner preparation needs the exact prior scoped approval")
+    reference = _text(decision["reference"], "owner preparation decision")
+    topic = _ref("refs/heads/" + worker["branch"])
+    endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+    admin = guard["anchors"][worker["path"]]["git_dir"]
+    scope = decision["scope"]
+    approved_files = scope.get("ignored_files")
+    directories = _directory_identities((worker["path"], admin))
+    if (scope != {"flight": flight, "repository": record["repository"], "delivery": delivery,
+                 "worktree": dict(worker, git_dir=admin), "topic": topic, "endpoint": endpoint,
+                 "directories": directories, "ignored_files": approved_files}
+            or endpoint != prepared["endpoint"] or delivery["head_ref"] != topic
+            or not isinstance(approved_files, list) or len(approved_files) > MAX_FILES
+            or any(not isinstance(row, dict) or set(row) != {"path", "sha256", "mode"} for row in approved_files)):
+        raise LifecycleError("Owner approval differs from the exact original artifacts or verified merge")
+    names = [_relative(row["path"]) for row in approved_files]
+    if len(set(names)) != len(names):
+        raise LifecycleError("Approved private-file identities must be unique")
+    provider = _landing_pr(root, record, prepared["pull_request"], prepared["target"])
+    if _normalize_delivery(provider, prepared["source_base"]) != delivery:
+        raise LifecycleError("Provider no longer confirms the exact accepted merge")
+    if (not isinstance(client_state, dict) or client_state.get("safely_left") is not True
+            or client_state.get("client") != record["client"]["name"]):
+        raise LifecycleError("Actual safe-leave observation is required before owner intent")
+    safe_path = _private_file(_text(client_state.get("reference"), "safe-leave observation"), [Path(worker["path"])])
+    safe_bytes = safe_path.read_bytes()
+    safe = json.loads(safe_bytes)
+    if (not isinstance(safe, dict) or safe.get("worker") != worker["path"]
+            or safe.get("worker_has_processes") is not False):
+        raise LifecycleError("Safe-leave evidence must verify that the original worker has no remaining processes")
+    if not isinstance(evidence, dict) or set(evidence) != {"handoff", "recovery"}:
+        raise LifecycleError("Owner preparation needs the external handoff and recovery documents")
+    observation = {"reference": str(safe_path), "sha256": hashlib.sha256(safe_bytes).hexdigest()}
+    request_digest = _hash([decision, observation, preservation, evidence])
+    if prior:
+        if request_digest != prior["request_sha256"] or cleanup["operations"]:
+            raise LifecycleError("Existing owner intent cannot be replaced or replayed after owner reconciliation")
+    else:
+        inventory = [{"kind": "worktree", "identity": worker["path"], "git_managed": True, "owned_ignored_prefixes": names},
+                     {"kind": "local_branch", "identity": topic},
+                     {"kind": "remote_branch", "identity": topic, "remote": "origin"}]
+        grant = {"schema": 1, "authority": "owner", "reference": reference, "inventory": inventory,
+                 "scope": scope, "request_sha256": request_digest}
+        record, _ = _register_cleanup(root, registry, state, record, inventory, reference,
+                                      after_merge=True, manual_grant=grant)
+        cleanup = record["cleanup"]
+    head = delivery["head"]
+    registered, *refs = cleanup["inventory"]
+    if (registered["kind"] != "worktree" or registered["git_dir"] != admin
+            or any(row["initial_oid"] != head for row in refs) or refs[-1].get("endpoint") != endpoint):
+        raise LifecycleError("Observe all approved artifacts at the exact merged head before owner intent")
+    report = _build_plan(root, registry, flight, policy=policy, client_state=client_state, preservation=preservation,
+                         preparing_owner=(state, record))
+    if (report.get("blockers") or not report.get("binding") or
+            any(row["state"] != "eligible" or row["observed_oid"] != head for row in report["artifacts"])):
+        raise LifecycleError("Owner preparation cannot verify every approved artifact: " + "; ".join(report["blockers"]))
+    proof = report["artifacts"][0]["preservation"]
+    approved = sorted(approved_files, key=lambda row: row["path"])
+    copies = [{key: row[key] for key in ("path", "sha256", "mode")} for row in proof["files"]]
+    if sorted(copies, key=lambda row: row["path"]) != approved:
+        raise LifecycleError("Verified private-file preservation differs from the exact owner approval")
+    binding = report["binding"]
+    recovery = _verify_manual_recovery(root, record, binding, evidence["recovery"], complete=True)
+    _verify_owner_preparation(registered, proof, recovery)
+    if _directory_identities(directories) != directories or _preserved(record, registered, _ignored(worker["path"]), preservation) != proof:
+        raise LifecycleError("Worker or private preservation changed during owner preparation")
+    amendment = {"schema": 1, "authority": "owner", "kind": "manual-removal", "flight": flight,
+                 "reference": reference, "source_head": head, "original_binding_sha256": _hash(binding),
+                 "artifacts": [dict(id=row["id"], identity=row["identity"], expected_oid=head,
+                                    **{key: row[key] for key in ("git_dir", "endpoint") if key in row})
+                               for row in cleanup["inventory"]], "handoff": evidence["handoff"]}
+    identifier = "owner-" + _hash(amendment)[:24]
+    if not prior:
+        cleanup.update(state="pending", frozen_binding=copy.deepcopy(binding), frozen_delivery=copy.deepcopy(delivery))
+    _amendment_scope(record, amendment)
+    if not prior:
+        intent = {"method": "owner_cli", "removal_attempted": False, "safe_leave": observation,
+                  "preservation": proof, "recovery": evidence["recovery"]}
+        cleanup["owner_amendments"] = [{"id": identifier, "decision": copy.deepcopy(amendment),
+                                         "original_binding_sha256": _hash(binding), "owner_intent": copy.deepcopy(intent)}]
+        registry.save(record, expected_revision=state["revision"])
+    return {"schema": 1, "status": "owner_prepared", "flight": flight, "amendment": identifier,
+            "artifacts": amendment["artifacts"], "removal_attempted": False, "idempotent": bool(prior)}
+
+
+def _verify_manual(root, record, amendment, result):
+    decision = amendment["decision"]
+    binding = _amendment_scope(record, decision)
+    if decision["kind"] != "manual-removal" or not isinstance(result, dict):
+        raise LifecycleError("Manual reconciliation requires a manual-removal owner amendment and result")
+    if (result.get("schema") != 1 or result.get("flight") != record["flight"]
+            or result.get("amendment") != amendment["id"] or result.get("method") != "owner_cli"
+            or result.get("native_archive_performed") is not False):
+        raise LifecycleError("Manual result must name exact amendment and truthful owner_cli method")
+    observation = _evidence_object(record, result.get("observation"))
+    if (observation.get("flight") != record["flight"] or observation.get("source_head") != binding["source_head"]
+            or observation.get("artifacts") != decision["artifacts"] or observation.get("removed_by_owner") is not True
+            or observation.get("preservation_verified") is not True or not observation.get("owner_action_reference")):
+        raise LifecycleError("Independent owner-action provenance and exact preservation observation are required; absence alone is insufficient")
+    recovery = result.get("recovery", {})
+    manual = record["cleanup"].get("registration", {}).get("post_merge_manual")
+    intent = amendment.get("owner_intent")
+    if manual:
+        if not intent or intent.get("recovery") != recovery:
+            raise LifecycleError("Manual result must use the recorded pre-action owner intent and recovery evidence")
+        _evidence_file(record, intent["safe_leave"])
+    verified_recovery = _verify_manual_recovery(root, record, binding, recovery, complete=bool(manual))
+    expected, _ = verified_recovery
     worktrees = launch_detection._worktrees(root)
     remote_endpoints = {}
     for scoped in decision["artifacts"]:
@@ -2553,7 +2720,10 @@ def _verify_manual(root, record, amendment, result):
                 current_tip = _local_ref(root, "refs/heads/" + item["branch"])
                 if current_tip is not None and current_tip != binding["source_head"]:
                     raise LifecycleError("Source ref changed after accepted delivery; preserve its new work")
-            _saved_preservation(record, item, allow_retained=True)
+            if manual:
+                _verify_owner_preparation(item, intent["preservation"], verified_recovery)
+            else:
+                _saved_preservation(record, item, allow_retained=True)
             # The preserved worktree's Git pointer binds archived bytes to the
             # registered administrative identity, rather than a lookalike path.
             pointer = expected.get(".git")
@@ -3144,6 +3314,8 @@ def _retrospective_decision(report, decision):
 def retrospective(control_checkout, registry, flight, *, evidence=None, decision=None, delivery=None, policy=None):
     """Preview exact observed disposition, or append the matching owner decision."""
     registry, state, record = _read(registry, flight)
+    if record.get("cleanup", {}).get("registration", {}).get("post_merge_manual"):
+        raise LifecycleError("Prepared owner cleanup requires the original owner manual reconciliation")
     root = _root(control_checkout, record)
     amendments = record.get("cleanup", {}).get("owner_amendments", [])
     prior_unregistered = next((entry for entry in reversed(amendments)
@@ -3194,8 +3366,10 @@ def closure_status(control_checkout, registry, flight, *, delivery=None, policy=
     if not isinstance(record.get("cleanup"), dict) or record["cleanup"].get("protocol") != PROTOCOL:
         return {"schema": 1, "status": "legacy", "flight": flight, "ready": True, "complete": True,
                 "blockers": [], "coverage": "Preexisting markerless record; no historical cleanup authority invented"}
-    accepted = next((entry for entry in reversed(record["cleanup"].get("owner_amendments", []))
-                     if entry.get("decision", {}).get("kind") == _RETRO_KIND), None)
+    cleanup = record["cleanup"]
+    accepted = None if cleanup.get("registration", {}).get("post_merge_manual") else next(
+        (entry for entry in reversed(cleanup.get("owner_amendments", []))
+         if entry.get("decision", {}).get("kind") == _RETRO_KIND), None)
     if accepted:
         return retrospective(control_checkout, registry, flight, decision=accepted["decision"]["input"],
                              delivery=delivery, policy=policy)
@@ -3497,7 +3671,7 @@ def _unregistered_retrospective(root, state, record, evidence, report, policy):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner",
-                                          "reconcile-owner", "retrospective", "status", "record-landing",
+                                          "prepare-owner", "reconcile-owner", "retrospective", "status", "record-landing",
                                           "prepare-landing", "finish-landing"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path, required=True)
@@ -3555,6 +3729,16 @@ def main(argv=None):
                                           inventory=read(args.inventory), reference=args.reference)
             elif args.action == "amend-owner":
                 result = amend_owner(args.checkout, args.registry, args.flight, read(args.decision))
+            elif args.action == "prepare-owner":
+                _, _, record = _read(args.registry, args.flight)
+                disposable = [Path(row["path"]) for row in [record["checkout"], *record["children"]]
+                              if row["kind"] == "disposable-temporary"]
+                for submission in (args.decision, args.client_state, args.preservation, args.result):
+                    if submission is not None:
+                        _private_file(submission, disposable)
+                result = prepare_owner_removal(args.checkout, args.registry, args.flight, read(args.decision),
+                                               client_state=read(args.client_state), preservation=read(args.preservation),
+                                               evidence=read(args.result))
             elif args.action == "reconcile-owner":
                 result = reconcile_owner(args.checkout, args.registry, args.flight, args.amendment, read(args.result))
             elif args.action == "ack-native":
