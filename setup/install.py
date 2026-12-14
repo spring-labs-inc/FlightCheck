@@ -270,6 +270,7 @@ def instruction_block(agent, config):
             + "Preserve this project's existing policy and execution boundaries. Never infer provider-write authority from a passing verdict.\n"
             + "The standard status card is installed: follow `.flightcheck/docs/status.md` before every controller reply. Keep routine replies free of the automatic status footer and report only the verified current verdict. Proactively tell TUI users to open it in their regular browser. Ordinary chat and raw reviewer JSON are excluded. Keep private evidence outside the checkout.\n"
             + "FlightCheck-derived material is covered by `.flightcheck/LICENSE`; its pinned source and file hashes are recorded in `.flightcheck/installation.json`.\n"
+            + "For explicit project upgrades and rollback, see `.flightcheck/docs/setup.md#upgrade-a-configured-project`.\n"
             + END + "\n").encode()
 
 
@@ -406,24 +407,37 @@ def legacy_retirement(root, agent, desired, previous):
     return operations, unmanaged
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def remove_file(root, name, before):
     path = safe_path(root, name)
     actual = path.read_bytes() if path.exists() else None
     if actual != before:
         raise SetupError("Concurrent edit detected; preserved file: " + name)
     path.unlink()
+    sync_directory(path.parent)
 
 
-def prune_dirs(root, operations):
+def prune_dirs(root, operations, *, recorded=False):
     """Remove emptied former skill directories; any remaining file keeps its directory."""
     names = {name for op in operations if op["action"] == "remove" for name in op.get("prune", ())}
+    if recorded and any(name not in {str(parent) for parent in PurePosixPath(op["path"]).parents}
+                        for op in operations if op["action"] == "remove" for name in op.get("prune", ())):
+        raise SetupError("Recorded directory pruning must stay within the removed file's ancestors")
     for name in sorted(names, key=lambda n: len(PurePosixPath(n).parts), reverse=True):
-        if not any(name == folder or name.startswith(folder + "/") for folder in LEGACY_SKILL_DIRS.values()):
+        if not recorded and not any(name == folder or name.startswith(folder + "/") for folder in LEGACY_SKILL_DIRS.values()):
             raise SetupError("Unsafe directory pruning request: " + name)
         # Reuse file-safe validation on a nonexistent child before rmdir.
         path = safe_path(root, name + "/.prune-path-check").parent
         try:
             path.rmdir()
+            sync_directory(path.parent)
         except FileNotFoundError:
             pass
         except OSError:
@@ -441,7 +455,7 @@ def write_file(root, name, before, after, temporary=None, mode=None):
     requested_mode = mode
     mode = stat.S_IMODE(path.stat().st_mode) if before is not None else 0o644
     if requested_mode is not None:
-        if type(requested_mode) is not int or requested_mode < 0 or requested_mode & ~0o777:
+        if type(requested_mode) is not int or requested_mode < 0 or requested_mode & ~0o7777:
             raise SetupError("Invalid file publication mode")
         mode = requested_mode
     elif name in (CONFIG, ".flightcheck/docs/status.md"):
@@ -457,17 +471,18 @@ def write_file(root, name, before, after, temporary=None, mode=None):
         with os.fdopen(fd, "wb") as stream:
             stream.write(after)
             stream.flush()
+            os.fchmod(stream.fileno(), mode)
             os.fsync(stream.fileno())
-        os.chmod(pending, mode)
         if before is None:
             os.link(pending, path)
         else:
             os.replace(pending, path)
     finally:
         Path(pending).unlink(missing_ok=True)
+    sync_directory(path.parent)
 
 
-def apply_plan(root, operations, rollback_on_error=True, temporary_paths=None):
+def apply_plan(root, operations, rollback_on_error=True, temporary_paths=None, *, prune_recorded=False):
     written, removed_modes = [], {}
     try:
         for op in operations:
@@ -480,9 +495,10 @@ def apply_plan(root, operations, rollback_on_error=True, temporary_paths=None):
                 if temporary_paths is None:
                     write_file(root, op["path"], op["before"], op["after"])
                 else:
-                    write_file(root, op["path"], op["before"], op["after"], temporary=temporary_paths[op["path"]])
+                    options = {"mode": op.get("after_mode")} if prune_recorded else {}
+                    write_file(root, op["path"], op["before"], op["after"], temporary=temporary_paths[op["path"]], **options)
                 written.append(op)
-        prune_dirs(root, operations)
+        prune_dirs(root, operations, recorded=prune_recorded)
     except BaseException:
         if not rollback_on_error:
             raise
@@ -499,14 +515,18 @@ def apply_plan(root, operations, rollback_on_error=True, temporary_paths=None):
         raise
 
 
+def installation_state(identity, agent, desired, sources):
+    return {"schema": 1, "agent": agent, "source": identity,
+             "files": {name: {"kind": kind, "sha256": sha(data), **sources.get(name, {})}
+                       for name, (kind, data) in desired.items()}}
+
+
 def plan_installation(source, root, manifest, agent, supplied):
     """Shared nonwriting plan API for the source and packaged terminal channels."""
     identity = source_identity(source, manifest)
     config = configuration(root, supplied)
     desired, sources = desired_files(source, manifest, agent, config, root)
-    state = {"schema": 1, "agent": agent, "source": identity,
-             "files": {name: {"kind": kind, "sha256": sha(data), **sources.get(name, {})}
-                       for name, (kind, data) in desired.items()}}
+    state = installation_state(identity, agent, desired, sources)
     previous = read_state(root)
     if previous and previous["agent"] != agent:
         raise SetupError("Agent selection changed; reconcile the prior installation explicitly")
@@ -521,6 +541,12 @@ def plan_installation(source, root, manifest, agent, supplied):
         # Reported, never planned: unrecorded files under former skill names.
         result["legacy_unmanaged"] = unmanaged
     return result, config, operations
+
+
+def reject_packaged_update(root, operations):
+    if safe_path(root, ".flightcheck/distribution.json").exists() and any(
+            operation["action"] != "unchanged" for operation in operations):
+        raise SetupError("Configured packaged project needs a confirmed flightcheck upgrade or config operation")
 
 
 def interrupt_probe(signum, frame):
@@ -775,11 +801,13 @@ def main():
                             raise SetupError("Interrupted installation; run this source's config recover first. Journal: "
                                              + str(state / "transaction.json"))
                         result, config, operations = plan_installation(source, root, manifest, args.agent, supplied)
+                        reject_packaged_update(root, operations)
                         verified = tx.apply(sys.modules[__name__], root, operations,
                                             lambda: verify(root, manifest), state=state)
                         result = {**verified, **{k: result[k] for k in ("legacy_unmanaged",) if k in result}}
                 else:
                     result, config, operations = plan_installation(source, root, manifest, args.agent, supplied)
+                    reject_packaged_update(root, operations)
         print(json.dumps(result, indent=2))
         return 0
     except (SetupError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

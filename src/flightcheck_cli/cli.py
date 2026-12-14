@@ -635,6 +635,8 @@ def preview(document, operations, json_output):
 
 def recover_installation(module, root, *, first_time_only=False):
     with tx.locked(root) as state:
+        if tx.pending_migration(state):
+            raise ValueError("Interrupted project migration; run flightcheck upgrade recover")
         restored = False
         try:
             record = tx.journal(state)
@@ -1130,6 +1132,9 @@ def main(argv=None):
     if argv and argv[0] == "benchmark":
         from .benchmark_cli import main as benchmark_main
         return benchmark_main(argv[1:])
+    if argv and argv[0] == "upgrade":
+        from .upgrade import main as upgrade_main
+        return upgrade_main(argv[1:])
     if argv and argv[0] == "config":
         return configuration_main(argv[1:])
     if argv and argv[0] == "settings":

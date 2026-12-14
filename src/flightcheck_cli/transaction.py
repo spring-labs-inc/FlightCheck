@@ -1,7 +1,7 @@
 """Private, recoverable project writes around the canonical installer.
 
-The lock coordinates this CLI's apply/recover calls. It is not a flight-startup
-lock: init refuses changes to an existing installation in this first version.
+The installer lock coordinates project writes and recovery. The migration
+guard separately reserves the applicable activation Registries.
 """
 from contextlib import contextmanager, nullcontext
 import json
@@ -42,7 +42,19 @@ def directory(root, create=True):
     return private_dir(base / sha(str(root).encode())[:24], create)
 
 
-def atomic(path, data):
+def private_file_bytes(path):
+    try:
+        fd = os.open(no_links(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("Migration requires a private regular file: " + str(path))
+        return stream.read()
+
+
+def atomic(path, data, *, replace=True):
     no_links(path)
     fd, pending = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
     try:
@@ -50,10 +62,13 @@ def atomic(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(pending, path)
-        sync_dir(path.parent)
+        if replace:
+            os.replace(pending, path)
+        else:
+            os.link(pending, path)
     finally:
         Path(pending).unlink(missing_ok=True)
+    sync_dir(path.parent)
 
 
 def sync_dir(path):
@@ -82,6 +97,13 @@ def journal(state):
     if value.get("schema") != 1 or value.get("status") not in ("prepared", "rollback_required", "rolled_back", "committed"):
         raise ValueError("Invalid recovery journal: " + str(path))
     return value
+
+
+MIGRATION_INTENT = "project-migration.json"
+
+
+def pending_migration(state):
+    return no_links(Path(state) / MIGRATION_INTENT).exists()
 
 
 def pending(root):
@@ -135,7 +157,7 @@ def operation_state(module, root, operations):
     return rows
 
 
-def snapshot(module, root, state, operations):
+def snapshot(module, root, state, operations, migration=None):
     folder = private_dir(state / ("backup-" + uuid.uuid4().hex))
     records, dirs, removed = [], set(), {}
     for op in operations:
@@ -153,29 +175,38 @@ def snapshot(module, root, state, operations):
                 break
             if not parent.exists():
                 dirs.add(str(parent.relative_to(root)))
-        backup = None
+        backups = {"backup": None}
+        stem = str(len(records))
         if before is not None:
-            backup = str((folder / (str(len(records)) + ".bin")).relative_to(state))
-            atomic(state / backup, before)
+            backups["backup"] = str((folder / (stem + ".bin")).relative_to(state))
+            atomic(state / backups["backup"], before)
+        if migration is not None and op["after"] is not None:
+            # An interrupted staging write can be recognized only against the
+            # complete, digest-bound image intended for that file.
+            backups["after_backup"] = str((folder / (stem + ".after.bin")).relative_to(state))
+            atomic(state / backups["after_backup"], op["after"])
         temporary = str(path.with_name(".flightcheck-" + uuid.uuid4().hex + ".tmp").relative_to(root))
         if module.safe_path(root, temporary).exists():
             raise ValueError("Temporary write path already exists")
         records.append({"path": op["path"], "temporary": temporary, "before": sha(before) if before is not None else None,
                         "before_mode": mode, "after": after, "after_mode": after_mode,
                         "mode_transition": after is not None and "after_mode" in op and op["after_mode"] != (mode if mode is not None else 0o644),
-                        "backup": backup})
+                        **backups})
     value = {"schema": 1, "target": str(root), "status": "prepared", "files": records,
              "created_directories": sorted(dirs, key=lambda n: len(Path(n).parts), reverse=True)}
     if removed:
         # Recreated shallowest first with their original modes on rollback.
         value["removed_directories"] = sorted(removed.values(), key=lambda row: len(Path(row["path"]).parts))
+    if migration is not None:
+        value["migration"] = migration
     atomic(state / "transaction.json", encoded(value))
     return value
 
 
-def recovery_backup(state, row):
-    name = row.get("backup")
-    if not isinstance(name, str) or not re.fullmatch(r"backup-[a-f0-9]{32}/[0-9]+\.bin", name):
+def recovery_backup(state, row, *, after=False):
+    name = row.get("after_backup" if after else "backup")
+    suffix = r"\.after\.bin" if after else r"\.bin"
+    if not isinstance(name, str) or not re.fullmatch(r"backup-[a-f0-9]{32}/[0-9]+" + suffix, name):
         raise ValueError("Unsafe recovery backup path for " + row["path"] + ": " + repr(name))
     path = state / name
     try:
@@ -190,9 +221,22 @@ def recovery_backup(state, row):
     except (OSError, ValueError) as error:
         raise ValueError("Invalid recovery backup for " + row["path"] + " at " + str(path)
                          + ": " + str(error)) from error
-    if sha(data) != row["before"]:
+    if sha(data) != row["after" if after else "before"]:
         raise ValueError("Recovery backup hash mismatch for " + row["path"] + " at " + str(path))
     return data
+
+
+def is_migration_prefix(state, journal, row, original, data, mode):
+    if journal.get("migration") is None or mode != 0o600 or not data:
+        return False
+    # A recovery write can itself be interrupted before it publishes the
+    # original file. Only a strict prefix of a known image is disposable.
+    if original is not None and len(data) < len(original) and original.startswith(data):
+        return True
+    if "after_backup" not in row:
+        return False
+    intended = recovery_backup(state, row, after=True)
+    return len(data) < len(intended) and intended.startswith(data)
 
 
 def restore(module, root, state, value):
@@ -203,28 +247,32 @@ def restore(module, root, state, value):
     originals = {}
     temporaries = []
     for row in value["files"]:
-        temporary = row.get("temporary")
-        if temporary is not None:
-            path = module.safe_path(root, temporary)
-            if (path.parent != module.safe_path(root, row["path"]).parent
-                    or not re.fullmatch(r"\.flightcheck-[a-f0-9]{32}\.tmp", path.name)):
-                raise ValueError("Unsafe journaled temporary path")
-            data, temporary_mode = file_state(module, root, temporary)
-            if data is not None:
-                if (sha(data) not in {sha(b""), row["before"], row["after"]}
-                        or temporary_mode not in {0o600, row["before_mode"], row["after_mode"]}):
-                    raise ValueError("Recovery incomplete: modified or partial temporary write retained at " + str(path)
-                                     + "; inspect it with the original backup and journal at " + str(state))
-                temporaries.append(path)
-        current, mode = file_state(module, root, row["path"])
+        name = row["path"]
+        current, mode = file_state(module, root, name)
         identity = sha(current) if current is not None else None
         allowed = {(row["before"], row["before_mode"]), (row["after"], row["after_mode"])}
         if row.get("mode_transition"):
             allowed.add((row["after"], row["before_mode"] if row["before_mode"] is not None else 0o644))
         if (identity, mode) not in allowed:
-            raise ValueError("Recovery conflict; preserve owner changes at " + row["path"] + ". Original backup retained in " + str(state))
+            raise ValueError("Recovery conflict; preserve owner changes at " + name + ". Original backup retained in " + str(state))
         if row["before"] is not None:
-            originals[row["path"]] = recovery_backup(state, row)
+            originals[name] = recovery_backup(state, row)
+
+        temporary = row.get("temporary")
+        if temporary is not None:
+            path = module.safe_path(root, temporary)
+            if (path.parent != module.safe_path(root, name).parent
+                    or not re.fullmatch(r"\.flightcheck-[a-f0-9]{32}\.tmp", path.name)):
+                raise ValueError("Unsafe journaled temporary path")
+            staged = file_state(module, root, temporary)
+            data, temporary_mode = staged
+            if data is not None:
+                complete = (sha(data) in {sha(b""), row["before"], row["after"]}
+                            and temporary_mode in {0o600, row["before_mode"], row["after_mode"]})
+                if not complete and not is_migration_prefix(state, value, row, originals.get(name), data, temporary_mode):
+                    raise ValueError("Recovery incomplete: modified or partial temporary write retained at " + str(path)
+                                     + "; inspect it with the original backup and journal at " + str(state))
+            temporaries.append((temporary, path, staged))
     # Journals written before removals were supported have no such entry.
     directories = []
     ancestors = {str(parent) for row in value["files"] for parent in Path(row["path"]).parents if str(parent) != "."}
@@ -236,8 +284,13 @@ def restore(module, root, state, value):
         if path.exists() and not path.is_dir():
             raise ValueError("Recovery conflict; preserve owner changes at " + row["path"] + ". Original backup retained in " + str(state))
         directories.append((path, row["mode"]))
-    for path in temporaries:
-        path.unlink()
+    for name, path, staged in temporaries:
+        if file_state(module, root, name) != staged:
+            raise ValueError("Recovery conflict; preserve concurrent changes to the temporary at " + str(path))
+    for _, path, (data, _) in temporaries:
+        if data is not None:
+            path.unlink()
+            sync_dir(path.parent)
     for path, mode in sorted(directories, key=lambda item: len(item[0].parts)):
         if not path.exists():
             path.mkdir(mode=mode)
@@ -249,6 +302,7 @@ def restore(module, root, state, value):
         path = module.safe_path(root, row["path"])
         if row["before"] is None:
             path.unlink()
+            sync_dir(path.parent)
         else:
             # Publish original bytes and permissions together. A crash after
             # replacement is already a complete, recognizable restored state.
@@ -259,6 +313,7 @@ def restore(module, root, state, value):
         path = module.safe_path(root, name + "/.recovery-path-check").parent
         try:
             path.rmdir()
+            sync_dir(path.parent)
         except FileNotFoundError:
             pass
         except OSError:
@@ -269,24 +324,34 @@ def restore(module, root, state, value):
     atomic(state / "transaction.json", encoded(value))
 
 
-def apply(module, root, operations, verify, state=None):
+def apply(module, root, operations, verify, state=None, *, migration=None):
     with (locked(root) if state is None else nullcontext(state)) as state:
+        if migration is None and pending_migration(state):
+            raise ValueError("Interrupted project migration; run flightcheck upgrade recover")
         existing = journal(state)
         if existing and existing["status"] in ("prepared", "rollback_required"):
             raise ValueError("Interrupted installation; run flightcheck recover first. Journal: " + str(state / "transaction.json"))
         if any(op["action"] == "remove" for op in operations) and not getattr(module, "SUPPORTS_REMOVAL", False):
             raise ValueError("The selected installer cannot apply removals; nothing was changed")
-        record = snapshot(module, root, state, operations)
+        record = snapshot(module, root, state, operations, migration)
         try:
             # The durable transaction owns rollback. The source CLI retains its
             # legacy fallback, but must not restore files before our conflict check.
-            module.apply_plan(root, operations, rollback_on_error=False,
+            extra = {"prune_recorded": True} if migration is not None else {}
+            module.apply_plan(root, operations, rollback_on_error=False, **extra,
                               temporary_paths={row["path"]: row["temporary"] for row in record["files"]})
             # Older pinned installers preserve old modes; the journal also records
             # this intermediate state so interruption remains recoverable.
             for row in record["files"]:
-                if row.get("mode_transition"):
+                if row.get("mode_transition") and migration is None:
                     module.safe_path(root, row["path"]).chmod(row["after_mode"])
+            if migration is not None:
+                directories = {root}
+                for row in record["files"]:
+                    directories.update(parent for parent in (root / row["path"]).parents if root in parent.parents)
+                for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+                    if directory.is_dir():
+                        sync_dir(directory)
             result = verify()
             record["status"] = "committed"
             atomic(state / "transaction.json", encoded(record))
