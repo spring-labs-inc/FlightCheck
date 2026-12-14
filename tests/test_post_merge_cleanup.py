@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import stat
@@ -37,7 +38,8 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
     def owner(scope, reference):
         return {"schema": 1, "authority": "owner", "scope": scope, "reference": reference}
 
-    def capture_remote_readback(self, remote, *, include_target=False, mirror_stdout=None):
+    def capture_remote_readback(self, remote, *, include_target=False, mirror_stdout=None,
+                                login=None, home=None, trace=None):
         command = ["/usr/bin/git", "ls-remote", "--refs", remote]
         if include_target:
             command.append("refs/heads/trunk")
@@ -53,7 +55,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             'if false; then', redirect, 'fi',
             '/bin/cp ' + shlex.quote(str(mirror_stdout)) + ' "$out/live-refs.tsv"',
         ]
-        invocation = ["/bin/bash", "-lc", "\n".join((
+        script = "\n".join((
             "set -eu",
             f"out=$(mktemp -d {self.area / 'remote-readback.XXXXXXXX'})",
             'printf \'Evidence: %s\\n\' "$out"',
@@ -62,15 +64,27 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             'cd "$root"',
             *readback,
             *summary,
-        ))]
+        ))
+        if login is None:
+            login = os.environ.get("FLIGHTCHECK_FIXTURE_LOGIN_CAPTURE") == "1"
+        invocation = ["/bin/bash", "-lc", script] if login else [
+            "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/bash", "--noprofile", "--norc", "-c", script,
+        ]
         # The actual Git command must stay in the disposable fixture. Translate
         # its canonical provider URL to the bare repo selected by fixture Git.
         endpoint = self.git(self.root, "remote", "get-url", "--push", "origin")
         effective = self.git(self.root, "ls-remote", "--get-url", str(self.remote))
-        env = dict(self.env, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="url." + effective + ".insteadOf",
-                   GIT_CONFIG_VALUE_0=endpoint)
-        native = subprocess.run(invocation, cwd=self.root, env=env, check=True, text=True,
-                                capture_output=True, timeout=15)
+        env = dict(self.env, HOME=str(home or self.area))
+        if trace is not None:
+            self.assertTrue(login)
+            env["GIT_TRACE2_EVENT"] = str(trace)
+        rewrite_key = "url." + effective + ".insteadOf"
+        self.git(self.root, "config", "--add", rewrite_key, endpoint)
+        try:
+            native = subprocess.run(invocation, cwd=self.root, env=env, check=True, text=True,
+                                    capture_output=True, timeout=15)
+        finally:
+            self.git(self.root, "config", "--fixed-value", "--unset-all", rewrite_key, endpoint)
         output = Path(native.stdout.splitlines()[0].removeprefix("Evidence: ")) / "live-refs.tsv"
         source = self.evidence(f"{output.parent.name}-native-event.json", {"type": "event_msg",
             "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "status": "completed",
@@ -565,6 +579,79 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     for decision in (None, owner):
                         blocked = self.retrospective(evidence, decision, expected=2)
                         self.assertIn("execution provenance", " ".join(blocked["blockers"]))
+                        self.assertFalse(blocked["ready"])
+                        self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_worker_absent()
+            self.assertIsNone(self.local_tip())
+            self.assertIsNone(self.remote_tip())
+            self.assert_no_disposition_commands(start)
+
+    def test_native_readback_ignores_login_startup_evidence(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            observation = json.loads(Path(evidence["pre_removal"]["reference"]).read_text())
+            template = json.loads(Path(observation["remote_readback"]["reference"]).read_text())
+            home = self.area / "login-home"
+            home.mkdir()
+            captures = []
+            for name, remote in (("named", "origin"), ("explicit", observation["endpoint"])):
+                genuine_trace = self.area / f"{name}-git.jsonl"
+                login = self.capture_remote_readback(remote, include_target=True, login=True, home=home,
+                                                     trace=genuine_trace)
+                started = [row["argv"] for row in map(json.loads, genuine_trace.read_text().splitlines())
+                           if row.get("event") == "start"]
+                self.assertTrue(any(Path(argv[0]).name == "git" and argv[1:] == login["argv"][1:]
+                                    for argv in started), started)
+                item = json.loads(Path(login["source"]["reference"]).read_text())["payload"]["item"]
+                summary = item["aggregated_output"].splitlines()[1]
+                startup_witness = self.area / f"{name}-startup-ran"
+                profile = home / ".bash_profile"
+                profile.write_text("\n".join((
+                    'out=$(mktemp -d ' + str(self.area / 'remote-readback.XXXXXXXX') + ')',
+                    'printf \'Evidence: %s\\n\' "$out"',
+                    '/bin/cp ' + shlex.quote(login["stdout"]["reference"]) + ' "$out/live-refs.tsv"',
+                    "printf '%s\\n' " + shlex.quote(summary),
+                    "printf '%s\\n' startup > " + shlex.quote(str(startup_witness)),
+                    "exit 0",
+                )) + "\n")
+                try:
+                    bypass_trace = self.area / f"{name}-startup-git.jsonl"
+                    bypassed = self.capture_remote_readback(remote, include_target=True, login=True, home=home,
+                                                            trace=bypass_trace)
+                finally:
+                    profile.unlink()
+                self.assertTrue(startup_witness.is_file())
+                self.assertFalse(bypass_trace.exists())
+                bypass_item = json.loads(Path(bypassed["source"]["reference"]).read_text())["payload"]["item"]
+                self.assertEqual(item["command"], bypass_item["command"])
+                genuine = self.capture_remote_readback(remote, include_target=True)
+                self.assertEqual(genuine["stdout"]["sha256"], bypassed["stdout"]["sha256"])
+                captures.append((name, genuine, bypassed))
+            self.remove_outside_lifecycle()
+            original = self.registry.get("fixture")
+            start = len(self.git_calls.read_text().splitlines())
+
+            def supply(execution):
+                log = self.evidence("startup-execution.json", execution)
+                capture = self.evidence("startup-readback.json", dict(template, argv=execution["argv"],
+                                        stdout=execution["stdout"], command_log=log))
+                evidence["pre_removal"] = self.evidence("startup-observation.json",
+                                                        dict(observation, remote_readback=capture))
+
+            for name, genuine, bypassed in captures:
+                with self.subTest(remote=name):
+                    supply(genuine)
+                    preview = self.retrospective(evidence)
+                    self.assertTrue(preview["ready"])
+                    suffix = ":historical_origin_resolution" if name == "named" else ":historical_explicit_url_resolution"
+                    self.assertTrue(any(gap.endswith(suffix) for gap in preview["acknowledgeable_gaps"]))
+                    owner = dict(self.owner(preview["decision_scope"], "Accept the genuine startup-free readback"),
+                                 acknowledge=preview["acknowledgeable_gaps"])
+                    supply(bypassed)
+                    for decision in (None, owner):
+                        blocked = self.retrospective(evidence, decision, expected=2)
+                        self.assertIn("clean startup boundary", " ".join(blocked["blockers"]))
                         self.assertFalse(blocked["ready"])
                         self.assertEqual(self.registry.get("fixture"), original)
             self.assert_worker_absent()
