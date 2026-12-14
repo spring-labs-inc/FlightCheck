@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -3295,6 +3296,51 @@ def _remote_deletion_observation(scope):
                      "created_at": node["createdAt"], "actor": (node.get("actor") or {}).get("login")}
     return event
 
+def _verify_named_origin_execution(record, execution, branch, oid):
+    """Check the retained command event for the legacy redirected readback."""
+    error = "Retained named-origin execution does not establish the command and exact stdout attachment"
+    if not execution.get("source"):
+        raise LifecycleError(error)
+    event = _evidence_object(record, execution["source"])
+    payload = event.get("payload")
+    if event.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "item_completed":
+        raise LifecycleError(error)
+    item = payload.get("item")
+    cwd = execution["cwd"]
+    if (not isinstance(item, dict) or item.get("type") != "CommandExecution"
+            or item.get("status") != "completed" or item.get("exit_code") != 0
+            or item.get("cwd") != Path(cwd).as_uri()):
+        raise LifecycleError(error)
+    invocation = item.get("command")
+    if (not isinstance(invocation, list) or len(invocation) != 3 or not all(isinstance(x, str) for x in invocation)
+            or Path(invocation[0]).name != "bash" or invocation[1] != "-lc"):
+        raise LifecycleError(error)
+    lines = invocation[2].splitlines()
+    output_assignment = [line for line in lines if line.startswith("out=")]
+    template = (re.fullmatch(r"out=\$\(mktemp -d (/[^\s()]+\.)(X{6,})\)", output_assignment[0])
+                if len(output_assignment) == 1 else None)
+    redirect = shlex.join(execution["argv"][:-1]) + ' "$ref" > "$out/live-refs.tsv"'
+    required = ['printf \'Evidence: %s\\n\' "$out"', "root=" + shlex.quote(cwd),
+                "ref=" + shlex.quote(branch), 'cd "$root"', redirect]
+    if (not lines or lines[0] != "set -eu" or template is None or any(lines.count(line) != 1 for line in required)
+            or sum('> "$out/live-refs.tsv"' in line for line in lines) != 1):
+        raise LifecycleError(error)
+    positions = [lines.index(line) for line in (output_assignment[0], *required)]
+    if positions != sorted(positions):
+        raise LifecycleError(error)
+    output = item.get("aggregated_output")
+    if not isinstance(output, str):
+        raise LifecycleError(error)
+    first, _, remainder = output.partition("\n")
+    directory = first.removeprefix("Evidence: ")
+    if (directory == first or not re.fullmatch(re.escape(template[1]) + r"[A-Za-z0-9]{" + str(len(template[2])) + "}", directory)
+            or execution["stdout"]["reference"] != str(Path(directory) / "live-refs.tsv")):
+        raise LifecycleError(error)
+    observation, _ = json.JSONDecoder().raw_decode(remainder)
+    if not isinstance(observation, dict) or observation.get("remote") != oid:
+        raise LifecycleError(error)
+
+
 def _historical_remote_readback(record, scope, pointer):
     capture = _evidence_object(record, pointer)
     expected = {"schema": 1, "repository": scope["repository"], "endpoint": scope["endpoint"],
@@ -3330,9 +3376,11 @@ def _historical_remote_readback(record, scope, pointer):
                           "exit_code": 0, "stdout": capture.get("stdout")}
     if any(execution.get(key) != value for key, value in expected_execution.items()):
         raise LifecycleError("Original execution and stdout do not match the remote readback")
-    if "source" in execution:
-        _evidence_file(record, execution["source"])
     stdout = _evidence_file(record, capture.get("stdout"))
+    if method == "recorded_origin":
+        _verify_named_origin_execution(record, execution, branch, expected["oid"])
+    elif "source" in execution:
+        _evidence_file(record, execution["source"])
     matches = [line for line in stdout.read_bytes().splitlines() if line.endswith(b"\t" + os.fsencode(branch))]
     if matches != [os.fsencode(expected["oid"] + "\t" + branch)]:
         raise LifecycleError("Original remote ref readback does not uniquely establish the exact historical OID")

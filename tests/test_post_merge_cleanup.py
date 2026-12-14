@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import sys
@@ -248,8 +249,26 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
         with self.landing_world():
             self.merged_for_retention()
             evidence = self.absent_evidence()
-            named_readback = self.area / "named-origin.tsv"
-            named_readback.write_text(self.git(self.root, "ls-remote", "--refs", "origin", self.ref) + "\n")
+            named_script = "\n".join((
+                "set -eu",
+                "export PATH=" + shlex.quote(self.env["PATH"]),
+                f"out=$(mktemp -d {self.area / 'named-origin.XXXXXXXX'})",
+                'printf \'Evidence: %s\\n\' "$out"',
+                "root=" + shlex.quote(str(self.root)),
+                "ref=" + shlex.quote(self.ref),
+                'cd "$root"',
+                'git ls-remote --refs origin "$ref" > "$out/live-refs.tsv"',
+                'read -r oid refname < "$out/live-refs.tsv"',
+                'printf \'{"remote":"%s"}\\n\' "$oid"',
+            ))
+            invocation = ["/bin/bash", "-lc", named_script]
+            native = subprocess.run(invocation, cwd=self.root, env=self.env, check=True, text=True,
+                                    capture_output=True, timeout=15)
+            named_readback = Path(native.stdout.splitlines()[0].removeprefix("Evidence: ")) / "live-refs.tsv"
+            native_source = self.evidence("named-origin-native-event.json", {"type": "event_msg",
+                "payload": {"type": "item_completed", "item": {"type": "CommandExecution",
+                    "status": "completed", "exit_code": native.returncode, "cwd": self.root.as_uri(),
+                    "command": invocation, "aggregated_output": native.stdout}}})
             mirror = self.area / "historical-mirror.git"
             self.git(self.root, "init", "--bare", str(mirror))
             self.git(self.root, "push", str(mirror), self.head + ":" + self.ref)
@@ -289,8 +308,9 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                 "preparation": original["landing"]["merged_preparation"], "delivery": original["landing"]["verified_delivery"]})
             named_command = ["git", "ls-remote", "--refs", "origin", self.ref]
             named_stdout = self.pointer(named_readback)
-            named_execution = self.evidence("named-origin-execution.json", {"schema": 1, "kind": "git-ls-remote-capture",
-                "argv": named_command, "cwd": str(self.root), "exit_code": 0, "stdout": named_stdout})
+            execution = {"schema": 1, "kind": "git-ls-remote-capture", "argv": named_command,
+                         "cwd": str(self.root), "exit_code": 0, "stdout": named_stdout, "source": native_source}
+            named_execution = self.evidence("named-origin-execution.json", execution)
             named = dict(endpoint_capture, argv=named_command, stdout=named_stdout, command_log=named_execution,
                          origin_binding=origin_binding)
             named_capture = self.evidence("named-origin-capture.json", named)
@@ -299,13 +319,19 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(named_preview["evidence"]["historical_remote_readback"]["method"], "recorded_origin")
             self.assertEqual(len(named_preview["acknowledgeable_gaps"]), 7)
             self.assertTrue(any(gap.endswith(":historical_origin_resolution") for gap in named_preview["acknowledgeable_gaps"]))
-            self.assertEqual(named_stdout["sha256"], self.pointer(mirror_readback)["sha256"])
+            mirror_stdout = self.pointer(mirror_readback)
+            self.assertEqual(named_stdout["sha256"], mirror_stdout["sha256"])
             owner = dict(self.owner(named_preview["decision_scope"], "Accept the original named capture"),
                          acknowledge=named_preview["acknowledgeable_gaps"])
+            coordinated = self.evidence("coordinated-named-execution.json", dict(execution, stdout=mirror_stdout))
+            without_source = self.evidence("named-execution-without-source.json",
+                                           {key: value for key, value in execution.items() if key != "source"})
             for name, altered, diagnostic in (
                 ("missing", {key: value for key, value in named.items() if key != "command_log"}, "capture binding execution"),
                 ("explicit", dict(named, command_log=endpoint_capture["command_log"]), "execution and stdout do not match"),
-                ("mirror", dict(named, stdout=self.pointer(mirror_readback)), "execution and stdout do not match"),
+                ("mirror", dict(named, stdout=mirror_stdout), "execution and stdout do not match"),
+                ("coordinated", dict(named, stdout=mirror_stdout, command_log=coordinated), "exact stdout attachment"),
+                ("missing-native-event", dict(named, command_log=without_source), "exact stdout attachment"),
             ):
                 with self.subTest(named_origin_attachment=name):
                     changed = self.evidence("changed-named-capture.json", altered)
