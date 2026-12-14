@@ -64,27 +64,36 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(recorded["cleanup"]["operations"], [])
 
             git = self.life._git
+            remove = getattr(self.life, "_post_merge_remove", None)
             mutations = []
 
-            def verify_intent(root, *args, **kwargs):
+            def verify_intent(kind):
+                cleanup = self.registry.get("fixture")["cleanup"]
+                events = cleanup["operations"]
+                dispatch = events[-1]
+                self.assertEqual(dispatch["event"], "dispatch_ready", events)
+                self.assertFalse(dispatch["attempted"])
+                intent = next(event for event in events[:-1] if event["event"] == "intent"
+                              and event["operation_id"] == dispatch["operation_id"])
+                self.assertEqual(intent["expected_oid"], self.head)
+                binding = cleanup["frozen_binding"]
+                self.assertEqual(binding["source_head"], self.head)
+                self.assertEqual(binding["grant_sha256"], cleanup["grant_sha256"])
+                self.assertEqual(binding["inventory"], cleanup["inventory"])
+                self.assertIn(intent["artifact_id"], {item["id"] for item in binding["inventory"]})
+                mutations.append(kind)
+
+            def verify_git(root, *args, **kwargs):
                 if args[:2] in (("worktree", "remove"), ("update-ref", "--no-deref")) or args[0] == "push":
-                    cleanup = self.registry.get("fixture")["cleanup"]
-                    events = cleanup["operations"]
-                    dispatch = events[-1]
-                    self.assertEqual(dispatch["event"], "dispatch_ready", events)
-                    self.assertFalse(dispatch["attempted"])
-                    intent = next(event for event in events[:-1] if event["event"] == "intent"
-                                  and event["operation_id"] == dispatch["operation_id"])
-                    self.assertEqual(intent["expected_oid"], self.head)
-                    binding = cleanup["frozen_binding"]
-                    self.assertEqual(binding["source_head"], self.head)
-                    self.assertEqual(binding["grant_sha256"], cleanup["grant_sha256"])
-                    self.assertEqual(binding["inventory"], cleanup["inventory"])
-                    self.assertIn(intent["artifact_id"], {item["id"] for item in binding["inventory"]})
-                    mutations.append(args[0])
+                    verify_intent(args[0])
                 return git(root, *args, **kwargs)
 
-            with patch.object(self.life, "_git", side_effect=verify_intent):
+            def verify_remove(*args):
+                verify_intent("worktree")
+                return remove(*args)
+
+            with (patch.object(self.life, "_git", side_effect=verify_git),
+                  patch.object(self.life, "_post_merge_remove", side_effect=verify_remove, create=True)):
                 result = self.finish()
             self.assertEqual(set(mutations), {"worktree", "update-ref", "push"}, result)
             self.assertEqual(result["status"], "cleanup complete", result)
@@ -309,6 +318,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.merged_for_retention()
             self.register_exact()
             git = self.life._git
+            remove = getattr(self.life, "_post_merge_remove", None)
             worktrees = self.life.launch_detection._worktrees
             unavailable = False
 
@@ -325,7 +335,14 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     raise self.life.LifecycleError("Fixture cannot observe Git registrations")
                 return worktrees(root)
 
+            def remove_without_readback(*args):
+                nonlocal unavailable
+                remove(*args)
+                unavailable = True
+                raise self.life.LifecycleError("Fixture loses the removal response")
+
             with (patch.object(self.life, "_git", side_effect=remove_without_response),
+                  patch.object(self.life, "_post_merge_remove", side_effect=remove_without_readback, create=True),
                   patch.object(self.life.launch_detection, "_worktrees", side_effect=observe)):
                 result = self.finish()
             self.assertEqual(result["status"], "merged with cleanup pending", result)
@@ -367,27 +384,35 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.merged_for_retention()
             self.register_exact()
             git = self.life._git
+            remove = getattr(self.life, "_post_merge_remove", None)
             spare = self.area / "replacement"
             displaced = self.area / "displaced-original"
             self.git(self.root, "worktree", "add", "--detach", str(spare), self.head)
             spare_admin = Path(self.git(spare, "rev-parse", "--absolute-git-dir"))
             attempts = []
 
-            def try_swap_after_ready(root, *args, **kwargs):
+            def try_swap_after_ready(stage):
+                ready = self.registry.get("fixture")["cleanup"]["operations"][-1]
+                self.assertEqual(ready["event"], "dispatch_ready")
+                self.assertFalse(ready["attempted"])
+                for intervention in (("move", str(stage), str(displaced)),
+                                     ("add", "--detach", str(stage), self.head)):
+                    result = subprocess.run(["git", "-C", str(self.root), "worktree", *intervention],
+                                            env=self.env, capture_output=True, text=True, check=False)
+                    attempts.append(result.returncode)
+                self.assertEqual(self.git(stage, "rev-parse", "--absolute-git-dir"), str(self.admin))
+
+            def compete_with_git(root, *args, **kwargs):
                 if args[:2] == ("worktree", "remove"):
-                    ready = self.registry.get("fixture")["cleanup"]["operations"][-1]
-                    self.assertEqual(ready["event"], "dispatch_ready")
-                    self.assertFalse(ready["attempted"])
-                    stage = Path(args[-1])
-                    for intervention in (("move", str(stage), str(displaced)),
-                                         ("add", "--detach", str(stage), self.head)):
-                        result = subprocess.run(["git", "-C", str(self.root), "worktree", *intervention],
-                                                env=self.env, capture_output=True, text=True, check=False)
-                        attempts.append(result.returncode)
-                    self.assertEqual(self.git(stage, "rev-parse", "--absolute-git-dir"), str(self.admin))
+                    try_swap_after_ready(Path(args[-1]))
                 return git(root, *args, **kwargs)
 
-            with patch.object(self.life, "_git", side_effect=try_swap_after_ready):
+            def compete_with_remove(record, item, stage, *args):
+                try_swap_after_ready(Path(stage["path"]))
+                return remove(record, item, stage, *args)
+
+            with (patch.object(self.life, "_git", side_effect=compete_with_git),
+                  patch.object(self.life, "_post_merge_remove", side_effect=compete_with_remove, create=True)):
                 result = self.finish()
             self.assertEqual(len(attempts), 2)
             self.assertTrue(all(attempts))
@@ -480,6 +505,84 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(self.git(stage, "rev-parse", "--absolute-git-dir"), str(self.admin))
             self.assertEqual(self.registry.get("fixture")["cleanup"]["operations"], events)
             self.assertEqual(self.finish()["status"], "cleanup complete")
+
+    def test_staging_parent_swap_at_native_entry_preserves_replacement(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            native_git = self.life._git
+            remove = getattr(self.life, "_post_merge_remove", None)
+            replacement = None
+            moved = self.area / "native-entry-staging-swap"
+
+            def swap(path):
+                nonlocal replacement
+                ready = self.registry.get("fixture")["cleanup"]["operations"][-1]
+                self.assertEqual(ready["event"], "dispatch_ready")
+                path.parent.rename(moved)
+                path.parent.mkdir(mode=0o700)
+                self.git(self.root, "worktree", "repair", str(moved / path.name))
+                self.git(self.root, "worktree", "add", "--detach", str(path), self.head)
+                replacement = (path, Path(self.git(path, "rev-parse", "--absolute-git-dir")))
+
+            def replace_at_old_git_entry(root, *args, **kwargs):
+                if args[:2] == ("worktree", "remove"):
+                    swap(Path(args[-1]))
+                return native_git(root, *args, **kwargs)
+
+            def replace_at_remove_entry(record, item, stage, *args):
+                swap(Path(stage["path"]))
+                return remove(record, item, stage, *args)
+
+            with (patch.object(self.life, "_git", side_effect=replace_at_old_git_entry),
+                  patch.object(self.life, "_post_merge_remove", side_effect=replace_at_remove_entry, create=True)):
+                result = self.finish()
+            self.assertIsNotNone(replacement, result)
+            path, admin = replacement
+            self.assertTrue(path.is_dir(), "The replacement checkout must survive native entry")
+            self.assertTrue(admin.is_dir(), "The replacement registration must survive native entry")
+            self.assertEqual(self.git(path, "rev-parse", "HEAD"), self.head)
+            self.assertEqual(self.git(moved / path.name, "rev-parse", "--absolute-git-dir"), str(self.admin))
+            self.assertEqual(self.local_tip(), self.head)
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assertEqual(result["status"], "merged with cleanup pending", result)
+            events = self.registry.get("fixture")["cleanup"]["operations"]
+            self.assertFalse(any(event["event"] == "dispatch" for event in events))
+            self.assertFalse(events[-1]["attempted"])
+            self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "merged")
+
+    def test_opened_removal_parent_cannot_redirect_cleanup(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            self.register_exact()
+            remove = getattr(self.life, "_remove_bound_directory", None)
+            replacement = None
+            moved = self.area / "swapped-after-open"
+
+            def replace_after_open(parent, name, fd, attempted):
+                nonlocal replacement
+                if name == "worker" and replacement is None:
+                    ready = self.registry.get("fixture")["cleanup"]["operations"][-1]
+                    stage = Path(ready["stage"]["path"])
+                    stage.parent.rename(moved)
+                    stage.parent.mkdir(mode=0o700)
+                    self.git(self.root, "worktree", "repair", str(moved / name))
+                    self.git(self.root, "worktree", "add", "--detach", str(stage), self.head)
+                    replacement = (stage, Path(self.git(stage, "rev-parse", "--absolute-git-dir")))
+                return remove(parent, name, fd, attempted)
+
+            with patch.object(self.life, "_remove_bound_directory", side_effect=replace_after_open, create=True):
+                result = self.finish()
+            self.assertIsNotNone(replacement, result)
+            stage, admin = replacement
+            self.assertEqual(self.git(stage, "rev-parse", "HEAD"), self.head)
+            self.assertTrue(admin.is_dir())
+            self.assertFalse((moved / stage.name).exists())
+            self.assertFalse(self.admin.exists())
+            self.assertEqual(result["status"], "merged with cleanup pending", result)
+            self.assertEqual(self.local_tip(), self.head)
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assertEqual(self.registry.get("fixture")["lifecycle"]["state"], "merged")
 
     def test_registered_replay_rejects_recreated_ref(self):
         with self.landing_world():

@@ -93,7 +93,7 @@ def _registry(value):
     return value if isinstance(value, Registry) else Registry(Path(value).expanduser().resolve())
 
 
-def _git(root, *args, required=True, timeout=10, started=None, pass_fds=()):
+def _git(root, *args, required=True, timeout=10, started=None):
     command = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args]
     environment = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
                        GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
@@ -102,7 +102,7 @@ def _git(root, *args, required=True, timeout=10, started=None, pass_fds=()):
             result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=environment, timeout=timeout)
         else:
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, env=environment, pass_fds=pass_fds) as process:
+                                  stderr=subprocess.PIPE, env=environment) as process:
                 try:
                     started()
                     stdout, stderr = process.communicate(timeout=timeout)
@@ -627,6 +627,9 @@ def _post_merge_worker(root, item, head):
             or len(worktree["registrations"]) != 1 or worktree["registrations"][0].get("locked")
             or worktree["registrations"][0].get("prunable")):
         raise LifecycleError("Worktree registration is locked, ambiguous, absent or changed")
+    index = _git(path, "ls-files", "--stage", "-v", "-z").stdout.split(b"\0")
+    if any(entry and (not entry.startswith(b"H ") or entry.startswith(b"H 160000 ")) for entry in index):
+        raise LifecycleError("Post-merge removal requires a normal index and no submodule worktrees")
 
 
 def _post_merge_worker_dispatch(root, record, item, event, preservation, path=None):
@@ -671,13 +674,13 @@ def _post_merge_stage_guard(item, stage):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise LifecycleError("The staged worktree still has an active native Git launch") from error
+            raise LifecycleError("The staged worktree still has an active removal operation") from error
         entry = os.fstat(fd)
         if [entry.st_dev, entry.st_ino] != stage["parent_identity"]:
             raise LifecycleError("The recorded private staging directory was replaced")
         # Ordinary Git cannot rename the staged checkout or put another at its
-        # name while its parent has no write permission. Git can still clean
-        # the checkout and remove its registration. We remove the empty root.
+        # name while its parent has no write permission. Keep that protection
+        # until removal has opened and verified both scoped directories.
         os.fchmod(fd, 0o500)
         try:
             if os.access(parent, os.W_OK):
@@ -687,6 +690,61 @@ def _post_merge_stage_guard(item, stage):
             os.fchmod(fd, 0o700)
     finally:
         os.close(fd)
+
+
+def _bound_directory(stack, parent, name, expected):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
+    entry = os.fstat(fd)
+    if [entry.st_dev, entry.st_ino] != expected:
+        raise LifecycleError("The approved worktree or Git administration was replaced at removal entry")
+    return fd
+
+
+def _remove_bound_directory(parent, name, fd, attempted):
+    # Recursive calls are relative to an opened, approval-bound directory. A
+    # renamed ancestor or replacement at its old absolute path does not change it.
+    identity = os.fstat(fd)
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            child = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(child.st_mode):
+                if child.st_dev != identity.st_dev:
+                    raise LifecycleError("The approved directory contains a mounted filesystem; preserve it")
+                with ExitStack() as stack:
+                    child_fd = _bound_directory(stack, fd, entry.name, [child.st_dev, child.st_ino])
+                    _remove_bound_directory(fd, entry.name, child_fd, attempted)
+            else:
+                try:
+                    os.unlink(entry.name, dir_fd=fd)
+                finally:
+                    attempted()
+    if not os.path.samestat(identity, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+        raise LifecycleError("The approved directory moved during removal; preserve its replacement")
+    try:
+        os.rmdir(name, dir_fd=parent)  # A replacement linked checkout is never empty.
+    finally:
+        attempted()
+
+
+def _post_merge_remove(record, item, stage, stage_parent, attempted):
+    _post_merge_stage_parent(item, stage)
+    path = Path(stage["path"])
+    admin = Path(item["git_dir"])
+    expected = record["cleanup"]["registration"]["post_merge_cleanup"]["scope"]["directories"]
+    with ExitStack() as stack:
+        worker_fd = _bound_directory(stack, stage_parent, path.name, expected[item["identity"]])
+        admin_parent = os.open(no_links(admin.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, admin_parent)
+        admin_fd = _bound_directory(stack, admin_parent, admin.name, expected[item["git_dir"]])
+        if (_post_merge_directory_identity(path) != expected[item["identity"]] or _lexists(item["identity"])
+                or _post_merge_directory_identity(admin) != expected[item["git_dir"]]):
+            raise LifecycleError("The approved paths changed at removal entry")
+        # The guard has served its purpose. Final removal can only traverse
+        # the opened directories, and removing their names requires emptiness.
+        os.fchmod(stage_parent, 0o700)
+        _remove_bound_directory(stage_parent, path.name, worker_fd, attempted)
+        _remove_bound_directory(admin_parent, admin.name, admin_fd, attempted)
 
 
 def _post_merge_empty_stage(record, item, stage):
@@ -2498,6 +2556,7 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
         new_stage = False
         if post_merge and row["kind"] == "worktree" and event.get("route") == "git":
             event["attempted"] = False
+            event["method"] = "directory_descriptors"
             if existing and existing.get("stage") and _lexists(Path(existing["stage"]["path"]).parent):
                 event["stage"] = existing["stage"]
             else:
@@ -2589,19 +2648,17 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
             command = ("push", "--force-with-lease=" + row["identity"] + ":" + row["expected_oid"],
                        row["endpoint"], ":" + row["identity"])
         def native_started():
-            _persist(registry, flight, current["binding"], dict(event, event="dispatch", attempted=True), current["delivery"])
-            event["attempted"] = True
+            if not event["attempted"]:
+                _persist(registry, flight, current["binding"], dict(event, event="dispatch", attempted=True), current["delivery"])
+                event["attempted"] = True
 
-        empty_root_removed = False
+        scoped_removal_completed = False
         try:
-            execution = {}
             with ExitStack() as dispatch:
                 if post_merge:
-                    execution["started"] = native_started
                     event["attempted"] = False
                     if row["kind"] == "worktree":
                         fd = dispatch.enter_context(_post_merge_stage_guard(item, stage))
-                        execution["pass_fds"] = (fd,)
                     _persist(registry, flight, current["binding"], dict(event, event="dispatch_ready"), current["delivery"])
                     if row["kind"] == "worktree":
                         guarded_parent = _post_merge_stage_parent(item, stage)
@@ -2610,10 +2667,14 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
                         _post_merge_worker_dispatch(root, record, item, event, preservation, stage["path"])
                         if _lexists(item["identity"]):
                             raise LifecycleError("Original worktree path changed during guarded dispatch")
-                result = _git(root, *command, required=False, timeout=30, **execution)
-            exit_code, stderr = result.returncode, os.fsdecode(result.stderr)
-            if post_merge and row["kind"] == "worktree" and event["attempted"]:
-                empty_root_removed = _post_merge_empty_stage(record, item, stage)
+                if post_merge and row["kind"] == "worktree":
+                    _post_merge_remove(record, item, stage, fd, native_started)
+                    scoped_removal_completed = True
+                    exit_code, stderr = None, ""
+                else:
+                    options = {"started": native_started} if post_merge else {}
+                    result = _git(root, *command, required=False, timeout=30, **options)
+                    exit_code, stderr = result.returncode, os.fsdecode(result.stderr)
         except (OSError, LifecycleError) as error:
             exit_code, stderr = None, str(error)
         readback_failed = False
@@ -2634,12 +2695,10 @@ def _apply(control_checkout, registry, flight, plan, *, artifact_id=None, native
             exit_code = None
         if post_merge and not event["attempted"]:
             absent = False
-        outcome = dict(event, event="outcome", state=("removed" if exit_code == 0 or empty_root_removed else "already_absent") if absent else
+        outcome = dict(event, event="outcome", state=("removed" if exit_code == 0 or scoped_removal_completed else "already_absent") if absent else
                        "failed" if exit_code is not None else "unknown", exit_code=exit_code, observed_oid=after,
                        stderr=stderr[-4000:], stderr_sha256=hashlib.sha256(stderr.encode()).hexdigest(),
                        output_truncated=len(stderr) > 4000)
-        if empty_root_removed:
-            outcome["guarded_empty_root_removed"] = True
         _persist(registry, flight, current["binding"], outcome, current["delivery"])
         if absent and post_merge and row["kind"] == "worktree":
             _post_merge_stage_parent(item, event["stage"]).rmdir()

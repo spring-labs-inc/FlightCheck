@@ -165,17 +165,19 @@ Use `finish-landing` with the actual safe-leave `--client-state` and any require
 `--preservation` receipt. Apply records intent before staging the verified
 worktree into a private sibling directory. Before dispatch, it makes the staging
 parent non-writable to prevent concurrent ordinary Git operations from moving or
-replacing that entry. Under this guard, it records readiness and rechecks the
-Git registration, directory identities and preservation before launching `git
-worktree remove` without force. Git removes the checkout contents and
-registration. Once the guard is lifted, FlightCheck can remove only the verified
-empty directory left by Git. This protects against competing Git placement and
-move operations. A process with authority to change permissions or move the
-staging parent can invalidate the guard.
+replacing that entry. Under this guard it records readiness and rechecks the
+Git registration, directory identities and preservation. The post-merge route
+opens the staged worker and its exact Git administrative directory without
+following links, checks each open directory against the approved identity, and
+removes their contents relative to those open descriptors. It removes directory
+names only when empty. A replacement at the old path therefore cannot redirect
+recursive removal. A normal Git index with no submodule worktrees is required
+to use this route. An unsupported descriptor API leaves disposition pending.
 
 Readiness is recorded with `attempted: false`. The separate dispatch event
-records `attempted: true` only after the Git process starts. If an interruption
-prevents recording the launch, absence on retry needs reconciliation. Resume
+records `attempted: true` after a worktree disposition call has been made or a
+ref deletion process starts. If an interruption prevents recording that attempt,
+absence on retry needs reconciliation. Resume
 from stable control with the same safe-leave and preservation evidence.
 FlightCheck validates the plan and current policy before restoring a verified
 staged worktree to an unoccupied original path. It preserves conflicting paths
