@@ -3296,9 +3296,9 @@ def _remote_deletion_observation(scope):
                      "created_at": node["createdAt"], "actor": (node.get("actor") or {}).get("login")}
     return event
 
-def _verify_named_origin_execution(record, execution, branch, oid):
+def _verify_original_readback_execution(record, execution, branch, oid):
     """Check the retained command event for the legacy redirected readback."""
-    error = "Retained named-origin execution does not establish the command and exact stdout attachment"
+    error = "Retained native execution does not establish the command and exact stdout attachment"
     if not execution.get("source"):
         raise LifecycleError(error)
     event = _evidence_object(record, execution["source"])
@@ -3377,10 +3377,7 @@ def _historical_remote_readback(record, scope, pointer):
     if any(execution.get(key) != value for key, value in expected_execution.items()):
         raise LifecycleError("Original execution and stdout do not match the remote readback")
     stdout = _evidence_file(record, capture.get("stdout"))
-    if method == "recorded_origin":
-        _verify_named_origin_execution(record, execution, branch, expected["oid"])
-    elif "source" in execution:
-        _evidence_file(record, execution["source"])
+    _verify_original_readback_execution(record, execution, branch, expected["oid"])
     matches = [line for line in stdout.read_bytes().splitlines() if line.endswith(b"\t" + os.fsencode(branch))]
     if matches != [os.fsencode(expected["oid"] + "\t" + branch)]:
         raise LifecycleError("Original remote ref readback does not uniquely establish the exact historical OID")

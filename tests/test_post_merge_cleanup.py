@@ -37,6 +37,31 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
     def owner(scope, reference):
         return {"schema": 1, "authority": "owner", "scope": scope, "reference": reference}
 
+    def capture_remote_readback(self, remote):
+        command = ["git", "ls-remote", "--refs", remote, self.ref]
+        invocation = ["/bin/bash", "-lc", "\n".join((
+            "set -eu",
+            "export PATH=" + shlex.quote(self.env["PATH"]),
+            f"out=$(mktemp -d {self.area / 'remote-readback.XXXXXXXX'})",
+            'printf \'Evidence: %s\\n\' "$out"',
+            "root=" + shlex.quote(str(self.root)),
+            "ref=" + shlex.quote(self.ref),
+            'cd "$root"',
+            shlex.join(command[:-1]) + ' "$ref" > "$out/live-refs.tsv"',
+            'read -r oid refname < "$out/live-refs.tsv"',
+            'printf \'{"remote":"%s"}\\n\' "$oid"',
+        ))]
+        native = subprocess.run(invocation, cwd=self.root, env=self.env, check=True, text=True,
+                                capture_output=True, timeout=15)
+        output = Path(native.stdout.splitlines()[0].removeprefix("Evidence: ")) / "live-refs.tsv"
+        name = "named" if remote == "origin" else "explicit"
+        source = self.evidence(f"{name}-origin-native-event.json", {"type": "event_msg",
+            "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "status": "completed",
+                "exit_code": native.returncode, "cwd": self.root.as_uri(),
+                "command": invocation, "aggregated_output": native.stdout}}})
+        return {"schema": 1, "kind": "git-ls-remote-capture", "argv": command,
+                "cwd": str(self.root), "exit_code": 0, "stdout": self.pointer(output), "source": source}
+
     def absent_evidence(self):
         archive = self.area / "original-worktree.tar"
         files = []
@@ -54,18 +79,15 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             "observed_before_removal": True, "capture_reference": "Fixture Git and filesystem readback",
             "archive": {"reference": str(archive), "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()},
             "manifest": manifest})
-        readback = self.area / "original-remote-readback.tsv"
         endpoint = self.git(self.root, "remote", "get-url", "--push", "origin")
-        readback.write_text(self.git(self.root, "ls-remote", "--refs", endpoint, self.ref) + "\n")
-        observation = {"reference": str(readback), "sha256": hashlib.sha256(readback.read_bytes()).hexdigest()}
+        captured = self.capture_remote_readback(endpoint)
+        observation = captured["stdout"]
         repository = self.registry.get("fixture")["repository"]
-        command = ["git", "ls-remote", "--refs", endpoint, self.ref]
-        execution = self.evidence("original-remote-execution.json", {"schema": 1, "kind": "git-ls-remote-capture",
-            "argv": command, "cwd": str(self.root), "exit_code": 0, "stdout": observation})
+        execution = self.evidence("original-remote-execution.json", captured)
         capture = self.evidence("original-endpoint-capture.json", {"schema": 1, "repository": repository,
             "endpoint": endpoint, "ref": self.ref, "oid": self.head, "exit_code": 0, "cwd": str(self.root),
             "capture_reference": "Disposable Git observation before removal",
-            "argv": command, "stdout": observation, "command_log": execution})
+            "argv": captured["argv"], "stdout": observation, "command_log": execution})
         observed = self.evidence("original-observation.json", {"flight": "fixture", "remote_name": "origin",
             "repository": repository, "remote_ref": self.ref, "endpoint": endpoint,
             "head": self.head, "local": self.local_tip(),
@@ -249,26 +271,7 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
         with self.landing_world():
             self.merged_for_retention()
             evidence = self.absent_evidence()
-            named_script = "\n".join((
-                "set -eu",
-                "export PATH=" + shlex.quote(self.env["PATH"]),
-                f"out=$(mktemp -d {self.area / 'named-origin.XXXXXXXX'})",
-                'printf \'Evidence: %s\\n\' "$out"',
-                "root=" + shlex.quote(str(self.root)),
-                "ref=" + shlex.quote(self.ref),
-                'cd "$root"',
-                'git ls-remote --refs origin "$ref" > "$out/live-refs.tsv"',
-                'read -r oid refname < "$out/live-refs.tsv"',
-                'printf \'{"remote":"%s"}\\n\' "$oid"',
-            ))
-            invocation = ["/bin/bash", "-lc", named_script]
-            native = subprocess.run(invocation, cwd=self.root, env=self.env, check=True, text=True,
-                                    capture_output=True, timeout=15)
-            named_readback = Path(native.stdout.splitlines()[0].removeprefix("Evidence: ")) / "live-refs.tsv"
-            native_source = self.evidence("named-origin-native-event.json", {"type": "event_msg",
-                "payload": {"type": "item_completed", "item": {"type": "CommandExecution",
-                    "status": "completed", "exit_code": native.returncode, "cwd": self.root.as_uri(),
-                    "command": invocation, "aggregated_output": native.stdout}}})
+            execution = self.capture_remote_readback("origin")
             mirror = self.area / "historical-mirror.git"
             self.git(self.root, "init", "--bare", str(mirror))
             self.git(self.root, "push", str(mirror), self.head + ":" + self.ref)
@@ -286,10 +289,30 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             endpoint_capture = json.loads(Path(observation["remote_readback"]["reference"]).read_text())
             mirror_readback = self.area / "historical-mirror.tsv"
             mirror_readback.write_text(self.git(self.root, "ls-remote", "--refs", str(mirror), self.ref) + "\n")
-            self.assertEqual(self.pointer(mirror_readback)["sha256"], endpoint_capture["stdout"]["sha256"])
-            self.assertEqual(self.retrospective(evidence)["evidence"]["historical_remote_readback"]["method"],
-                             "explicit_endpoint")
-            swapped_stdout = self.evidence("substituted-stdout.json", dict(endpoint_capture, stdout=self.pointer(mirror_readback)))
+            mirror_stdout = self.pointer(mirror_readback)
+            self.assertEqual(mirror_stdout["sha256"], endpoint_capture["stdout"]["sha256"])
+            explicit_preview = self.retrospective(evidence)
+            self.assertEqual(explicit_preview["evidence"]["historical_remote_readback"]["method"], "explicit_endpoint")
+            explicit_owner = dict(self.owner(explicit_preview["decision_scope"], "Accept the original explicit capture"),
+                                  acknowledge=explicit_preview["acknowledgeable_gaps"])
+            explicit_execution = json.loads(Path(endpoint_capture["command_log"]["reference"]).read_text())
+            for name, modified, stdout in (
+                ("coordinated", dict(explicit_execution, stdout=mirror_stdout), mirror_stdout),
+                ("missing-native-event", {key: value for key, value in explicit_execution.items() if key != "source"},
+                 endpoint_capture["stdout"]),
+            ):
+                with self.subTest(explicit_endpoint_attachment=name):
+                    changed_log = self.evidence("changed-explicit-execution.json", modified)
+                    changed = self.evidence("changed-explicit-capture.json", dict(endpoint_capture, stdout=stdout,
+                                             command_log=changed_log))
+                    evidence["pre_removal"] = self.evidence("changed-explicit-observation.json",
+                                                            dict(observation, remote_readback=changed))
+                    blocked = self.retrospective(evidence, expected=2)
+                    self.assertIn("exact stdout attachment", " ".join(blocked["blockers"]))
+                    blocked = self.retrospective(evidence, explicit_owner, expected=2)
+                    self.assertIn("exact stdout attachment", " ".join(blocked["blockers"]))
+                    self.assertEqual(self.registry.get("fixture"), original)
+            swapped_stdout = self.evidence("substituted-stdout.json", dict(endpoint_capture, stdout=mirror_stdout))
             evidence["pre_removal"] = self.evidence("substituted-observation.json", dict(observation, remote_readback=swapped_stdout))
             self.assertIn("Original execution and stdout do not match", " ".join(self.retrospective(evidence, expected=2)["blockers"]))
             mirror_capture = self.evidence("mirror-capture.json", dict(endpoint_capture, stdout=self.pointer(mirror_readback),
@@ -306,12 +329,9 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
                     self.assertIn("original remote ref readback", " ".join(result["blockers"]))
             origin_binding = self.evidence("original-landing-binding.json", {"repository": original["repository"],
                 "preparation": original["landing"]["merged_preparation"], "delivery": original["landing"]["verified_delivery"]})
-            named_command = ["git", "ls-remote", "--refs", "origin", self.ref]
-            named_stdout = self.pointer(named_readback)
-            execution = {"schema": 1, "kind": "git-ls-remote-capture", "argv": named_command,
-                         "cwd": str(self.root), "exit_code": 0, "stdout": named_stdout, "source": native_source}
+            named_stdout = execution["stdout"]
             named_execution = self.evidence("named-origin-execution.json", execution)
-            named = dict(endpoint_capture, argv=named_command, stdout=named_stdout, command_log=named_execution,
+            named = dict(endpoint_capture, argv=execution["argv"], stdout=named_stdout, command_log=named_execution,
                          origin_binding=origin_binding)
             named_capture = self.evidence("named-origin-capture.json", named)
             evidence["pre_removal"] = self.evidence("named-origin-observation.json", dict(observation, remote_readback=named_capture))
@@ -319,7 +339,6 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(named_preview["evidence"]["historical_remote_readback"]["method"], "recorded_origin")
             self.assertEqual(len(named_preview["acknowledgeable_gaps"]), 7)
             self.assertTrue(any(gap.endswith(":historical_origin_resolution") for gap in named_preview["acknowledgeable_gaps"]))
-            mirror_stdout = self.pointer(mirror_readback)
             self.assertEqual(named_stdout["sha256"], mirror_stdout["sha256"])
             owner = dict(self.owner(named_preview["decision_scope"], "Accept the original named capture"),
                          acknowledge=named_preview["acknowledgeable_gaps"])

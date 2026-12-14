@@ -412,11 +412,11 @@ repository, endpoint, exact ref, OID, successful `git ls-remote --refs` command,
 working directory and archived output. For both a named remote and an explicit
 endpoint, `command_log` points to a schema-1 `git-ls-remote-capture` receipt.
 The receipt carries the captured `argv`, `cwd`, `exit_code` and exact `stdout`
-attachment. For a historical command that used the name `origin`, retain the
-original completed command event as the receipt's `source` evidence pointer.
-FlightCheck ties the redirected output path and reported topic OID to that
-event. Supply the original same-clone merge preparation as well. The preview
-discloses the gap in evidence about the URL resolved at readback.
+attachment. Retain the original completed command event as the receipt's
+`source` evidence pointer. FlightCheck ties the redirected output path and
+reported topic OID to that event. If the command used the name `origin`, also
+supply the original same-clone merge preparation. The preview discloses the gap
+in evidence about the URL resolved at readback.
 
 Supply the accountable `handoff` and an `original_worktree` pointer to a
 verified original-worktree archive and manifest that cover the original Git
