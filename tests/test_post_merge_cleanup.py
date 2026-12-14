@@ -37,8 +37,17 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
     def owner(scope, reference):
         return {"schema": 1, "authority": "owner", "scope": scope, "reference": reference}
 
-    def capture_remote_readback(self, remote):
-        command = ["git", "ls-remote", "--refs", remote, self.ref]
+    def capture_remote_readback(self, remote, *, include_target=False):
+        command = ["git", "ls-remote", "--refs", remote]
+        if include_target:
+            command.append("refs/heads/trunk")
+        command.append(self.ref)
+        summary = ['oid=$(awk -v ref="$ref" \'$2 == ref { print $1 }\' "$out/live-refs.tsv")']
+        if include_target:
+            summary.extend(('main=$(awk \'$2 == "refs/heads/trunk" { print $1 }\' "$out/live-refs.tsv")',
+                            'printf \'{"remote":"%s","main":"%s"}\\n\' "$oid" "$main"'))
+        else:
+            summary.append('printf \'{"remote":"%s"}\\n\' "$oid"')
         invocation = ["/bin/bash", "-lc", "\n".join((
             "set -eu",
             "export PATH=" + shlex.quote(self.env["PATH"]),
@@ -48,13 +57,12 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             "ref=" + shlex.quote(self.ref),
             'cd "$root"',
             shlex.join(command[:-1]) + ' "$ref" > "$out/live-refs.tsv"',
-            'read -r oid refname < "$out/live-refs.tsv"',
-            'printf \'{"remote":"%s"}\\n\' "$oid"',
+            *summary,
         ))]
         native = subprocess.run(invocation, cwd=self.root, env=self.env, check=True, text=True,
                                 capture_output=True, timeout=15)
         output = Path(native.stdout.splitlines()[0].removeprefix("Evidence: ")) / "live-refs.tsv"
-        name = "named" if remote == "origin" else "explicit"
+        name = ("named" if remote == "origin" else "explicit") + ("-target" if include_target else "")
         source = self.evidence(f"{name}-origin-native-event.json", {"type": "event_msg",
             "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "status": "completed",
                 "exit_code": native.returncode, "cwd": self.root.as_uri(),
@@ -389,6 +397,58 @@ class PostMergeCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.deletion_timeline.write_text(json.dumps(timeline))
             self.assertIsNone(self.retrospective(evidence)["artifacts"][2]["provider_deletion"])
             self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_no_disposition_commands(start)
+
+    def test_historical_stdout_binds_all_requested_refs(self):
+        with self.landing_world():
+            self.merged_for_retention()
+            evidence = self.absent_evidence()
+            observation = json.loads(Path(evidence["pre_removal"]["reference"]).read_text())
+            template = json.loads(Path(observation["remote_readback"]["reference"]).read_text())
+            original = self.registry.get("fixture")
+            origin_binding = self.evidence("target-observation-landing.json", {"repository": original["repository"],
+                "preparation": original["landing"]["merged_preparation"], "delivery": original["landing"]["verified_delivery"]})
+            captures = [self.capture_remote_readback(remote, include_target=True)
+                        for remote in (observation["endpoint"], "origin")]
+            self.remove_outside_lifecycle()
+            start = len(self.git_calls.read_text().splitlines())
+            for execution in captures:
+                remote = execution["argv"][3]
+                with self.subTest(remote=remote):
+                    stdout = Path(execution["stdout"]["reference"])
+                    captured = stdout.read_bytes()
+                    target = next(line for line in captured.splitlines() if line.endswith(b"\trefs/heads/trunk"))
+                    self.assertNotEqual(target, f"{self.base}\trefs/heads/trunk".encode())
+                    source = execution["source"]
+                    capture = dict(template, argv=execution["argv"], stdout=execution["stdout"],
+                                   command_log=self.evidence("target-execution.json", execution))
+                    if remote == "origin":
+                        capture["origin_binding"] = origin_binding
+                    accepted_capture = self.evidence("target-capture.json", capture)
+                    evidence["pre_removal"] = self.evidence("target-observation.json",
+                                                            dict(observation, remote_readback=accepted_capture))
+                    preview = self.retrospective(evidence)
+                    self.assertEqual(preview["status"], "review_required")
+                    self.assertEqual(len(preview["acknowledgeable_gaps"]), 7 if remote == "origin" else 6)
+                    owner = dict(self.owner(preview["decision_scope"], "Accept the original readback"),
+                                 acknowledge=preview["acknowledgeable_gaps"])
+                    changed_bytes = captured.replace(target, f"{self.base}\trefs/heads/trunk".encode(), 1)
+                    try:
+                        stdout.write_bytes(changed_bytes)
+                        attached = self.pointer(stdout)
+                        changed_log = self.evidence("rewritten-target-execution.json", dict(execution, stdout=attached))
+                        self.assertEqual(json.loads(Path(changed_log["reference"]).read_text())["source"], source)
+                        changed_capture = self.evidence("rewritten-target-capture.json",
+                                                        dict(capture, stdout=attached, command_log=changed_log))
+                        evidence["pre_removal"] = self.evidence("rewritten-target-observation.json",
+                                                                dict(observation, remote_readback=changed_capture))
+                        for decision in (None, owner):
+                            result = self.retrospective(evidence, decision, expected=2)
+                            self.assertIn("every stdout ref and OID", " ".join(result["blockers"]))
+                    finally:
+                        stdout.write_bytes(captured)
+            self.assertEqual(self.registry.get("fixture"), original)
+            self.assert_worker_absent()
             self.assert_no_disposition_commands(start)
 
     def test_recreated_artifacts_block_reconciliation(self):

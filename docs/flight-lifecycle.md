@@ -413,8 +413,9 @@ working directory and archived output. For both a named remote and an explicit
 endpoint, `command_log` points to a schema-1 `git-ls-remote-capture` receipt.
 The receipt carries the captured `argv`, `cwd`, `exit_code` and exact `stdout`
 attachment. Retain the original completed command event as the receipt's
-`source` evidence pointer. FlightCheck ties the redirected output path and
-reported topic OID to that event. If the command used the name `origin`, also
+`source` evidence pointer. FlightCheck checks the redirected path and the
+complete Git output against the recorded topic OID and any requested delivery
+target OID. If the command used the name `origin`, also
 supply the original same-clone merge preparation. The preview discloses the gap
 in evidence about the URL resolved at readback.
 

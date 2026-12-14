@@ -3296,12 +3296,17 @@ def _remote_deletion_observation(scope):
                      "created_at": node["createdAt"], "actor": (node.get("actor") or {}).get("login")}
     return event
 
-def _verify_original_readback_execution(record, execution, branch, oid):
+def _verify_original_readback_execution(record, execution, branch, oid, stdout):
     """Check the retained command event for the legacy redirected readback."""
     error = "Retained native execution does not establish the command and exact stdout attachment"
     if not execution.get("source"):
         raise LifecycleError(error)
-    event = _evidence_object(record, execution["source"])
+    original = _evidence_file(record, execution["source"]).read_bytes()
+    if hashlib.sha256(original).hexdigest() != execution["source"]["sha256"]:
+        raise LifecycleError(error)
+    event = json.loads(original)
+    if not isinstance(event, dict):
+        raise LifecycleError(error)
     payload = event.get("payload")
     if event.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "item_completed":
         raise LifecycleError(error)
@@ -3339,6 +3344,13 @@ def _verify_original_readback_execution(record, execution, branch, oid):
     observation, _ = json.JSONDecoder().raw_decode(remainder)
     if not isinstance(observation, dict) or observation.get("remote") != oid:
         raise LifecycleError(error)
+    rows = {branch: oid}
+    if len(execution["argv"]) == 6:
+        target = execution["argv"][4]
+        rows[target] = _oid(observation.get("main"), "captured delivery target OID")
+    expected = b"".join(os.fsencode(rows[ref] + "\t" + ref + "\n") for ref in sorted(rows, key=os.fsencode))
+    if stdout != expected:
+        raise LifecycleError("Original native execution does not reproduce every stdout ref and OID")
 
 
 def _historical_remote_readback(record, scope, pointer):
@@ -3376,11 +3388,10 @@ def _historical_remote_readback(record, scope, pointer):
                           "exit_code": 0, "stdout": capture.get("stdout")}
     if any(execution.get(key) != value for key, value in expected_execution.items()):
         raise LifecycleError("Original execution and stdout do not match the remote readback")
-    stdout = _evidence_file(record, capture.get("stdout"))
-    _verify_original_readback_execution(record, execution, branch, expected["oid"])
-    matches = [line for line in stdout.read_bytes().splitlines() if line.endswith(b"\t" + os.fsencode(branch))]
-    if matches != [os.fsencode(expected["oid"] + "\t" + branch)]:
-        raise LifecycleError("Original remote ref readback does not uniquely establish the exact historical OID")
+    stdout = _evidence_file(record, capture.get("stdout")).read_bytes()
+    if hashlib.sha256(stdout).hexdigest() != execution["stdout"]["sha256"]:
+        raise LifecycleError("Original stdout changed during readback verification")
+    _verify_original_readback_execution(record, execution, branch, expected["oid"], stdout)
     return {"method": method, "reference": reference, "receipt": pointer, "endpoint": scope["endpoint"],
             "ref": branch, "oid": expected["oid"]}
 
