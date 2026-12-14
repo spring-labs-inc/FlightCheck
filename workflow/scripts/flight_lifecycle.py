@@ -2651,7 +2651,8 @@ def prepare_owner_removal(checkout, registry, flight, decision, *, client_state,
     identifier = "owner-" + _hash(amendment)[:24]
     if not prior:
         cleanup.update(state="pending", frozen_binding=copy.deepcopy(binding), frozen_delivery=copy.deepcopy(delivery))
-        _amendment_scope(record, amendment)
+    _amendment_scope(record, amendment)
+    if not prior:
         intent = {"method": "owner_cli", "removal_attempted": False, "safe_leave": observation,
                   "preservation": proof, "recovery": evidence["recovery"]}
         cleanup["owner_amendments"] = [{"id": identifier, "decision": copy.deepcopy(amendment),
@@ -3292,6 +3293,8 @@ def _retrospective_decision(report, decision):
 def retrospective(control_checkout, registry, flight, *, evidence=None, decision=None, delivery=None, policy=None):
     """Preview exact observed disposition, or append the matching owner decision."""
     registry, state, record = _read(registry, flight)
+    if record.get("cleanup", {}).get("registration", {}).get("post_merge_manual"):
+        raise LifecycleError("Prepared owner cleanup requires the original owner manual reconciliation")
     root = _root(control_checkout, record)
     amendments = record.get("cleanup", {}).get("owner_amendments", [])
     saved = None
@@ -3326,8 +3329,10 @@ def closure_status(control_checkout, registry, flight, *, delivery=None, policy=
     if not isinstance(record.get("cleanup"), dict) or record["cleanup"].get("protocol") != PROTOCOL:
         return {"schema": 1, "status": "legacy", "flight": flight, "ready": True, "complete": True,
                 "blockers": [], "coverage": "Preexisting markerless record; no historical cleanup authority invented"}
-    accepted = next((entry for entry in reversed(record["cleanup"].get("owner_amendments", []))
-                     if entry.get("decision", {}).get("kind") == _RETRO_KIND), None)
+    cleanup = record["cleanup"]
+    accepted = None if cleanup.get("registration", {}).get("post_merge_manual") else next(
+        (entry for entry in reversed(cleanup.get("owner_amendments", []))
+         if entry.get("decision", {}).get("kind") == _RETRO_KIND), None)
     if accepted:
         return retrospective(control_checkout, registry, flight, decision=accepted["decision"]["input"],
                              delivery=delivery, policy=policy)

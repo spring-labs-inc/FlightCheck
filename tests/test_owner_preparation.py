@@ -94,6 +94,16 @@ class OwnerPreparationTests(DeferredDispositionCases, unittest.TestCase):
             self.assertFalse(intent["removal_attempted"])
             self.assertEqual(intent["recovery"], evidence["recovery"])
             self.assertEqual(len(intent["preservation"]["files"]), len(self.saved_assets["files"]))
+            handoff = Path(evidence["handoff"]["card_history"]["reference"])
+            contents = handoff.read_bytes()
+            try:
+                handoff.write_bytes(contents + b"\n")
+                blocked = self.cli_prepare_owner(decision, client, evidence, expected=2)
+                self.assertIn("External evidence digest differs", " ".join(blocked["blockers"]))
+                self.assertEqual(self.registry.get("fixture"), frozen)
+                self.assert_worker_present()
+            finally:
+                handoff.write_bytes(contents)
             retry = self.cli_prepare_owner(decision, client, evidence)
             self.assertEqual(retry["amendment"], prepared["amendment"])
             self.assertTrue(retry["idempotent"])
@@ -161,6 +171,24 @@ class OwnerPreparationTests(DeferredDispositionCases, unittest.TestCase):
                 self.guard.release(self.registry, "fixture", decision["reference"], control_checkout=self.root)
             self.assert_no_disposition_commands(before)
             result = self.owner_fixture_removal(prepared, evidence)
+            frozen = self.registry.get("fixture")
+            history = {"handoff": evidence["handoff"]}
+            try:
+                preview = self.life.retrospective(self.root, self.registry, "fixture", evidence=history)
+            except ValueError as error:
+                self.assertIn("requires the original owner manual reconciliation", str(error))
+            else:
+                self.assertTrue(preview["ready"], preview)
+                retrospective = {"schema": 1, "authority": "owner", "reference": "Separate historical acknowledgment",
+                                 "scope": preview["decision_scope"], "acknowledge": preview["acknowledgeable_gaps"]}
+                accepted = self.life.retrospective(self.root, self.registry, "fixture", evidence=history,
+                                                   decision=retrospective)
+                self.assertTrue(accepted["disposition_complete"], accepted)
+                self.guard.release(self.registry, "fixture", decision["reference"], control_checkout=self.root)
+                self.fail("Retrospective disposition released the prepared flight before owner reconciliation")
+            with self.assertRaisesRegex(ValueError, "Await independently verified owner action"):
+                self.guard.release(self.registry, "fixture", decision["reference"], control_checkout=self.root)
+            self.assertEqual(self.registry.get("fixture"), frozen)
             unsupported = dict(result, observation=None)
             with self.assertRaisesRegex(ValueError, "external evidence"):
                 self.life.reconcile_owner(self.root, self.registry, "fixture", prepared["amendment"], unsupported)
