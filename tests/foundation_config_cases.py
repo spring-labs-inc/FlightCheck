@@ -27,7 +27,7 @@ class ConfigurationCases:
         return subprocess.check_output(["git", "--no-optional-locks", "-C", str(root), *args], env=self.config_env, text=True).strip()
 
     @contextlib.contextmanager
-    def config_fixture(self, legacy=False):
+    def config_fixture(self, legacy=False, *, distribution_pin=True):
         self.assertTrue((PRODUCT / "workflow/scripts/project_config.py").is_file(), "Shared configuration model is required")
         with tempfile.TemporaryDirectory(prefix="foundation-config-") as tmp:
             area = Path(tmp).resolve()
@@ -71,8 +71,9 @@ class ConfigurationCases:
             sys.path.insert(0, str(PRODUCT / "src"))
             from flightcheck_cli import cli
             current = self.config_module(PRODUCT / "setup/install.py", "foundation_current_installer")
-            pin = {"schema": 1, "source_revision": result["source"]["revision"], "runtime": cli.runtime_identity(config)}
-            (root / ".flightcheck/distribution.json").write_bytes(cli.encoded(pin))
+            if distribution_pin:
+                pin = {"schema": 1, "source_revision": result["source"]["revision"], "runtime": cli.runtime_identity(config)}
+                (root / cli.PIN).write_bytes(cli.encoded(pin))
             with patch.dict(os.environ, self.config_env):
                 yield area, root, current, module, cli, values
 

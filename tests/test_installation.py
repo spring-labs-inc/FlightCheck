@@ -253,7 +253,8 @@ class InstallationTests(unittest.TestCase):
         self.assertFalse((self.root / "escape.py").exists())
         self.git(self.source, "reset", "--hard", "HEAD~1")
         evidence = self.root / "evidence"
-        evidence.mkdir(mode=0o755)
+        evidence.mkdir()
+        evidence.chmod(0o755)
         self.assertIn("owner-only", self.cli("apply", expected=1)["error"])
         self.assertFalse((self.target / ".flightcheck").exists())
 
