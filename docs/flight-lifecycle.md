@@ -349,6 +349,26 @@ applicable, `git_dir` or `endpoint`. Handoff binds this flight/source to
 receipts. Evidence pointers have an absolute `reference` and SHA-256 digest;
 they must resolve to verified private files outside disposable worktrees.
 
+For an unregistered, verified Land-only merge with one recorded Git-managed
+worker, prepare the existing owner route from stable same-clone control.
+
+```sh
+python3 -B setup/install.py lifecycle prepare-owner --checkout "$control" --registry "$registry" --flight "$flight" --decision "$approval" --client-state "$safe_leave" --preservation "$private_copies" --result "$preparation_proof"
+```
+
+The private approval has `schema: 1`, `authority: "owner"`, `reference`, and
+the exact approved `scope`. It binds the original flight, repository, verified
+delivery, worker and Git administrative path with their device and inode
+identities, topic, actual origin endpoint, and ignored-file paths, hashes and
+modes. Supply the current safely-left client state and its external observation
+of the worker with no remaining processes. The preparation proof contains
+`handoff` and `recovery`, using the evidence pointer formats above and below.
+FlightCheck verifies the complete source archive, bundle and private copies
+while the artifacts still exist. It then records the frozen scope and owner
+intent together and returns the amendment ID for `reconcile-owner`. Preparation
+performs no removal. Registry release requires the actual owner result, fresh
+absence of the approved artifacts, and the original owner decision reference.
+
 For manual removal, the result names `schema: 1`, `flight`, the returned
 `amendment`, `method: "owner_cli"`, `native_archive_performed: false`, an
 independent `observation` pointer and `recovery` pointers for `bundle`, `archive`

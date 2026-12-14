@@ -1076,6 +1076,9 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
     retention = record.get("cleanup", {}).get("registration", {}).get("post_merge_retention")
     if retention and reference != retention["reference"]:
         raise CheckoutError("Release must use the recorded post-merge retention reference")
+    manual = record.get("cleanup", {}).get("registration", {}).get("post_merge_manual")
+    if manual and reference != manual["reference"]:
+        raise CheckoutError("Release must use the recorded post-merge owner decision reference")
     if record["lifecycle"]["state"] == "closed":
         releases = [x for x in record.get("checkout_guard", {}).get("history", []) if x.get("action") == "release"]
         if not releases or releases[-1].get("reference") != reference:
