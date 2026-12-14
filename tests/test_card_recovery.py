@@ -24,6 +24,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -255,9 +256,17 @@ if os.environ.get('SSH_FAILURE')=='trust':
  print('Host key verification failed.',file=sys.stderr);raise SystemExit(255)
 if '-N' not in args:
  print('debug1: Server host key: ssh-ed25519 SHA256:FixtureTrustedHost',file=sys.stderr)
+ monitor_exit=os.environ.get('SSH_MONITOR_EXIT')
+ monitor_task=os.environ.get('SSH_MONITOR_EXIT_TASK','')
+ if monitor_exit and ' observe --task '+monitor_task in args[-1] and Path(monitor_exit).exists():
+  try:Path(monitor_exit).unlink()
+  except FileNotFoundError:pass
+  else:
+   print(json.dumps({'error_code':'wrong_task'}));raise SystemExit(0)
  barrier=os.environ.get('SSH_BARRIER')
+ arm=os.environ.get('SSH_BARRIER_ARM')
  match=os.environ.get('SSH_BARRIER_MATCH','--connection-confirmation')
- if barrier and match in args[-1] and (not os.environ.get('SSH_BARRIER_TASK') or '--task '+os.environ['SSH_BARRIER_TASK'] in args[-1]):
+ if barrier and (not arm or Path(arm).exists()) and match in args[-1] and (not os.environ.get('SSH_BARRIER_TASK') or '--task '+os.environ['SSH_BARRIER_TASK'] in args[-1]):
   root=Path(barrier)
   try:root.mkdir()
   except FileExistsError:pass
@@ -268,6 +277,16 @@ if '-N' not in args:
    while not (root/'release').exists() and time.monotonic()<deadline:time.sleep(.01)
    if not (root/'release').exists():raise SystemExit('Fixture boundary barrier timed out')
  run=subprocess.run(args[-1],shell=True,capture_output=True,text=True)
+ if run.returncode==0 and 'recovery-targets' in args[-1]:
+  order=os.environ.get('SSH_TARGET_ORDER')
+  suppress=os.environ.get('SSH_SUPPRESS_TARGETS')
+  if order or (suppress and Path(suppress).exists()):
+   value=json.loads(run.stdout)
+   if suppress and Path(suppress).exists():
+    value['targets']=[]
+   elif order:
+    value['targets'].sort(key=lambda row: row['task'], reverse=order=='reverse')
+   run.stdout=json.dumps(value)
  if os.environ.get('SSH_RESULTS'):
   with Path(os.environ['SSH_RESULTS']).open('a') as stream:stream.write(json.dumps({'args':args,'returncode':run.returncode,'stderr':run.stderr,'stdout':run.stdout})+'\n')
  if os.environ.get('SSH_FAILURE')=='identity' and run.returncode==0:
@@ -358,6 +377,31 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             time.sleep(.05)
         self.fail("Fixture browser endpoint did not serve the exact task/candidate")
 
+    def ssh_forwards(self):
+        calls = [json.loads(line) for line in self.ssh_records.read_text().splitlines()]
+        return [entry["args"][entry["args"].index("-L") + 1] for entry in calls if "-N" in entry["args"]]
+
+    def wait_discovered_resume(self, requested_at, observations=1, *, after=0):
+        results = self.area / "ssh-results.jsonl"
+        deadline = time.monotonic() + 16
+        while time.monotonic() < deadline:
+            matches = 0
+            for line in results.read_bytes()[after:].splitlines():
+                try:
+                    call = json.loads(line)
+                    if call["returncode"] or "recovery-targets" not in call["args"][-1]:
+                        continue
+                    targets = json.loads(call["stdout"])["targets"]
+                except ValueError:
+                    continue
+                matches += (not targets if requested_at is None else
+                            any(row["task"] == self.task and row["requested_at"] == requested_at
+                                for row in targets))
+            if matches >= observations:
+                return matches
+            time.sleep(.05)
+        self.fail("The browser watcher did not observe the exact worker resume request")
+
     def install_settings_fixture(self, enabled):
         """Install the real #136 backend into this disposable flight only."""
         path = self.root / "setup/install.py"
@@ -442,6 +486,18 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             except OSError:
                 return record
         self.fail("The stopped owned browser fixture did not release its recorded port")
+
+    def wait_browser_monitor_release(self, record):
+        deadline = time.monotonic() + 16
+        while time.monotonic() < deadline:
+            with (record.parent / "monitor.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    pass
+            time.sleep(.05)
+        self.fail("The old monitor did not release its flight lock")
 
     def wait_boundary(self, directory, process=None):
         deadline = time.monotonic() + 14
@@ -636,6 +692,453 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.assertEqual(code, 0, repeated)
             self.assertEqual(json.loads(record_path.read_text())["pid"], now["pid"])
             self.assertEqual(repeated["footer"], first["footer"])
+
+    def test_watcher_restarts_same_flight_after_monitor_release(self):
+        for fresh_request in (False, True):
+            with self.subTest(fresh_request=fresh_request), self.flight("remote"), contextlib.ExitStack() as cleanup:
+                browser, env = self.browser_fixture()
+                leave_monitor = self.area / "end-old-monitor"
+                suppress = self.area / "suppress-discovery-targets"
+                boundary = self.area / "resume-before-confirmation"
+                arm_boundary = self.area / "arm-resume-before-confirmation"
+                env.update(SSH_MONITOR_EXIT=str(leave_monitor), SSH_SUPPRESS_TARGETS=str(suppress),
+                           SSH_BARRIER=str(boundary), SSH_BARRIER_ARM=str(arm_boundary))
+                code, first = self.recover("browser", browser, env, ("--ssh", "fixture-worker"))
+                self.assertEqual((code, first.get("discovery")), (0, "active"), first)
+                record_path, = (self.area / "browser-state").glob("connections/*/connection.json")
+                profile, = (self.area / "browser-state/connection-profiles").glob("*.json")
+                old = json.loads(record_path.read_text())
+                cleanup.callback(self.stop_owned_pid, old["supervisor_pid"])
+                requests_path = self.area / "browser-requests.jsonl"
+                opening = requests_path.read_bytes()
+                forward, = self.ssh_forwards()
+                monitor_path = self.directory / "monitor.json"
+
+                resumed = self.prepare("remote")
+                request = json.loads(monitor_path.read_text())["recovery"]
+                self.assertEqual((request["task"], request["candidate"]), (self.task, resumed["candidate"]))
+                self.wait_discovered_resume(request["requested_at"])
+                with (record_path.parent / "monitor.lock").open("a") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(json.loads(record_path.read_text())["supervisor_pid"], old["supervisor_pid"])
+                self.assertEqual(self.ssh_forwards(), [forward])
+
+                # Retain the observed request across release in the first
+                # branch. The second delivers a distinct request after release.
+                if fresh_request:
+                    suppress.touch()
+                    self.wait_discovered_resume(None)
+                leave_monitor.touch()
+                if fresh_request:
+                    self.wait_browser_monitor_release(record_path)
+                    resumed = self.prepare("remote")
+                    fresh = json.loads(monitor_path.read_text())["recovery"]
+                    self.assertGreater(fresh["requested_at"], request["requested_at"])
+                    request = fresh
+                    arm_boundary.touch()
+                    suppress.unlink()
+                    try:
+                        self.wait_boundary(boundary)
+                        with (record_path.parent / "monitor.lock").open("a") as lock:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.assertEqual(json.loads(record_path.read_text()), old)
+                        self.assertEqual(self.ssh_forwards(), [forward, forward])
+                        self.assertEqual(json.loads(monitor_path.read_text())["recovery"], request)
+                        code, concurrent = self.recover("browser", browser, env, ("--profile", profile.stem, "--resume-once"))
+                        self.assertEqual((code, concurrent["status"], concurrent["connections"]), (0, "idle", []), concurrent)
+                        self.assertEqual(self.ssh_forwards(), [forward, forward])
+                    finally:
+                        if boundary.exists():
+                            (boundary / "release").touch()
+
+                deadline = time.monotonic() + 18
+                while time.monotonic() < deadline:
+                    current = json.loads(record_path.read_text())
+                    if current["supervisor_pid"] != old["supervisor_pid"]:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("The surviving watcher missed the exact request after its old monitor stopped")
+
+                self.assertFalse(leave_monitor.exists())
+                os.kill(old["supervisor_pid"], 0)
+                self.assertEqual(current["request_at"], request["requested_at"])
+                self.assertNotEqual(current["pid"], old["pid"])
+                self.assertEqual((current["user_url"], current["candidate"]),
+                                 (first["user_url"], resumed["candidate"]))
+                self.wait_endpoint(first["user_url"], self.task, resumed["candidate"])
+                if fresh_request:
+                    code, replay = self.recover("browser", browser, env, ("--profile", profile.stem, "--resume-once"))
+                    self.assertEqual((code, replay["status"], replay["connections"]), (0, "idle", []), replay)
+                self.wait_discovered_resume(request["requested_at"], observations=3)
+                self.assertEqual(self.ssh_forwards(), [forward, forward])
+                self.assertEqual(requests_path.read_bytes(), opening)
+
+    def test_watcher_restores_saved_route_after_neighbor_state_denial(self):
+        with self.flight("remote"), contextlib.ExitStack() as cleanup:
+            browser, env = self.browser_fixture()
+            leave_monitor = self.area / "end-correct-monitor"
+            env.update(SSH_MONITOR_EXIT=str(leave_monitor), SSH_MONITOR_EXIT_TASK=self.task,
+                       SSH_TARGET_ORDER="reverse")
+            code, first = self.recover("browser", browser, env, ("--ssh", "fixture-worker"))
+            self.assertEqual((code, first.get("discovery")), (0, "active"), first)
+            record, = (self.area / "browser-state/connections").glob("*/connection.json")
+            original = json.loads(record.read_text())
+            cleanup.callback(self.stop_owned_pid, original["supervisor_pid"])
+            neighbor, second = self.second_live_flight(env["FLIGHTCHECK_STATE_DIR"])
+            neighbor_record = Path(second["connection_path"])
+            neighbor_bytes = neighbor_record.read_bytes()
+            neighbor_route = second["connection"]["user_url"]
+            neighbor_record.parent.chmod(0o750)
+            cleanup.callback(neighbor_record.parent.chmod, 0o700)
+
+            neighbor_env = dict(self.env, FLIGHTCHECK_FLIGHT="flight-b",
+                                FLIGHTCHECK_STATE_DIR=str(self.area / "neighbor-state"))
+            moved = subprocess.run(
+                [sys.executable, "-B", str(neighbor / "status-card/reply.py"), "prepare",
+                 "--task", "flight-b", "--details", str(self.area / "neighbor-details.json"),
+                 "--session", "session-1", "--execution", "remote"],
+                cwd=neighbor, env=neighbor_env, capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(json.loads(moved.stdout)["publication"], "verified", moved.stdout)
+            starts = self.ssh_forwards()
+            self.assertEqual(len(starts), 2)
+            opening_path = self.area / "browser-requests.jsonl"
+            opening = opening_path.read_bytes()
+            result = self.prepare("remote")
+            request = json.loads((self.directory / "monitor.json").read_text())["recovery"]
+            results_path = self.area / "ssh-results.jsonl"
+            self.wait_discovered_resume(request["requested_at"])
+            observations = (json.loads(line) for line in results_path.read_text().splitlines())
+            matching = [
+                [target["task"] for target in poll["targets"]]
+                for observation in observations
+                if "recovery-targets" in observation["args"][-1] and observation["returncode"] == 0
+                for poll in (json.loads(observation["stdout"]),)
+                if any(target["task"] == self.task and target["requested_at"] == request["requested_at"]
+                       for target in poll["targets"])
+            ]
+            self.assertIn(["flight-b", self.task], matching)
+            with (record.parent / "monitor.lock").open("a") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.ssh_forwards(), starts)
+            self.assertEqual(json.loads(record.read_text()), original)
+
+            leave_monitor.touch()
+            deadline = time.monotonic() + 18
+            while time.monotonic() < deadline:
+                replacement = json.loads(record.read_text())
+                if replacement["supervisor_pid"] != original["supervisor_pid"]:
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("The healthy retained request was starved by the earlier nonprivate neighbor")
+            self.assertEqual(replacement["request_at"], request["requested_at"])
+            self.wait_endpoint(first["user_url"], self.task, result["candidate"])
+            after = results_path.stat().st_size
+            self.wait_discovered_resume(request["requested_at"], observations=2, after=after)
+            self.assertEqual(self.ssh_forwards(), [*starts, starts[0]])
+            self.assertEqual(opening_path.read_bytes(), opening)
+            self.assertEqual(neighbor_record.parent.stat().st_mode & 0o777, 0o750)
+            self.assertEqual(neighbor_record.read_bytes(), neighbor_bytes)
+            self.wait_endpoint(neighbor_route, "flight-b", second["candidate"])
+
+    def test_manual_route_reconciliation_does_not_authorize_later_watcher(self):
+        with self.flight("remote"), contextlib.ExitStack() as cleanup:
+            browser, env = self.browser_fixture()
+            leave_monitor = self.area / "end-old-monitor"
+            suppress = self.area / "suppress-discovery-targets"
+            env.update(SSH_MONITOR_EXIT=str(leave_monitor), SSH_SUPPRESS_TARGETS=str(suppress))
+            code, first = self.recover("browser", browser, env, ("--ssh", "fixture-worker", "--reconcile-route"))
+            self.assertEqual((code, first.get("discovery")), (0, "active"), first)
+            record_path, = (self.area / "browser-state").glob("connections/*/connection.json")
+            profile, = (self.area / "browser-state/connection-profiles").glob("*.json")
+            saved = json.loads(record_path.read_text())
+            cleanup.callback(self.stop_owned_pid, saved["supervisor_pid"])
+            requests_path = self.area / "browser-requests.jsonl"
+            opening = requests_path.read_bytes()
+            forward, = self.ssh_forwards()
+
+            def move_worker_listener(port):
+                endpoint = self.directory / "endpoint.json"
+                self.stop_owned_pid(json.loads(endpoint.read_text())["pid"])
+                # Model an authorized worker-side move of the listener. The
+                # browser retains its owned forward record across this move.
+                program = textwrap.dedent("""
+                    import fcntl
+                    import sys
+                    from pathlib import Path
+
+                    sys.path.insert(0, "status-card")
+                    import maintainer
+                    import reply
+
+                    directory = Path(sys.argv[1])
+                    port = int(sys.argv[2])
+                    snapshot = directory / "status.json"
+                    route = directory / "reply-route.json"
+                    with (directory / "reply.lock").open("a") as publisher:
+                        fcntl.flock(publisher, fcntl.LOCK_EX)
+                        with (directory / "listener.lock").open("a") as listener:
+                            fcntl.flock(listener, fcntl.LOCK_EX)
+                            data = maintainer.read_task(snapshot)
+                            endpoint = maintainer.start_listener(snapshot, data, port)
+                            previous = maintainer.read_json(route)
+                            moved = reply.route_record(previous, data["task"],
+                                                      maintainer.card_url(data["task"], endpoint["port"]),
+                                                      "remote", None, previous["context"], reconcile=True)
+                            moved["checkout"] = previous["checkout"]
+                            moved.pop("route_verification", None)
+                            maintainer.write_json(directory / "endpoint.json", endpoint)
+                            maintainer.write_json(route, moved)
+                """)
+                subprocess.run([sys.executable, "-B", "-c", program, str(self.directory), str(port)],
+                               cwd=self.checkout, env=self.env, capture_output=True, check=True, timeout=15)
+                return json.loads(endpoint.read_text())["port"]
+
+            suppress.touch()
+            self.wait_discovered_resume(None)
+            leave_monitor.touch()
+            self.wait_browser_monitor_release(record_path)
+            changed = move_worker_listener(0)
+            self.assertNotEqual(changed, saved["remote_port"])
+            moved = self.prepare("remote")
+            self.assertEqual(moved["host_url"], f"http://127.0.0.1:{changed}/task/{self.task}/")
+            request_path = self.directory / "monitor.json"
+            request = json.loads(request_path.read_text())["recovery"]
+            suppress.unlink()
+            self.wait_discovered_resume(request["requested_at"], observations=2)
+            self.assertEqual(self.ssh_forwards(), [forward])
+            self.assertEqual(json.loads(record_path.read_text()), saved)
+
+            suppress.touch()
+            prior_observations = (self.area / "ssh-results.jsonl").stat().st_size
+            self.wait_discovered_resume(None, after=prior_observations)
+            move_worker_listener(saved["remote_port"])
+            current = self.prepare("remote")
+            suppress.unlink()
+            self.wait_endpoint(first["user_url"], self.task, current["candidate"])
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                replacement = json.loads(record_path.read_text())
+                if replacement["supervisor_pid"] != saved["supervisor_pid"] and replacement["remote_port"] == saved["remote_port"]:
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("The preserved route never confirmed a new owner under the original worker port. "
+                          + (record_path.parent / "monitor.log").read_text()[-1500:])
+            self.assertEqual(self.ssh_forwards(), [forward, forward])
+            suppress.touch()
+            self.stop_connection(record_path)
+            changed = move_worker_listener(0)
+            self.assertNotEqual(changed, saved["remote_port"])
+            current = self.prepare("remote")
+            manual_env = {key: value for key, value in env.items() if key != "SSH_SUPPRESS_TARGETS"}
+            code, reconciled = self.recover("browser", browser, manual_env,
+                                            ("--profile", profile.stem, "--reconcile-route"))
+            self.assertEqual((code, reconciled["user_url"], reconciled["candidate"]),
+                             (0, first["user_url"], current["candidate"]), reconciled)
+            self.assertEqual(json.loads(record_path.read_text())["remote_port"], changed)
+            changed_forward = f"127.0.0.1:{saved['local_port']}:127.0.0.1:{changed}"
+            self.assertEqual(self.ssh_forwards(), [forward, forward, changed_forward])
+            self.assertEqual(requests_path.read_bytes(), opening)
+
+    def test_opt_in_cold_resume_with_saved_profile(self):
+        with self.flight("remote"):
+            browser, env, first = self.connected_browser()
+            record_path, = (self.area / "browser-state").glob("connections/*/connection.json")
+            profile, = (self.area / "browser-state/connection-profiles").glob("*.json")
+            saved_profile = profile.read_bytes()
+            requests_path = self.area / "browser-requests.jsonl"
+            opening = requests_path.read_bytes()
+            self.assertEqual(len(opening.splitlines()), 1)
+            self.assertFalse((browser / ".git").exists())
+            self.assertFalse((browser / ".flightcheck").exists())
+            scheduled = ("--profile", profile.stem, "--resume-once")
+            old = self.stop_connection(record_path)
+            forward = f"127.0.0.1:{old['local_port']}:127.0.0.1:{old['remote_port']}"
+
+            for cycle in (1, 2):
+                if cycle == 2:
+                    (self.checkout / "existing.txt").write_text("A new candidate on the same flight.\n")
+                prepared = self.prepare("remote")
+                self.assertEqual(prepared["candidate"] == first["candidate"], cycle == 1)
+                self.assertEqual(self.ssh_forwards(), [forward] * cycle)
+                # The scheduler's invocation enters the public card CLI, with
+                # the profile only and no browser-side project or flight chat.
+                code, resumed = self.recover("browser", browser, env, scheduled)
+                self.assertEqual((code, resumed["status"]), (0, "resumed"), resumed)
+                self.assertEqual(resumed["connections"], [
+                    {"candidate": prepared["candidate"], "task": self.task, "user_url": first["user_url"]}])
+                self.assertEqual(resumed["browser_reachability"], "verified")
+                self.assertEqual(resumed["browser_rendering"], "unobserved")
+                self.wait_endpoint(first["user_url"], self.task, prepared["candidate"])
+                current = json.loads(record_path.read_text())
+                self.assertNotEqual(current["pid"], old["pid"])
+                self.assertNotEqual(current["supervisor_pid"], old["supervisor_pid"])
+                self.assertEqual(profile.read_bytes(), saved_profile)
+                self.assertEqual(requests_path.read_bytes(), opening)
+
+                old = self.stop_connection(record_path)
+                # Remove the new lock holder as well. An idle replay now
+                # proves the consumed request is durable across full stops.
+                code, idle = self.recover("browser", browser, env, scheduled)
+                self.assertEqual((code, idle["status"], idle["connections"]), (0, "idle", []), idle)
+                self.assertEqual(self.ssh_forwards(), [forward] * (cycle + 1))
+                self.assertEqual(requests_path.read_bytes(), opening)
+
+    def test_automatic_resume_preserves_verified_route_and_browser_intent(self):
+        with self.flight("remote"):
+            browser, env, first = self.connected_browser()
+            record_path, = (self.area / "browser-state").glob("connections/*/connection.json")
+            profile, = (self.area / "browser-state/connection-profiles").glob("*.json")
+            saved_profile = profile.read_bytes()
+            requests_path = self.area / "browser-requests.jsonl"
+            opening = requests_path.read_bytes()
+            saved = json.loads(record_path.read_text())
+            initial_forwards = self.ssh_forwards()
+
+            monitor_path = self.directory / "monitor.json"
+            monitor = json.loads(monitor_path.read_text())
+            self.assertEqual(monitor["recovery"]["candidate"], first["candidate"])
+            monitor["recovery"]["candidate"] = "0" * 64
+            monitor_path.write_text(json.dumps(monitor))
+            code, stale = self.recover("browser", browser, env, ("--profile", profile.stem))
+            self.assertEqual((code, stale["status"]), (1, "blocked"), stale)
+            self.assertNotIn("http", stale["footer"])
+            self.assertEqual(json.loads(record_path.read_text()), saved)
+            self.assertEqual(profile.read_bytes(), saved_profile)
+            self.assertEqual(self.ssh_forwards(), initial_forwards)
+            self.assertEqual(requests_path.read_bytes(), opening)
+            self.wait_endpoint(first["user_url"], self.task, first["candidate"])
+
+            prepared = self.prepare("remote")
+            code, current = self.recover("browser", browser, env, ("--profile", profile.stem))
+            self.assertEqual((code, current["status"]), (0, "already-connected"), current)
+            self.assertEqual((current["user_url"], current["candidate"], current["browser_rendering"]),
+                             (first["user_url"], prepared["candidate"], "unobserved"))
+            connection = json.loads(record_path.read_text())
+            for key in ("pid", "supervisor_pid", "opening"):
+                self.assertEqual(connection[key], saved[key])
+            self.assertEqual(profile.read_bytes(), saved_profile)
+            self.assertEqual(self.ssh_forwards(), initial_forwards)
+            self.assertEqual(requests_path.read_bytes(), opening)
+
+    def test_resume_once_retries_request_after_profile_lock_failure(self):
+        with self.flight("remote"):
+            browser, env, first = self.connected_browser()
+            record, = (self.area / "browser-state").glob("connections/*/connection.json")
+            profile, = (self.area / "browser-state/connection-profiles").glob("*.json")
+            opening_path = self.area / "browser-requests.jsonl"
+            opening = opening_path.read_bytes()
+            old = self.stop_connection(record)
+            self.prepare("remote")
+            request = json.loads((self.directory / "monitor.json").read_text())["recovery"]
+            scheduled = ("--profile", profile.stem, "--resume-once")
+            with profile.with_name("profiles.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                code, blocked = self.recover("browser", browser, env, scheduled)
+                self.assertEqual((code, blocked["status"], blocked["connections"]), (1, "blocked", []), blocked)
+                self.assertEqual(blocked["failures"][0]["task"], self.task)
+            self.assertEqual(json.loads(record.read_text())["request_at"], old["request_at"])
+            code, resumed = self.recover("browser", browser, env, scheduled)
+            self.assertEqual((code, resumed["status"]), (0, "resumed"), resumed)
+            new = json.loads(record.read_text())
+            self.assertEqual(new["request_at"], request["requested_at"])
+            self.assertNotEqual(new["supervisor_pid"], old["supervisor_pid"])
+            self.wait_endpoint(first["user_url"], self.task, request["candidate"])
+            self.assertEqual(opening_path.read_bytes(), opening)
+            self.stop_connection(record)
+            code, replay = self.recover("browser", browser, env, scheduled)
+            self.assertEqual((code, replay["status"]), (0, "idle"), replay)
+
+    def test_resume_once_keeps_healthy_target_when_another_port_is_busy(self):
+        with self.flight("remote"):
+            browser, env, first = self.connected_browser()
+            record, = (self.area / "browser-state").glob("connections/*/connection.json")
+            profile, = (self.area / "browser-state/connection-profiles").glob("*.json")
+            neighbor, second = self.second_live_flight(env["FLIGHTCHECK_STATE_DIR"])
+            neighbor_path = Path(second["connection_path"])
+            original = self.stop_connection(record)
+            self.stop_connection(neighbor_path)
+            requests = self.area / "browser-requests.jsonl"
+            opening = requests.read_bytes()
+            with socket.socket() as occupied:
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                occupied.bind(("127.0.0.1", original["local_port"]))
+                occupied.listen()
+                for order in ("forward", "reverse"):
+                    with self.subTest(order=order):
+                        self.prepare("remote")
+                        worker = subprocess.run(
+                            [sys.executable, "-B", str(neighbor / "status-card/reply.py"), "prepare",
+                             "--task", "flight-b", "--session", "session-1", "--execution", "remote"],
+                            cwd=neighbor, env=dict(self.env, FLIGHTCHECK_FLIGHT="flight-b",
+                                                   FLIGHTCHECK_STATE_DIR=str(self.area / "neighbor-state")),
+                            capture_output=True, text=True, timeout=25)
+                        prepared = json.loads(worker.stdout)
+                        self.assertEqual(prepared["publication"], "verified", prepared)
+                        before = len(self.ssh_forwards())
+                        code, result = self.recover("browser", browser, dict(env, SSH_TARGET_ORDER=order),
+                                                    ("--profile", profile.stem, "--resume-once"))
+                        self.assertEqual((code, result["status"]), (0, "resumed"), result)
+                        self.assertEqual(result["connections"], [{"task": "flight-b", "candidate": prepared["candidate"],
+                                                                   "user_url": second["connection"]["user_url"]}])
+                        self.assertEqual([failure["task"] for failure in result["failures"]], [self.task])
+                        self.assertIn("occupied", result["failures"][0]["error"])
+                        self.assertEqual(len(self.ssh_forwards()), before + 1)
+                        self.assertEqual(json.loads(record.read_text()), original)
+                        self.wait_endpoint(second["connection"]["user_url"], "flight-b", prepared["candidate"])
+                        self.assertEqual(requests.read_bytes(), opening)
+                        self.stop_connection(neighbor_path)
+
+    def test_resume_once_rejects_stale_identity_and_candidate_rollover(self):
+        with self.flight("remote"):
+            browser, env, first = self.connected_browser()
+            record, = (self.area / "browser-state").glob("connections/*/connection.json")
+            profile, = (self.area / "browser-state/connection-profiles").glob("*.json")
+            opening = (self.area / "browser-requests.jsonl").read_bytes()
+            old = self.stop_connection(record)
+            scheduled = ("--profile", profile.stem, "--resume-once")
+            self.prepare("remote")
+            before = self.ssh_forwards()
+            code, blocked = self.recover("browser", browser, dict(env, SSH_FAILURE="identity"), scheduled)
+            self.assertEqual((code, blocked["failed_layer"]), (1, "worker-identity"), blocked)
+
+            monitor_path = self.directory / "monitor.json"
+            monitor = json.loads(monitor_path.read_text())
+            monitor["recovery"]["candidate"] = "0" * 64
+            monitor_path.write_text(json.dumps(monitor))
+            code, stale = self.recover("browser", browser, env, scheduled)
+            self.assertEqual((code, stale["status"], stale["connections"]), (0, "idle", []), stale)
+            self.assertEqual(self.ssh_forwards(), before)
+            self.assertEqual(json.loads(record.read_text()), old)
+
+            self.prepare("remote")
+            barrier = self.area / "resume-before-identify"
+            call = [sys.executable, "-B", str(self.dispatch), "recover", "--json", "--machine", "browser", *scheduled]
+            with subprocess.Popen(call, cwd=browser, env=dict(env, SSH_BARRIER=str(barrier),
+                                                              SSH_BARRIER_MATCH=" identify --task "),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as polling:
+                try:
+                    self.wait_boundary(barrier, polling)
+                    (self.checkout / "existing.txt").write_text("A later candidate before connector preparation.\n")
+                    current = self.prepare("remote")
+                finally:
+                    if barrier.exists():
+                        (barrier / "release").touch()
+                stdout, stderr = polling.communicate(timeout=35)
+                self.assertEqual(polling.returncode, 1, stdout + stderr)
+                self.assertEqual(json.loads(stdout)["failed_layer"], "worker-candidate")
+            self.assertEqual(self.ssh_forwards(), before)
+            self.assertEqual(json.loads(record.read_text()), old)
+            code, ready = self.recover("browser", browser, env, scheduled)
+            self.assertEqual((code, ready["status"]), (0, "resumed"), ready)
+            self.wait_endpoint(first["user_url"], self.task, current["candidate"])
+            self.assertEqual((self.area / "browser-requests.jsonl").read_bytes(), opening)
 
     def test_browser_profile_denials_do_not_start_transport(self):
         with self.flight("remote"):

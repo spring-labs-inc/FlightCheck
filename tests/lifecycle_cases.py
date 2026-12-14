@@ -56,6 +56,8 @@ class LifecycleCases(CheckoutCases):
             " if a[i].startswith('-'):i+=1;continue\n" +
             " break\n" +
             "op=a[i] if i<len(a) else ''\nrest=a[i+1:]\n" +
+            "pinned_endpoint=next((x[4:].split('.insteadOf=',1)[0] for x in a[:i] "
+            "if x.startswith('url.') and '.insteadOf=flightcheck-' in x),None)\n" +
             "if op=='ls-remote' and os.environ.get('FC_REMOTE_UNAVAILABLE'):\n" +
             " print('Fixture remote observation unavailable',file=sys.stderr);sys.exit(75)\n" +
             "if os.environ.get('FC_AUDIT_READONLY'):\n" +
@@ -70,6 +72,9 @@ class LifecycleCases(CheckoutCases):
             "  print('AUDIT_MUTATION_DENIED:'+op,file=sys.stderr);sys.exit(91)\n" +
             "if op in ('ls-remote','push'):\n" +
             " a=[" + repr(str(self.remote)) + " if x in ('origin','https://github.com/fixture/repo.git') else x for x in a]\n" +
+            " if pinned_endpoint=='https://github.com/fixture/repo.git':\n" +
+            "  a=[x.replace('url.'+pinned_endpoint+'.insteadOf=', " + repr("url." + str(self.remote) + ".insteadOf=") +
+            ",1) if x.startswith('url.'+pinned_endpoint+'.insteadOf=') else x for x in a]\n" +
             trace_setup +
             "os.execv(" + repr(self.real_git) + ",[" + repr(self.real_git) + ",*a])\n")
         shim.chmod(0o700)

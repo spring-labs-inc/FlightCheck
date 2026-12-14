@@ -8,12 +8,14 @@ Read-only planning/integration helpers never fetch or prune repository state.
 import argparse
 from contextlib import ExitStack, contextmanager
 import copy
+from datetime import datetime
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -91,9 +93,10 @@ def _registry(value):
     return value if isinstance(value, Registry) else Registry(Path(value).expanduser().resolve())
 
 
-def _git(root, *args, required=True, timeout=10):
+def _git(root, *args, required=True, timeout=10, settings=()):
     try:
-        result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+        options = [argument for setting in settings for argument in ("-c", setting)]
+        result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *options, "-C", str(root), *args],
                                 stdin=subprocess.DEVNULL, capture_output=True,
                                 env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1"), timeout=timeout)
     except (OSError, subprocess.SubprocessError) as error:
@@ -405,8 +408,16 @@ def _required_remote_endpoint(root, record, item):
     return endpoint
 
 
-def _advertised(root, endpoint, ref):
-    result = _git(root, "ls-remote", "--refs", endpoint, ref)
+def _advertised(root, endpoint, ref, *, pin_endpoint=False):
+    settings = ()
+    remote = endpoint
+    if pin_endpoint:
+        # Git applies one longest-prefix rewrite to ls-remote's input. Resolve
+        # a fresh, fully matched alias directly to the already verified URL.
+        # Passing that URL as input would let Git rewrite it a second time.
+        remote = "flightcheck-" + os.urandom(16).hex() + ":"
+        settings = (f"url.{endpoint}.insteadOf={remote}", f"http.{endpoint}.followRedirects=false")
+    result = _git(root, "ls-remote", "--refs", remote, ref, settings=settings)
     rows = [row.split("\t") for row in os.fsdecode(result.stdout).splitlines()]
     if any(len(row) != 2 or row[1] != ref for row in rows) or len(rows) > 1:
         raise LifecycleError("Ambiguous actual remote ref observation")
@@ -2326,7 +2337,9 @@ def acknowledge_native(control_checkout, registry, flight, plan, artifact_id, re
 def _evidence_file(record, value):
     if not isinstance(value, dict):
         raise LifecycleError("Expected external evidence reference and SHA-256")
-    roots = [Path(x["identity"]) for x in record["cleanup"]["inventory"] if x["kind"] == "worktree"]
+    roots = [Path(x["path"]) for x in [record["checkout"], *record["children"]]
+             if x["kind"] == "disposable-temporary"]
+    roots.extend(Path(x["identity"]) for x in record["cleanup"]["inventory"] if x["kind"] == "worktree")
     reference = _text(value.get("reference"), "external evidence reference")
     if not Path(reference).is_absolute():
         raise LifecycleError("External evidence reference must be an absolute path")
@@ -2822,13 +2835,15 @@ def _retro_archive(root, record, head, evidence, report):
     report["evidence"]["tracked_source_archive"] = result
 
 
-def _retro_worktree_proof(root, record, item, head, evidence):
-    pointer = evidence.get("worktree_preservation", {}).get(item["id"])
+def _retro_worktree_proof(root, record, item, head, evidence, *, unregistered=False):
+    pointer = (evidence.get("original_worktree") if unregistered
+               else evidence.get("worktree_preservation", {}).get(item["id"]))
     if pointer is None:
         raise FileNotFoundError("No independent pre-removal original-worktree snapshot was referenced")
     proof = _evidence_object(record, pointer)
+    artifact_id = proof.get("artifact_id", item["id"] if unregistered else None)
     if (proof.get("schema") != 1 or proof.get("kind") != "original-worktree"
-            or proof.get("flight") != record["flight"] or proof.get("artifact_id") != item["id"]
+            or proof.get("flight") != record["flight"] or artifact_id != item["id"]
             or proof.get("source_head") != head or proof.get("path") != item["identity"]
             or proof.get("git_dir") != item["git_dir"] or proof.get("observed_before_removal") is not True):
         raise LifecycleError("Snapshot provenance does not identify the original worktree before removal")
@@ -3171,7 +3186,8 @@ def _retro_artifact(root, record, records, item, normal, protected, worktrees, e
 
 
 def _retrospective_report(root, registry, state, record, evidence, *, delivery=None, policy=None):
-    if not isinstance(evidence, dict) or set(evidence) - {"handoff", "tracked_source_archive", "worktree_preservation", "output_copies"}:
+    if not isinstance(evidence, dict) or set(evidence) - {"handoff", "tracked_source_archive", "worktree_preservation",
+                                                        "output_copies", "pre_removal", "original_worktree"}:
         raise LifecycleError("Retrospective evidence must be an object with supported scoped references")
     for key in ("worktree_preservation", "output_copies"):
         if not isinstance(evidence.get(key, {}), dict):
@@ -3189,6 +3205,11 @@ def _retrospective_report(root, registry, state, record, evidence, *, delivery=N
               "global_blockers": [], "retrospective": True, "registry_revision": state["revision"]}
     cleanup = record.get("cleanup", {})
     inventory = cleanup.get("inventory", [])
+    if {"pre_removal", "original_worktree"} & evidence.keys():
+        result = _unregistered_retrospective(root, state, record, evidence, report, policy)
+        if registry.read()["revision"] != state["revision"]:
+            raise LifecycleError("Registry changed during observation; refresh the retrospective preview")
+        return result
     if cleanup.get("protocol") != PROTOCOL or not inventory or not cleanup.get("registration"):
         _retro_gap(report, None, "registered_scope", "Existing registered cleanup inventory is unavailable",
                    "Locate the original flight's exact scoped registration in the existing Registry and reconcile its authority before retrying.")
@@ -3297,11 +3318,18 @@ def retrospective(control_checkout, registry, flight, *, evidence=None, decision
         raise LifecycleError("Prepared owner cleanup requires the original owner manual reconciliation")
     root = _root(control_checkout, record)
     amendments = record.get("cleanup", {}).get("owner_amendments", [])
+    prior_unregistered = next((entry for entry in reversed(amendments)
+                               if entry["decision"].get("kind") == _RETRO_KIND
+                               and "pre_removal" in entry.get("evidence", {})), None)
     saved = None
     if isinstance(decision, dict):
         saved = next((entry for entry in amendments if entry["decision"].get("reference") == decision.get("reference")), None)
         if saved and (saved["decision"].get("kind") != _RETRO_KIND or saved["decision"].get("input") != decision):
             raise LifecycleError("The same owner decision reference cannot replay a changed scope or payload")
+        if saved and prior_unregistered and saved != prior_unregistered:
+            raise LifecycleError("This owner decision was superseded by the latest accepted reconciliation")
+        if not saved and prior_unregistered and "pre_removal" not in (evidence or {}):
+            raise LifecycleError("Renewal requires the original unregistered reconciliation evidence")
     proof = copy.deepcopy(evidence if evidence is not None else saved["evidence"] if saved else {})
     report = _retrospective_report(root, registry, state, record, proof,
                                    delivery=delivery or (saved or {}).get("delivery"), policy=policy)
@@ -3313,11 +3341,20 @@ def retrospective(control_checkout, registry, flight, *, evidence=None, decision
     if not saved:
         if record["lifecycle"]["state"] == "closed":
             raise LifecycleError("Closed flight cannot replace its accepted release with a new retrospective decision")
+        if prior_unregistered:
+            prior_scope = prior_unregistered["decision"]["input"]["scope"]
+            if prior_scope["plan_sha256"] != report["decision_scope"]["plan_sha256"]:
+                raise LifecycleError("Renewal must preserve the original reconciliation identities")
+            if prior_scope == report["decision_scope"]:
+                raise LifecycleError("Replay the existing owner decision for the unchanged reconciliation scope")
         identifier = "owner-" + _hash({"kind": _RETRO_KIND, "input": decision})[:24]
-        record["cleanup"].setdefault("owner_amendments", []).append({"id": identifier,
+        amendment = {"id": identifier,
             "decision": {"kind": _RETRO_KIND, "reference": decision["reference"], "input": copy.deepcopy(decision)},
             "evidence": proof, "delivery": report["delivery"], "observations": copy.deepcopy(report["artifacts"]),
-            "gaps": copy.deepcopy(report["gaps"]), "native_archive_success": False})
+            "gaps": copy.deepcopy(report["gaps"]), "native_archive_success": False}
+        if prior_unregistered:
+            amendment["supersedes"] = prior_unregistered["id"]
+        record["cleanup"].setdefault("owner_amendments", []).append(amendment)
         registry.save(record, expected_revision=state["revision"])
     else:
         identifier = saved["id"]
@@ -3342,6 +3379,293 @@ def closure_status(control_checkout, registry, flight, *, delivery=None, policy=
         result.update(status="blocked", ready=False)
         result["blockers"].append("Required disposable cleanup/disposition remains pending inside PR & Merge")
     return result
+
+
+def _post_merge_scope(root, record, policy):
+    """Bind either recovery route to the same original landing and ownership."""
+    landing = record.get("landing", {})
+    prepared = landing.get("merged_preparation")
+    delivery = landing.get("verified_delivery")
+    worker = record["checkout"]
+    anchor = record.get("checkout_guard", {}).get("anchors", {}).get(worker["path"], {})
+    if (record["lifecycle"]["state"] not in ("merged", "closed") or not prepared or not delivery
+            or not any(row.get("choice") == "Land" and row.get("reference") == prepared["reference"]
+                       for row in landing.get("decisions", []))
+            or record["children"] or worker["kind"] != "disposable-temporary" or worker["management"] != "manual"
+            or not worker["branch"] or not anchor.get("git_dir")
+            or any(anchor.get(key) != worker[key] for key in ("branch", "kind", "management", "commit"))):
+        raise LifecycleError("Post-merge recovery requires one original manual worker and a verified Land-only merge")
+    if Path.cwd().resolve().is_relative_to(Path(worker["path"])):
+        raise LifecycleError("Use stable same-clone control outside the disposable worker")
+    git_dir = anchor["git_dir"]
+    if Path(git_dir).parent != Path(record["repository"]["git_common_dir"]) / "worktrees":
+        raise LifecycleError("Original worker administrative entry is outside this clone's linked worktrees")
+    topic = _ref("refs/heads/" + worker["branch"])
+    provider = _landing_pr(root, record, prepared["pull_request"], prepared["target"])
+    actual = _normalize_delivery(provider, prepared["source_base"])
+    endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+    if (actual != delivery or actual.get("head_ref") != topic or actual["head"] != prepared["head"]
+            or endpoint != prepared["endpoint"]):
+        raise LifecycleError("The original merged source, PR topic or actual target endpoint changed")
+    tip = _advertised(root, endpoint, "refs/heads/" + prepared["target"], pin_endpoint=True)
+    proof = integration_status(root, actual["head"], prepared["target"], delivery=actual,
+                               remote_observation={"available": True, "target_tip": tip})
+    if not proof["verified"]:
+        raise LifecycleError("Post-merge source integration is unverified: " + "; ".join(proof["blockers"]))
+    current_policy = _current_policy(root, record, policy)
+    protected = (set(current_policy["protected_branches"]) | {current_policy["default_branch"], prepared["target"]}
+                 | set(record["configuration"]["values"].get("protected_branches", [])))
+    if worker["branch"] in protected:
+        raise LifecycleError("The original topic is now protected")
+    scope = {"flight": record["flight"], "repository": record["repository"], "delivery": actual,
+             "worktree": dict(worker, git_dir=git_dir), "topic": topic, "endpoint": endpoint}
+    return scope, proof
+
+def _unregistered_disposition(record):
+    cleanup = record.get("cleanup", {})
+    return (cleanup.get("protocol") == PROTOCOL and not record["grants"].get("cleanup")
+            and record["grants"].get("retention") is None
+            and not any(cleanup.get(key) for key in ("inventory", "registration", "operations", "reference")))
+
+def _post_merge_items(scope):
+    worker = scope["worktree"]
+    return [dict(_artifact({"kind": "worktree", "identity": worker["path"]}),
+                 git_dir=worker["git_dir"], branch=worker["branch"]),
+            _artifact({"kind": "local_branch", "identity": scope["topic"]}),
+            dict(_artifact({"kind": "remote_branch", "identity": scope["topic"], "remote": "origin"}),
+                 endpoint=scope["endpoint"])]
+
+_REMOTE_DELETION_QUERY = """query FlightCheckRemoteDeletion($owner:String!, $repo:String!, $number:Int!) {
+  repository(owner:$owner,name:$repo) { nameWithOwner pullRequest(number:$number) {
+    mergedAt headRefOid mergeCommit { oid }
+    timelineItems(first:100,itemTypes:[HEAD_REF_DELETED_EVENT,HEAD_REF_RESTORED_EVENT]) {
+      pageInfo { hasNextPage }
+      nodes {
+        __typename
+        ... on HeadRefDeletedEvent { createdAt actor { login } headRefName }
+        ... on HeadRefRestoredEvent { createdAt }
+      }
+    }
+  } }
+}"""
+
+def _remote_deletion_observation(scope):
+    """A PR timeline event can establish only provider actor, time and branch."""
+    from checkout_guard import _provider_json
+
+    repo = scope["repository"]["id"]
+    owner, name = repo.split("/")
+    delivery = scope["delivery"]
+    response = _provider_json(["graphql", "--method", "POST", "-f", "query=" + _REMOTE_DELETION_QUERY,
+                               "-f", "owner=" + owner, "-f", "repo=" + name,
+                               "-F", "number=" + str(delivery["pull_request"])], time.monotonic() + 30)
+    repository = response.get("data", {}).get("repository") or {}
+    pull = repository.get("pullRequest") or {}
+    timeline = pull.get("timelineItems") or {}
+    if (response.get("errors") or repository.get("nameWithOwner", "").lower() != repo.lower()
+            or pull.get("headRefOid") != delivery["head"] or (pull.get("mergeCommit") or {}).get("oid") != delivery["merge_commit"]
+            or timeline.get("pageInfo", {}).get("hasNextPage") is not False or not isinstance(timeline.get("nodes"), list)):
+        raise LifecycleError("GitHub remote deletion history is unavailable or does not match this merge")
+    merged_at = datetime.fromisoformat(_text(pull.get("mergedAt"), "GitHub merge time").replace("Z", "+00:00"))
+    event = None
+    for node in timeline["nodes"]:
+        observed_at = datetime.fromisoformat(_text(node.get("createdAt"), "GitHub event time").replace("Z", "+00:00"))
+        if observed_at <= merged_at:
+            continue
+        if node.get("__typename") == "HeadRefRestoredEvent":
+            event = None
+        elif node.get("__typename") == "HeadRefDeletedEvent" and node.get("headRefName") == scope["worktree"]["branch"]:
+            event = {"provider": "github", "pull_request": delivery["pull_request"], "ref": scope["topic"],
+                     "created_at": node["createdAt"], "actor": (node.get("actor") or {}).get("login")}
+    return event
+
+# The original issue-177 event predates the bounded capture recipe. Pin its
+# complete native event so no other compound shell program can use this route.
+_LEGACY_READBACK_EVENT = "cd6f46e9455d0364cd936ff9bbaa35f908cc6385ef53be9a7fbd648bf4bff93d"
+_CLEAN_READBACK_SHELL = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/bash", "--noprofile", "--norc", "-c"]
+
+
+def _verify_original_readback_execution(record, execution, branch, oid, stdout):
+    """Check the retained command event and every redirected ref row."""
+    error = "Retained native execution does not establish the command and exact stdout attachment"
+    if not execution.get("source"):
+        raise LifecycleError(error)
+    original = _evidence_file(record, execution["source"]).read_bytes()
+    source_digest = hashlib.sha256(original).hexdigest()
+    if source_digest != execution["source"]["sha256"]:
+        raise LifecycleError(error)
+    event = json.loads(original)
+    if not isinstance(event, dict):
+        raise LifecycleError(error)
+    payload = event.get("payload")
+    if event.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "item_completed":
+        raise LifecycleError(error)
+    item = payload.get("item")
+    cwd = execution["cwd"]
+    if (not isinstance(item, dict) or item.get("type") != "CommandExecution"
+            or item.get("status") != "completed" or item.get("exit_code") != 0
+            or item.get("cwd") != Path(cwd).as_uri()):
+        raise LifecycleError(error)
+    invocation = item.get("command")
+    if not isinstance(invocation, list) or not invocation or not isinstance(invocation[-1], str):
+        raise LifecycleError(error)
+    legacy_event = source_digest == _LEGACY_READBACK_EVENT
+    expected_prefix = ["/opt/homebrew/bin/bash", "-lc"] if legacy_event else _CLEAN_READBACK_SHELL
+    if invocation[:-1] != expected_prefix:
+        raise LifecycleError("Native shell readback lacks a clean startup boundary for the exact stdout attachment")
+    script = invocation[-1]
+    lines = script.splitlines()
+    output_assignment = [line for line in lines if line.startswith("out=")]
+    template = (re.fullmatch(r"out=\$\(mktemp -d (/[A-Za-z0-9_./-]+\.)(X{6,})\)", output_assignment[0])
+                if len(output_assignment) == 1 else None)
+    redirect = shlex.join(execution["argv"][:-1]) + ' "$ref" > "$out/live-refs.tsv"'
+    required = ['printf \'Evidence: %s\\n\' "$out"', "root=" + shlex.quote(cwd),
+                "ref=" + shlex.quote(branch), 'cd "$root"', redirect]
+    if template is None:
+        raise LifecycleError(error)
+    argv = execution["argv"]
+    target = argv[4] if len(argv) == 6 else None
+    if not legacy_event:
+        # Match the entire sequence, including which file produces the summary.
+        # A line inside a partial program is not proof the readback executed.
+        expected_lines = ["set -eu", output_assignment[0], *required,
+                          'oid=$(awk -v ref="$ref" \'$2 == ref { print $1 }\' "$out/live-refs.tsv")']
+        if target is None:
+            expected_lines.append('printf \'{"remote":"%s"}\\n\' "$oid"')
+        else:
+            expected_lines.extend([
+                "main=$(awk -v ref=" + shlex.quote(target) + " '$2 == ref { print $1 }' \"$out/live-refs.tsv\")",
+                'printf \'{"remote":"%s","main":"%s"}\\n\' "$oid" "$main"',
+            ])
+        expected_script = "\n".join(expected_lines)
+        if argv[0] != "/usr/bin/git" or script.removesuffix("\n") != expected_script:
+            raise LifecycleError("Native shell readback lacks execution provenance for the exact stdout attachment")
+    elif any(lines.count(line) != 1 for line in required):
+        raise LifecycleError(error)
+    output = item.get("aggregated_output")
+    if not isinstance(output, str):
+        raise LifecycleError(error)
+    first, _, remainder = output.partition("\n")
+    directory = first.removeprefix("Evidence: ")
+    if (directory == first or not re.fullmatch(re.escape(template[1]) + r"[A-Za-z0-9]{" + str(len(template[2])) + "}", directory)
+            or execution["stdout"]["reference"] != str(Path(directory) / "live-refs.tsv")):
+        raise LifecycleError(error)
+    observation, consumed = json.JSONDecoder().raw_decode(remainder)
+    if (not isinstance(observation, dict) or observation.get("remote") != oid
+            or (not legacy_event and remainder[consumed:] != "\n")):
+        raise LifecycleError(error)
+    rows = {branch: oid}
+    if target is not None:
+        rows[target] = _oid(observation.get("main"), "captured delivery target OID")
+    expected = b"".join(os.fsencode(rows[ref] + "\t" + ref + "\n") for ref in sorted(rows, key=os.fsencode))
+    if stdout != expected:
+        raise LifecycleError("Original native execution does not reproduce every stdout ref and OID")
+
+
+def _historical_remote_readback(record, scope, pointer):
+    capture = _evidence_object(record, pointer)
+    expected = {"schema": 1, "repository": scope["repository"], "endpoint": scope["endpoint"],
+                "ref": scope["topic"], "oid": scope["delivery"]["head"], "exit_code": 0}
+    if any(capture.get(key) != value for key, value in expected.items()):
+        raise LifecycleError("Original remote ref readback differs from the exact endpoint, ref or OID")
+    command = capture.get("argv")
+    cwd = _text(capture.get("cwd"), "remote readback working directory")
+    reference = _text(capture.get("capture_reference"), "original readback capture reference")
+    branch = scope["topic"]
+    if (not Path(cwd).is_absolute() or not isinstance(command, list) or len(command) < 5
+            or command[0] not in ("git", "/usr/bin/git") or command[1:3] != ["ls-remote", "--refs"]
+            or command[4:] not in ([branch], ["refs/heads/" + scope["delivery"]["target"], branch])):
+        raise LifecycleError("Original remote ref readback must identify the successful Git command and exact topic")
+    supplied = command[3]
+    if supplied not in ("origin", scope["endpoint"]):
+        raise LifecycleError("Original Git readback names a different remote endpoint")
+    # The landing preparation binds the recorded endpoint. Neither a remote
+    # name nor a literal URL establishes Git's historical transport resolution.
+    binding = _evidence_object(record, capture.get("origin_binding"))
+    if (binding.get("repository") != scope["repository"] or binding.get("delivery") != scope["delivery"]
+            or binding.get("preparation") != record["landing"]["merged_preparation"]
+            or Path(cwd) != Path(scope["repository"]["git_common_dir"]).parent):
+        raise LifecycleError("Historical remote readback lacks its original same-clone endpoint binding")
+    method = "recorded_origin" if supplied == "origin" else "explicit_url_unresolved"
+    if not capture.get("command_log"):
+        raise LifecycleError("Remote readback requires an original capture binding execution and output")
+    execution = _evidence_object(record, capture["command_log"])
+    expected_execution = {"schema": 1, "kind": "git-ls-remote-capture", "argv": command, "cwd": cwd,
+                          "exit_code": 0, "stdout": capture.get("stdout")}
+    if any(execution.get(key) != value for key, value in expected_execution.items()):
+        raise LifecycleError("Original execution and stdout do not match the remote readback")
+    stdout = _evidence_file(record, capture.get("stdout")).read_bytes()
+    if hashlib.sha256(stdout).hexdigest() != execution["stdout"]["sha256"]:
+        raise LifecycleError("Original stdout changed during readback verification")
+    _verify_original_readback_execution(record, execution, branch, expected["oid"], stdout)
+    return {"method": method, "reference": reference, "receipt": pointer, "endpoint": scope["endpoint"],
+            "ref": branch, "oid": expected["oid"]}
+
+def _unregistered_retrospective(root, state, record, evidence, report, policy):
+    if not _unregistered_disposition(record) or set(evidence) != {"pre_removal", "handoff", "original_worktree"}:
+        raise LifecycleError("Unregistered reconciliation requires original pre-removal, preservation and handoff evidence")
+    scope, integration = _post_merge_scope(root, record, policy)
+    head = scope["delivery"]["head"]
+    original = _evidence_object(record, evidence["pre_removal"])
+    items = _post_merge_items(scope)
+    worker, local, remote = items
+    expected = {"flight": record["flight"], "repository": scope["repository"], "remote_name": "origin",
+                "remote_ref": scope["topic"], "endpoint": scope["endpoint"], "head": head,
+                "local": head, "remote": head, "merge": scope["delivery"]["merge_commit"],
+                "worktree": worker["identity"], "git_admin": worker["git_dir"]}
+    if any(original.get(key) != value for key, value in expected.items()):
+        raise LifecycleError("Pre-removal evidence must bind the flight, original worktree, exact remote endpoint/ref and both OIDs to the accepted source")
+    if not original.get("remote_readback"):
+        raise LifecycleError("Pre-removal observations must include the original remote ref readback")
+    remote_readback = _historical_remote_readback(record, scope, original["remote_readback"])
+    preservation = _retro_worktree_proof(root, record, worker, head, evidence, unregistered=True)
+    handoff = verify_handoff(record, evidence["handoff"], head)
+    event = _remote_deletion_observation(scope)
+    listing = launch_detection._worktrees(root)
+    observed_worker = {"expected_oid": head}
+    absent = _retro_worktree(worker, observed_worker, listing) == "currently_absent"
+    local_oid = _local_ref(root, scope["topic"])
+    remote_oid = _advertised(root, scope["endpoint"], scope["topic"], pin_endpoint=True)
+    if not absent or local_oid is not None or remote_oid is not None:
+        raise LifecycleError("Unregistered retrospective requires fresh absence of the original worktree, administration and both refs")
+    if any(_conflicting_reservations(state["records"], record, item) for item in items):
+        raise LifecycleError("An independent flight reserves an artifact in the historical scope")
+    binding = dict(scope, source_head=head, historical_artifacts=items)
+    report.update(binding=binding, plan_sha256=_hash(binding), delivery=scope["delivery"], integration=integration,
+                  accountable_handoff=handoff, evidence={"handoff": {"state": "verified"}, "original_worktree": preservation,
+                                                         "historical_remote_readback": remote_readback,
+                                                         "pre_removal": evidence["pre_removal"]})
+    observations = [observed_worker, {"observed_oid": local_oid}, {"observed_oid": remote_oid, "provider_deletion": event}]
+    for item, observed in zip(items, observations):
+        reservations = ({"paths": sorted([worker["identity"], worker["git_dir"]])}
+                        if item == worker else {"refs": [item["identity"]]})
+        row = dict(item, expected_oid=head, state="currently_absent", observed_oid=None, disposition="pending",
+                   operation_state="unknown", method="owner_retrospective", native_archive_success=False,
+                   reservations=reservations)
+        row.update(observed)
+        report["artifacts"].append(row)
+        _retro_gap(report, item, "missing_intent", "No Registry removal intent exists for this artifact",
+                   "Retain its reservation and historical uncertainty.", acknowledgeable=True)
+        fact = ("GitHub records a remote deletion event. The deleted OID, command and lease use remain unverified"
+                if item == remote and event else "The removal method, actor and time are unverified")
+        _retro_gap(report, item, "unverified_removal", fact, "Accept the documented historical limit.", acknowledgeable=True)
+    if remote_readback["method"] == "recorded_origin":
+        _retro_gap(report, remote, "historical_origin_resolution",
+                   "The historical command names origin. The recorded same-clone preparation identifies its endpoint, "
+                   "but no captured URL resolution establishes the configuration at the instant of readback",
+                   "Accept the distinction between the recorded endpoint and the captured command.", acknowledgeable=True)
+    else:
+        _retro_gap(report, remote, "historical_explicit_url_resolution",
+                   "The historical command names the recorded URL, but no contemporaneous transport evidence "
+                   "verifies the effective endpoint after Git URL rewriting",
+                   "Accept the distinction between the captured URL argument and the endpoint actually contacted.",
+                   acknowledgeable=True)
+    report["acknowledgeable_gaps"] = sorted(gap["id"] for gap in report["gaps"])
+    report["decision_scope"] = dict(scope, source_head=head, plan_sha256=report["plan_sha256"],
+                                    observed_disposition_sha256=_hash({"artifacts": report["artifacts"],
+                                                                       "gaps": report["gaps"], "evidence": evidence}))
+    report.update(status="review_required", ready=True, blockers=[])
+    return report
 
 
 def main(argv=None):
