@@ -332,7 +332,7 @@ def _grant(record, reference):
 
 
 def _disposition_grant(record, reference, requested):
-    manual = record["cleanup"].get("registration", {}).get("post_merge_manual")
+    manual = record.get("cleanup", {}).get("registration", {}).get("post_merge_manual")
     if manual is not None:
         if reference != manual["reference"]:
             raise LifecycleError("Owner-performed cleanup requires its exact recorded authorization")
