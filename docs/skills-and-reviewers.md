@@ -1,6 +1,6 @@
 # Skills and reviewers
 
-FlightCheck installs four skills for your selected coding tool. The [flightcheck skill](../workflow/skills/flightcheck/SKILL.md) coordinates planning, implementation, checks, evidence handoff, review, and delivery. Both clients' adapters render from that one canonical skill.
+FlightCheck installs five skills for your selected coding tool starting in version 0.2.1. The [flightcheck skill](../workflow/skills/flightcheck/SKILL.md) coordinates planning, implementation, checks, evidence handoff, review, and delivery. Both clients' adapters render from that one canonical skill.
 
 | Skill | Purpose | Codex | Claude Code |
 | --- | --- | --- | --- |
@@ -8,6 +8,7 @@ FlightCheck installs four skills for your selected coding tool. The [flightcheck
 | [flightcheck](../workflow/skills/flightcheck/SKILL.md) | Start or resume a development flight. | `$flightcheck` | `/flightcheck` |
 | [flightcheck-audit](../workflow/skills/flightcheck-audit/SKILL.md) | Complete the read-only [repository audit](flight-lifecycle.md#optional-on-demand-audit), save private HTML/JSON and return ordered actions and links in one invocation. | `$flightcheck-audit` | `/flightcheck-audit` |
 | [flightcheck-card](../workflow/skills/flightcheck-card/SKILL.md) | Open or recover an existing flight card using its recorded connection. | `$flightcheck-card` | `/flightcheck-card` |
+| [flightcheck-benchmark](../workflow/skills/flightcheck-benchmark/SKILL.md) | Plan, run, and review benchmark trials. Available starting in 0.2.1. | `$flightcheck-benchmark` | `/flightcheck-benchmark` |
 
 `flightcheck` follows the project's configured activation (explicit opt-in by default). `flightcheck-init`, `flightcheck-audit` and `flightcheck-card` are always explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters ship `agents/openai.yaml` with `policy.allow_implicit_invocation: false`. These operational skills start no development flight. Init and audit do not publish a card; card recovery restores the existing one without changing its stages or evidence.
 

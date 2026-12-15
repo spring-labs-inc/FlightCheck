@@ -53,7 +53,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 [Latest stable release](https://github.com/spring-labs-inc/FlightCheck/releases/latest)
 
-**Windows.** FlightCheck requires a POSIX environment. WSL 2 is an experimental option for Windows users; see the [experimental WSL setup guide](docs/wsl-setup.md).
+**Windows.** FlightCheck requires a POSIX environment. WSL 2 is an experimental option for Windows users; see the [experimental WSL setup guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/wsl-setup.md).
 
 1. **Check your GitHub connection.** In a standalone terminal, change directory to your project’s top-level folder. Run this check:
 

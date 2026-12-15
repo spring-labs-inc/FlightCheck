@@ -695,7 +695,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_preparation_candidate_version_consistency(self):
         metadata = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
-        self.assertEqual(metadata['version'], '0.2.1', 'The intended stable release is independent of derived fixture values')
+        self.assertEqual(metadata['version'], '0.2.2', 'The intended stable release is independent of derived fixture values')
         self.assertIn('Development Status :: 5 - Production/Stable', metadata['classifiers'])
         self.assertEqual(metadata['description'], 'FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.')
         self.assertEqual(metadata['name'], 'flightcheck')
