@@ -8,15 +8,15 @@ The installer uses only Python's standard library and Git. Receipt and card tool
 
 Run setup in a normal terminal on the machine holding the project. Claude's command sandbox protects `.claude/skills` and `.claude/agents`; adding a write allow rule does not lift those protections. Do not omit adapters, install hooks, or disable global sandbox settings to work around a failed AI-side install. The terminal installer uses the same shared engine as the source commands below.
 
-Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/), install it in a fresh tool environment outside your project:
+Install the latest stable FlightCheck from [PyPI](https://pypi.org/project/flightcheck/) in a tool environment outside your project:
 
 ```sh
-flightcheck_tool="$HOME/.local/share/flightcheck/venvs/0.2.0"
+flightcheck_tool="$HOME/.local/share/flightcheck/tool"
 python3 -m venv "$flightcheck_tool"
-"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck==0.2.0
+"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck
 ```
 
-Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. See the [0.2.0 release notes](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.0/release/0.2.0.md).
+Use `"$flightcheck_tool/bin/flightcheck"` for the commands below. Choose the project's existing Python in the setup preview and review Apply before configuring an unconfigured checkout. For an existing tool environment, run `"$flightcheck_tool/bin/python" -m pip install --index-url https://pypi.org/simple --upgrade flightcheck` with that environment's path, then confirm the version. See the [latest stable release](https://github.com/spring-labs-inc/FlightCheck/releases/latest).
 
 ### Homebrew (macOS Apple silicon)
 
@@ -52,19 +52,19 @@ The verified upgrade from `0.1.0` to `0.2.0` preserved the configured test proje
 
 ### Other terminal installation methods
 
-Once [0.2.0 is listed on PyPI](https://pypi.org/project/flightcheck/0.2.0/), choose one of these alternative install commands.
+You can also install the latest stable FlightCheck from PyPI using one of these methods.
 
 For an isolated `flightcheck` command on PATH, [install pipx and configure its executable directory](https://pipx.pypa.io/stable/how-to/install-pipx.html), then open a fresh shell:
 
 ```sh
-pipx install flightcheck==0.2.0
+pipx install flightcheck
 ```
 
 Alternatively, install the persistent command with uv (install uv separately):
 
 ```sh
 uv tool install --python /absolute/path/to/python3 --no-python-downloads \
-  --no-config --default-index https://pypi.org/simple flightcheck==0.2.0
+  --no-config --default-index https://pypi.org/simple flightcheck
 ```
 
 Replace the Python path with an existing persistent Python 3.9+ executable on POSIX. Put uv's tool executable directory on PATH using its printed shell-update guidance, then open a fresh shell. These are installation frontends for the same distribution, not project dependencies. The retained public a2 observations used uv 0.13.9 and Python 3.13.18; those records do not qualify another release or every supported Python/platform combination.
@@ -252,7 +252,7 @@ reconciliation, release or cleanup. No new cleanup skill or manager is installed
 
 ## Upgrade a configured project
 
-Install the target FlightCheck distribution in its tool environment and run its CLI against the configured project. Run these commands on the host that owns the project's Registry and private installer state, using the same state environment as flight activation. The default clone Registry and the current `FLIGHTCHECK_REGISTRY` selection are included. If any flight uses another explicit Registry, pass `--registry /private/associations` for each additional location. Review the listed locations before confirming. Older FlightCheck versions allow arbitrary per-command Registry paths, so the owner must account for every location and coordinate activation through the listed Registries during the migration. Use the same Registry arguments for Apply, recovery and rollback. Store the Registry and private installer state in separate directories.
+Project upgrade requires FlightCheck 0.2.1 or later. First update the CLI in its tool environment using your original installation method. Then run the updated CLI against the configured project. Run these commands on the host that owns the project's Registry and private installer state, using the same state environment as flight activation. The default clone Registry and the current `FLIGHTCHECK_REGISTRY` selection are included. If any flight uses another explicit Registry, pass `--registry /private/associations` for each additional location. Review the listed locations before confirming. Older FlightCheck versions allow arbitrary per-command Registry paths, so the owner must account for every location and coordinate activation through the listed Registries during the migration. Use the same Registry arguments for Apply, recovery and rollback. Store the Registry and private installer state in separate directories.
 
 ```sh
 flightcheck upgrade preview /path/to/project
@@ -307,7 +307,7 @@ The [qualification record](https://github.com/spring-labs-inc/FlightCheck/blob/m
 
 ## Branded skills, discovery and upgrades
 
-Successful Apply adds four project skills per selected client: `.agents/skills/<name>/` for Codex and `.claude/skills/<name>/` for Claude. Before project Apply, the optional user-scope `flightcheck-init` bootstrap may be the only FlightCheck skill available.
+Successful Apply adds project skills for each selected client: `.agents/skills/<name>/` for Codex and `.claude/skills/<name>/` for Claude. Before project Apply, the optional user-scope `flightcheck-init` bootstrap may be the only FlightCheck skill available.
 
 | Skill | Codex | Claude | Purpose |
 | --- | --- | --- | --- |
@@ -315,8 +315,9 @@ Successful Apply adds four project skills per selected client: `.agents/skills/<
 | `flightcheck` | `$flightcheck` | `/flightcheck` | Start or resume a flight. |
 | `flightcheck-audit` | `$flightcheck-audit` | `/flightcheck-audit` | One read-only investigation with complete private HTML/JSON reports, links and ordered actions. |
 | `flightcheck-card` | `$flightcheck-card` | `/flightcheck-card` | Open or recover an existing flight card. |
+| `flightcheck-benchmark` | `$flightcheck-benchmark` | `/flightcheck-benchmark` | Plan, run, and review benchmark trials. Available starting in 0.2.1. |
 
-After Apply succeeds and `flightcheck doctor .` reports `ready_for_client_probe`, start a fresh chat rooted at the configured project. Type `$` (Codex) or `/` (Claude) and verify the four project skills before starting the first flight. `flightcheck` keeps the configured activation. Init, audit and card recovery are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
+After Apply succeeds and `flightcheck doctor .` reports `ready_for_client_probe`, start a fresh chat rooted at the configured project. Type `$` (Codex) or `/` (Claude) and verify the skills provided by the installed version before starting the first flight. `flightcheck` keeps the configured activation. Init, audit and card recovery are explicit-only: Claude adapters set `disable-model-invocation: true`, and Codex adapters include `agents/openai.yaml` with `allow_implicit_invocation: false`. Menu presentation differs between clients and versions. Record what you actually observe; a metadata check is not native menu verification.
 
 In that fresh chat, invoke `flightcheck-init` and choose a setting from the menu to review or update it. Each review returns to the menu. Choose **EXIT** when finished, then open a fresh chat for the first flight.
 
@@ -432,7 +433,7 @@ If Apply is blocked, use the
 same approved saved plan in a normal terminal, then run
 `flightcheck doctor /path/to/project` after Apply succeeds. Setup verification
 is complete when doctor reports `ready_for_client_probe`. In a fresh project
-chat, confirm discovery of all four project skills.
+chat, confirm discovery of the skills provided by the installed version.
 
 - **GitHub CLI:** install the exact canonical path from a clean, reviewed local FlightCheck checkout:
 

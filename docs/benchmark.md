@@ -4,6 +4,8 @@ The benchmark answers two questions. Can FlightCheck run and retain evidence fro
 
 ## CLI and skill quickstart
 
+The `flightcheck benchmark` CLI and `flightcheck-benchmark` skill are available starting in FlightCheck 0.2.1.
+
 Run `flightcheck benchmark smoke --run-dir /absolute/private/smoke` or invoke
 `$flightcheck-benchmark` in Codex and `/flightcheck-benchmark` in Claude. The
 provider-free smoke uses a synthetic transport with the same client adapters,

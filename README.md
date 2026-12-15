@@ -66,13 +66,13 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
    If you downloaded a ZIP and Git reports not a git repository, clone the repository from GitHub and change into the folder Git creates.
 
 
-2. **Install FlightCheck.** Choose one installation method.
+2. **Install or update the FlightCheck CLI.** If it’s already installed, [update it below](#update-flightcheck). For a fresh install, choose one method.
 
    **PyPI (recommended).** Use Python 3.9 or later.
 
    ```sh
    python3 -m venv "$HOME/.local/share/flightcheck/tool"
-   "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install flightcheck
+   "$HOME/.local/share/flightcheck/tool/bin/python" -m pip install --index-url https://pypi.org/simple flightcheck
    export PATH="$HOME/.local/share/flightcheck/tool/bin:$PATH"
    ```
 
@@ -80,14 +80,18 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
    ```sh
    brew tap spring-labs-inc/tap
+   brew cat spring-labs-inc/tap/flightcheck
    brew trust --formula spring-labs-inc/tap/flightcheck
-   brew info spring-labs-inc/tap/flightcheck
    brew install spring-labs-inc/tap/flightcheck
    ```
 
    Run `flightcheck --version` to confirm the command is available before continuing.
 
-3. **Set up your project.** Run this from your project’s top-level folder.
+3. **Set up or upgrade your project.**
+
+   **Already using FlightCheck in this project?** With FlightCheck 0.2.1 or later installed, run `flightcheck upgrade preview .` from the project root. Review the plan, then follow the [project upgrade steps](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#upgrade-a-configured-project) to apply it and verify with `flightcheck doctor .`.
+
+   **New to FlightCheck in this project?** Run this from the project root.
 
    ```sh
    flightcheck init .
@@ -103,7 +107,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 
 4. **Review your settings.** Open your project in Codex or Claude Code and start a fresh chat. Use `$flightcheck-init` in Codex or `/flightcheck-init` in Claude. Choose a setting to review or update, then select **EXIT** when finished.
 
-5. **Start your first flight.** After reviewing your settings, open a fresh chat in the same project. Type `$` in Codex or `/` in Claude to check that the four skills below appear.
+5. **Start your first flight.** After reviewing your settings, open a fresh chat in the same project. Type `$` in Codex or `/` in Claude to check that `flightcheck` appears.
 
    Use `$flightcheck start #42` in Codex or `/flightcheck start #42` in Claude. Replace `#42` with your issue number.
 
@@ -117,17 +121,18 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 | `flightcheck` | Start or resume a development flight through checks, review, and authorized delivery. | `$flightcheck` | `/flightcheck` |
 | `flightcheck-audit` | Inspect branches and worktrees and save private reports with recommendations. Read-only. | `$flightcheck-audit` | `/flightcheck-audit` |
 | `flightcheck-card` | Reopen or recover an existing flight's status card. | `$flightcheck-card` | `/flightcheck-card` |
+| `flightcheck-benchmark` | Plan, run, and review benchmark trials. Available starting in 0.2.1. | `$flightcheck-benchmark` | `/flightcheck-benchmark` |
 
 If the skills are missing, see [setup troubleshooting](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#troubleshooting).
 
 ## Update FlightCheck
 
-Update the CLI using the same method you used to install it.
+Update the CLI using the same method you used to install it. If your project is already configured, [upgrade it separately](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md#upgrade-a-configured-project).
 
 **PyPI** — use the Python from your FlightCheck tool environment.
 
 ```sh
-"$HOME/.local/share/flightcheck/tool/bin/python" -m pip install --upgrade flightcheck
+"$HOME/.local/share/flightcheck/tool/bin/python" -m pip install --index-url https://pypi.org/simple --upgrade flightcheck
 ```
 
 **Homebrew**
@@ -148,7 +153,7 @@ Run `flightcheck --version` to confirm the CLI version.
 | [Verdict](https://github.com/spring-labs-inc/FlightCheck/blob/main/workflow/docs/development-workflow.md#landing) | Understand verdicts and the rules for landing a change or returning for repair. |
 | [Lifecycle](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/flight-lifecycle.md) | Understand checkout retention, handoff, and authorized cleanup. |
 | [Setup](https://github.com/spring-labs-inc/FlightCheck/blob/main/setup/README.md) | Configure Codex CLI, Codex Desktop, Claude Desktop, or Claude Code and verify the installation. |
-| [Benchmarks](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/benchmark.md) | Read results and reproduce the pinned trials. |
+| [Benchmarks](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/benchmark.md) | Read results and reproduce the pinned trials. The `flightcheck benchmark` CLI is available starting in 0.2.1. |
 | [Contributing](https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md) | Read the contribution policy and FlightCheck's fast, affected and comprehensive contributor checks. |
 
 ## License and commercial use

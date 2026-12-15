@@ -341,13 +341,13 @@ def test_readme_setup_and_named_issue_examples():
     readme = (PRODUCT / "README.md").read_text()
     get_started = readme.split("## Get started", 1)[1].split("## Guides", 1)[0]
     quickstart, skills = get_started.split("**Available skills**", 1)
-    install_at = quickstart.index("pip install flightcheck")
+    install_at = quickstart.index("pip install --index-url https://pypi.org/simple flightcheck")
     init_at = quickstart.index("flightcheck init .", install_at)
     verified = re.compile(r"`Setup verified\.?`").search(quickstart, init_at)
     assert verified is not None
     doctor_at = quickstart.index("flightcheck doctor .", verified.end())
     ready_at = quickstart.index("`ready_for_client_probe`", doctor_at)
-    discovery = re.compile(r"\bfour (?:FlightCheck )?skills\b").search(quickstart, ready_at)
+    discovery = re.compile(r"check that `flightcheck` appears").search(quickstart, ready_at)
     assert discovery is not None
     assert "approve" in quickstart[init_at:verified.start()]
     assert "fresh" in quickstart[ready_at:discovery.start()].lower()
