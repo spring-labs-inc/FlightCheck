@@ -162,7 +162,8 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
     def stop_owned_pid(self, pid):
         if not isinstance(pid, int):
             return
-        observed = subprocess.run(["ps", "-p", str(pid), "-o", "uid=", "-o", "command="],
+        # Process ownership depends on the fixture path beyond the terminal width.
+        observed = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "command="],
                                   capture_output=True, text=True).stdout.strip().split(maxsplit=1)
         if len(observed) != 2 or observed[0] != str(os.geteuid()) or str(self.area) not in observed[1]:
             return
@@ -456,7 +457,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                     if all(isinstance(pid, int) and pid > 0 for pid in pids):
                         owned = True
                         for pid in pids:
-                            observed = subprocess.run(["ps", "-p", str(pid), "-o", "uid=", "-o", "command="],
+                            observed = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "command="],
                                                       capture_output=True, text=True).stdout.strip().split(maxsplit=1)
                             owned = owned and len(observed) == 2 and observed[0] == str(os.geteuid()) and str(self.area) in observed[1]
                         if owned:

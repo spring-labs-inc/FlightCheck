@@ -235,7 +235,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             pid = record.get('supervisor_pid')
             if not pid:
                 continue
-            probe = subprocess.run(['ps', '-p', str(pid), '-o', 'uid=', '-o', 'args='],
+            probe = subprocess.run(['ps', '-ww', '-p', str(pid), '-o', 'uid=', '-o', 'args='],
                                    capture_output=True, text=True)
             fields = probe.stdout.strip().split(maxsplit=1)
             if (len(fields) == 2 and fields[0] == str(os.geteuid())
