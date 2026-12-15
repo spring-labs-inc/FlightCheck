@@ -126,7 +126,7 @@ class SSHProfileTests(unittest.TestCase):
         for path in (self.root/'connector-state').glob('connections/*/connection.json'):
             pid = json.loads(path.read_text()).get('pid')
             if pid:
-                probe = subprocess.run(['ps', '-p', str(pid), '-o', 'uid=', '-o', 'args='],
+                probe = subprocess.run(['ps', '-ww', '-p', str(pid), '-o', 'uid=', '-o', 'args='],
                                        capture_output=True, text=True)
                 fields = probe.stdout.strip().split(maxsplit=1)
                 if (len(fields)==2 and fields[0]==str(os.geteuid())

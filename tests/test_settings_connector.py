@@ -270,7 +270,7 @@ class SettingsCLIContractTests(unittest.TestCase):
                 # This exact PID was spawned by this fixture's prepare call;
                 # verify its private binding before terminating only that child.
                 pid=endpoint['pid']
-                process=subprocess.run(['ps','-p',str(pid),'-o','command='],capture_output=True,text=True,timeout=5)
+                process=subprocess.run(['ps','-ww','-p',str(pid),'-o','command='],capture_output=True,text=True,timeout=5)
                 expected=str(endpoint_file.with_name('session.json'))
                 if process.returncode==0 and '--serve-project-binding '+expected in process.stdout:
                     os.kill(pid,signal.SIGTERM)

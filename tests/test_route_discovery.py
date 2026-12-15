@@ -237,7 +237,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             for path in (root / "browser-state").glob("connections/*/connection.json"):
                 row = json.loads(path.read_text()); pid = row.get("supervisor_pid")
                 if pid:
-                    probe = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True)
+                    probe = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "args="], capture_output=True, text=True)
                     if str(root / "browser-state") in probe.stdout:
                         try: os.kill(pid, signal.SIGTERM)
                         except ProcessLookupError: pass
@@ -245,7 +245,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                 for line in records.read_text().splitlines():
                     row = json.loads(line)
                     if "-N" in row["args"]:
-                        probe = subprocess.run(["ps", "-p", str(row["pid"]), "-o", "args="], capture_output=True, text=True)
+                        probe = subprocess.run(["ps", "-ww", "-p", str(row["pid"]), "-o", "args="], capture_output=True, text=True)
                         if str(script) in probe.stdout:
                             try: os.kill(row["pid"], signal.SIGTERM)
                             except ProcessLookupError: pass
