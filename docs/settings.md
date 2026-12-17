@@ -349,19 +349,63 @@ preview --changes FILE --expected-revision SHA --reference OWNER_REFERENCE` and
 
 ### Runtime reconciliation
 
+The configured project's existing Python is selected and confirmed in the
+shared [#80 configuration model](https://github.com/spring-labs-inc/FlightCheck/issues/80),
+`.flightcheck/project.json`. For a packaged installation, `.flightcheck/distribution.json`
+records the requested absolute path, resolved executable path, SHA-256 of that
+file, and observed platform, Python version, `sys.prefix`, `sys.base_prefix`
+and `sys.executable`. The selected interpreter stays independent of the global
+FlightCheck tool environment. Global tool replacement or removal leaves the
+configured project runtime, project dependencies and installed project files in
+place. Setup does not install project dependencies, activate an environment or
+alter the project's PATH.
+
 Structural Settings operations never execute a configured interpreter, including
-an unavailable pin. An executable whose bytes changed blocks ordinary updates.
-Only this separate explicitly authorized terminal operation probes and reconciles
-the existing runtime; it installs nothing:
+an unavailable pin. A changed executable blocks ordinary configuration updates
+and package upgrades. Packaged Doctor and local card commands compare the recorded
+executable identity before probing or launching the project interpreter. A
+missing or physically changed executable fails with recovery guidance, without
+selecting another interpreter from PATH. Doctor additionally verifies the installed
+helpers and card HTTP smoke check. A successful card operation establishes the
+observed helper execution and card result for that invocation.
+
+The identity observation is deliberately limited: the executable hash does not
+authenticate the full standard library, dependencies, virtual-environment
+configuration, environment variables such as `PYTHONHOME` or `PYTHONPATH`, or
+operating system behavior. A launcher or wrapper can also depend on other files.
+A project must record relevant environment inputs and dependencies in its own
+check configuration and evidence fingerprints where they affect the result.
+
+For a missing or drifted pin, obtain the saved revision without probing the
+interpreter using `flightcheck inspect /path/to/project` (the configuration
+revision). Use the separate existing terminal operation to select an existing
+Python. Runtime preview checks that revision and owner reference before probing
+the proposed interpreter. Review the external plan and explicitly authorize
+Apply. A stale preview, inconsistent persisted configuration, or unauthorized
+application fails without publishing new configuration or installing anything:
 
 ```sh
-python3 -B setup/install.py config runtime-preview /path/to/project \
+flightcheck config runtime-preview /path/to/project \
   --python /approved/existing/python --execute-approved-runtime \
   --expected-revision CURRENT_SHA256 --reference /private/runtime-decision.json \
   --plan /private/runtime-plan.json
-python3 -B setup/install.py config apply /path/to/project \
+flightcheck config apply /path/to/project \
   --apply /private/runtime-plan.json --execute-approved-runtime
+flightcheck doctor /path/to/project
 ```
+
+Direct-source setup also records a chosen path and observed Python version in
+`project.json` and the installed verifier uses that path. A source-only
+installation has no packaged distribution executable-hash pin, so this packaged
+pin reconciliation operation requires an existing distribution pin. The source
+setup separately supports explicit reviewed plan/apply from a pinned checkout.
+This runtime contract does not introduce a migration for those installations.
+
+Plugin installation adapters (#226 Claude Code and #227 Codex) retain ownership
+of client discovery, installation and integration. They consume the existing
+#80 shared project configuration and explicit setup and runtime reconciliation
+flow for the packaged runtime; the adapter does not maintain its own independent
+project interpreter selection or modify project dependencies.
 
 ### Existing pinned installations
 
