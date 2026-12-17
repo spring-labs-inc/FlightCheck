@@ -139,7 +139,17 @@ class StatusHandler(BaseHTTPRequestHandler):
             try:
                 route_mode = route_path.lstat().st_mode
             except FileNotFoundError:
-                # A standalone task publication has no project preference.
+                # A genuinely standalone publication can follow system colors.
+                # Losing a previously observed or privately registered route
+                # leaves the project preference unknown.
+                if getattr(self.server, "appearance_route_observed", False):
+                    return unavailable
+                for name in ("monitor.json", "settings-session.json"):
+                    try:
+                        (route_path.parent / name).lstat()
+                        return unavailable
+                    except FileNotFoundError:
+                        continue
                 return {"browser_settings_enabled": False, "card_theme": "system"}
             if not stat.S_ISREG(route_mode):
                 return unavailable
@@ -147,6 +157,7 @@ class StatusHandler(BaseHTTPRequestHandler):
             checkout = Path(route_info["checkout"])
             if not self.appearance_route_matches(route_info, checkout):
                 return unavailable
+            self.server.appearance_route_observed = True
             source = ROOT.parent / "src"
             if not (source / "flightcheck_cli/settings.py").exists():
                 source = ROOT.parent / "cli"

@@ -56,6 +56,14 @@ class CardAppearanceRecoveryTests(Fixture, unittest.TestCase):
                 unknown()
             self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#eff1f5")
 
+            # Once a valid configured route has been observed, complete
+            # disappearance is an outage, not a new standalone publication.
+            with self.missing(route_path):
+                unknown()
+                self.assertFalse(status()["browser_settings_enabled"])
+                self.assertNotIn("browser_settings_url", status())
+            self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#eff1f5")
+
             # Missing data in a previously configured project is unavailable.
             with self.missing(root / ".flightcheck/project.json"):
                 unknown()
@@ -127,3 +135,20 @@ class CardAppearanceRecoveryTests(Fixture, unittest.TestCase):
             self.assertIsNone(status()["card_appearance"])
             self.assertEqual(css(), ":root { color-scheme: dark; }\n")
             self.assertEqual(snapshot.read_bytes(), original)
+
+    def test_registered_card_without_route_is_not_standalone(self):
+        self.write_palette("#112233", "#eeeeee")
+        with self.listener() as (route, snapshot):
+            standalone = json.loads(self.endpoint(route + "status.json")[0])
+            self.assertEqual(standalone["card_appearance"]["colors"]["canvas"], "#112233")
+
+        # On a restarted listener, the existing private registration still
+        # distinguishes this card from a never-registered standalone example.
+        monitor = self.home / "monitor.json"
+        monitor.write_text(json.dumps({"task": "appearance-test", "checkout": str(self.home),
+                                       "directory": str(self.home), "token": "synthetic-monitor"}))
+        with self.listener() as (route, snapshot):
+            data = json.loads(self.endpoint(route + "status.json")[0])
+            self.assertNotIn("card_appearance", data)
+            self.assertFalse(data["browser_settings_enabled"])
+            self.assertEqual(self.endpoint(route + "appearance.css")[0], ":root { color-scheme: dark; }\n")

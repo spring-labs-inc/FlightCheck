@@ -369,8 +369,6 @@ function renderAppearance(appearance) {
     if (colors) root.style.setProperty(token, "transparent");
     else root.style.removeProperty(token);
   }
-  if (colors) root.style.setProperty("--theme-link-color", "var(--primary)");
-  else root.style.removeProperty("--theme-link-color");
   root.style.colorScheme = appearance?.mode ?? "dark";
   const initial = byId("initial-appearance");
   if (initial) initial.disabled = true;

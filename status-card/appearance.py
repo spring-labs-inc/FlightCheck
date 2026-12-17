@@ -165,4 +165,4 @@ def stylesheet(appearance):
     colors = appearance["colors"]
     values = "; ".join(f"--{name}: {color}" for name, color in colors.items())
     return (f":root {{ color-scheme: {appearance['mode']}; --theme-hero-tint: transparent; "
-            f"--theme-hero-glow: transparent; --theme-link-color: var(--primary); {values}; }}\n").encode()
+            f"--theme-hero-glow: transparent; {values}; }}\n").encode()

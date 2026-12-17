@@ -79,6 +79,5 @@
 .identity-copy-toast[data-fading="true"] { opacity:0; }
 
 .observation-detail p { overflow-wrap:anywhere; }
-.status-appearance .work-link-item .work-link-select { color:var(--theme-link-color, inherit); }
 .status-appearance .task-card .gate-state:is([data-state="stale"],[data-state="interrupted"],[data-state="unavailable"]) { color:var(--attention); }
 .status-appearance .task-card .gate-state[data-state="cancelled"] { color:var(--danger); }
