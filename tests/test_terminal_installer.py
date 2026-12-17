@@ -1488,9 +1488,10 @@ with installer() as (_,root,*rest):
             _, drift_marker = self.runtime_wrapper("drift", alternative, launcher=selected)
             diagnostic = self.ordinary_config_preview(revision, expected=1)
             self.assertIn("explicit reconciliation required", diagnostic["error"])
-            self.assertIn("runtime-preview", diagnostic["error"])
         before = self.files()
         preview = self.runtime_preview(alternative, revision)
+        if not missing:
+            self.assertIn("runtime-preview", diagnostic["error"])
         self.assertEqual(preview["expected_revision"], revision)
         self.assertEqual(preview["configuration"]["python"], str(alternative))
         self.assertEqual(preview["runtime_reconciliation"]["identity"]["requested"], str(alternative))

@@ -372,7 +372,8 @@ observed helper execution and card result for that invocation.
 The identity observation is deliberately limited: the executable hash does not
 authenticate the full standard library, dependencies, virtual-environment
 configuration, environment variables such as `PYTHONHOME` or `PYTHONPATH`, or
-operating system behavior. A launcher or wrapper can also depend on other files.
+operating system behavior. A launcher or wrapper can also depend on other files. The checks do not provide an
+atomic guarantee against simultaneous external replacement of an executable.
 A project must record relevant environment inputs and dependencies in its own
 check configuration and evidence fingerprints where they affect the result.
 

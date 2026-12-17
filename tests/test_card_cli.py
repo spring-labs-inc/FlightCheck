@@ -124,9 +124,9 @@ class CardCliTests(unittest.TestCase):
                 else:
                     result = self.cli("init", self.project, "--agent", "both", "--config", self.config,
                                       "--plan", self.plan_path, expected=1)
-                self.assertIn("Pinned runtime bytes changed", result["error"])
                 self.assertFalse(any(marker.exists() for marker in (selected_marker, drift_marker, alternative_marker)),
                                  "Refused drift must not start an interpreter, even for a probe")
+                self.assertIn("Pinned runtime bytes changed", result["error"])
                 self.assertEqual(self.files(), before)
 
     def test_installed_connect_needs_no_local_project_and_survives_cli_removal(self):

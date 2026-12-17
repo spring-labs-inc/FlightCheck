@@ -125,7 +125,7 @@ def verify_runtime(config, pin, root):
         raise ValueError("Pinned project Python changed; no replacement was selected. " + RUNTIME_RECONCILIATION)
 
 
-def installed_runtime_pin(module, root, state):
+def installed_runtime_pin(module, root, state, *, config_raw=None):
     """Bind the packaged pin to the installed configuration before execution."""
     raw, _ = tx.file_state(module, root, PIN)
     if raw is None:
@@ -133,7 +133,8 @@ def installed_runtime_pin(module, root, state):
     pin = json.loads(raw)
     if pin["source_revision"] != state["source"]["revision"]:
         raise ValueError("Distribution pin and installed source disagree")
-    config_raw = module.safe_path(root, module.CONFIG).read_bytes()
+    if config_raw is None:
+        config_raw = module.safe_path(root, module.CONFIG).read_bytes()
     if sha(config_raw) != state["files"][module.CONFIG]["sha256"]:
         raise ValueError("Modified installed component: " + module.CONFIG)
     verify_runtime(json.loads(config_raw), pin["runtime"], root)
@@ -712,7 +713,8 @@ def doctor(module, root):
     result = installed.verify(root, installed.load_manifest())
     if pin is not None:
         # Detect a changed observation during the installed smoke check as well.
-        installed_runtime_pin(module, root, state)
+        if installed_runtime_pin(module, root, state) != pin:
+            raise ValueError("Distribution pin changed during verification")
         result["distribution"] = pin
     return result
 
@@ -747,6 +749,8 @@ def doctor_during_apply(module, root):
     # The active journal is expected here; never recursively enter doctor/pending.
     state = module.read_state(root)
     pin = installed_runtime_pin(module, root, state)
+    if pin is None:
+        raise ValueError("Distribution pin missing during installation verification")
     result = module.verify(root, module.load_manifest())
     if installed_runtime_pin(module, root, state) != pin:
         raise ValueError("Project runtime changed during installation")
@@ -808,7 +812,9 @@ def configuration_integrity(module, root, preimages=None, *, allow_runtime_drift
     config = json.loads(read(module.CONFIG))
     pin_raw = read(PIN)
     pin = json.loads(pin_raw) if pin_raw is not None else None
-    if pin:
+    if pin_raw is not None:
+        if not isinstance(pin, dict) or not pin:
+            raise ValueError("Invalid distribution pin")
         runtime_structure(config, pin["runtime"], allow_drift=allow_runtime_drift)
         if pin["source_revision"] != state["source"]["revision"]:
             raise ValueError("Pinned source changed; explicit reconciliation required")

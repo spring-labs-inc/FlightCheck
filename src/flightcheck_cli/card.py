@@ -43,8 +43,9 @@ def execute(action, project, arguments):
             if name.startswith(".flightcheck/status-card/") or name in (module.CONFIG, ".flightcheck/docs/flightcheck-wordmark-tm-dark.svg"):
                 if sha(module.safe_path(root, name).read_bytes()) != record["sha256"]:
                     raise ValueError("Modified required status-card component: " + name)
-        config = json.loads(module.safe_path(root, module.CONFIG).read_text())
-        installed_runtime_pin(module, root, state)
+        config_raw = module.safe_path(root, module.CONFIG).read_bytes()
+        config = json.loads(config_raw)
+        installed_runtime_pin(module, root, state, config_raw=config_raw)
         env = dict(os.environ)
         env.setdefault("FLIGHTCHECK_STATE_DIR", str(Path(config["evidence_dir"]) / "status-card"))
         command = ([config["python"], "-B", str(root / ".flightcheck/status-card/recovery.py"),
