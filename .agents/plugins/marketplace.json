@@ -1,0 +1,20 @@
+{
+  "name": "flightcheck",
+  "interface": {
+    "displayName": "FlightCheck"
+  },
+  "plugins": [
+    {
+      "name": "flightcheck",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex/flightcheck"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+# Codex plugin maintenance and submission
+
+## Exact package identity
+
+- Plugin package root: `plugins/codex/flightcheck`.
+- Repository marketplace: `.agents/plugins/marketplace.json`; selector `flightcheck@flightcheck`.
+- Plugin version: `0.2.2`; reviewed compatible terminal CLI: published `flightcheck==0.2.2`. The CLI release source revision is `1b6796bb179e4244e96b816abf3884575d815d83`; the published wheel SHA-256 is `7a2ca7d999662158080c634f464d37ed60903b08376ba3ec409cf57d3257c797`. Verify against the official versioned release artifacts. The new plugin source commit and ZIP SHA-256 are separate from the CLI release identity.
+- License: `FSL-1.1-MIT` with the repository's exact license and `Copyright 2026 Jeff Maddocks` notice.
+
+The square icon uses the existing Spring symbol path from `docs/flightcheck-wordmark-tm-dark.svg` with a square background. Confirm the asset and publisher rights with the owner before public submission.
+
+Keep one portable root `plugin.json`, one explicit onboarding skill, and the checked-in package files. Build the public ZIP from the **reviewed, frozen plugin directory**, placing its contents directly at the archive root. Include the license, privacy notice and referenced assets. The repository marketplace entry is distributed separately and is outside the ZIP. Do not include Git metadata, private evidence, credentials, generated logs, cached copies or tool/installer environments. Store the ZIP, SHA-256, source revision and tree/file manifest in private release evidence and verify the archive bytes against the reviewed files and actual installed cache. The local marketplace and prospective public ZIP must use the same reviewed plugin bytes. Never replace a published package version with different bytes; increment the plugin version and qualify its declared CLI compatibility.
+
+## Qualification protocol
+
+- Validate the portable manifest, release and license identity, native marketplace resolution, image dimensions, and all package-relative paths. Review the onboarding skill's explicit-only policy and check that no canonical project skills, reviewers, hooks or installer are copied into the package.
+- Use a new disposable home, `CODEX_HOME`, external FlightCheck installer/registry/evidence storage, and a synthetic tracked Git repo. Capture native client version, local marketplace add/list/install, installed bytes, discovery, disable, update and uninstall. Compare configured project and private state digests before and after each lifecycle action, then verify the ordinary installed project workflow remains usable.
+- Verify supported FlightCheck CLI 0.2.2, missing CLI, incompatible versions, unsupported execution hosts, inspection, fresh setup preview/apply/doctor, configured project verification, refusal of stale approval and explicit upgrade preview/apply/doctor. Native skill activation and genuine model behavior require real local client trials.
+- On each supported client, run a small actual native flight including active project policy, verified independent reviewer permission boundaries, check and verdict bound to the current candidate, a rendered card, restart/resume and safe disposition. Change the candidate and verify stale evidence cannot authorize delivery. Inspect actual observations rather than claiming a surface from metadata validation or cache installation. Record unavailable credentials or UI separately; keep all unobserved native assertions pending.
+- Verify the local marketplace distribution even where public eligibility or portal access is unresolved. Qualification is separate from authorization to submit or publish.
+
+## Proposed public listing and review
+
+This is a skills-only plugin requiring a local executor, declared by `extensions.com.openai.requires_local_executor` in `plugin.json`. The [OpenAI desktop-only submission guide](https://developers.openai.com/plugins/deploy/desktop-only) documents the skills-only route. It also states that desktop-only public directory plugins are installed from ChatGPT desktop and usable in local threads. Local CLI marketplace installation is distinct from the public directory. No local MCP server is proposed, and MCP allowlisting, MCP test credentials and MCP demo recordings are outside this plugin's architecture.
+
+The [package guide](https://developers.openai.com/plugins/build/plugins), [submission guide](https://developers.openai.com/plugins/deploy/submission), and [publication guidelines](https://developers.openai.com/plugins/plugin-guidelines) establish the public format and eligibility checks. Before a submission:
+
+1. Confirm the owning OpenAI Platform project and organization, the submitter's organization-owner role or Apps Management Write permission, and the verified individual or business developer identity. Confirm actual contact and rights. Public directory identity must match the real verified publisher.
+2. Verify the public website, support, privacy and license URLs are accessible and accurate. The proposed privacy notice URL in the manifest points to the repository path and is pending its publication and accessibility check. Resolve any owner decisions and policy findings. The owner must confirm the handling and retention of support-email/ticket data and the process for access, correction and deletion requests. Confirm that the proposed `termsOfServiceURL` pointing to FSL is the intended software-terms reference for the listing, or provide the owner-approved applicable terms. The package includes no commerce functionality or external MCP authentication. Directory terms are for the owner to review and accept.
+3. Attach the exact reviewed ZIP, digest, proved client scope, retained original observations and the three README use cases. Obtain owner authorization for **submission** of that exact identity. After authorization, import it into the [OpenAI plugin portal](https://platform.openai.com/plugins), verify import and skills checks and resolve actual findings. If the desktop execution flag is unavailable for the account, contact the OpenAI representative for submission access and retain the working local marketplace path.
+4. Obtain separate owner authorization for **publication** after approved review and current exact package/listing readback. Publish only the approved version, then verify the public listing and fresh installation/discovery on the approved actual local client. Recheck eligibility and disclosure at every release.
+
+Owner-specific access, portal validation, public listing and publication are unverified until observed. When any prerequisite is missing, describe the exact blocker, preserve the local marketplace candidate and keep submission/publication pending.

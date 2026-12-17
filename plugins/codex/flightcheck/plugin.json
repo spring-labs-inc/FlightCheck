@@ -1,0 +1,45 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "flightcheck",
+  "version": "0.2.2",
+  "description": "Set up or inspect FlightCheck in a local Git project using the existing FlightCheck CLI and the project's development workflow.",
+  "author": {
+    "name": "Jeff Maddocks",
+    "url": "https://github.com/spring-labs-inc/FlightCheck",
+    "email": "jeff@springfinance.io"
+  },
+  "homepage": "https://github.com/spring-labs-inc/FlightCheck",
+  "repository": "https://github.com/spring-labs-inc/FlightCheck",
+  "license": "FSL-1.1-MIT",
+  "keywords": ["flightcheck", "development workflow", "project setup", "code review"],
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "FlightCheck",
+        "shortDescription": "Local development workflow",
+        "longDescription": "Inspect FlightCheck readiness in a local Git project, prepare an explicitly reviewed setup or project upgrade, and hand off to the project's installed FlightCheck skills for independent review and development evidence. Requires the separately installed FlightCheck CLI 0.2.2, Python 3.9+ on POSIX, Git, and a local execution session with access to the project. Project configuration and development activation require user decisions.",
+        "developerName": "Jeff Maddocks",
+        "category": "Developer Tools",
+        "capabilities": ["Local project readiness", "Setup guidance", "Project upgrade guidance"],
+        "websiteURL": "https://github.com/spring-labs-inc/FlightCheck",
+        "supportURL": "https://github.com/spring-labs-inc/FlightCheck/issues",
+        "privacyPolicyURL": "https://github.com/spring-labs-inc/FlightCheck/blob/main/plugins/codex/flightcheck/PRIVACY.md",
+        "termsOfServiceURL": "https://github.com/spring-labs-inc/FlightCheck/blob/main/LICENSE",
+        "defaultPrompt": [
+          "Check whether my local project is ready to use FlightCheck.",
+          "Help me preview FlightCheck setup for this Git project.",
+          "Help me preview an explicit upgrade of this configured FlightCheck project."
+        ],
+        "brandColor": "#141414",
+        "brandColorDark": "#FFFFFF",
+        "composerIcon": "./assets/icon.svg",
+        "logo": "./assets/icon.svg"
+      },
+      "onboardingSkill": "./skills/flightcheck-onboarding/SKILL.md",
+      "publication": {
+        "release_notes": "Initial skills-only onboarding for FlightCheck CLI 0.2.2."
+      }
+    }
+  }
+}

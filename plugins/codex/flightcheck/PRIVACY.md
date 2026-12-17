@@ -1,0 +1,15 @@
+# FlightCheck Codex plugin privacy notice
+
+FlightCheck is maintained by Jeff Maddocks. Contact `jeff@springfinance.io` for privacy questions or use the [repository issue tracker](https://github.com/spring-labs-inc/FlightCheck/issues) for non-sensitive support requests.
+
+The plugin includes local onboarding instructions and metadata. It has no hosted FlightCheck service, bundled MCP server, telemetry collector, or account system. Installing, enabling, disabling, or removing the plugin does not itself send your project or FlightCheck evidence to a FlightCheck operator service.
+
+When you explicitly invoke onboarding, the Codex client may access the project path, Git metadata, FlightCheck CLI version, setup configuration, tool output, and the subset of local files necessary for the requested setup. The separately installed FlightCheck CLI operates against the project you confirm. Its setup and upgrade previews and approved operations use private state, project files, evidence, and an existing project runtime. The installed FlightCheck workflow can run your configured project checks and independent reviewer tools and perform explicitly authorized Git or provider actions according to the project policy.
+
+The Codex/ChatGPT client and any model, Git, issue tracker, package source, or other provider you intentionally use process data under their own terms and privacy policies. Tool results or local file contents supplied to a model may leave the machine through the client. Keep secrets and sensitive evidence out of prompts, logs, and support issues; share only the information needed for the requested action. Installation and separate CLI upgrades may access your selected package source and repository host under your approved terminal action.
+
+Project workflow files, private evidence and Registry/installer data remain on the configured host under the project's retention and cleanup policy. Plugin uninstallation removes the plugin installation/cache through the Codex client; it does not remove project-local FlightCheck assets or private evidence. Manage those resources through their separately authorized project workflow and established retention decisions. The plugin does not collect these files for a separate FlightCheck service. For information about data the Codex or connected providers retain, consult those providers' privacy settings and policies.
+
+If you contact the maintainer by email or submit a GitHub issue, the contact and message contents are processed through those support channels. GitHub may display public issues to other users. Before public plugin submission, the owner must confirm the support-data retention period and the procedure for access, correction and deletion requests; these details are pending confirmation.
+
+This notice covers the FlightCheck plugin package and its local onboarding integration. Release and marketplace submission require the maintainer to publish and verify the accessible notice URL and identity before making the public listing available.
