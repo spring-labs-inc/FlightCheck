@@ -1,0 +1,18 @@
+{
+  "name": "flightcheck",
+  "owner": {
+    "name": "FlightCheck maintainers",
+    "url": "https://github.com/spring-labs-inc/FlightCheck"
+  },
+  "description": "FlightCheck project onboarding for Claude Code.",
+  "version": "0.2.2",
+  "plugins": [
+    {
+      "name": "flightcheck",
+      "source": "./plugins/claude/flightcheck",
+      "description": "Set up or inspect a FlightCheck project through its existing local CLI.",
+      "category": "development",
+      "tags": ["workflow", "code-review", "project-setup"]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "flightcheck",
+  "displayName": "FlightCheck",
+  "version": "0.2.2",
+  "description": "Explicit onboarding for FlightCheck projects in local Claude Code. Inspect, plan setup, or verify the installed workflow using the FlightCheck CLI.",
+  "author": {
+    "name": "Jeff Maddocks",
+    "url": "https://github.com/spring-labs-inc/FlightCheck"
+  },
+  "homepage": "https://github.com/spring-labs-inc/FlightCheck",
+  "repository": "https://github.com/spring-labs-inc/FlightCheck",
+  "license": "FSL-1.1-MIT",
+  "documentationUrl": "https://github.com/spring-labs-inc/FlightCheck/tree/main/plugins/claude/flightcheck",
+  "supportUrl": "https://github.com/spring-labs-inc/FlightCheck/issues",
+  "privacyPolicyUrl": "https://github.com/spring-labs-inc/FlightCheck/blob/main/plugins/claude/flightcheck/PRIVACY.md",
+  "keywords": [
+    "workflow",
+    "project-setup",
+    "code-review"
+  ],
+  "icon": "./assets/icon.png"
+}

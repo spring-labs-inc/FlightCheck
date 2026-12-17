@@ -1,0 +1,29 @@
+# Maintainer release and submission procedure
+
+This plugin is delivered from `plugins/claude/flightcheck` in the FlightCheck repository. Its marketplace entry is `.claude-plugin/marketplace.json` at the repository root. Version 0.2.2 is paired with the published FlightCheck CLI 0.2.2. The manifest is the plugin version authority. The marketplace version, documentation, onboarding skill's exact CLI pin, copied license and package tests must agree. The square listing icon is a PNG rendering of the existing white Spring symbol in `docs/flightcheck-wordmark-tm-dark.svg` centered on a dark background. Preserve a previously approved tag and its bytes; a changed plugin requires a new reviewed version and a recorded target CLI compatibility decision.
+
+## Candidate qualification
+
+For each candidate, retain the exact source commit or candidate identifier, SHA-256 digests of all package files and the packaged artifact, the CLI wheel's digest and source identity, installed versions, and the platform, client version, and tested surfaces. Distinguish an installed CLI from observed skill invocation and an actual rendered browser card. Keep qualification output outside the plugin directory.
+
+Run native strict validation from the repository root with the supported Claude Code version:
+
+```sh
+claude plugin validate --strict plugins/claude/flightcheck
+claude plugin validate --strict .claude-plugin/marketplace.json
+claude plugin validate --strict --profile directory plugins/claude/flightcheck
+```
+
+Use an isolated temporary Claude configuration and a disposable marketplace copy. Register it, install `flightcheck@flightcheck`, and inspect native component inventory. Confirm the plugin resolves to the exact reviewed package and the expected version. Exercise disable, enable, update and uninstall separately. Compare a configured fixture's files, owner policy, canonical skills, reviewer definitions, private state and evidence before and after. Test invocation in fresh local Claude Code sessions, including missing and incompatible CLI, a configured project, and explicit setup and approved upgrade paths. A blocked client or account remains an unqualified surface.
+
+The three scenarios in the README can use a disposable Git project with a simple tracked text file and no real user data. Use a synthetic owner policy, POSIX project Python, a private evidence directory, and `git diff --check` as the project check. Set up the actual FlightCheck CLI and apply the approved fixture plan. Exercise the existing canonical workflow to make a bounded text-file change. Retain the observed independent reviewer tool boundaries, current-candidate evidence and verdict, rendered status card, resume and disposition. For an upgrade scenario use an independently verified earlier CLI installation and reconcile all fixture flights first. Do not claim a first flight or independent reviewer approval from a manifest check. Do not substitute a fixture for a user's live project.
+
+## Separate marketplace and directory approvals
+
+For the owner-maintained GitHub marketplace, stage the exact reviewed plugin folder and marketplace entry. Provide the verified source identity and release evidence to the owner before requesting approval to publish repository changes. A local marketplace or archive is a candidate, not a public directory listing.
+
+For the [Anthropic directory](https://claude.com/docs/plugins/submit), verify that the owner has an eligible Claude account, the required organization or account role, and connected GitHub push access for the repository. Use the repository URL, `plugins/claude/flightcheck` path, and exact approved Git ref in the developer portal. Public release requires a public repository; private validation/submission requires the separately authorized source-upload and GitHub app prerequisites. Keep automatic publication disabled. Obtain owner approval before connecting accounts, uploading a private repository, submitting the verified package, changing repository visibility, or publishing a passing directory version. These are separate decisions. Retain portal validation and findings against the exact revision. Revalidate after every relevant modification. Follow the [pre-submission checklist](https://claude.com/docs/plugins/pre-submission-checklist), [directory policy](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy), and [directory terms](https://support.claude.com/en/articles/13145338-anthropic-software-directory-terms).
+
+Use the manifest and README for listing details. Confirm that all linked support, documentation and privacy URLs are reachable at the approved source. The owner must provide verified contact information, an accessible support channel, and accept required directory acknowledgements. Review privacy answers with the owner: the local workflow may read personal or sensitive project content, may store local plan and configuration data until removed by the owner, and relies on Claude's session data handling rather than a publisher-run data service. There are no declared connectors or plugin-operated destinations. The tool is intended for software developers. The owner's age-audience and account-specific declarations require confirmation. Provide the disposable fixture procedure and actual test results for directory review. If the directory requires a test account, arrange an appropriate authorized account rather than providing real credentials or personal project data.
+
+Record any material change to functionality, data practices, destinations or supported client surfaces and notify the directory as applicable. Verify the directory's review result against the exact approved version before requesting the separate publication approval. Maintain and address user or security reports through an owner-confirmed support channel.
