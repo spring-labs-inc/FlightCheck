@@ -102,7 +102,7 @@ function fill(id, rows, render) {
 }
 
 function stageRow([name, state], updatedAt, displayName = name) {
-  const marks = { completed: "✓", current: "", skipped: "-", pending: "·" };
+  const marks = { completed: "✓", current: "[", skipped: "-", pending: "·" };
   const row = element("li", "");
   const mark = element("span", marks[state]);
   mark.setAttribute("aria-hidden", "true");
@@ -111,9 +111,14 @@ function stageRow([name, state], updatedAt, displayName = name) {
   if (updatedAt) row.title = `Updated ${timeFormat.format(new Date(updatedAt))}`;
   if (state === "current") row.setAttribute("aria-current", "step");
   displayName = ({"Interactive UI Approval":"UI Approval", "Independent Code Review":"Code Review", "Skeptical Evidence Review":"Evidence Review"})[displayName] ?? displayName;
-  const label = state === "current" ? `[ ${displayName} ]` : displayName;
   const status = element("span", ` (${state})`, "visually-hidden");
-  const description = element("span", label);
+  const description = element("span", "", "stage-description");
+  description.append(element("span", displayName, "stage-name"));
+  if (state === "current") {
+    const closing = element("span", "]", "stage-closing-mark");
+    closing.setAttribute("aria-hidden", "true");
+    description.append(closing);
+  }
   description.append(status);
   row.append(mark, description);
   return row;
@@ -342,6 +347,36 @@ function renderExecution(data, lastKnown = false) {
   setText("identity-context", state);
 }
 
+const appearanceTokens = ["canvas", "panel", "raised", "ink", "muted", "cyan", "warn", "good",
+  "attention", "failed", "selection", "frame", "line"];
+let lastAppearance;
+
+function renderAppearance(appearance) {
+  // An absent projection can mean the committed Settings read is unavailable.
+  // Null is an observed built-in Default, including system palette loss.
+  if (appearance === undefined) return;
+  const colors = appearance?.colors;
+  if (appearance !== null && (!["dark", "light"].includes(appearance?.mode)
+      || !appearanceTokens.every(token => /^#[0-9a-f]{6}$/i.test(colors?.[token])))) return;
+  const signature = appearance === null ? "default" : JSON.stringify([appearance.mode, ...appearanceTokens.map(token => colors[token])]);
+  if (signature === lastAppearance) return;
+  const root = document.documentElement;
+  for (const token of appearanceTokens) {
+    if (colors) root.style.setProperty("--" + token, colors[token]);
+    else root.style.removeProperty("--" + token);
+  }
+  for (const token of ["--theme-hero-tint", "--theme-hero-glow"]) {
+    if (colors) root.style.setProperty(token, "transparent");
+    else root.style.removeProperty(token);
+  }
+  if (colors) root.style.setProperty("--theme-link-color", "var(--primary)");
+  else root.style.removeProperty("--theme-link-color");
+  root.style.colorScheme = appearance?.mode ?? "dark";
+  const initial = byId("initial-appearance");
+  if (initial) initial.disabled = true;
+  lastAppearance = signature;
+}
+
 const pollInterval = 5000;
 const requestDeadline = 4500;
 const staleAfter = 30;
@@ -469,6 +504,7 @@ async function refresh() {
     }
     receivedAt = performance.now();
     lastSnapshot = data;
+    renderAppearance(data.card_appearance);
     const status = renderFreshness(data);
     closed = status.closed;
     const current = status.current && data.candidate && data.candidate === data.verdict_candidate && verdicts.has(data.verdict);

@@ -3,9 +3,11 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from appearance import resolve_appearance, stylesheet
 from task_details import issue_stages
 from task_status import read_task, task_path
 from progress import freshness_observation
@@ -69,6 +71,10 @@ class StatusHandler(BaseHTTPRequestHandler):
             if path == f"{route}status.json":
                 self.task_status()
                 return
+            if path == f"{route}appearance.css":
+                _, appearance = self.appearance_policy()
+                self.reply(200, stylesheet(appearance), "text/css; charset=utf-8")
+                return
             assets = {
                 route: ("task.html", "text/html; charset=utf-8"),
                 "/task.js": ("task.js", "text/javascript; charset=utf-8"),
@@ -112,18 +118,40 @@ class StatusHandler(BaseHTTPRequestHandler):
         if freshness is not None:
             snapshot["freshness"] = freshness
         snapshot.pop("tracked_flights", None)
-        try:
-            route_info = json.loads((self.server.task_file.parent / "reply-route.json").read_bytes())
-            import sys
-            source = ROOT.parent / "src"
-            if not (source / "flightcheck_cli/settings.py").exists(): source = ROOT.parent / "cli"
-            sys.path.insert(0, str(source))
-            from flightcheck_cli.settings import policy_projection
-            snapshot.update(policy_projection(Path(route_info["checkout"]), "http://" + self.headers["Host"]))
-        except (OSError, ValueError, KeyError, TypeError, ImportError):
-            snapshot["browser_settings_enabled"] = False
+        policy, appearance = self.appearance_policy("http://" + self.headers["Host"])
+        snapshot.update(policy)
+        if "card_theme" not in policy or policy["card_theme"] is not None:
+            snapshot["card_appearance"] = appearance
+        snapshot.pop("card_theme", None)
         status = 503 if snapshot["mode"] == "flight" and not snapshot["completeness"]["ready"] else 200
         self.json_status(snapshot, status)
+
+    def appearance_policy(self, origin=None):
+        policy = self.project_policy(origin)
+        preference = policy.get("card_theme", "system")
+        return policy, resolve_appearance(preference if preference is not None else "system")
+
+    def project_policy(self, origin):
+        try:
+            route_info = json.loads((self.server.task_file.parent / "reply-route.json").read_bytes())
+            checkout = Path(route_info["checkout"])
+            source = ROOT.parent / "src"
+            if not (source / "flightcheck_cli/settings.py").exists():
+                source = ROOT.parent / "cli"
+            if str(source) not in sys.path:
+                sys.path.insert(0, str(source))
+            from flightcheck_cli.settings import policy_projection
+            policy = policy_projection(checkout, origin)
+            if self.server.task_route != f"/task/{route_info.get('task')}/":
+                policy.pop("card_theme", None)
+            elif policy.get("configuration_pending") is True or (
+                    "project" in policy and not policy.get("configuration_revision")):
+                # A retained Settings transaction does not select another
+                # preference for an already open card.
+                policy["card_theme"] = None
+            return policy
+        except (OSError, ValueError, KeyError, TypeError, ImportError):
+            return {"browser_settings_enabled": False}
 
     def json_status(self, snapshot, status=200):
         body = json.dumps({**snapshot, "publicationPort": self.server.server_port}).encode()

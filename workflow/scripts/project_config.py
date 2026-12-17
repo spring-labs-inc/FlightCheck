@@ -19,7 +19,34 @@ CONFIG = ".flightcheck/project.json"
 SETTINGS_SCHEMA = 1
 PRIVATE_FILES = (CONFIG, ".flightcheck/docs/status.md")
 META = "_flightcheck"
-MUTABLE = {"browser_settings_enabled", "checkout_policy", "protected_branches", "default_branch", "checks", "resources", "status_sync",
+CARD_THEME_CHOICES = (
+    ("system", "System default"),
+    ("default", "Default"),
+    ("tokyo-night", "Tokyo Night"),
+    ("catppuccin", "Catppuccin"),
+    ("lumon", "Lumon"),
+    ("ethereal", "Ethereal"),
+    ("everforest", "Everforest"),
+    ("gruvbox", "Gruvbox"),
+    ("miasma", "Miasma"),
+    ("hackerman", "Hackerman"),
+    ("jade-horse", "Jade Horse"),
+    ("kanagawa", "Kanagawa"),
+    ("nord", "Nord"),
+    ("matte-black", "Matte Black"),
+    ("vantablack", "Vantablack"),
+    ("ristretto", "Ristretto"),
+    ("retro-82", "Retro 82"),
+    ("flexoki-light", "Flexoki Light"),
+    ("rose-pine", "Rose Pine"),
+    ("catppuccin-latte", "Catppuccin Latte"),
+    ("white", "White"),
+    ("last-horizon", "Last Horizon"),
+    ("lupine", "Lupine"),
+    ("solitude", "Solitude"),
+    ("starship", "Starship"),
+)
+MUTABLE = {"card_theme", "browser_settings_enabled", "checkout_policy", "protected_branches", "default_branch", "checks", "resources", "status_sync",
            "activation", "activation_reference", "required_runtimes", "preview", "cleanup_policy",
            "evidence_dir", "reviewer_access", "review_client", "delivery", "nit_tracker", "policy_reference"}
 PUBLIC = {"browser_settings_enabled", "checkout_policy", "protected_branches", "default_branch", "activation"}
@@ -169,6 +196,9 @@ def normalize(root, supplied, detected=None, origin="legacy", trusted_metadata=F
     value.setdefault("browser_settings_enabled", True)
     if type(value["browser_settings_enabled"]) is not bool:
         raise ValueError("browser_settings_enabled must be a boolean")
+    value.setdefault("card_theme", "system")
+    if not isinstance(value["card_theme"], str) or value["card_theme"] not in dict(CARD_THEME_CHOICES):
+        raise ValueError("card_theme must select System default, Default, or a bundled theme")
     value.setdefault("activation", "opt-in")
     value.setdefault("delivery", "No provider writes without owner approval")
     value.setdefault("python", detected.get("python"))
@@ -263,7 +293,7 @@ def normalize(root, supplied, detected=None, origin="legacy", trusted_metadata=F
     effective.update({"resources." + k: v for k, v in resources.items()})
     for key, field_value in effective.items():
         previous = old_meta.get("fields", {}).get(key)
-        scope = "project" if key in PUBLIC or key in ("resources", "status_sync", "cleanup_policy") or key.startswith("resources.") else "host"
+        scope = "project" if key in PUBLIC or key in ("resources", "status_sync", "cleanup_policy", "card_theme") or key.startswith("resources.") else "host"
         if key.startswith("resources.") and isinstance(field_value, str) and (Path(field_value).is_absolute() or field_value.startswith(("~/", "file:", "ssh:"))):
             scope = "host"
         value_sha = revision(encoded(field_value))
