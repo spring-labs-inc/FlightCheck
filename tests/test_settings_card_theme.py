@@ -91,3 +91,83 @@ class SettingsCardThemeTests(Fixture, unittest.TestCase):
             mixed = self.save(service, {"card_theme": "default", "preview": "Prove the scoped UI."})
             self.assertEqual(mixed["adoption"]["deferred"], [{"flight": "settings-flight", "reason": "Work needs a verified checkout on this host"}])
             self.assertEqual(registry.get("settings-flight")["grants"], before_record["records"][0]["grants"])
+
+
+    def test_appearance_preserves_outstanding_workflow_intents(self):
+        from test_project_settings import ProjectSettingsTests
+
+        fixture = ProjectSettingsTests()
+        self.addCleanup(fixture.doCleanups)
+        checks = lambda area: [{"name": "alpha", "command": fixture.command("before"), "phase": "cheap"}]
+        with fixture.installed_flight(checks) as (owner, _):
+            original = fixture.registry.get("fixture")
+            no_intent = fixture.save(owner, {"card_theme": "nord"})
+            self.assertEqual(no_intent["adoption"]["queued"], [])
+            self.assertEqual(fixture.registry.get("fixture"), original)
+
+            replacement = [{"name": "alpha", "command": fixture.command("after"), "phase": "authoritative"}]
+            workflow = fixture.save(owner, {"checks": replacement})
+            approved = fixture.registry.get("fixture")["pending_configuration"]
+            self.assertEqual(approved["revision"], workflow["revision"])
+
+            # A later failed workflow Save retains the prior actual canonical
+            # intent in history, while its own unmatched target stays pending.
+            with patch.object(owner.engine, "apply_plan", side_effect=OSError("fixture rejected later workflow")):
+                with self.assertRaisesRegex(ValueError, "original project restored"):
+                    fixture.save(owner, {"checks": [{"name": "other", "command": fixture.command("rejected"), "phase": "cheap"}]})
+            rejected = fixture.registry.get("fixture")["pending_configuration"]
+            self.assertNotEqual(rejected["revision"], workflow["revision"])
+            self.assertEqual(owner.read()["revision"], workflow["revision"])
+
+            with patch.object(owner.engine, "apply_plan", side_effect=OSError("fixture rejected appearance")):
+                with self.assertRaisesRegex(ValueError, "original project restored"):
+                    fixture.save(owner, {"card_theme": "catppuccin-latte"})
+            self.assertEqual(owner.read()["revision"], workflow["revision"])
+            self.assertEqual(owner.read()["values"]["card_theme"], "nord")
+
+            saved = fixture.save(owner, {"card_theme": "default"})
+            current = fixture.registry.get("fixture")
+            self.assertEqual(current["pending_configuration"]["revision"], saved["revision"])
+            self.assertEqual(current["pending_configuration"]["reference"], approved["reference"])
+            self.assertIn({"intent": approved, "outcome": "superseded"}, current["configuration_intents"])
+            self.assertIn({"intent": rejected, "outcome": "superseded"}, current["configuration_intents"])
+            self.assertEqual(current["configuration"], original["configuration"])
+            self.assertEqual(current["checkout_guard"], original["checkout_guard"])
+            self.assertEqual(current["grants"], original["grants"])
+
+            with patch.dict("os.environ", {"CODEX_THREAD_ID": "session-1"}):
+                result = fixture.guard.consume_project_settings(fixture.root, fixture.registry, "fixture")
+            self.assertEqual(result["configuration_revision"], saved["revision"])
+            adopted = fixture.registry.get("fixture")
+            self.assertEqual(adopted["configuration"]["values"]["checks"], replacement)
+            self.assertEqual(adopted["configuration"]["values"]["card_theme"], "default")
+            self.assertEqual(adopted["grants"], original["grants"])
+
+            with patch.object(owner.engine, "apply_plan", side_effect=OSError("fixture rejected another workflow")):
+                with self.assertRaisesRegex(ValueError, "original project restored"):
+                    fixture.save(owner, {"preview": "Rejected future policy."})
+            active_with_failed_intent = fixture.registry.get("fixture")
+            display_only = fixture.save(owner, {"card_theme": "tokyo-night"})
+            self.assertEqual(display_only["adoption"]["queued"], [])
+            self.assertEqual(fixture.registry.get("fixture"), active_with_failed_intent)
+
+        # A separate guard fixture retains its immutable lease and still carries
+        # the earlier workflow intent. No lease is removed to advance a test.
+        leased = ProjectSettingsTests()
+        self.addCleanup(leased.doCleanups)
+        with leased.installed_flight() as (owner, _):
+            workflow = leased.save(owner, {"preview": "Existing approved review guidance."})
+            frozen = leased.registry.get("fixture")
+            self.assertEqual(frozen["pending_configuration"]["revision"], workflow["revision"])
+            frozen["cleanup"]["frozen_binding"] = {"reservation": "preserve"}
+            leased.registry.save(frozen, expected_revision=leased.registry.read()["revision"])
+            appearance = leased.save(owner, {"card_theme": "default"})
+            after = leased.registry.get("fixture")
+            self.assertEqual(after["pending_configuration"]["revision"], appearance["revision"])
+            self.assertEqual(after["pending_configuration"]["reference"], frozen["pending_configuration"]["reference"])
+            self.assertEqual(after["cleanup"], frozen["cleanup"])
+            self.assertEqual(after["configuration"], frozen["configuration"])
+            with patch.dict("os.environ", {"CODEX_THREAD_ID": "session-1"}):
+                blocked = leased.guard.consume_project_settings(leased.root, leased.registry, "fixture")
+            self.assertEqual(blocked["configuration_adoption"], "deferred: existing delivery lease")
+            self.assertEqual(leased.registry.get("fixture"), after)

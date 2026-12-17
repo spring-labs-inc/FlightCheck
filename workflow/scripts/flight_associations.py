@@ -387,17 +387,23 @@ class Registry:
         self._unique(records)
         return {"revision": digest(raw), "records": records}
 
-    def queue_configuration(self, root, revision, reference, *, transaction_state, flight=None):
+    def queue_configuration(self, root, revision, reference, *, transaction_state, flight=None, carry_from_revision=None):
         """Pre-arm one Save using locators, never a competing values store.
 
         An interrupted/failed canonical transaction cannot satisfy the target
         revision. Retrying the same intent is idempotent; superseded intents are
         retained. Existing work, leases, history and authority stay unchanged.
+
+        A display-only Save can carry an already-committed workflow intent to
+        its next canonical revision without initiating a new adoption.
         """
         root = no_links(Path(root).resolve(strict=True))
         if not re.fullmatch(r"[0-9a-f]{64}", revision):
             raise AssociationError("Settings target must be a configuration revision")
         text(reference, "project settings decision")
+        if carry_from_revision is not None and (not isinstance(carry_from_revision, str)
+                                                or not re.fullmatch(r"[0-9a-f]{64}", carry_from_revision)):
+            raise AssociationError("Appearance carry requires the exact prior canonical revision")
         state = no_links(Path(transaction_state).resolve(strict=True))
         if state.name != digest(str(root).encode())[:24] or stat.S_IMODE(state.stat().st_mode) & 0o077:
             raise AssociationError("Settings intent needs this project's existing private transaction locator")
@@ -408,20 +414,44 @@ class Registry:
                 continue
             if repository_identity(root, original["repository"]["id"]) != original["repository"]:
                 continue
-            items = [original["checkout"], *original["children"]]
-            cleanup = original.get("cleanup", {})
-            reason = None
-            if not original.get("checkout_guard") or any(item.get("execution_host") != socket.gethostname() for item in items):
-                reason = "Work needs a verified checkout on this host"
-            elif cleanup.get("frozen_binding") or cleanup.get("frozen_delivery"):
-                reason = "An existing delivery or disposition lease is preserved"
-            elif any(row.get("kind") == "native_operation" for row in retained_artifacts(original)):
-                reason = "An unresolved native operation is preserved"
-            if reason:
-                deferred.append({"flight": original["flight"], "reason": reason}); continue
+            current = self.read()
+            record = next(row for row in current["records"] if row["flight"] == original["flight"])
+            if (record["lifecycle"]["state"] not in ("active", "paused", "review")
+                    or record["repository"] != original["repository"]):
+                continue
             intent = {"root": str(root), "revision": revision, "reference": reference, "host": socket.gethostname(),
                       "transaction": str(state)}
-            current = self.read(); record = next(row for row in current["records"] if row["flight"] == original["flight"])
+            if carry_from_revision is not None:
+                existing = record.get("pending_configuration")
+                if not existing or record["configuration"]["revision"] == carry_from_revision:
+                    continue
+                scope = ("root", "host", "transaction")
+                if any(existing.get(key) != intent[key] for key in scope):
+                    continue
+                # Only a revision that is still the actual canonical preimage
+                # can carry previously granted workflow authority. A later
+                # failed Save may have superseded this earlier valid intent.
+                prior = [existing, *[entry["intent"] for entry in reversed(record.get("configuration_intents", []))
+                                     if entry.get("outcome") == "superseded"]]
+                match = next((item for item in prior if item.get("revision") == carry_from_revision
+                              and all(item.get(key) == intent[key] for key in scope)), None)
+                if match is None:
+                    continue
+                intent["reference"] = text(match.get("reference"), "carried workflow decision")
+                # Retargeting an existing intent does not consume it or bypass
+                # any lease. The ordinary execution boundary still verifies it.
+            else:
+                items = [record["checkout"], *record["children"]]
+                cleanup = record.get("cleanup", {})
+                reason = None
+                if not record.get("checkout_guard") or any(item.get("execution_host") != socket.gethostname() for item in items):
+                    reason = "Work needs a verified checkout on this host"
+                elif cleanup.get("frozen_binding") or cleanup.get("frozen_delivery"):
+                    reason = "An existing delivery or disposition lease is preserved"
+                elif any(row.get("kind") == "native_operation" for row in retained_artifacts(record)):
+                    reason = "An unresolved native operation is preserved"
+                if reason:
+                    deferred.append({"flight": record["flight"], "reason": reason}); continue
             if record.get("pending_configuration") != intent:
                 prior = record.get("pending_configuration")
                 if prior:

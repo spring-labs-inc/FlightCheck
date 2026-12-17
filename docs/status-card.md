@@ -30,6 +30,8 @@ choose **Appearance → Theme**. Save Changes applies the theme to the project.
 Open task cards pick up the saved choice on their next successful five-second
 status refresh. Cancel changes discards your draft. A theme-only save leaves
 active workflow configuration, evidence, and Settings permissions in place.
+The editing page retains its established Settings appearance; the theme applies
+to task status cards.
 
 - **System default** uses the active palette on the system running FlightCheck
   when that system exposes a supported palette. A forwarded card uses the

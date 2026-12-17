@@ -1003,9 +1003,7 @@ def configuration_apply(module, root, reviewed, allow_runtime_execution=False, r
         if actual != reviewed:
             raise ValueError("Reviewed configuration plan is stale; preview again")
         adoption_result = {"queued": [], "deferred": []}
-        # Appearance is read from the committed project preferences on each
-        # card refresh. It is outside the active workflow adoption boundary.
-        if adoption and set(reviewed["changes"]) != {"card_theme"}:
+        if adoption:
             # This is inside the existing project transaction lock, after the
             # exact stale-plan check. A failed Save can leave only an unmatched
             # intent; it cannot publish another configuration or grant rights.
@@ -1014,7 +1012,12 @@ def configuration_apply(module, root, reviewed, allow_runtime_execution=False, r
                 raise ValueError("Explicit configuration-adapter update required for project settings adoption")
             locator = associations.Registry(configuration_registry(module, root, registry))
             target_revision = sha(module.project_model(root).encoded(reviewed["configuration"]))
-            adoption_result = locator.queue_configuration(root, target_revision, reviewed["reference"], transaction_state=private, flight=flight)
+            # Appearance is projected directly from committed preferences.
+            # Carry only earlier pending workflow decisions across an
+            # appearance-only revision, retaining their original authority.
+            carry = {"carry_from_revision": reviewed["expected_revision"]} if set(reviewed["changes"]) == {"card_theme"} else {}
+            adoption_result = locator.queue_configuration(root, target_revision, reviewed["reference"],
+                                                           transaction_state=private, flight=flight, **carry)
         def verify_configuration():
             configuration_integrity(module, root)
             model = configuration_model(module, root)
