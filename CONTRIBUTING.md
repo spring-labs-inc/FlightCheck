@@ -12,6 +12,45 @@ For licensing questions and commercial inquiries, contact [jeff@springfinance.io
 
 Fresh flights follow Plan → UI Approval → Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review → Final Verdict → PR & Merge. Make a lightweight interactive prototype and check its loading/interactions during Plan, then approve UI before full implementation. Non-UI work records explicit Not applicable; valid reuse and scoped owner waiver stay distinct. Keep historical flights on their captured order and renew approval only for affected material UI departures.
 
+## Local non-editable installation
+
+Use a clean contributor checkout and a fresh Python 3.11+ build environment with the pinned development tools. The importable package uses a `src/` layout and generated provenance resources. Editable installation (`pip install -e .`) is unsupported because the custom backend does not implement the PEP 660 editable build hooks. See the [maintainer backend and source identity decision](docs/maintainers/releasing.md#backend-and-source-identity).
+
+These commands build the direct wheel and sdist locally, then build a separate wheel from the unpacked sdist. Run them from the contributor checkout in a dedicated shell, choosing an existing Python 3.11+ executable and a private writable scratch location outside the source. The example uses `python3.13` and `/tmp`. No publication is involved.
+
+```sh
+set -eu
+umask 077
+source_dir=$(git rev-parse --show-toplevel)
+scratch=$(mktemp -d /tmp/flightcheck-build.XXXXXX)
+build_python=$(command -v python3.13)
+unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
+cd "$source_dir"
+"$build_python" -m venv "$scratch/build-tools"
+"$scratch/build-tools/bin/python" -m pip install -r requirements.dev.txt
+version=$("$scratch/build-tools/bin/python" -B -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')
+"$scratch/build-tools/bin/python" -B -m build --no-isolation --wheel --sdist --outdir "$scratch/dist"
+mkdir "$scratch/unpacked"
+cd "$scratch"
+tar -xf "$scratch/dist/flightcheck-$version.tar.gz" -C "$scratch/unpacked"
+PIP_NO_INDEX=1 "$scratch/build-tools/bin/python" -B -m build --no-isolation --wheel --outdir "$scratch/rebuilt" "$scratch/unpacked/flightcheck-$version"
+```
+
+Unpack only the sdist just produced by this local build. Install the two resulting wheels in separate fresh tool environments. The current working directory is the scratch directory, outside both the checkout and unpacked sdist, with `PYTHONPATH` excluded. Use each tool's full path to verify its installed package origin and CLI version.
+
+```sh
+for route in dist rebuilt; do
+    tool="$scratch/tool-$route"
+    wheel="$scratch/$route/flightcheck-$version-py3-none-any.whl"
+    "$build_python" -m venv "$tool"
+    "$tool/bin/python" -B -m pip install --no-index --no-deps "$wheel"
+    "$tool/bin/python" -I -B -c 'import flightcheck_cli, sys; from pathlib import Path; origin = Path(flightcheck_cli.__file__).resolve(); assert Path(sys.prefix).resolve() in origin.parents; print(origin)'
+    "$tool/bin/flightcheck" --version
+done
+```
+
+Repeat the isolated build and installation after changes to the packaged source. Preserve the exact wheel and sdist identities when recording a qualification run. Contributor installation and package inspection leave adopting projects unconfigured. To exercise a project, use the [explicit setup preview, apply and Doctor](setup/README.md#recommended-terminal-first-setup) in a disposable adopter with a separately selected project Python. The [Python and platform evidence](docs/maintainers/releasing.md#python-and-platform-evidence) distinguishes installed runtime compatibility from contributor tool requirements.
+
 ## Qualify a FlightCheck change
 
 For work on FlightCheck itself, follow AGENTS.md and use an isolated Python 3.11+ development environment with the pinned tools in requirements.dev.txt. These checks verify FlightCheck; adopting projects keep their own configured commands. Recorder tests invoke pytest, and HTTP/card checks need permission to bind an ephemeral port on 127.0.0.1. Build and installer checks create actual wheel/sdist artifacts and disposable offline installations. Keep their output, scratch state and mutable targets isolated from the source checkout and other flights.
