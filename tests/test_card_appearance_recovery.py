@@ -1,0 +1,129 @@
+"""Card appearance treats an unavailable committed preference as unknown."""
+
+from contextlib import contextmanager
+import json
+import time
+import unittest
+from urllib.parse import urlsplit
+
+import test_omarchy_card as appearance_tests
+from test_settings_authorization import Fixture
+
+
+class CardAppearanceRecoveryTests(Fixture, unittest.TestCase):
+    setUp = appearance_tests.OmarchyCardTests.setUp
+    listener = appearance_tests.OmarchyCardTests.listener
+    write_palette = appearance_tests.OmarchyCardTests.write_palette
+    endpoint = appearance_tests.OmarchyCardTests.endpoint
+
+    @contextmanager
+    def missing(self, path):
+        temporary = path.with_name(path.name + ".fixture-saved")
+        path.rename(temporary)
+        try:
+            yield
+        finally:
+            temporary.rename(path)
+
+    def test_http_retains_committed_theme_when_preference_is_unknown(self):
+        self.write_palette("#112233", "#eeeeee")
+        with self.config_fixture() as (_, root, engine, _, _, _), self.listener() as (route, snapshot):
+            service = self.service(engine, root)
+            self.save(service, {"card_theme": "catppuccin-latte"})
+            route_path = snapshot.with_name("reply-route.json")
+            valid_route = {"task": "appearance-test", "checkout": str(root), "host_url": route}
+            status = lambda: json.loads(self.endpoint(route + "status.json")[0])
+            css = lambda: self.endpoint(route + "appearance.css")[0]
+            original = snapshot.read_bytes()
+
+            # The normal low-level standalone publication can follow its system.
+            self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#112233")
+            route_path.write_text(json.dumps(valid_route))
+            self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#eff1f5")
+            self.assertIn("--canvas: #eff1f5", css())
+
+            def unknown():
+                data = status()
+                self.assertNotIn("card_appearance", data)
+                self.assertNotIn("card_theme", data)
+                self.assertEqual(data["task"], "appearance-test")
+                self.assertEqual(data["candidate"], "candidate-test")
+                self.assertEqual(css(), ":root { color-scheme: dark; }\n")
+                self.assertEqual(snapshot.read_bytes(), original)
+
+            # Card Settings engine fails before the canonical status reader.
+            with self.missing(root / ".flightcheck/install.py"):
+                unknown()
+            self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#eff1f5")
+
+            # Missing data in a previously configured project is unavailable.
+            with self.missing(root / ".flightcheck/project.json"):
+                unknown()
+            self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#eff1f5")
+
+            # An existing malformed configuration path is also unavailable.
+            configuration = root / ".flightcheck"
+            with self.missing(configuration):
+                configuration.symlink_to(self.home / "missing-settings")
+                try:
+                    unknown()
+                finally:
+                    configuration.unlink()
+
+            # Confirm a valid route can see its legitimate existing Settings
+            # connection before trying malformed and mismatched route metadata.
+            authority = service.authority
+            worker_origin = urlsplit(route).scheme + "://" + urlsplit(route).netloc
+            authority.register("fixture-editing", "http://127.0.0.1:49001",
+                               "http://127.0.0.1:49001/fixed-opener", time.time() + 300,
+                               entry_origin=worker_origin)
+            self.assertTrue(status()["browser_settings_enabled"])
+            self.assertIn("browser_settings_url", status())
+
+            # Existing wrong or unreadable routes are different from no route.
+            original_route = route_path.read_bytes()
+            try:
+                for broken in ('{"checkout":', json.dumps({**valid_route, "task": "different-task"}),
+                               json.dumps({**valid_route, "host_url": "http://127.0.0.1:1/task/appearance-test/"})):
+                    route_path.write_text(broken)
+                    unknown()
+                    data = status()
+                    self.assertFalse(data["browser_settings_enabled"])
+                    self.assertNotIn("browser_settings_url", data)
+                    self.assertNotIn("project", data)
+                route_path.unlink()
+                route_path.symlink_to(self.home / "missing-route.json")
+                unknown()
+            finally:
+                if route_path.is_symlink():
+                    route_path.unlink()
+                route_path.write_bytes(original_route)
+            self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#eff1f5")
+
+            # A failure of the editing-context lookup cannot erase the already
+            # verified canonical preference. No real browser profile is used.
+            authority_bytes = authority.path.read_bytes()
+            authority.path.write_text("{malformed fixture authority")
+            try:
+                data = status()
+                self.assertEqual(data["card_appearance"]["colors"]["canvas"], "#eff1f5")
+                self.assertFalse(data["browser_settings_enabled"])
+                self.assertNotIn("browser_settings_url", data)
+            finally:
+                authority.path.write_bytes(authority_bytes)
+
+            # A genuinely unconfigured, recorded project still follows its
+            # supported system instead of being treated as an unknown save.
+            bare = self.home / "unconfigured"
+            bare.mkdir()
+            self.config_git(bare, "init", "-q", "-b", "trunk")
+            route_path.write_text(json.dumps({**valid_route, "checkout": str(bare)}))
+            self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#112233")
+            route_path.write_bytes(original_route)
+            self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#eff1f5")
+
+            self.save(service, {"card_theme": "system"})
+            self.palette.unlink()
+            self.assertIsNone(status()["card_appearance"])
+            self.assertEqual(css(), ":root { color-scheme: dark; }\n")
+            self.assertEqual(snapshot.read_bytes(), original)

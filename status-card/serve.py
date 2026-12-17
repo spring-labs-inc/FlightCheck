@@ -3,6 +3,7 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import stat
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -120,7 +121,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         snapshot.pop("tracked_flights", None)
         policy, appearance = self.appearance_policy("http://" + self.headers["Host"])
         snapshot.update(policy)
-        if "card_theme" not in policy or policy["card_theme"] is not None:
+        if policy.get("card_theme") is not None:
             snapshot["card_appearance"] = appearance
         snapshot.pop("card_theme", None)
         status = 503 if snapshot["mode"] == "flight" and not snapshot["completeness"]["ready"] else 200
@@ -128,13 +129,24 @@ class StatusHandler(BaseHTTPRequestHandler):
 
     def appearance_policy(self, origin=None):
         policy = self.project_policy(origin)
-        preference = policy.get("card_theme", "system")
-        return policy, resolve_appearance(preference if preference is not None else "system")
+        preference = policy.get("card_theme")
+        return policy, resolve_appearance(preference) if preference is not None else None
 
     def project_policy(self, origin):
+        route_path = self.server.task_file.parent / "reply-route.json"
+        unavailable = {"browser_settings_enabled": False, "card_theme": None}
         try:
-            route_info = json.loads((self.server.task_file.parent / "reply-route.json").read_bytes())
+            try:
+                route_mode = route_path.lstat().st_mode
+            except FileNotFoundError:
+                # A standalone task publication has no project preference.
+                return {"browser_settings_enabled": False, "card_theme": "system"}
+            if not stat.S_ISREG(route_mode):
+                return unavailable
+            route_info = json.loads(route_path.read_bytes())
             checkout = Path(route_info["checkout"])
+            if not self.appearance_route_matches(route_info, checkout):
+                return unavailable
             source = ROOT.parent / "src"
             if not (source / "flightcheck_cli/settings.py").exists():
                 source = ROOT.parent / "cli"
@@ -142,16 +154,48 @@ class StatusHandler(BaseHTTPRequestHandler):
                 sys.path.insert(0, str(source))
             from flightcheck_cli.settings import policy_projection
             policy = policy_projection(checkout, origin)
-            if self.server.task_route != f"/task/{route_info.get('task')}/":
-                policy.pop("card_theme", None)
-            elif policy.get("configuration_pending") is True or (
-                    "project" in policy and not policy.get("configuration_revision")):
-                # A retained Settings transaction does not select another
-                # preference for an already open card.
+            if "card_theme" in policy and policy.get("configuration_revision"):
+                # A committed preference remains readable even when browser
+                # editing or the Settings navigation connection is unavailable.
+                return policy
+            elif ("project" in policy or "settings_unavailable_reason" in policy
+                  or self.appearance_project_configured(checkout)):
+                # A configured project's unavailable canonical preference is
+                # unknown. Do not overwrite an open card with a new choice.
                 policy["card_theme"] = None
+            else:
+                policy["card_theme"] = "system"
             return policy
         except (OSError, ValueError, KeyError, TypeError, ImportError):
-            return {"browser_settings_enabled": False}
+            return unavailable
+
+    @staticmethod
+    def appearance_project_configured(checkout):
+        directory = checkout / ".flightcheck"
+        try:
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                return True
+        except FileNotFoundError:
+            return False
+        for name in ("project.json", "installation.json", "install.py"):
+            try:
+                (directory / name).lstat()
+                return True
+            except FileNotFoundError:
+                continue
+        return False
+
+    def appearance_route_matches(self, route, checkout):
+        if (self.server.task_route != f"/task/{route.get('task')}/"
+                or not checkout.is_absolute() or not checkout.is_dir()):
+            return False
+        try:
+            host = urlsplit(route.get("host_url", ""))
+            return (host.scheme == "http" and host.hostname == "127.0.0.1"
+                    and host.port == self.server.server_port and host.path == self.server.task_route
+                    and not (host.username or host.password or host.query or host.fragment))
+        except (ValueError, TypeError, AttributeError):
+            return False
 
     def json_status(self, snapshot, status=200):
         body = json.dumps({**snapshot, "publicationPort": self.server.server_port}).encode()
