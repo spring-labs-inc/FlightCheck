@@ -180,14 +180,23 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
             time.sleep(.03)
         self.fail("Owned fixture process did not finish after SIGTERM: " + str(pid))
 
-    def prepare(self, execution, env=None):
+    def prepare(self, execution, env=None, *, retry_publication_busy=False):
         command = [sys.executable, "-B", str(self.checkout / "status-card/reply.py"),
                    "prepare", "--task", self.task, "--details", str(self.details),
                    "--session", "session-1", "--execution", execution]
-        result = subprocess.run(command, cwd=self.checkout, env=env or self.env,
-                                capture_output=True, text=True, timeout=25)
-        self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
-        data = json.loads(result.stdout)
+        deadline = None
+        while True:
+            result = subprocess.run(command, cwd=self.checkout, env=env or self.env,
+                                    capture_output=True, text=True, timeout=25)
+            self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+            data = json.loads(result.stdout)
+            if not retry_publication_busy or data.get("error") != "Card publication is busy; prepare the current checkout again":
+                break
+            if deadline is None:
+                deadline = time.monotonic() + 3
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
         self.assertEqual(data["publication"], "verified", data)
         return data
 
@@ -865,11 +874,11 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
 
             def move_worker_listener(port):
                 endpoint = self.directory / "endpoint.json"
-                self.stop_owned_pid(json.loads(endpoint.read_text())["pid"])
                 # Model an authorized worker-side move of the listener. The
                 # browser retains its owned forward record across this move.
+                # Keep the fixture's producer from restarting the old listener
+                # or replacing the snapshot while this deliberate move is made.
                 program = textwrap.dedent("""
-                    import fcntl
                     import sys
                     from pathlib import Path
 
@@ -881,23 +890,25 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                     port = int(sys.argv[2])
                     snapshot = directory / "status.json"
                     route = directory / "reply-route.json"
-                    with (directory / "reply.lock").open("a") as publisher:
-                        fcntl.flock(publisher, fcntl.LOCK_EX)
-                        with (directory / "listener.lock").open("a") as listener:
-                            fcntl.flock(listener, fcntl.LOCK_EX)
-                            data = maintainer.read_task(snapshot)
-                            endpoint = maintainer.start_listener(snapshot, data, port)
-                            previous = maintainer.read_json(route)
-                            moved = reply.route_record(previous, data["task"],
-                                                      maintainer.card_url(data["task"], endpoint["port"]),
-                                                      "remote", None, previous["context"], reconcile=True)
-                            moved["checkout"] = previous["checkout"]
-                            moved.pop("route_verification", None)
-                            maintainer.write_json(directory / "endpoint.json", endpoint)
-                            maintainer.write_json(route, moved)
+                    data = maintainer.read_task(snapshot)
+                    endpoint = maintainer.start_listener(snapshot, data, port)
+                    previous = maintainer.read_json(route)
+                    moved = reply.route_record(previous, data["task"],
+                                              maintainer.card_url(data["task"], endpoint["port"]),
+                                              "remote", None, previous["context"], reconcile=True)
+                    moved["checkout"] = previous["checkout"]
+                    moved.pop("route_verification", None)
+                    maintainer.write_json(directory / "endpoint.json", endpoint)
+                    maintainer.write_json(route, moved)
                 """)
-                subprocess.run([sys.executable, "-B", "-c", program, str(self.directory), str(port)],
-                               cwd=self.checkout, env=self.env, capture_output=True, check=True, timeout=15)
+                with contextlib.ExitStack() as locks:
+                    for name in ("reply.lock", "listener.lock", "card.lock"):
+                        lock = locks.enter_context((self.directory / name).open("a"))
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    self.stop_owned_pid(json.loads(endpoint.read_text())["pid"])
+                    result = subprocess.run([sys.executable, "-B", "-c", program, str(self.directory), str(port)],
+                                            cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 return json.loads(endpoint.read_text())["port"]
 
             suppress.touch()
@@ -906,7 +917,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.wait_browser_monitor_release(record_path)
             changed = move_worker_listener(0)
             self.assertNotEqual(changed, saved["remote_port"])
-            moved = self.prepare("remote")
+            moved = self.prepare("remote", retry_publication_busy=True)
             self.assertEqual(moved["host_url"], f"http://127.0.0.1:{changed}/task/{self.task}/")
             request_path = self.directory / "monitor.json"
             request = json.loads(request_path.read_text())["recovery"]
@@ -919,7 +930,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             prior_observations = (self.area / "ssh-results.jsonl").stat().st_size
             self.wait_discovered_resume(None, after=prior_observations)
             move_worker_listener(saved["remote_port"])
-            current = self.prepare("remote")
+            current = self.prepare("remote", retry_publication_busy=True)
             suppress.unlink()
             self.wait_endpoint(first["user_url"], self.task, current["candidate"])
             deadline = time.monotonic() + 12
@@ -936,7 +947,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.stop_connection(record_path)
             changed = move_worker_listener(0)
             self.assertNotEqual(changed, saved["remote_port"])
-            current = self.prepare("remote")
+            current = self.prepare("remote", retry_publication_busy=True)
             manual_env = {key: value for key, value in env.items() if key != "SSH_SUPPRESS_TARGETS"}
             code, reconciled = self.recover("browser", browser, manual_env,
                                             ("--profile", profile.stem, "--reconcile-route"))
