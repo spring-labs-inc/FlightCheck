@@ -10,9 +10,9 @@
   "homepage": "https://github.com/spring-labs-inc/FlightCheck",
   "repository": "https://github.com/spring-labs-inc/FlightCheck",
   "license": "FSL-1.1-MIT",
-  "documentationUrl": "https://github.com/spring-labs-inc/FlightCheck/tree/main/plugins/claude/flightcheck",
+  "documentationUrl": "https://github.com/spring-labs-inc/FlightCheck/tree/200f0867d8d7dbca5b4569c729e0884afdc0d2e7/plugins/claude/flightcheck",
   "supportUrl": "https://github.com/spring-labs-inc/FlightCheck/issues",
-  "privacyPolicyUrl": "https://github.com/spring-labs-inc/FlightCheck/blob/main/plugins/claude/flightcheck/PRIVACY.md",
+  "privacyPolicyUrl": "https://github.com/spring-labs-inc/FlightCheck/blob/200f0867d8d7dbca5b4569c729e0884afdc0d2e7/plugins/claude/flightcheck/PRIVACY.md",
   "keywords": [
     "workflow",
     "project-setup",
