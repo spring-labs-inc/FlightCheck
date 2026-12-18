@@ -380,7 +380,7 @@ class ConfigurationCases:
             source_before = self.config_git(source, "rev-parse", "HEAD")
             manifest = {"distribution": "flightcheck", "version": "fixture", "source_revision": source_before,
                         "development": False}
-            bundle = "trusted-source-fixture"
+            bundle = cli.sha(cli.encoded(manifest))
             raw = dict(supplied, evidence_dir=str(area / "fresh-private-evidence"),
                        _flightcheck={"schema": 1, "fields": {"default_branch": {"source": "forged-authority", "confirmed": True}}})
             document, _ = cli.make_plan(installed, source, manifest, bundle, fresh, "codex", raw)
