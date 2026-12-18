@@ -70,14 +70,14 @@ def target(module, value):
     return module.repository(path)
 
 
-def runtime_identity(config):
+def runtime_identity(config, root=None):
     requested = Path(config["python"]).absolute()
     if sys.prefix != sys.base_prefix and Path(sys.prefix) in requested.parents:
         raise ValueError("Select the project's existing Python, not the FlightCheck tool environment")
     resolved = requested.resolve(strict=True)
     observed = json.loads(subprocess.check_output(
-        [str(requested), "-B", "-c", "import json,sys;print(json.dumps({'prefix':sys.prefix,'base_prefix':sys.base_prefix,'executable':sys.executable}))"],
-        text=True, stderr=subprocess.PIPE, timeout=10))
+        [str(requested), "-B", "-c", "import json,os,sys;print(json.dumps({'platform':os.name,'version_info':list(sys.version_info[:2]),'version':sys.version,'prefix':sys.prefix,'base_prefix':sys.base_prefix,'executable':sys.executable}))"],
+        cwd=root, text=True, stderr=subprocess.PIPE, timeout=10))
     if sys.prefix != sys.base_prefix:
         own = Path(sys.prefix).resolve()
         selected_prefix = Path(observed["prefix"]).resolve()
@@ -85,23 +85,81 @@ def runtime_identity(config):
         if selected_prefix == own or own in selected_executable.parents:
             raise ValueError("Select the project's existing Python, not a wrapper around the FlightCheck tool environment")
     return {"requested": str(requested), "resolved": str(resolved), "sha256": sha(resolved.read_bytes()),
-            "observed": {**config["observed_python"], **observed}}
+            "observed": observed}
 
 
-def runtime_structure(config, pin):
+RUNTIME_RECONCILIATION = ("Read the saved configuration revision with flightcheck inspect, then use "
+                          "flightcheck config runtime-preview and approved config apply to reconcile the existing runtime.")
+
+
+def runtime_structure(config, pin, *, allow_drift=False):
     """Check the recorded executable without executing it, including offline reads."""
     requested = Path(config["python"]).absolute()
+    if (not isinstance(pin, dict) or not isinstance(pin.get("resolved"), str)
+            or not Path(pin["resolved"]).is_absolute()
+            or not isinstance(pin.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", pin["sha256"])
+            or not isinstance(pin.get("observed"), dict)
+            or any(not isinstance(pin["observed"].get(key), str) or not pin["observed"][key]
+                   for key in ("prefix", "base_prefix", "executable"))):
+        raise ValueError("Invalid recorded runtime pin")
     if str(requested) != pin.get("requested"):
-        raise ValueError("Pinned runtime changed; explicit reconciliation required")
-    if any(pin.get("observed", {}).get(k) != v for k, v in config.get("observed_python", {}).items()):
+        raise ValueError("Recorded project Python path differs from its pin")
+    if not isinstance(config.get("observed_python"), dict) or not config["observed_python"]:
+        raise ValueError("Invalid recorded project runtime observation")
+    if any(pin["observed"].get(k) != v for k, v in config["observed_python"].items()):
         raise ValueError("Recorded runtime observation differs from its pin")
     if not requested.exists():
-        return {"status": "unavailable", "reason": "Pinned runtime path is unavailable; saved pin preserved"}
+        return {"status": "unavailable", "reason": "Pinned runtime path is unavailable; saved pin preserved. " + RUNTIME_RECONCILIATION}
     resolved = requested.resolve(strict=True)
-    if str(resolved) != pin.get("resolved") or sha(resolved.read_bytes()) != pin.get("sha256"):
-        raise ValueError("Pinned runtime bytes changed; explicit reconciliation required")
+    if not resolved.is_file() or str(resolved) != pin["resolved"] or sha(resolved.read_bytes()) != pin["sha256"]:
+        reason = "Pinned runtime bytes changed; explicit reconciliation required. " + RUNTIME_RECONCILIATION
+        if not allow_drift:
+            raise ValueError(reason)
+        return {"status": "changed", "reason": reason}
     return {"status": "recorded", "note": "Bytes checked; runtime not executed"}
 
+
+def verify_runtime(config, pin, root):
+    """Refuse a missing or changed executable before running its identity probe."""
+    structural = runtime_structure(config, pin)
+    if structural["status"] != "recorded":
+        raise ValueError(structural["reason"])
+    if runtime_identity(config, root) != pin:
+        raise ValueError("Pinned project Python changed; no replacement was selected. " + RUNTIME_RECONCILIATION)
+
+
+def parse_distribution_pin(raw):
+    """Parse the complete packaged installation envelope used by runtime and upgrade paths."""
+    try:
+        pin = json.loads(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Invalid installed FlightCheck distribution pin") from error
+    if (not isinstance(pin, dict) or type(pin.get("schema")) is not int or pin["schema"] != 1
+            or pin.get("distribution") != "flightcheck"
+            or not isinstance(pin.get("version"), str) or not pin["version"]
+            or not isinstance(pin.get("bundle"), str) or not re.fullmatch(r"[a-f0-9]{64}", pin["bundle"])
+            or not isinstance(pin.get("source_revision"), str) or not re.fullmatch(r"[a-f0-9]{40}", pin["source_revision"])
+            or type(pin.get("development")) is not bool or not isinstance(pin.get("runtime"), dict)):
+        raise ValueError("Invalid installed FlightCheck distribution pin")
+    return pin
+
+
+def installed_runtime_pin(module, root, state, *, config_raw=None):
+    """Bind the packaged pin to the installed configuration before execution."""
+    raw, _ = tx.file_state(module, root, PIN)
+    if raw is None:
+        raise ValueError("Existing installation differs. Missing packaged FlightCheck distribution pin: " + PIN
+                         + ". Preserve the project and restore its recorded pin before running packaged runtime commands. "
+                         + "For a genuine direct-source installation, use its installed verifier and source helpers.")
+    pin = parse_distribution_pin(raw)
+    if pin["source_revision"] != state["source"]["revision"]:
+        raise ValueError("Distribution pin and installed source disagree")
+    if config_raw is None:
+        config_raw = module.safe_path(root, module.CONFIG).read_bytes()
+    if sha(config_raw) != state["files"][module.CONFIG]["sha256"]:
+        raise ValueError("Modified installed component: " + module.CONFIG)
+    verify_runtime(json.loads(config_raw), pin["runtime"], root)
+    return pin
 
 
 def make_plan(module, source, manifest, bundle_id, root, agent, supplied):
@@ -115,11 +173,15 @@ def make_plan(module, source, manifest, bundle_id, root, agent, supplied):
         raise ValueError("An interrupted installation needs flightcheck recover before planning")
     old, _ = tx.file_state(module, root, PIN)
     installed = module.read_state(root)
-    if old is not None and not installed:
+    if installed:
+        installed_runtime_pin(module, root, installed)
+    elif old is not None:
         raise ValueError("Preserve and reconcile modified/unmanaged files before applying: " + PIN)
     canonical = module.load_manifest()
     result, config, operations = module.plan_installation(source, root, canonical, agent, configuration_input)
-    runtime = runtime_identity(config)
+    runtime = runtime_identity(config, root)
+    if runtime_structure(config, runtime)["status"] != "recorded":
+        raise ValueError("Project runtime changed during setup; preview again")
     pin = {"schema": 1, "distribution": manifest["distribution"], "version": manifest["version"],
            "bundle": bundle_id, "source_revision": manifest["source_revision"],
            "development": manifest["development"], "runtime": runtime}
@@ -667,17 +729,13 @@ def doctor(module, root):
     expected = state["files"][".flightcheck/install.py"]["sha256"]
     if sha(script.read_bytes()) != expected:
         raise ValueError("Modified installed verifier; refusing execution")
+    pin = installed_runtime_pin(module, root, state)
     installed = load_installer(script)
     result = installed.verify(root, installed.load_manifest())
-    pin_path = module.safe_path(root, PIN)
-    if pin_path.exists():
-        pin = json.loads(pin_path.read_text())
-        config = json.loads(module.safe_path(root, module.CONFIG).read_text())
-        if runtime_identity(config) != pin["runtime"]:
-            raise ValueError("Pinned project Python changed; no replacement was selected")
-        if pin["source_revision"] != result["source"]["revision"]:
-            raise ValueError("Distribution pin and installed source disagree")
-        result["distribution"] = pin
+    # Detect a changed observation during the installed smoke check as well.
+    if installed_runtime_pin(module, root, state) != pin:
+        raise ValueError("Distribution pin changed during verification")
+    result["distribution"] = pin
     return result
 
 
@@ -709,10 +767,10 @@ def execute(root, plan_path, json_output):
 
 def doctor_during_apply(module, root):
     # The active journal is expected here; never recursively enter doctor/pending.
+    state = module.read_state(root)
+    pin = installed_runtime_pin(module, root, state)
     result = module.verify(root, module.load_manifest())
-    pin = json.loads(module.safe_path(root, PIN).read_text())
-    config = json.loads(module.safe_path(root, module.CONFIG).read_text())
-    if runtime_identity(config) != pin["runtime"]:
+    if installed_runtime_pin(module, root, state) != pin:
         raise ValueError("Project runtime changed during installation")
     result["distribution"] = pin
     return result
@@ -731,7 +789,7 @@ def output(value, json_output):
             print(value["client_qualification"])
 
 
-def configuration_integrity(module, root, preimages=None):
+def configuration_integrity(module, root, preimages=None, *, allow_runtime_drift=False):
     """Read-only verification of pinned bytes, retaining the exact validated inputs."""
     observed = {}
     def read(name):
@@ -771,9 +829,9 @@ def configuration_integrity(module, root, preimages=None):
         raise ValueError("Installed manifest omits or adds unexpected required components")
     config = json.loads(read(module.CONFIG))
     pin_raw = read(PIN)
-    pin = json.loads(pin_raw) if pin_raw is not None else None
-    if pin:
-        runtime_structure(config, pin["runtime"])
+    pin = parse_distribution_pin(pin_raw) if pin_raw is not None else None
+    if pin is not None:
+        runtime_structure(config, pin["runtime"], allow_drift=allow_runtime_drift)
         if pin["source_revision"] != state["source"]["revision"]:
             raise ValueError("Pinned source changed; explicit reconciliation required")
     if preimages is not None:
@@ -781,9 +839,9 @@ def configuration_integrity(module, root, preimages=None):
     return state, pin
 
 
-def configuration_model(module, root):
+def configuration_model(module, root, *, allow_runtime_drift=False):
     """Use the verified installed model, including prior supported installations."""
-    state, _ = configuration_integrity(module, root)
+    state, _ = configuration_integrity(module, root, allow_runtime_drift=allow_runtime_drift)
     path = module.safe_path(root, ".flightcheck/scripts/project_config.py")
     if ".flightcheck/scripts/project_config.py" not in state["files"] or not path.is_file():
         raise ValueError("Installed configuration model is unavailable; reconcile explicitly")
@@ -871,8 +929,8 @@ def configuration_plan(module, root, changes, expected_revision, reference, runt
     if tx.pending(root):
         raise ValueError("Interrupted update; run flightcheck recover before continuing")
     validated = {}
-    state, pin = configuration_integrity(module, root, preimages=validated)
-    model = configuration_model(module, root)
+    state, pin = configuration_integrity(module, root, preimages=validated, allow_runtime_drift=runtime is not None)
+    model = configuration_model(module, root, allow_runtime_drift=runtime is not None)
     if getattr(model, "SETTINGS_SCHEMA", None) != 1:
         raise ValueError("Explicit configuration-adapter update required before current configuration writes")
     current = model.snapshot(root)
@@ -964,16 +1022,38 @@ def configuration_plan(module, root, changes, expected_revision, reference, runt
     return plan, operations
 
 
-def configuration_runtime_plan(module, root, python, expected_revision, reference):
+def configuration_runtime_plan(module, root, python, expected_revision, reference, *, reviewed=None):
     """Only an explicitly approved terminal operation executes a new runtime."""
-    configuration_integrity(module, root)
-    model = configuration_model(module, root)
+    if tx.pending(root):
+        raise ValueError("Interrupted update; run flightcheck recover before continuing")
+    _, pin = configuration_integrity(module, root, allow_runtime_drift=True)
+    if pin is None:
+        raise ValueError("Runtime reconciliation requires an existing distribution pin")
+    model = configuration_model(module, root, allow_runtime_drift=True)
     if getattr(model, "SETTINGS_SCHEMA", None) != 1:
         raise ValueError("Explicit configuration-adapter update required before runtime reconciliation")
-    values = model.snapshot(root)["values"]
+    current = model.snapshot(root)
+    if current["revision"] != expected_revision:
+        raise ValueError("Stale configuration revision; read current configuration and preview again")
+    model.text(reference, "update confirmation reference")
+    values = current["values"]
     values["python"] = str(Path(python).expanduser().absolute())
+    if reviewed is not None:
+        proposed = reviewed["configuration"]
+        approved = reviewed["runtime_reconciliation"]
+        if (reviewed["distribution"] != pin or proposed["python"] != values["python"]
+                or approved["observed_python"] != proposed["observed_python"] or approved["reference"] != reference):
+            raise ValueError("Reviewed runtime configuration is stale; preview again")
+        # An apply authorizes only the executable identity from the reviewed
+        # preview. Detect changed bytes or resolved target before any probe.
+        structural = runtime_structure(proposed, approved["identity"], allow_drift=True)
+        if structural["status"] != "recorded":
+            raise ValueError("Reviewed runtime executable changed; preview again. " + structural["reason"])
     observed = model.normalize(root, values, trusted_metadata=True, probe_runtime=True)
-    runtime = {"observed_python": observed["observed_python"], "identity": runtime_identity(observed), "reference": reference}
+    identity = runtime_identity(observed, root)
+    if runtime_structure(observed, identity)["status"] != "recorded":
+        raise ValueError("Proposed runtime changed during validation; preview again")
+    runtime = {"observed_python": observed["observed_python"], "identity": identity, "reference": reference}
     return configuration_plan(module, root, {"python": observed["python"]}, expected_revision, reference, runtime=runtime)
 
 
@@ -997,7 +1077,8 @@ def configuration_apply(module, root, reviewed, allow_runtime_execution=False, r
         if reviewed.get("runtime_reconciliation"):
             if not allow_runtime_execution:
                 raise ValueError("Runtime reconciliation requires explicit terminal --execute-approved-runtime; unavailable through Settings Save")
-            actual, operations = configuration_runtime_plan(module, root, reviewed["changes"]["python"], reviewed["expected_revision"], reviewed["reference"])
+            actual, operations = configuration_runtime_plan(module, root, reviewed["changes"]["python"],
+                                                            reviewed["expected_revision"], reviewed["reference"], reviewed=reviewed)
         else:
             actual, operations = configuration_plan(module, root, reviewed["changes"], reviewed["expected_revision"], reviewed["reference"])
         if actual != reviewed:
@@ -1019,7 +1100,11 @@ def configuration_apply(module, root, reviewed, allow_runtime_execution=False, r
             adoption_result = locator.queue_configuration(root, target_revision, reviewed["reference"],
                                                            transaction_state=private, flight=flight, **carry)
         def verify_configuration():
-            configuration_integrity(module, root)
+            state, pin = configuration_integrity(module, root)
+            if reviewed.get("runtime_reconciliation"):
+                if pin is None or pin["runtime"] != reviewed["runtime_reconciliation"]["identity"]:
+                    raise ValueError("Runtime publication did not match the reviewed pin")
+                installed_runtime_pin(module, root, state)
             model = configuration_model(module, root)
             for name in model.PRIVATE_FILES:
                 if stat.S_IMODE(module.safe_path(root, name).stat().st_mode) != 0o600:

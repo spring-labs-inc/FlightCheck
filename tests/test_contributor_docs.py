@@ -1,4 +1,5 @@
 """Cheap editorial and contributor-contract checks without artifact setup."""
+import ast
 import os
 from pathlib import Path
 import re
@@ -7,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import yaml
 from contributor_driver import editorial_docs
@@ -99,6 +101,145 @@ class ContributorDocsTests(unittest.TestCase):
                       'files and recorded FlightCheck version', homebrew)
         self.assertIn("Tool maintenance does not migrate", homebrew)
         self.assertIn('## Upgrade a configured project', setup)
+
+    def test_packaging_backend_decision(self):
+        guide = (ROOT / 'docs/maintainers/releasing.md').read_text()
+        self.assertIn('### Backend and source identity\n', guide)
+        section = guide.split('### Backend and source identity\n', 1)[1].split('### Embedded archive scope and size\n', 1)[0]
+        for claim in (
+            'Keep the existing PEP 517 backend',
+            '`git archive` and the actual clean Git HEAD commit and tree',
+            '`FLIGHTCHECK_BUILD_DEVELOPMENT=1` opt-in',
+            'separately labeled immutable development snapshot with the original base revision',
+            'source revision and tree, archive and raw commit SHA-256 digests, and staged CLI file hashes',
+            '`source-commit.txt` contains the raw Git commit object',
+            'Temporary staging copies the CLI modules, `manifest.json`, `source.tar`, `source-commit.txt`',
+            'No generated package resources are written into the source checkout',
+            "Staging changes the sdist's backend to `setuptools.build_meta`",
+            'offline without the original checkout or `.git`',
+            'Setuptools handles ordinary metadata generation, package discovery, the console entry point, and wheel and sdist construction',
+            'Standard setuptools package data can include these resources and `importlib.resources` can read them',
+            'These facilities do not establish immutable Git source capture',
+            'Those guarantees would need an equivalent reviewed implementation',
+        ):
+            with self.subTest(claim=claim):
+                self.assertIn(claim, section)
+        backend = ast.parse((ROOT / 'build_backend.py').read_text())
+        hooks = {node.name for node in backend.body if isinstance(node, ast.FunctionDef)}
+        self.assertTrue({'build_wheel', 'build_sdist', 'prepare_metadata_for_build_wheel'} <= hooks)
+        self.assertNotIn('build_editable', hooks)
+        self.assertIn('Editable installation is unsupported', section)
+        self.assertIn('has no PEP 660 `build_editable` hook', section)
+
+    def test_packaging_archive_decision(self):
+        guide = (ROOT / 'docs/maintainers/releasing.md').read_text()
+        self.assertIn('### Embedded archive scope and size\n', guide)
+        section = guide.split('### Embedded archive scope and size\n', 1)[1].split('### Python and platform evidence\n', 1)[0]
+        # Exact historical measurements independently recomputed from the
+        # accepted artifacts. They must not drift with later checkout contents.
+        for measurement in (
+            '1b6796bb179e4244e96b816abf3884575d815d83',
+            '0447d620c37cc901585939ff32cb939383215d05',
+            '`flightcheck-0.2.2-py3-none-any.whl` | 1,594,306 | `7a2ca7d999662158080c634f464d37ed60903b08376ba3ec409cf57d3257c797`',
+            '`flightcheck-0.2.2.tar.gz` | 1,570,298 | `a03a65add065d0172015fd12c9208a6da5b40d6550216a5c2770a23ecddfaa1a`',
+            '`source.tar` (uncompressed) | 5,990,400 | `9b0c23eedba1984e6db7e5c73bb1bacab46b6d39eeed0cf40c067f4f400e16af`',
+            'Compressed `source.tar` member inside the wheel | 1,433,609',
+            '370 members, comprising 309 regular files and 61 directories',
+            'regular file bodies total 5,711,936 bytes',
+            '95 installation records referencing 87 unique source files, totaling 1,964,349 bytes',
+        ):
+            with self.subTest(measurement=measurement):
+                self.assertIn(measurement, section)
+        for distinction in (
+            '`setup/manifest.json`', '`setup/install.py`',
+            'workflow scripts, instructions and reviewer definitions, status-card assets',
+            'direct installation inputs and does not establish a minimal runtime dependency inventory',
+            'contributor tests, documentation, release tools, benchmarks and example material',
+            '`src/flightcheck_cli/source.py:installer` can verify `git write-tree`',
+            '`tools/release.py:source_payload` can independently recompute the same tree',
+            'Trimming the archive to the installation manifest would change the reconstructed tree',
+            'Retain the full archive and canonical installer',
+        ):
+            with self.subTest(distinction=distinction):
+                self.assertIn(distinction, section)
+
+    def test_contributor_noneditable_install(self):
+        guide = (ROOT / 'CONTRIBUTING.md').read_text()
+        self.assertIn('## Local non-editable installation\n', guide)
+        section = guide.split('## Local non-editable installation\n', 1)[1].split('## Qualify a FlightCheck change\n', 1)[0]
+        self.assertIn('Editable installation (`pip install -e .`) is unsupported', section)
+        self.assertIn('does not implement the PEP 660 editable build hooks', section)
+        self.assertIn('separate fresh tool environments', section)
+        self.assertIn('outside both the checkout and unpacked sdist, with `PYTHONPATH` excluded', section)
+        commands = [line.strip() for block in re.findall(r'```sh\n(.*?)```', section, re.DOTALL)
+                    for line in block.splitlines()]
+        for command in (
+            'unset PYTHONPATH PYTHONHOME VIRTUAL_ENV',
+            '"$scratch/build-tools/bin/python" -m pip install -r requirements.dev.txt',
+            '"$scratch/build-tools/bin/python" -B -m build --no-isolation --wheel --sdist --outdir "$scratch/dist"',
+            'cd "$scratch"',
+            'tar -xf "$scratch/dist/flightcheck-$version.tar.gz" -C "$scratch/unpacked"',
+            'PIP_NO_INDEX=1 "$scratch/build-tools/bin/python" -B -m build --no-isolation --wheel --outdir "$scratch/rebuilt" "$scratch/unpacked/flightcheck-$version"',
+            'for route in dist rebuilt; do',
+            'tool="$scratch/tool-$route"',
+            'wheel="$scratch/$route/flightcheck-$version-py3-none-any.whl"',
+            '"$build_python" -m venv "$tool"',
+            '"$tool/bin/python" -B -m pip install --no-index --no-deps "$wheel"',
+            '"$tool/bin/flightcheck" --version',
+        ):
+            with self.subTest(command=command):
+                self.assertIn(command, commands)
+        import_probe = next(command for command in commands if 'import flightcheck_cli' in command)
+        self.assertIn('"$tool/bin/python" -I -B -c ', import_probe)
+        self.assertIn('assert Path(sys.prefix).resolve() in origin.parents', import_probe)
+
+    def test_packaging_support_scope(self):
+        guide = (ROOT / 'docs/maintainers/releasing.md').read_text()
+        self.assertIn('### Python and platform evidence\n', guide)
+        section = guide.split('### Python and platform evidence\n', 1)[1].split('## Local owner review\n', 1)[0]
+        config = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
+        self.assertEqual(config['requires-python'], '>=3.9')
+        self.assertIn('Operating System :: POSIX', config['classifiers'])
+        for claim in (
+            '`requires-python = ">=3.9"` and POSIX',
+            'Python 3.9+ on POSIX compatibility floor',
+            'Contributor qualification and release preparation require Python 3.11+',
+            'own existing persistent interpreter, separately from the installed FlightCheck tool',
+            'Linux x86_64, Python 3.13.18 contributor qualification',
+            'macOS, Python 3.13.18, isolated published wheel and sdist-derived wheel setup and Doctor',
+            '[#122](https://github.com/spring-labs-inc/FlightCheck/issues/122)',
+            'ARM64 Omarchy guest under Parallels, Python 3.14.7, published 0.2.2 wheel',
+            '[#124](https://github.com/spring-labs-inc/FlightCheck/issues/124#issuecomment-7791413402)',
+            'Plain Arch Linux x86_64, Python 3.14.10, frozen 0.2.2-1 recipe',
+            'system/adopter Python separation through upgrade and removal',
+            'macOS Apple silicon, Python 3.13.18, isolated clean installation and upgrade',
+            'Python 3.9.6 on macOS with separate fresh tool and project environments',
+            'installed import, explicit setup preview/apply and Doctor from outside the source checkout',
+            'Retain its actual artifact identity, interpreter, commands and outcome with the flight evidence',
+            'Keep the declared floor and platform limits',
+            'Native Windows is unsupported', 'WSL 2 is experimental',
+            'the `py3-none-any` wheel tag does not establish cross-platform runtime qualification',
+        ):
+            with self.subTest(claim=claim):
+                self.assertIn(claim, section)
+
+    def test_contributor_packaging_links(self):
+        contributor = ROOT / 'CONTRIBUTING.md'
+        maintainer = ROOT / 'docs/maintainers/releasing.md'
+        for source, link, heading in (
+            (contributor, 'docs/maintainers/releasing.md#backend-and-source-identity', '### Backend and source identity'),
+            (contributor, 'docs/maintainers/releasing.md#python-and-platform-evidence', '### Python and platform evidence'),
+            (maintainer, '../../CONTRIBUTING.md#local-non-editable-installation', '## Local non-editable installation'),
+            (maintainer, '#python-and-platform-evidence', '### Python and platform evidence'),
+        ):
+            with self.subTest(source=source.name, link=link):
+                self.assertIn('](' + link + ')', source.read_text())
+                relative, _, anchor = link.partition('#')
+                target = source.parent / relative if relative else source
+                self.assertEqual(heading.lstrip('# ').lower().replace(' ', '-'), anchor)
+                self.assertIn(heading + '\n', target.read_text())
+        self.assertIn('No publication is involved', contributor.read_text())
+        self.assertIn('Keep the declared floor and platform limits', maintainer.read_text())
 
     def test_required_content_and_release_holds(self):
         self.test_editorial_docs_and_publication_guard()

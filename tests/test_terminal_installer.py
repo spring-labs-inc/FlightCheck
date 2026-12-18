@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1411,6 +1412,185 @@ with installer() as (_,root,*rest):
         alias_error = self.cli("init", fresh, "--agent", "claude", "--config", self.config, expected=1)
         self.assertIn("tool environment", alias_error["error"])
         self.assertFalse((fresh / ".flightcheck").exists())
+
+    def runtime_environment(self, label):
+        environment = self.root / (label + "-venv")
+        subprocess.run([BASE_PYTHON, "-B", "-m", "venv", "--without-pip", str(environment)],
+                       env=self.environ, check=True, capture_output=True)
+        return environment / "bin/python"
+
+    def runtime_wrapper(self, label, python, launcher=None):
+        if launcher is None:
+            launcher = self.root / (label + "-bin") / "python"
+            launcher.parent.mkdir()
+            (launcher.parent / "python3").symlink_to(launcher)
+        marker = self.root / (label + "-invocations")
+        launcher.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shlex.quote(str(marker))
+                            + "\nexec " + shlex.quote(str(python)) + " \"$@\"\n")
+        launcher.chmod(0o700)
+        return launcher, marker
+
+    def select_runtime_fixture(self):
+        self.environ.pop("FLIGHTCHECK_STATE_DIR", None)
+        self.environ["XDG_STATE_HOME"] = str(self.root / "xdg-state")
+        selected, selected_marker = self.runtime_wrapper("selected", self.runtime_environment("selected"))
+        alternative, alternative_marker = self.runtime_wrapper("alternative", self.runtime_environment("alternative"))
+        self.environ["PATH"] = str(alternative.parent) + os.pathsep + self.environ["PATH"]
+        self.values["python"] = str(selected)
+        self.save_config()
+        self.plan(); self.apply()
+        self.assertTrue(selected_marker.is_file())
+        self.assertFalse(alternative_marker.exists())
+        selected_marker.unlink()
+        return selected, selected_marker, alternative, alternative_marker
+
+    def runtime_revision(self):
+        return self.cli("inspect", self.project)["configuration"]["revision"]
+
+    def runtime_preview(self, candidate, revision, *, expected=0):
+        return self.cli("config", "runtime-preview", self.project,
+                        "--python", candidate, "--execute-approved-runtime", "--expected-revision", revision,
+                        "--reference", "Confirmed fixture replacement", "--plan", self.root / "runtime-plan.json",
+                        expected=expected)
+
+    def runtime_apply(self, *, authorize=True, expected=0):
+        options = ["--execute-approved-runtime"] if authorize else []
+        return self.cli("config", "apply", self.project, "--apply", self.root / "runtime-plan.json", *options,
+                        expected=expected)
+
+    def ordinary_config_preview(self, revision, *, expected=0):
+        changes = self.root / "ordinary-changes.json"
+        changes.write_text(json.dumps({"review_client": "Newer configuration revision"}))
+        return self.cli("config", "preview", self.project, "--changes", changes, "--expected-revision", revision,
+                        "--reference", "Fixture owner changes", "--plan", self.root / "ordinary-plan.json",
+                        expected=expected)
+
+    def test_configured_runtime_drift_refused_in_structural_preview(self):
+        selected, old_marker, alternative, alternative_marker = self.select_runtime_fixture()
+        revision = self.runtime_revision()
+        _, drift_marker = self.runtime_wrapper("drift", alternative, launcher=selected)
+        before = self.files()
+        result = self.ordinary_config_preview(revision, expected=1)
+        self.assertIn("Pinned runtime bytes changed", result["error"])
+        self.assertFalse(any(marker.exists() for marker in (old_marker, drift_marker, alternative_marker)))
+        self.assertEqual(before, self.files())
+
+    def assert_runtime_reconciliation(self, missing):
+        selected, old_marker, alternative, alternative_marker = self.select_runtime_fixture()
+        revision = self.runtime_revision()
+        if missing:
+            selected.unlink()
+            before = self.files()
+            diagnostic = self.cli("config", "read", self.project)
+            self.assertEqual(diagnostic["runtime"]["status"], "unavailable")
+            self.assertIn("saved pin preserved", diagnostic["runtime"]["reason"])
+            drift_marker = old_marker
+        else:
+            _, drift_marker = self.runtime_wrapper("drift", alternative, launcher=selected)
+            before = self.files()
+            diagnostic = self.ordinary_config_preview(revision, expected=1)
+            self.assertIn("explicit reconciliation required", diagnostic["error"])
+        self.assertEqual(self.files(), before, "Runtime diagnosis must preserve the committed project files")
+        self.assertFalse(drift_marker.exists())
+        self.assertFalse(alternative_marker.exists())
+        preview = self.runtime_preview(alternative, revision)
+        if not missing:
+            self.assertIn("runtime-preview", diagnostic["error"])
+        self.assertEqual(preview["expected_revision"], revision)
+        self.assertEqual(preview["configuration"]["python"], str(alternative))
+        self.assertEqual(preview["runtime_reconciliation"]["identity"]["requested"], str(alternative))
+        self.assertEqual(self.files(), before)
+        self.assertFalse(drift_marker.exists())
+        self.assertTrue(alternative_marker.exists())
+        applied = self.runtime_apply()
+        self.assertEqual(applied["status"], "configuration_updated")
+        self.assertEqual(applied["values"]["python"], str(alternative))
+        installed = self.files()
+        changed = {name for name in set(before) | set(installed) if before.get(name) != installed.get(name)}
+        expected = {row["path"] for row in preview["operations"] if row["action"] != "unchanged"}
+        self.assertEqual(changed, expected)
+        pin = json.loads((self.project / ".flightcheck/distribution.json").read_text())
+        self.assertEqual(pin["runtime"], preview["runtime_reconciliation"]["identity"])
+        alternative_marker.unlink()
+        self.assertEqual(self.cli("doctor", self.project)["status"], "ready_for_client_probe")
+        self.assertTrue(alternative_marker.exists())
+        self.assertFalse(drift_marker.exists())
+        self.assertEqual(self.files(), installed)
+
+    def test_explicit_runtime_reconciliation_after_missing(self):
+        self.assert_runtime_reconciliation(missing=True)
+
+    def test_explicit_runtime_reconciliation_after_drift(self):
+        self.assert_runtime_reconciliation(missing=False)
+
+    def test_runtime_reconciliation_rejections_preserve_project(self):
+        for scenario in ("stale", "unauthorized", "corrupt"):
+            with self.subTest(scenario=scenario):
+                if scenario != "stale":
+                    self.setUp()  # An independent disposable project and private transaction directory.
+                selected, old_marker, alternative, alternative_marker = self.select_runtime_fixture()
+                revision = self.runtime_revision()
+                if scenario == "corrupt":
+                    config = self.project / ".flightcheck/project.json"
+                    config.write_text(config.read_text() + "corrupt state\n")
+                    before = self.files()
+                    rejected = self.runtime_preview(alternative, revision, expected=1)
+                    self.assertIn("Modified installed component", rejected["error"])
+                else:
+                    self.runtime_preview(alternative, revision)
+                    alternative_marker.unlink()
+                    if scenario == "stale":
+                        self.ordinary_config_preview(revision)
+                        self.cli("config", "apply", self.project, "--apply", self.root / "ordinary-plan.json")
+                        self.assertNotEqual(self.runtime_revision(), revision)
+                    before = self.files()
+                    rejected = self.runtime_apply(authorize=scenario == "stale", expected=1)
+                    self.assertIn("Stale configuration revision" if scenario == "stale" else "execute-approved-runtime",
+                                  rejected["error"])
+                self.assertEqual(self.files(), before)
+                self.assertFalse(alternative_marker.exists(), "Rejected operation must not probe the proposed interpreter")
+                self.assertFalse(old_marker.exists())
+
+    def test_global_tool_lifecycle_preserves_adopter_runtime(self):
+        # #124 accepted the frozen 0.2.2-1 Arch x86_64 package lifecycle. Repeat
+        # the affected isolation observations locally using actual wheel installations.
+        adopter = self.runtime_environment("adopter")
+        library = Path(subprocess.check_output([str(adopter), "-B", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                                              env=self.environ, text=True).strip())
+        dependency = library / "fixture_adopter_dependency.py"
+        dependency.write_text("VALUE = 'adopter-only dependency'\n")
+        self.values["python"] = str(adopter); self.save_config()
+        tool = self.root / "lifecycle-tool"; self.install_tool(tool, self.wheel)
+        self.plan(tool=tool); self.apply(tool=tool)
+        before = self.files()
+        probe = ("import hashlib,json,sys,fixture_adopter_dependency as dep; from pathlib import Path; "
+                 "resolved=Path(sys.executable).resolve(); print(json.dumps({'path':sys.executable,"
+                 "'resolved':str(resolved),'sha256':hashlib.sha256(resolved.read_bytes()).hexdigest(),"
+                 "'prefix':sys.prefix,'dependency':dep.__file__,'value':dep.VALUE}))")
+        def observation():
+            return json.loads(subprocess.check_output([str(adopter), "-B", "-c", probe], env=self.environ, text=True))
+        original = observation()
+        self.assertEqual(Path(original["dependency"]), dependency)
+        self.assertEqual(original["value"], "adopter-only dependency")
+        old_version = subprocess.check_output([str(tool / "bin/flightcheck"), "--version"], env=self.environ, text=True)
+        self.variant_tool()
+        replacement = next((self.root / "variant-artifacts").glob("*.whl"))
+        subprocess.run([str(tool / "bin/python"), "-B", "-m", "pip", "install", "--no-index", "--no-deps", str(replacement)],
+                       env=self.environ, check=True, capture_output=True)
+        new_version = subprocess.check_output([str(tool / "bin/flightcheck"), "--version"], env=self.environ, text=True)
+        self.assertNotEqual(old_version, new_version)
+        self.assertEqual(self.cli("doctor", self.project, tool=tool)["status"], "ready_for_client_probe")
+        self.assertEqual(observation(), original)
+        self.assertEqual(self.files(), before)
+        subprocess.run([str(tool / "bin/python"), "-B", "-m", "pip", "uninstall", "-y", "flightcheck"],
+                       env=self.environ, check=True, capture_output=True)
+        self.assertFalse((tool / "bin/flightcheck").exists())
+        verified = subprocess.run([str(adopter), "-B", str(self.project / ".flightcheck/install.py"), "verify", "--target", str(self.project)],
+                                  env=self.environ, text=True, capture_output=True, timeout=60)
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        self.assertEqual(json.loads(verified.stdout)["status"], "ready_for_client_probe")
+        self.assertEqual(observation(), original)
+        self.assertEqual(self.files(), before)
 
     def test_documented_terminal_entrypoint(self):
         readme = (PRODUCT / "README.md").read_text()

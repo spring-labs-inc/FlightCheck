@@ -17,7 +17,7 @@ import unittest
 from html.parser import HTMLParser
 from unittest.mock import patch
 
-from foundation_config_cases import ConfigurationCases
+from foundation_config_cases import ConfigurationCases, synthetic_distribution_pin
 from foundation_flight_cases import FlightCases
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1])).resolve()
@@ -105,7 +105,7 @@ class SettingsTests(unittest.TestCase):
                 (adopter / "owner.txt").write_text("Owner bytes\n"); self.config_git(adopter, "add", "."); self.config_git(adopter, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Owner fixture")
                 result, config, ops = old.plan_installation(previous, adopter, old.load_manifest(), "codex", {**supplied, "default_branch": "trunk"})
                 old.apply_plan(adopter, ops)
-                (adopter / cli.PIN).write_bytes(cli.encoded({"schema": 1, "source_revision": result["source"]["revision"], "runtime": cli.runtime_identity(config)}))
+                (adopter / cli.PIN).write_bytes(cli.encoded(synthetic_distribution_pin(cli, result, config)))
                 before_state = json.loads((adopter / old.STATE).read_bytes()); pin = (adopter / cli.PIN).read_bytes(); canonical = (adopter / old.CONFIG).read_bytes()
                 prior_service = self.service(engine, adopter)
                 self.assertEqual(prior_service.read()["status"], "incompatible")

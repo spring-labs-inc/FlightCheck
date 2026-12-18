@@ -2,18 +2,62 @@
 
 **Retained published a2 checkpoint.** Distribution `flightcheck`, executable `flightcheck`, and internal module `flightcheck_cli` are published as version `0.1.0a2` ([PyPI](https://pypi.org/project/flightcheck/0.1.0a2/)). The release uses source `2ee1a5325a6e80d466190918391f4e79cbb85c01`, prepare run `44950505267` and immutable artifact `14725706386`. Public wheel/sdist bytes, fresh public-index installation/setup and exact-wheel local/real SSH startup, recovery and browser rendering are verified within their recorded scope. Published tags and bytes remain immutable: do not rebuild or replace them or infer authorization for another upload. The [native qualification report](../claude-trial-report.md#accepted-native-app-scope) retains the bounded four-interface scope that closed #14, including the owner-accepted manual prepare/check/footer limitation; it does not promise automatic interception or qualify every future version/runtime.
 
-Before treating a README PyPI pin as available and verified, confirm actual publication and fresh public-index installation of that exact release. Shared Setup retains the Git/source alternative. Do not recommend an index package based only on its name. Existing project files and the selected project Python survive uninstalling the global CLI. The CLI supports fresh setup and identical repeats; project upgrades, removal, runtime management and the proposed AI resource interview remain separate work.
+Before treating a README PyPI pin as available and verified, confirm actual publication and fresh public-index installation of that exact release. Shared Setup retains the Git/source alternative. Do not recommend an index package based only on its name. Existing project files and the selected project Python survive uninstalling the global CLI. The CLI supports fresh setup and identical repeats, and 0.2.1 introduced [explicit reviewed project upgrades](../../setup/README.md#upgrade-a-configured-project). Project removal, runtime management and the proposed AI resource interview have separate lifecycle and configuration requirements.
 
 ## Source layout and local builds
 
-The importable application lives in `src/flightcheck_cli/`; its installed import remains `flightcheck_cli` and its console command remains `flightcheck`. Canonical workflow assets live in [`workflow/`](../../workflow/), separate from genuine adoption examples. The existing custom `build_backend.py` binds the complete immutable source archive and CLI hashes, stages the package under `src/`, and generates a setuptools-backed sdist configuration. Builds do not write generated package resources into the checkout.
+The importable application lives in `src/flightcheck_cli/`, with the installed import `flightcheck_cli` and console command `flightcheck`. Canonical workflow assets live in [`workflow/`](../../workflow/), with adoption examples in `examples/`. Use the [non-editable contributor installation](../../CONTRIBUTING.md#local-non-editable-installation) to build and independently check the wheel and the sdist-derived wheel. The release preparation command below additionally verifies artifacts and records their provenance.
 
-Use the declared build dependencies in the isolated contributor/tools environment. Standard frontend builds use `python3 -B -m build --wheel --sdist`; the release preparation command below additionally verifies artifacts and records their provenance. An unpacked sdist builds its wheel with setuptools without the original checkout or `.git`. Verify both wheels in separate fresh tool environments, from outside the checkout with `PYTHONPATH` excluded, and check the actual module and entrypoint origins. Use the [contributor qualification command](../../CONTRIBUTING.md#native-invocations) to exercise the release prepare job’s native test inventory locally. Editable installation is not a verified workflow; broader packaging architecture remains [#99](https://github.com/spring-labs-inc/FlightCheck/issues/99).
+### Backend and source identity
 
+Keep the existing PEP 517 backend. Each custom step in `build_backend.py` serves a specific purpose.
+
+- Immutable source capture uses `git archive` and the actual clean Git HEAD commit and tree. An uncommitted build requires the explicit `FLIGHTCHECK_BUILD_DEVELOPMENT=1` opt-in and creates a separately labeled immutable development snapshot with the original base revision. Archive links and special files are rejected.
+- The manifest binds the distribution and version, source revision and tree, archive and raw commit SHA-256 digests, and staged CLI file hashes. `source-commit.txt` contains the raw Git commit object. The CLI can reconstruct the commit and compare the complete Git tree with the manifest before loading the shared installer.
+- Temporary staging copies the CLI modules, `manifest.json`, `source.tar`, `source-commit.txt`, README, license and generated packaging configuration into a fresh directory. No generated package resources are written into the source checkout.
+- Setuptools handles ordinary metadata generation, package discovery, the console entry point, and wheel and sdist construction. Staging changes the sdist's backend to `setuptools.build_meta`. The unpacked sdist contains the already captured resources and can build its wheel offline without the original checkout or `.git`.
+
+Standard setuptools package data can include these resources and `importlib.resources` can read them in the installed application. These facilities do not establish immutable Git source capture, generate the manifest and raw commit object, or verify their correspondence to the staged CLI bytes. Those guarantees would need an equivalent reviewed implementation in any alternative backend. The current backend delegates ordinary packaging to setuptools and retains the custom capture and staging steps. No replacement is warranted by the source layout alone.
+
+Editable installation is unsupported. The custom backend has no PEP 660 `build_editable` hook and the generated, pinned resources are part of the installed application's contract. A `src/` layout by itself provides no such resources to an editable import.
+
+### Embedded archive scope and size
+
+The [published 0.2.2 distribution](https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.2) uses source commit `1b6796bb179e4244e96b816abf3884575d815d83` and tree `0447d620c37cc901585939ff32cb939383215d05`. Measurements below are from the retained immutable artifacts accepted in [#122](https://github.com/spring-labs-inc/FlightCheck/issues/122) and [#124](https://github.com/spring-labs-inc/FlightCheck/issues/124#issuecomment-7791413402).
+
+| Artifact or content | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `flightcheck-0.2.2-py3-none-any.whl` | 1,594,306 | `7a2ca7d999662158080c634f464d37ed60903b08376ba3ec409cf57d3257c797` |
+| `flightcheck-0.2.2.tar.gz` | 1,570,298 | `a03a65add065d0172015fd12c9208a6da5b40d6550216a5c2770a23ecddfaa1a` |
+| Embedded `source.tar` (uncompressed) | 5,990,400 | `9b0c23eedba1984e6db7e5c73bb1bacab46b6d39eeed0cf40c067f4f400e16af` |
+| Compressed `source.tar` member inside the wheel | 1,433,609 | |
+
+The tar contains 370 members, comprising 309 regular files and 61 directories. The regular file bodies total 5,711,936 bytes. The archive member accounts for about 90% of the compressed wheel size.
+
+The canonical `setup/manifest.json` lists 95 installation records referencing 87 unique source files, totaling 1,964,349 bytes of regular file bodies in this archive. These direct installation inputs include `setup/install.py`, workflow scripts, instructions and reviewer definitions, status-card assets, required documentation, examples and selected CLI modules. The installed CLI also uses distribution metadata and the embedded manifest, archive and commit. The manifest count describes direct installation inputs and does not establish a minimal runtime dependency inventory.
+
+The complete source includes additional CLI, contributor tests, documentation, release tools, benchmarks and example material. These support provenance, source auditing and rebuilding. Some of these paths are unrelated to a particular project's setup. Keeping the entire tree ensures that `src/flightcheck_cli/source.py:installer` can verify `git write-tree` against the manifest before loading `setup/install.py`, and `tools/release.py:source_payload` can independently recompute the same tree and verify the canonical installation inventory. The complete archive supports source reconstruction without a retained checkout. It carries one raw commit object and its tree with no Git history.
+
+Trimming the archive to the installation manifest would change the reconstructed tree and break those exact-source checks. The measured transfer cost does not justify weakening them or designing a separate source attestation and resource inventory. Retain the full archive and canonical installer. Revisit the architecture if a concrete size, maintenance or rebuilding problem warrants an equivalent provenance design.
+
+### Python and platform evidence
+
+The distribution declares `requires-python = ">=3.9"` and POSIX in `pyproject.toml`. The CLI and its configured-project receipt/card helpers retain the Python 3.9+ on POSIX compatibility floor. Contributor qualification and release preparation require Python 3.11+ for their pinned tooling, including the maintainer scripts' use of `tomllib`. A project uses its own existing persistent interpreter, separately from the installed FlightCheck tool.
+
+| Accepted scope | Observed environment and operations |
+| --- | --- |
+| [0.2.2 release](https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.2) | Linux x86_64, Python 3.13.18 contributor qualification. macOS, Python 3.13.18, isolated published wheel and sdist-derived wheel setup and Doctor, including public package installs. |
+| [#122](https://github.com/spring-labs-inc/FlightCheck/issues/122) | ARM64 Omarchy guest under Parallels, Python 3.14.7, published 0.2.2 wheel, setup and Doctor, retained adopter runtime and a native Codex CLI flight with independent review and card observations. |
+| [#124](https://github.com/spring-labs-inc/FlightCheck/issues/124#issuecomment-7791413402) | Plain Arch Linux x86_64, Python 3.14.10, frozen 0.2.2-1 recipe, clean-chroot build and pacman installation, installed flight, review and card observations, and system/adopter Python separation through upgrade and removal. |
+| [0.2.0 Homebrew formula](../../setup/README.md#homebrew-macos-apple-silicon) | macOS Apple silicon, Python 3.13.18, isolated clean installation and upgrade preserving configured project files. |
+
+A targeted minimum-version check uses an existing Python 3.9.6 on macOS with separate fresh tool and project environments. Build the candidate wheel using the contributor tools, install it offline under Python 3.9, and run the installed import, explicit setup preview/apply and Doctor from outside the source checkout. Retain its actual artifact identity, interpreter, commands and outcome with the flight evidence. This check addresses a runtime compatibility gap in the earlier observations, and does not exercise Python 3.9 build tooling or an actual coding-client flight. The #99 development wheel built from commit `60d6758e8a55643fdc595f828550685cad834877` (SHA-256 `7d35556543778ceb0d4177901792b12262792eb5d003f9ee18ad5973fa707305`) passed that installed import, explicit setup and Doctor check on macOS 27.2.1 arm64, using Python 3.9.6 for both isolated environments.
+
+Keep the declared floor and platform limits. The accepted artifact observations apply to the recorded operations, versions and environments. Each new release requires its own applicable review and installation evidence. Native Windows is unsupported, [WSL 2 is experimental](../wsl-setup.md), and the `py3-none-any` wheel tag does not establish cross-platform runtime qualification. The earlier observations are also insufficient to qualify a new client, host or distribution channel.
 
 ## Local owner review
 
-Use Python 3.11+ for these maintainer scripts (tested here on macOS/Python 3.13). The application's declared minimum remains Python 3.9 on POSIX; other interpreter/platform and native client combinations are not qualified by this preparation.
+Use Python 3.11+ for these maintainer scripts (tested here on macOS/Python 3.13). See the [Python and platform evidence](#python-and-platform-evidence) for the separate application compatibility floor and observed environments.
 
 ```sh
 umask 077
@@ -93,7 +137,7 @@ Start a fresh chosen coding surface after installation. Shared [Setup](../../set
 
 ## Failed or withdrawn releases
 
-A failed preparation cannot authorize upload; retain logs and choose a fresh output directory for retry. If upload response is ambiguous, inspect actual PyPI state/digests before retrying. Do not use skip-existing to hide conflicting bytes. PyPI versions/artifacts are immutable: do not rebuild and silently replace an approved release. Yanking requires a separate owner decision and does not undo installed project files. Preserve old distributions and evidence. Unsupported project upgrades/removal are not a reason to overwrite adopter work.
+A failed preparation cannot authorize upload; retain logs and choose a fresh output directory for retry. If upload response is ambiguous, inspect actual PyPI state/digests before retrying. Do not use skip-existing to hide conflicting bytes. PyPI versions/artifacts are immutable: do not rebuild and silently replace an approved release. Yanking requires a separate owner decision and does not undo installed project files. Preserve old distributions and evidence. Use the explicit reviewed project upgrade procedure and preserve existing adopter work. Project removal requires its own supported procedure.
 
 ## References
 
