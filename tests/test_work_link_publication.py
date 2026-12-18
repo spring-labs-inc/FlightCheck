@@ -86,9 +86,9 @@ class WorkLinkPublicationTests(unittest.TestCase):
         self.git(self.project, "worktree", "add", "--quiet", "-b", branch, str(path), self.base)
         return path
 
-    def adopt(self, issue, name=None, child=None, roadmap=True, card=CARD, repository=REPOSITORY):
+    def adopt(self, issue, name=None, child=None, roadmap=True, card=CARD, repository=REPOSITORY, checkout_name=None):
         name = name or f"execution-{issue}"
-        path = self.worktree(name)
+        path = self.worktree(checkout_name or name)
         children = [self.worktree(child)] if child else []
         settings = self.config.normalize(path, {
             "python": sys.executable, "evidence_dir": str(self.root / "evidence"),
@@ -1026,12 +1026,14 @@ const {harness,snapshot} = require(process.argv[1]);
     def registered_resume_fixture(self, *, external=False, public=False):
         default = self.registry
         if external:
-            decoy = self.adopt(QUEUED, name="default-owner", roadmap=False)
+            decoy = self.adopt(QUEUED, name="registered-owner", checkout_name="default-owner", roadmap=False)
             self.start(QUEUED, decoy)
             self.registry = self.associations.Registry(self.root / "external-registry")
         flight = self.adopt(STARTED, name="registered-owner", roadmap=False)
         self.start(STARTED, flight)
         checkout = self.workers[flight][0]
+        if external:
+            self.assert_retained_name_collision(default, flight)
         details = self.details([self.link(STARTED)])
         details["checkout_binding"] = {"registry": str(self.registry.directory), "flight": flight}
         if public:
@@ -1046,7 +1048,19 @@ const {harness,snapshot} = require(process.argv[1]);
         prior = self.progress.snapshot(directory, CARD)
         self.assertEqual(prior["execution"]["state"], "verified")
         self.assertEqual(self.item(prior, STARTED)["flight"], flight)
+        if external:
+            self.assertNotIn(f"#{QUEUED}", {row["label"] for row in prior["links"]})
         return directory, checkout, details, default, prior
+
+    def assert_retained_name_collision(self, default, flight):
+        external_record = self.registry.get(flight)
+        default_record = default.get(flight)
+        self.assertEqual((external_record["flight"], external_record["task"], external_record["card"]),
+                         (default_record["flight"], default_record["task"], default_record["card"]))
+        self.assertNotEqual(external_record["checkout"]["path"], default_record["checkout"]["path"])
+        self.assertEqual(external_record["issues"], [STARTED])
+        self.assertEqual(default_record["issues"], [QUEUED])
+        return {"external": external_record, "default": default_record}
 
     def enable_public_registry_helpers(self, checkout):
         # A real registered worker exposes the same workflow helpers that the
@@ -1090,23 +1104,27 @@ const {harness,snapshot} = require(process.argv[1]);
         return current
 
     def test_registered_resume_preserves_retained_binding_and_projection(self):
-        directory, checkout, details, default, prior = self.registered_resume_fixture(external=True, public=True)
-        source = self.source.read_bytes()
-        registry = self.registry.path.read_bytes()
-        default_bytes = default.path.read_bytes()
-        endpoint = (directory / "endpoint.json").read_bytes()
-        route = (directory / "reply-route.json").read_bytes()
+        observations = []
         for adapter in (False, True):
-            result = self.public_prepare(checkout, adapter=adapter)
-            self.assertEqual(result["publication"], "verified", result)
-        current = self.assert_preserved_resume(directory, prior, endpoint, route)
-        self.assertEqual(current["links"], prior["links"])
-        self.assertEqual(current["tracked_flights"], prior["tracked_flights"])
-        self.assertEqual(current["work_links_notice"], prior["work_links_notice"])
-        self.assertEqual(self.source.read_bytes(), source)
-        self.assertEqual(self.registry.path.read_bytes(), registry)
-        self.assertEqual(default.path.read_bytes(), default_bytes)
-        self.retain_observations("registered-resume-binding.json", {"prior": prior, "current": current})
+            with self.subTest(adapter=adapter), self.isolated_publication_case() as case:
+                directory, checkout, details, default, prior = case.registered_resume_fixture(external=True, public=True)
+                source = case.source.read_bytes()
+                registry = case.registry.path.read_bytes()
+                default_bytes = default.path.read_bytes()
+                endpoint = (directory / "endpoint.json").read_bytes()
+                route = (directory / "reply-route.json").read_bytes()
+                collision = case.assert_retained_name_collision(default, details["checkout_binding"]["flight"])
+                result = case.public_prepare(checkout, adapter=adapter)
+                self.assertEqual(result["publication"], "verified", result)
+                current = case.assert_preserved_resume(directory, prior, endpoint, route)
+                self.assertEqual(current["links"], prior["links"])
+                self.assertEqual(current["tracked_flights"], prior["tracked_flights"])
+                self.assertEqual(current["work_links_notice"], prior["work_links_notice"])
+                self.assertEqual(case.source.read_bytes(), source)
+                self.assertEqual(case.registry.path.read_bytes(), registry)
+                self.assertEqual(default.path.read_bytes(), default_bytes)
+                observations.append({"adapter": adapter, "collision": collision, "prior": prior, "current": current})
+        self.retain_observations("registered-resume-binding.json", observations)
 
     def test_public_registered_source_less_default_resume(self):
         flight = self.adopt(STARTED, name="source-less-owner", roadmap=False)
@@ -1167,6 +1185,7 @@ const {harness,snapshot} = require(process.argv[1]);
             for mode in ("recovery-only", "unbound-source", "mismatched-source"):
                 with self.subTest(adapter=adapter, mode=mode), self.isolated_publication_case() as case:
                     directory, checkout, details, default, prior = case.registered_resume_fixture(external=True, public=True)
+                    collision = case.assert_retained_name_collision(default, details["checkout_binding"]["flight"])
                     monitor_path = directory / "monitor.json"
                     monitor = case.maintainer.read_json(monitor_path)
                     self.assertEqual(monitor["recovery"]["checkout_binding"], details["checkout_binding"])
@@ -1182,7 +1201,7 @@ const {harness,snapshot} = require(process.argv[1]);
                         case.maintainer.write_json(case.source, altered)
                     else:
                         altered = copy.deepcopy(details)
-                        altered["checkout_binding"] = {"registry": str(default.directory), "flight": "default-owner"}
+                        altered["checkout_binding"] = {"registry": str(default.directory), "flight": details["checkout_binding"]["flight"]}
                         case.maintainer.write_json(case.source, altered)
                     before = {path: path.read_bytes() for path in (directory / "status.json", directory / "endpoint.json",
                                                                    directory / "reply-route.json", case.source, case.registry.path, default.path)}
@@ -1191,7 +1210,7 @@ const {harness,snapshot} = require(process.argv[1]);
                     self.assertRegex(result.get("error", ""), "binding|source")
                     for path, content in before.items():
                         self.assertEqual(path.read_bytes(), content, str(path))
-                    observations.append({"adapter": adapter, "mode": mode, "prior": prior, "result": result})
+                    observations.append({"adapter": adapter, "mode": mode, "collision": collision, "prior": prior, "result": result})
         self.retain_observations("registered-public-source-authority.json", observations)
 
     def test_registered_resume_rejects_missing_or_mismatched_retained_authority(self):
@@ -1202,7 +1221,7 @@ const {harness,snapshot} = require(process.argv[1]);
         default_bytes = default.path.read_bytes()
         endpoint = (directory / "endpoint.json").read_bytes()
         route = (directory / "reply-route.json").read_bytes()
-        decoy = {"registry": str(default.directory), "flight": "default-owner"}
+        decoy = {"registry": str(default.directory), "flight": details["checkout_binding"]["flight"]}
         for mode in ("missing", "missing-monitor", "missing-source-path", "source-mismatch", "wrong-owner"):
             with self.subTest(mode=mode):
                 changed_source = copy.deepcopy(details)

@@ -2241,7 +2241,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
 
     def test_public_registered_recovery_rejects_source_less_external_authority(self):
         observations = []
-        for mode in ("recovery-only", "unbound-source", "mismatched-source"):
+        for mode in ("valid", "recovery-only", "unbound-source", "mismatched-source"):
             with self.subTest(mode=mode), self.flight("remote", installed_settings=True):
                 browser, env = self.browser_fixture()
                 monitor_path = self.directory / "monitor.json"
@@ -2249,6 +2249,26 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                 self.stop_owned_pid(monitor["pid"])
                 self.assertEqual(monitor["recovery"]["checkout_binding"],
                                  {"registry": str(self.registry.directory), "flight": self.task})
+                with patch_environment(self.env):
+                    default = self.guard.default_registry(self.checkout)
+                    decoy_checkout = self.worktree(self.area / "default-name-collision", "default-topic")
+                    decoy = self.record(decoy_checkout, self.task)
+                    decoy.update(task=self.task, card=self.task, issues=[999], pull_requests=[299])
+                    self.guard.adopt(decoy_checkout, default, decoy, base=self.base,
+                                     client_observation=self.observation, policy=self.policy)
+                    service = self.settings_backend.Settings(self.settings_engine, self.checkout,
+                                                            reference="Isolated retained-owner authority witness")
+                    authority = service.authority.path
+                external = self.registry.get(self.task)
+                decoy = default.get(self.task)
+                self.assertEqual((external["flight"], external["task"], external["card"]),
+                                 (decoy["flight"], decoy["task"], decoy["card"]))
+                self.assertNotEqual(external["checkout"]["path"], decoy["checkout"]["path"])
+                self.assertNotEqual(external["issues"], decoy["issues"])
+                self.assertNotEqual(external["pull_requests"], decoy["pull_requests"])
+                collision = {"external": external, "default": decoy}
+                default_before = default.path.read_bytes()
+                authority_before = authority.read_bytes() if authority.exists() else None
                 if mode == "recovery-only":
                     monitor.pop("details_source")
                     monitor.pop("source_value")
@@ -2259,21 +2279,46 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                     monitor["source_value"] = details
                     monitor_path.write_text(json.dumps(monitor))
                     self.details.write_text(json.dumps(details))
-                else:
+                elif mode == "mismatched-source":
                     details = json.loads(self.details.read_text())
-                    details["checkout_binding"]["flight"] = "unrelated-flight"
+                    details["checkout_binding"]["registry"] = str(default.directory)
                     self.details.write_text(json.dumps(details))
                 protected = self.protected_flight_state()
                 paths = (self.directory / "status.json", self.directory / "endpoint.json", self.directory / "reply-route.json")
                 initial = [path.read_bytes() for path in paths]
-                code, denied = self.recover("browser", browser, env, ("--ssh", "fixture-worker"))
-                self.assertEqual((code, denied["status"]), (1, "blocked"), denied)
-                self.assertRegex(denied.get("error", ""), "binding|source")
-                self.assertEqual([path.read_bytes() for path in paths], initial)
+                prior = json.loads(initial[0])
+                self.assertEqual(prior["execution"]["path"], str(self.checkout))
+                self.assertEqual({row["label"] for row in prior["links"]}, {"#82", "#182"})
+                code, result = self.recover("browser", browser, env, ("--ssh", "fixture-worker"))
+                if mode == "valid":
+                    from urllib.parse import urlsplit
+                    self.assertEqual((code, result["publication"]), (0, "verified"), result)
+                    self.assertEqual(result["settings"]["status"], "available", result)
+                    self.assertEqual(paths[1].read_bytes(), initial[1])
+                    current = json.loads(paths[0].read_bytes())
+                    self.assertEqual(current["execution"], prior["execution"])
+                    self.assertEqual([(row["kind"], row["url"], row.get("flight")) for row in current["links"]],
+                                     [(row["kind"], row["url"], row.get("flight")) for row in prior["links"]])
+                    self.assertEqual(json.loads(paths[2].read_bytes())["host_url"], json.loads(initial[2])["host_url"])
+                    self.wait_endpoint(result["user_url"], self.task, prior["candidate"])
+                    card_forward = f"127.0.0.1:{urlsplit(result['user_url']).port}:127.0.0.1:{urlsplit(result['host_url']).port}"
+                    settings_path, = (self.area / "browser-state/project-settings").glob("*/connection.json")
+                    settings_record = json.loads(settings_path.read_text())
+                    settings_forward = f"127.0.0.1:{settings_record['local_port']}:127.0.0.1:{settings_record['remote_port']}"
+                    self.assertEqual(settings_record["settings_url"], result["settings"]["url"])
+                    self.assertCountEqual(self.ssh_forwards(), [card_forward, settings_forward])
+                    self.assertEqual([json.loads(line) for line in (self.area / "browser-requests.jsonl").read_text().splitlines()],
+                                     [[result["user_url"]]])
+                else:
+                    self.assertEqual((code, result["status"]), (1, "blocked"), result)
+                    self.assertRegex(result.get("error", ""), "binding|source")
+                    self.assertEqual([path.read_bytes() for path in paths], initial)
+                    self.assertEqual(authority.read_bytes() if authority.exists() else None, authority_before)
+                    self.assertEqual(self.ssh_forwards(), [])
+                    self.assertFalse((self.area / "browser-requests.jsonl").exists())
+                self.assertEqual(default.path.read_bytes(), default_before)
                 self.assertEqual(self.protected_flight_state(), protected)
-                self.assertEqual(self.ssh_forwards(), [])
-                self.assertFalse((self.area / "browser-requests.jsonl").exists())
-                observations.append({"mode": mode, "result": denied})
+                observations.append({"mode": mode, "collision": collision, "result": result})
         if report := os.environ.get("FLIGHTCHECK_REPORT_DIR"):
             (Path(report) / "external-source-authority-recovery.json").write_text(json.dumps(observations, indent=2) + "\n")
 
