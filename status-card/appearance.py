@@ -144,6 +144,21 @@ def project_palette(values):
     }
     adjusted_colors = {key: adjusted(color, backgrounds, endpoint, 4.5) for key, color in colors.items()}
     frame = adjusted(selection, backgrounds, endpoint, 3)
+    # The hero interpolates between raised and panel in sRGB. Channel bounds
+    # conservatively enclose every intermediate luminance, even when the
+    # endpoint colors themselves are accessible but their mixture is not.
+    channels = tuple(zip(rgb(panel), rgb(raised)))
+    lowest, highest = (luminance(hex_color(bound(pair) for pair in channels))
+                       for bound in (min, max))
+    contrast_targets = [(color, 4.5) for color in adjusted_colors.values()] + [(frame, 3)]
+    for color, minimum in contrast_targets:
+        level = luminance(color)
+        closest = min(highest, max(lowest, level))
+        if contrast(level, closest) < minimum:
+            # A custom outlier can use the already qualified panel surface.
+            # Keep the active canvas and foregrounds intact.
+            raised = panel
+            break
     return {"mode": mode, "colors": {
         **adjusted_colors, "canvas": canvas, "panel": panel, "raised": raised,
         "selection": frame, "frame": frame, "line": selection,

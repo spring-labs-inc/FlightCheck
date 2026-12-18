@@ -38,6 +38,8 @@ a:focus-visible { outline: 2px solid var(--cyan); outline-offset: 4px; }
   padding: 28px; border: 1px solid var(--frame); border-radius: 4px;
   background: repeating-linear-gradient(0deg, transparent 0 3px, var(--theme-hero-tint, #79ecff06) 3px 4px),
     linear-gradient(130deg, var(--raised), var(--panel));
+  background: repeating-linear-gradient(0deg, transparent 0 3px, var(--theme-hero-tint, #79ecff06) 3px 4px),
+    linear-gradient(130deg in srgb, var(--raised), var(--panel));
   box-shadow: inset 3px 0 var(--cyan), inset 0 0 35px var(--theme-hero-glow, #79ecff0a);
 }
 .eyebrow { margin: 0 0 6px; color: var(--cyan); font-family: var(--mono); font-size: .72rem; font-weight: 760; letter-spacing: .1em; text-transform: uppercase; }
