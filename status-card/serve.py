@@ -164,18 +164,25 @@ class StatusHandler(BaseHTTPRequestHandler):
             if str(source) not in sys.path:
                 sys.path.insert(0, str(source))
             from flightcheck_cli.settings import policy_projection
+            checkout = checkout.resolve()
             policy = policy_projection(checkout, origin)
             if "card_theme" in policy and policy.get("configuration_revision"):
                 # A committed preference remains readable even when browser
                 # editing or the Settings navigation connection is unavailable.
+                self.server.appearance_configured_checkout = checkout
                 return policy
-            elif ("project" in policy or "settings_unavailable_reason" in policy
-                  or self.appearance_project_configured(checkout)):
-                # A configured project's unavailable canonical preference is
-                # unknown. Do not overwrite an open card with a new choice.
+            if "project" in policy or "settings_unavailable_reason" in policy:
+                self.server.appearance_configured_checkout = checkout
                 policy["card_theme"] = None
-            else:
-                policy["card_theme"] = "system"
+                return policy
+            if self.appearance_project_configured(checkout):
+                self.server.appearance_configured_checkout = checkout
+                return unavailable
+            if getattr(self.server, "appearance_configured_checkout", None) == checkout:
+                # Complete loss of a previously observed project configuration
+                # leaves its preference and Settings authority unavailable.
+                return unavailable
+            policy["card_theme"] = "system"
             return policy
         except (OSError, ValueError, KeyError, TypeError, ImportError):
             return unavailable
