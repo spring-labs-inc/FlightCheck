@@ -2,9 +2,11 @@
 import copy
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import importlib
 import json
 import os
+import shutil
 import signal
 from pathlib import Path
 import subprocess
@@ -1021,7 +1023,7 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertFalse(writer.is_alive())
         return errors
 
-    def registered_resume_fixture(self, *, external=False):
+    def registered_resume_fixture(self, *, external=False, public=False):
         default = self.registry
         if external:
             decoy = self.adopt(QUEUED, name="default-owner", roadmap=False)
@@ -1032,11 +1034,44 @@ const {harness,snapshot} = require(process.argv[1]);
         checkout = self.workers[flight][0]
         details = self.details([self.link(STARTED)])
         details["checkout_binding"] = {"registry": str(self.registry.directory), "flight": flight}
-        directory, _, _ = self.monitor_fixture(details, checkout=checkout, via_reply=True)
+        if public:
+            self.enable_public_registry_helpers(checkout)
+            directory = self.maintainer.task_dir(self.maintainer.state_dir(checkout), CARD)
+            self.maintainer.write_json(self.source, details)
+            initial = self.public_prepare(checkout, self.source)
+            self.assertEqual(initial["publication"], "verified", initial)
+            self.addCleanup(self.stop_listener, self.maintainer.read_json(directory / "endpoint.json")["pid"])
+        else:
+            directory, _, _ = self.monitor_fixture(details, checkout=checkout, via_reply=True)
         prior = self.progress.snapshot(directory, CARD)
         self.assertEqual(prior["execution"]["state"], "verified")
         self.assertEqual(self.item(prior, STARTED)["flight"], flight)
         return directory, checkout, details, default, prior
+
+    def enable_public_registry_helpers(self, checkout):
+        # A real registered worker exposes the same workflow helpers that the
+        # public recovery owner resolver uses. The minimal fixtures start with
+        # only their synthetic product, so install these actual source helpers.
+        shutil.copytree(ROOT / "workflow/scripts", checkout / "workflow/scripts")
+        self.git(checkout, "add", "workflow/scripts")
+        self.git(checkout, "commit", "-qm", "Fixture recovery helpers")
+
+    def public_prepare(self, checkout, details=None, *, adapter=False):
+        from reply import prepare
+        args = SimpleNamespace(task=CARD, title=None, summary=None, details=details,
+                               session="controller-session", verdict=None, verdict_candidate=None,
+                               execution="remote", user_url=None, connection_adapter=adapter)
+        with patch.object(self.progress, "start_monitor"):
+            return prepare(checkout, self.maintainer.state_dir(checkout), args)
+
+    @contextmanager
+    def isolated_publication_case(self):
+        case = type(self)(self._testMethodName)
+        try:
+            case.setUp()
+            yield case
+        finally:
+            case.doCleanups()
 
     def resume_registered(self, directory, checkout, details=None):
         args = SimpleNamespace(task=CARD, title=None, summary=None, details=details,
@@ -1055,13 +1090,15 @@ const {harness,snapshot} = require(process.argv[1]);
         return current
 
     def test_registered_resume_preserves_retained_binding_and_projection(self):
-        directory, checkout, details, default, prior = self.registered_resume_fixture(external=True)
+        directory, checkout, details, default, prior = self.registered_resume_fixture(external=True, public=True)
         source = self.source.read_bytes()
         registry = self.registry.path.read_bytes()
         default_bytes = default.path.read_bytes()
         endpoint = (directory / "endpoint.json").read_bytes()
         route = (directory / "reply-route.json").read_bytes()
-        self.resume_registered(directory, checkout)
+        for adapter in (False, True):
+            result = self.public_prepare(checkout, adapter=adapter)
+            self.assertEqual(result["publication"], "verified", result)
         current = self.assert_preserved_resume(directory, prior, endpoint, route)
         self.assertEqual(current["links"], prior["links"])
         self.assertEqual(current["tracked_flights"], prior["tracked_flights"])
@@ -1070,6 +1107,76 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(self.registry.path.read_bytes(), registry)
         self.assertEqual(default.path.read_bytes(), default_bytes)
         self.retain_observations("registered-resume-binding.json", {"prior": prior, "current": current})
+
+    def test_public_registered_source_less_default_resume(self):
+        flight = self.adopt(STARTED, name="source-less-owner", roadmap=False)
+        self.start(STARTED, flight)
+        checkout = self.workers[flight][0]
+        self.enable_public_registry_helpers(checkout)
+        directory = self.maintainer.task_dir(self.maintainer.state_dir(checkout), CARD)
+        self.snap = directory / "status.json"
+        self.publish(self.details([self.link(STARTED)]), candidate=self.maintainer.candidate(checkout), checkout=checkout)
+        seeded = self.public_prepare(checkout)
+        self.assertEqual(seeded["publication"], "verified", seeded)
+        self.addCleanup(self.stop_listener, self.maintainer.read_json(directory / "endpoint.json")["pid"])
+        registered = self.maintainer.read_json(directory / "monitor.json")
+        self.assertNotIn("details_source", registered)
+        self.assertEqual(registered["recovery"]["source"], "worker")
+        self.assertEqual(registered["recovery"]["checkout_binding"], {"registry": str(self.registry.directory), "flight": flight})
+        prior = self.progress.snapshot(directory, CARD)
+        self.assertEqual(prior["execution"]["state"], "verified")
+        endpoint = (directory / "endpoint.json").read_bytes()
+        route = (directory / "reply-route.json").read_bytes()
+        registry = self.registry.path.read_bytes()
+        for adapter in (False, True):
+            result = self.public_prepare(checkout, adapter=adapter)
+            self.assertEqual(result["publication"], "verified", result)
+        current = self.assert_preserved_resume(directory, prior, endpoint, route)
+        self.assertEqual(current["links"], prior["links"])
+        # The monitor legitimately advances the candidate independently of the
+        # last worker request. Its recorded binding must remain usable.
+        (checkout / "product.txt").write_text("Source-less registered candidate advanced.\n")
+        candidate = self.maintainer.candidate(checkout)
+        token = registered["token"]
+        metadata = self.progress.LinkPreparation()
+        publications = [self.heartbeat(directory, token, metadata) for _ in range(5)]
+        advanced = publications[-1]
+        self.assertEqual(advanced["candidate"], candidate)
+        self.assertEqual(advanced["execution"]["state"], "verified")
+        self.assertEqual(self.maintainer.read_json(directory / "monitor.json")["recovery"]["candidate"], prior["candidate"])
+        result = self.public_prepare(checkout)
+        self.assertEqual(result["publication"], "verified", result)
+        self.assertEqual(self.maintainer.read_json(directory / "monitor.json")["recovery"]["candidate"], candidate)
+        refreshed = self.assert_preserved_resume(directory, advanced, endpoint, route)
+        self.assertEqual(self.registry.path.read_bytes(), registry)
+        self.retain_observations("registered-source-less-default.json", {"registration": registered, "prior": prior, "current": current, "advanced": refreshed})
+
+    def test_public_registered_recovery_rejects_source_less_external_authority(self):
+        observations = []
+        for adapter in (False, True):
+            for mode in ("recovery-only", "mismatched-source"):
+                with self.subTest(adapter=adapter, mode=mode), self.isolated_publication_case() as case:
+                    directory, checkout, details, default, prior = case.registered_resume_fixture(external=True, public=True)
+                    monitor_path = directory / "monitor.json"
+                    monitor = case.maintainer.read_json(monitor_path)
+                    self.assertEqual(monitor["recovery"]["checkout_binding"], details["checkout_binding"])
+                    if mode == "recovery-only":
+                        monitor.pop("details_source")
+                        monitor.pop("source_value")
+                        case.maintainer.write_json(monitor_path, monitor)
+                    else:
+                        altered = copy.deepcopy(details)
+                        altered["checkout_binding"] = {"registry": str(default.directory), "flight": "default-owner"}
+                        case.maintainer.write_json(case.source, altered)
+                    before = {path: path.read_bytes() for path in (directory / "status.json", directory / "endpoint.json",
+                                                                   directory / "reply-route.json", case.source, case.registry.path, default.path)}
+                    result = case.public_prepare(checkout, adapter=adapter)
+                    self.assertEqual(result["publication"], "unavailable", result)
+                    self.assertRegex(result.get("error", ""), "binding|source")
+                    for path, content in before.items():
+                        self.assertEqual(path.read_bytes(), content, str(path))
+                    observations.append({"adapter": adapter, "mode": mode, "prior": prior, "result": result})
+        self.retain_observations("registered-public-source-authority.json", observations)
 
     def test_registered_resume_rejects_missing_or_mismatched_retained_authority(self):
         directory, checkout, details, default, prior = self.registered_resume_fixture(external=True)
@@ -1229,19 +1336,111 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(current["links"], competing[0]["links"])
         self.retain_observations("registered-resume-link-preimage.json", {"attempts": attempts, "prior": prior, "emitted": emitted})
 
-    def test_registered_resume_rejects_candidate_source_and_registry_drift(self):
+    def test_registered_resume_rejects_backoff_owner_transfer(self):
+        directory, checkout, details, _, _ = self.registered_resume_fixture(external=True)
+        successor = self.adopt(QUEUED, name="successor", roadmap=False)
+        self.start(QUEUED, successor)
+        self.resume_registered(directory, checkout)
+        prior = self.progress.snapshot(directory, CARD)
+        preserved = {path: path.read_bytes() for path in (directory / "status.json", directory / "endpoint.json",
+                                                          directory / "reply-route.json", self.source, checkout / "product.txt")}
+        original_registry = self.registry.path.read_bytes()
+        transferred = []
+
+        def transfer(_seconds):
+            self.assertEqual(self.registry.path.read_bytes(), original_registry)
+            owner = self.registry.get("registered-owner")
+            scope = owner["status_sync"]["work"][0]
+            started = owner["status_sync"]["card_work"][str(STARTED)]
+            owner["issues"] = []
+            owner["status_sync"]["work"] = []
+            owner["status_sync"]["card_work"] = {}
+            self.registry.save(owner, expected_revision=self.registry.read()["revision"])
+            next_owner = self.registry.get(successor)
+            next_owner["issues"].append(STARTED)
+            next_owner["status_sync"]["work"].append(scope)
+            next_owner["status_sync"]["card_work"][str(STARTED)] = started
+            self.registry.save(next_owner, expected_revision=self.registry.read()["revision"])
+            transferred.append(self.registry.path.read_bytes())
+
+        with self.publications(directory) as emitted, self.resume_lock_conflict(directory, release=lambda: None) as attempts:
+            with patch.object(self.maintainer, "time", wraps=time) as clock:
+                clock.sleep.side_effect = transfer
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    self.resume_registered(directory, checkout)
+        self.assertEqual(attempts, [False])
+        self.assertEqual(emitted, [])
+        self.assertEqual(len(transferred), 1)
+        self.assertEqual(self.registry.path.read_bytes(), transferred[0])
+        self.assertIn(STARTED, self.registry.get(successor)["issues"])
+        self.assertNotIn(STARTED, self.registry.get("registered-owner")["issues"])
+        for path, content in preserved.items():
+            self.assertEqual(path.read_bytes(), content, str(path))
+        self.retain_observations("registered-resume-backoff-transfer.json", {"prior": prior, "registry": json.loads(transferred[0]), "attempts": attempts})
+
+    def test_registered_resume_rejects_equal_time_metadata_conflict(self):
+        import link_metadata
+        import task_status
+        observations = []
+        for distinct in (True, False):
+            with self.subTest(distinct=distinct), self.isolated_publication_case() as case:
+                directory, checkout, details, _, prior = case.registered_resume_fixture()
+                endpoint = (directory / "endpoint.json").read_bytes()
+                route = (directory / "reply-route.json").read_bytes()
+                item = f"repos/{REPOSITORY}/issues/{STARTED}"
+                case.provider.rows[item].update(title="First authoritative tracker title", updated_at="2026-01-03T00:00:00Z")
+                case.provider.save()
+                case.age_metadata(directory, STARTED)
+                original_lock = task_status.publication_lock
+                original_prepare = link_metadata.prepare_publication
+                prepared_rows = []
+                competing = []
+
+                def prepare(*args, **kwargs):
+                    prepared = original_prepare(*args, **kwargs)
+                    prepared_rows.append(copy.deepcopy(prepared["links"]))
+                    return prepared
+
+                @contextmanager
+                def commit(path, *, immediate=False):
+                    if distinct:
+                        case.provider.rows[item].update(title="Competing authoritative tracker title", updated_at="2026-01-04T00:00:00Z")
+                        case.provider.save()
+                    case.age_metadata(directory, STARTED)
+                    competing.append(case.publish_competing_projection(directory, checkout, details, original_lock))
+                    with original_lock(path, immediate=immediate) as acquired:
+                        yield acquired
+
+                with case.publications(directory) as emitted, patch.object(task_status, "publication_lock", side_effect=commit), \
+                        patch.object(link_metadata, "prepare_publication", side_effect=prepare), \
+                        patch.object(link_metadata, "time", wraps=time) as clock:
+                    clock.time.return_value = time.time() + 1
+                    if distinct:
+                        with self.assertRaisesRegex(ValueError, "metadata changed during preparation"):
+                            case.resume_registered(directory, checkout)
+                    else:
+                        case.resume_registered(directory, checkout)
+                incoming = case.item({"links": prepared_rows[0]}, STARTED)
+                latest = case.item(competing[0], STARTED)
+                self.assertEqual(latest["metadata"]["observed_at"], incoming["metadata"]["observed_at"])
+                self.assertEqual(latest["metadata"] == incoming["metadata"], not distinct)
+                self.assertEqual(len(emitted), 1 if distinct else 2)
+                current = case.assert_preserved_resume(directory, prior, endpoint, route)
+                self.assertEqual(current["links"], competing[0]["links"])
+                observations.append({"distinct": distinct, "prepared": prepared_rows[0], "competing": competing[0], "emitted": emitted})
+        self.retain_observations("registered-resume-equal-time.json", observations)
+
+    def assert_registered_resume_drift_rejected(self, mode):
         directory, checkout, details, _, prior = self.registered_resume_fixture(external=True)
         monitor_path = directory / "monitor.json"
-        source_bytes = self.source.read_bytes()
-        monitor_bytes = monitor_path.read_bytes()
-        registry_bytes = self.registry.path.read_bytes()
         endpoint = (directory / "endpoint.json").read_bytes()
         route = (directory / "reply-route.json").read_bytes()
         product = checkout / "product.txt"
-        initial_product = product.read_bytes()
-        observations = []
+        paths = (product, self.source, monitor_path, self.registry.path)
+        initial = {path: path.read_bytes() for path in paths}
+        intervening = {}
 
-        def change(mode):
+        def change():
             if mode == "candidate":
                 product.write_text("A later checkout candidate.\n")
             elif mode == "source":
@@ -1251,7 +1450,7 @@ const {harness,snapshot} = require(process.argv[1]);
             elif mode == "registry":
                 self.update_record("registered-owner", lambda record: record.update(pull_requests=[151]))
             else:
-                modified_monitor = json.loads(monitor_bytes)
+                modified_monitor = json.loads(initial[monitor_path])
                 if mode == "task":
                     modified_monitor["task"] = "another-task"
                 elif mode == "checkout":
@@ -1263,25 +1462,31 @@ const {harness,snapshot} = require(process.argv[1]);
                     modified_monitor.get("recovery", {}).pop("checkout_binding", None)
                     self.maintainer.write_json(self.source, modified)
                 self.maintainer.write_json(monitor_path, modified_monitor)
+            intervening.update({path: path.read_bytes() for path in paths})
 
+        with self.publications(directory) as emitted, self.resume_lock_conflict(directory, release=change) as attempts:
+            with self.assertRaisesRegex(ValueError, "changed|another task or checkout|binding") as denied:
+                self.resume_registered(directory, checkout)
+        self.assertEqual(attempts, [False])
+        self.assertEqual(emitted, [])
+        self.assertEqual(self.progress.snapshot(directory, CARD), prior)
+        self.assertEqual((directory / "endpoint.json").read_bytes(), endpoint)
+        self.assertEqual((directory / "reply-route.json").read_bytes(), route)
+        self.assertNotEqual(intervening, initial)
+        for path, content in intervening.items():
+            self.assertEqual(path.read_bytes(), content, str(path))
+        return {"mode": mode, "attempts": attempts, "error": str(denied.exception),
+                "intervening": {path.name: hashlib.sha256(content).hexdigest() for path, content in intervening.items()}}
+
+    def test_registered_resume_rejects_candidate_source_and_registry_drift(self):
+        observations = []
         for mode in ("candidate", "source", "registry", "task", "checkout", "wrong-registry"):
-            with self.subTest(mode=mode):
-                try:
-                    with self.publications(directory) as emitted, self.resume_lock_conflict(directory, release=lambda: change(mode)) as attempts:
-                        with self.assertRaisesRegex(ValueError, "changed|another task or checkout|binding") as denied:
-                            self.resume_registered(directory, checkout)
-                    self.assertEqual(attempts, [False])
-                    self.assertEqual(emitted, [])
-                    self.assertEqual(self.progress.snapshot(directory, CARD), prior)
-                    self.assertEqual((directory / "endpoint.json").read_bytes(), endpoint)
-                    self.assertEqual((directory / "reply-route.json").read_bytes(), route)
-                    observations.append({"mode": mode, "attempts": attempts, "error": str(denied.exception)})
-                finally:
-                    product.write_bytes(initial_product)
-                    self.source.write_bytes(source_bytes)
-                    monitor_path.write_bytes(monitor_bytes)
-                    self.registry.path.write_bytes(registry_bytes)
+            with self.subTest(mode=mode), self.isolated_publication_case() as case:
+                observations.append(case.assert_registered_resume_drift_rejected(mode))
 
+        directory, checkout, details, _, prior = self.registered_resume_fixture(external=True)
+        endpoint = (directory / "endpoint.json").read_bytes()
+        route = (directory / "reply-route.json").read_bytes()
         competing = []
 
         def advance_metadata(attempt, lock):

@@ -605,8 +605,10 @@ def check_publication_base(before, current, data, details):
             latest = live.get(key, {}).get('metadata', {})
             incoming = row.get('metadata', {})
             if (latest != prior.get(key, {}).get('metadata', {}) and latest.get('candidate') == data['candidate']
-                    and latest.get('observed_at') and (not incoming.get('observed_at')
-                        or seconds(latest['observed_at']) > seconds(incoming['observed_at']))):
-                raise ValueError('Work Link metadata changed during preparation')
+                    and latest.get('observed_at')):
+                latest_at = seconds(latest['observed_at'])
+                incoming_at = seconds(incoming['observed_at']) if incoming.get('observed_at') else None
+                if incoming_at is None or latest_at > incoming_at or (latest_at == incoming_at and latest != incoming):
+                    raise ValueError('Work Link metadata changed during preparation')
     details.pop("_work_links_registry", None)
     details.pop("_work_links_checkouts", None)

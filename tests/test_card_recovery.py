@@ -180,23 +180,14 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
             time.sleep(.03)
         self.fail("Owned fixture process did not finish after SIGTERM: " + str(pid))
 
-    def prepare(self, execution, env=None, *, retry_publication_busy=False):
+    def prepare(self, execution, env=None):
         command = [sys.executable, "-B", str(self.checkout / "status-card/reply.py"),
                    "prepare", "--task", self.task, "--details", str(self.details),
                    "--session", "session-1", "--execution", execution]
-        deadline = None
-        while True:
-            result = subprocess.run(command, cwd=self.checkout, env=env or self.env,
-                                    capture_output=True, text=True, timeout=25)
-            self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
-            data = json.loads(result.stdout)
-            if not retry_publication_busy or data.get("error") != "Card publication is busy; prepare the current checkout again":
-                break
-            if deadline is None:
-                deadline = time.monotonic() + 3
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(.05)
+        result = subprocess.run(command, cwd=self.checkout, env=env or self.env,
+                                capture_output=True, text=True, timeout=25)
+        self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+        data = json.loads(result.stdout)
         self.assertEqual(data["publication"], "verified", data)
         return data
 
@@ -871,6 +862,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             requests_path = self.area / "browser-requests.jsonl"
             opening = requests_path.read_bytes()
             forward, = self.ssh_forwards()
+            moves = []
 
             def move_worker_listener(port):
                 endpoint = self.directory / "endpoint.json"
@@ -905,11 +897,27 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                     for name in ("reply.lock", "listener.lock", "card.lock"):
                         lock = locks.enter_context((self.directory / name).open("a"))
                         fcntl.flock(lock, fcntl.LOCK_EX)
+                    monitor = json.loads((self.directory / "monitor.json").read_text())
+                    self.assertIsInstance(monitor["pid"], int)
+                    # This is fixture-only ownership administration. Quiesce
+                    # its producer until the real explicit command restarts it.
+                    self.stop_owned_pid(monitor["pid"])
                     self.stop_owned_pid(json.loads(endpoint.read_text())["pid"])
                     result = subprocess.run([sys.executable, "-B", "-c", program, str(self.directory), str(port)],
                                             cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=15)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                return json.loads(endpoint.read_text())["port"]
+                changed = json.loads(endpoint.read_text())["port"]
+                moves.append({"fixture_move": {"port": changed, "stopped_monitor": monitor["pid"]}})
+                return changed
+
+            def prepare_after_move():
+                prepared = self.prepare("remote")
+                monitor = json.loads((self.directory / "monitor.json").read_text())
+                self.assertNotEqual(monitor["pid"], moves[-1]["fixture_move"]["stopped_monitor"])
+                moves[-1]["single_explicit_prepare"] = prepared
+                if report := os.environ.get("FLIGHTCHECK_REPORT_DIR"):
+                    (Path(report) / "manual-route-single-invocation.json").write_text(json.dumps(moves, indent=2) + "\n")
+                return prepared
 
             suppress.touch()
             self.wait_discovered_resume(None)
@@ -917,7 +925,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.wait_browser_monitor_release(record_path)
             changed = move_worker_listener(0)
             self.assertNotEqual(changed, saved["remote_port"])
-            moved = self.prepare("remote", retry_publication_busy=True)
+            moved = prepare_after_move()
             self.assertEqual(moved["host_url"], f"http://127.0.0.1:{changed}/task/{self.task}/")
             request_path = self.directory / "monitor.json"
             request = json.loads(request_path.read_text())["recovery"]
@@ -930,7 +938,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             prior_observations = (self.area / "ssh-results.jsonl").stat().st_size
             self.wait_discovered_resume(None, after=prior_observations)
             move_worker_listener(saved["remote_port"])
-            current = self.prepare("remote", retry_publication_busy=True)
+            current = prepare_after_move()
             suppress.unlink()
             self.wait_endpoint(first["user_url"], self.task, current["candidate"])
             deadline = time.monotonic() + 12
@@ -947,7 +955,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.stop_connection(record_path)
             changed = move_worker_listener(0)
             self.assertNotEqual(changed, saved["remote_port"])
-            current = self.prepare("remote", retry_publication_busy=True)
+            current = prepare_after_move()
             manual_env = {key: value for key, value in env.items() if key != "SSH_SUPPRESS_TARGETS"}
             code, reconciled = self.recover("browser", browser, manual_env,
                                             ("--profile", profile.stem, "--reconcile-route"))
@@ -2230,6 +2238,38 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.assertEqual(json.loads(requests[0]), [card["user_url"]])
             self.assertNotIn("bootstrap", json.dumps(card))
             self.wait_endpoint(card["user_url"], self.task, card["candidate"])
+
+    def test_public_registered_recovery_rejects_source_less_external_authority(self):
+        observations = []
+        for mode in ("recovery-only", "mismatched-source"):
+            with self.subTest(mode=mode), self.flight("remote", installed_settings=True):
+                browser, env = self.browser_fixture()
+                monitor_path = self.directory / "monitor.json"
+                monitor = json.loads(monitor_path.read_text())
+                self.stop_owned_pid(monitor["pid"])
+                self.assertEqual(monitor["recovery"]["checkout_binding"],
+                                 {"registry": str(self.registry.directory), "flight": self.task})
+                if mode == "recovery-only":
+                    monitor.pop("details_source")
+                    monitor.pop("source_value")
+                    monitor_path.write_text(json.dumps(monitor))
+                else:
+                    details = json.loads(self.details.read_text())
+                    details["checkout_binding"]["flight"] = "unrelated-flight"
+                    self.details.write_text(json.dumps(details))
+                protected = self.protected_flight_state()
+                paths = (self.directory / "status.json", self.directory / "endpoint.json", self.directory / "reply-route.json")
+                initial = [path.read_bytes() for path in paths]
+                code, denied = self.recover("browser", browser, env, ("--ssh", "fixture-worker"))
+                self.assertEqual((code, denied["status"]), (1, "blocked"), denied)
+                self.assertRegex(denied.get("error", ""), "binding|source")
+                self.assertEqual([path.read_bytes() for path in paths], initial)
+                self.assertEqual(self.protected_flight_state(), protected)
+                self.assertEqual(self.ssh_forwards(), [])
+                self.assertFalse((self.area / "browser-requests.jsonl").exists())
+                observations.append({"mode": mode, "result": denied})
+        if report := os.environ.get("FLIGHTCHECK_REPORT_DIR"):
+            (Path(report) / "external-source-authority-recovery.json").write_text(json.dumps(observations, indent=2) + "\n")
 
     def test_fixture_drains_held_identify_before_removing_checkout(self):
         # The barrier is outside the fixture so it survives even if teardown

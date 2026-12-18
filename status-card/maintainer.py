@@ -319,6 +319,7 @@ def start_listener(snapshot, data, port, deadline=None, *, commit_endpoint=None)
 def retained_card_source(directory, checkout, task, before):
     """Read the already registered publication authority for an implicit resume."""
     from progress import LINK_SOURCE_FIELDS
+    from work_links import registry_for, registry_stamp
 
     monitor = read_json(directory / "monitor.json")
     if not monitor:
@@ -341,8 +342,6 @@ def retained_card_source(directory, checkout, task, before):
     source = monitor.get("details_source")
     if source is not None and (not isinstance(source, str) or not Path(source).is_absolute()):
         raise ValueError("Recorded details source must be an absolute path")
-    if binding is not None and source is None:
-        raise ValueError("Recorded checkout binding needs its registered details source")
     current = json.loads(Path(source).read_text(encoding="utf-8")) if source else {}
     if not isinstance(current, dict):
         raise ValueError("Expected the recorded details source to be an object")
@@ -356,9 +355,41 @@ def retained_card_source(directory, checkout, task, before):
     if (not isinstance(binding, dict) or not isinstance(binding.get("registry"), str)
             or not Path(binding["registry"]).is_absolute() or not isinstance(binding.get("flight"), str)):
         raise ValueError("Recorded card publication has an invalid checkout binding")
+    if source is None:
+        # A ready card seeded from the default Registry can have no details
+        # file. The worker request and route establish that prior publication;
+        # a recovery-only pointer cannot substitute for an external source.
+        route = read_json(directory / "reply-route.json")
+        execution = before.get("execution", {})
+        context = recovery.get("context")
+        checkout_path = str(checkout.resolve())
+        default_binding = (str(registry_for(checkout, None).directory) == binding["registry"]
+                           and recovery_binding == binding and registered in ({}, {"checkout_binding": binding}))
+        verified_execution = (before.get("task") == task and before.get("completeness", {}).get("ready")
+                              and execution.get("state") == "verified" and execution.get("candidate") == before.get("candidate")
+                              and execution.get("path") == checkout_path)
+        # The monitor can advance the verified snapshot between worker
+        # requests; the request's candidate records its earlier observation.
+        worker_request = (recovery.get("source") == "worker" and recovery.get("task") == task
+                          and recovery.get("checkout") == checkout_path
+                          and re.fullmatch(r"[a-f0-9]{64}", str(recovery.get("candidate", "")))
+                          and type(recovery.get("requested_at")) in (int, float))
+        matching_route = (isinstance(context, dict) and route.get("context") == context
+                          and context.get("host") == execution.get("host")
+                          and context.get("repository") == str(git_path(checkout, "--path-format=absolute", "--git-common-dir"))
+                          and route.get("task") == task and route.get("checkout") == checkout_path
+                          and route.get("execution") == recovery.get("execution"))
+        if not (default_binding and verified_execution and worker_request and matching_route):
+            raise ValueError("Recorded checkout binding needs its registered details source")
+    elif "source_value" not in monitor:
+        raise ValueError("Recorded checkout binding needs its registered details source")
+    registry = registry_for(checkout, binding)
+    authority = str(registry.path), registry_stamp(registry.path)
+    if authority[1] is None:
+        raise ValueError("Recorded checkout binding Registry is unavailable")
     fields = {key: current[key] for key in LINK_SOURCE_FIELDS if key in current}
     fields["checkout_binding"] = binding
-    return {"source": source, "value": current, "fields": fields}
+    return {"source": source, "value": current, "fields": fields, "authority": authority}
 
 
 def show_card(checkout, state, args):
@@ -378,9 +409,15 @@ def show_card(checkout, state, args):
     previous_candidate = before.get("candidate")
     limits = (time.monotonic() + PREPARE_SECONDS, [0]) if retained is not None else None
     attempts = 3 if retained is not None else 1
+    initial_associations = None
     for attempt in range(attempts):
         details = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": prepared_candidate},
                                        inputs, checkout, before=before, limits=limits)
+        associations = {key: details.get(key) for key in ("_work_links_registry", "_work_links_checkouts")}
+        if retained is not None:
+            if associations["_work_links_registry"] != retained["authority"] or (attempt and associations != initial_associations):
+                raise ValueError("Work Links associations changed during preparation; prepare the current flight")
+            initial_associations = associations
         current = candidate(checkout)
         if current != prepared_candidate:
             raise ValueError("Checkout changed during card preparation; prepare the current candidate")
@@ -426,12 +463,12 @@ def show_card(checkout, state, args):
         # A changed authority/candidate still requires explicit reconciliation.
         if not work_links_current(details, lambda: candidate(checkout) == prepared_candidate):
             raise ValueError("Checkout or Work Links associations changed during preparation; prepare the current flight")
+        time.sleep(min(.05, max(0, limits[0] - time.monotonic())))
         before = read_task(snapshot)
         if before["task"] != args.task or retained_card_source(directory, checkout, args.task, before) != retained:
             raise ValueError("Recorded details source changed during card preparation")
         if before["candidate"] not in (previous_candidate, prepared_candidate):
             raise ValueError("Candidate changed during metadata preparation")
-        time.sleep(min(.05, max(0, limits[0] - time.monotonic())))
     # Listener recovery must not hold up status producers for its 15s budget.
     # A separate lock serializes service ownership; card.lock only protects
     # snapshot and metadata reads/commits inside that lifecycle operation.
