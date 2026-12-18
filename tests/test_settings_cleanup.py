@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 import unittest
 
+from foundation_config_cases import synthetic_distribution_pin
 from lifecycle_cases import LifecycleCases, PRODUCT
 import test_settings as fixtures
 
@@ -39,7 +40,7 @@ class SettingsCleanupTests(LifecycleCases, unittest.TestCase):
             values = dict(supplied, default_branch='trunk')
             result, config, operations = installed.plan_installation(source, self.root, installed.load_manifest(), 'codex', values)
             installed.apply_plan(self.root, operations)
-            (self.root / '.flightcheck/distribution.json').write_bytes(cli.encoded({'schema': 1, 'source_revision': result['source']['revision'], 'runtime': cli.runtime_identity(config)}))
+            (self.root / '.flightcheck/distribution.json').write_bytes(cli.encoded(synthetic_distribution_pin(cli, result, config)))
             self.git(self.root, 'update-ref', 'refs/heads/automatic-local', self.head)
             self.git(self.source, 'push', '--quiet', 'origin', 'HEAD:refs/heads/remote-reserved')
             (self.source / 'retained-owner-work.txt').write_text('Preserve this worktree; Settings cannot waive it\n')

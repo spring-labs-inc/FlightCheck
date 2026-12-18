@@ -25,6 +25,9 @@ class CardCliTests(unittest.TestCase):
     apply = terminal.TerminalInstallerTests.apply
     fake_ssh = startup.StartupTests.fake_ssh
     stop_forwarders = startup.StartupTests.stop_forwarders
+    runtime_environment = terminal.TerminalInstallerTests.runtime_environment
+    runtime_wrapper = terminal.TerminalInstallerTests.runtime_wrapper
+    select_runtime_fixture = terminal.TerminalInstallerTests.select_runtime_fixture
 
     def setUp(self):
         terminal.TerminalInstallerTests.setUp(self)
@@ -78,6 +81,92 @@ class CardCliTests(unittest.TestCase):
         rejected=self.cli('card','--project',self.project,'--task','test-change',expected=1)
         self.assertIn('Modified required status-card component',rejected['error'])
         self.assertNotIn('http',rejected['footer'])
+
+    def test_configured_runtime_selection_ignores_path(self):
+        selected, selected_marker, alternative, alternative_marker = self.select_runtime_fixture()
+        pin = json.loads((self.project / ".flightcheck/distribution.json").read_text())
+        config = json.loads((self.project / ".flightcheck/project.json").read_text())
+        self.assertEqual(pin["runtime"]["requested"], str(selected))
+        self.assertEqual(config["python"], str(selected))
+        self.assertEqual(Path(self.environ["PATH"].split(os.pathsep)[0]), alternative.parent)
+        self.assertNotEqual(Path(pin["runtime"]["observed"]["prefix"]), self.tool)
+        installed = self.files()
+        self.assertTrue(all(row["action"] == "unchanged" for row in self.plan()["operations"]))
+        self.assertTrue(selected_marker.exists(), "Configured repeat must execute the selected runtime")
+        selected_marker.unlink()
+        result = self.cli("doctor", self.project)
+        self.assertEqual(result["status"], "ready_for_client_probe")
+        self.assertEqual(result["distribution"]["runtime"], pin["runtime"])
+        self.assertTrue(selected_marker.exists(), "Doctor must execute the selected runtime")
+        selected_marker.unlink()
+        prepared = self.cli("card", "--project", self.project, "--task", "runtime-selection", "--title", "Runtime selection",
+                            "--details", self.details(), "--execution", "local")
+        self.assertEqual(prepared["publication"], "verified")
+        self.assertIn(".flightcheck/status-card/reply.py", selected_marker.read_text())
+        self.assertFalse(alternative_marker.exists())
+        self.assertEqual(self.files(), installed)
+
+    def test_configured_runtime_drift_refused_before_execution(self):
+        for action in ("doctor", "card", "init"):
+            with self.subTest(action=action):
+                if action != "doctor":
+                    self.setUp()  # Each surface uses an independent configured project.
+                selected, selected_marker, alternative, alternative_marker = self.select_runtime_fixture()
+                _, drift_marker = self.runtime_wrapper("drift", alternative, launcher=selected)
+                before = self.files()
+                if action == "card":
+                    result = self.cli("card", "--project", self.project, "--task", "drifted-runtime",
+                                      "--details", self.details(), "--execution", "local", expected=1)
+                    self.assertEqual(result["status"], "unavailable")
+                    self.assertNotIn("http", result["footer"])
+                elif action == "doctor":
+                    result = self.cli("doctor", self.project, expected=1)
+                else:
+                    result = self.cli("init", self.project, "--agent", "both", "--config", self.config,
+                                      "--plan", self.plan_path, expected=1)
+                self.assertFalse(any(marker.exists() for marker in (selected_marker, drift_marker, alternative_marker)),
+                                 "Refused drift must not start an interpreter, even for a probe")
+                self.assertIn("Pinned runtime bytes changed", result["error"])
+                self.assertEqual(self.files(), before)
+
+    def test_configured_runtime_missing_pin_refused_before_execution(self):
+        for action in ("doctor", "init", "card"):
+            with self.subTest(action=action):
+                if action != "doctor":
+                    self.setUp()  # Independent runtime and installed project for each entry point.
+                selected, old_marker, alternative, alternative_marker = self.select_runtime_fixture()
+                _, drift_marker = self.runtime_wrapper("drift", alternative, launcher=selected)
+                pin_path = self.project / ".flightcheck/distribution.json"
+                self.assertTrue(pin_path.is_file())
+                pin_path.unlink()
+                # Preserve the actual old private transaction records elsewhere;
+                # no accessible installer journal may rescue the missing identity.
+                private_state = Path(self.environ["FLIGHTCHECK_INSTALLER_STATE_DIR"])
+                self.assertTrue(private_state.is_dir())
+                private_state.rename(self.root / "retained-private-installer-state")
+                self.assertFalse(private_state.exists())
+                before = self.files()
+                if action == "card":
+                    arguments = ["card", "--project", self.project, "--task", "missing-runtime-pin",
+                                 "--details", self.details(), "--execution", "local"]
+                elif action == "doctor":
+                    arguments = ["doctor", self.project]
+                else:
+                    arguments = ["init", self.project, "--agent", "both", "--config", self.config,
+                                 "--plan", self.plan_path]
+                run = subprocess.run([str(self.tool / "bin/flightcheck"), *map(str, arguments), "--json"],
+                                     cwd=self.project, env=self.environ, capture_output=True, text=True, timeout=60)
+                result = json.loads(run.stdout)
+                self.assertFalse(any(marker.exists() for marker in (old_marker, drift_marker, alternative_marker)),
+                                 "An installed project with missing integrity evidence must never start its runtime")
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("Missing packaged FlightCheck distribution pin", result["error"])
+                self.assertIn(".flightcheck/distribution.json", result["error"])
+                if action == "card":
+                    self.assertEqual(result["status"], "unavailable")
+                    self.assertNotIn("http", result["footer"])
+                self.assertEqual(self.files(), before)
+                self.assertFalse(pin_path.exists())
 
     def test_installed_connect_needs_no_local_project_and_survives_cli_removal(self):
         self.plan();self.apply()

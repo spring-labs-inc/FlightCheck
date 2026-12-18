@@ -32,7 +32,7 @@ def execute(action, project, arguments):
                 arguments = ["--project", str(Path(project).resolve()), "--json", *arguments]
             command = [sys.executable, "-B", str(source / "status-card" / helper), *arguments]
             return subprocess.run(command, capture_output=True, text=True)
-        from .cli import PIN, runtime_identity, target
+        from .cli import installed_runtime_pin, target
         root = target(module, project)
         if tx.pending(root):
             raise ValueError("Interrupted installation; run flightcheck recover first")
@@ -43,10 +43,9 @@ def execute(action, project, arguments):
             if name.startswith(".flightcheck/status-card/") or name in (module.CONFIG, ".flightcheck/docs/flightcheck-wordmark-tm-dark.svg"):
                 if sha(module.safe_path(root, name).read_bytes()) != record["sha256"]:
                     raise ValueError("Modified required status-card component: " + name)
-        config = json.loads(module.safe_path(root, module.CONFIG).read_text())
-        pin_path = module.safe_path(root, PIN)
-        if pin_path.exists() and runtime_identity(config) != json.loads(pin_path.read_text())["runtime"]:
-            raise ValueError("Pinned project Python changed; restore its configured runtime")
+        config_raw = module.safe_path(root, module.CONFIG).read_bytes()
+        config = json.loads(config_raw)
+        installed_runtime_pin(module, root, state, config_raw=config_raw)
         env = dict(os.environ)
         env.setdefault("FLIGHTCHECK_STATE_DIR", str(Path(config["evidence_dir"]) / "status-card"))
         command = ([config["python"], "-B", str(root / ".flightcheck/status-card/recovery.py"),
