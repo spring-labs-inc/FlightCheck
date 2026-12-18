@@ -1080,14 +1080,16 @@ const {harness,snapshot} = require(process.argv[1]);
         endpoint = (directory / "endpoint.json").read_bytes()
         route = (directory / "reply-route.json").read_bytes()
         decoy = {"registry": str(default.directory), "flight": "default-owner"}
-        for mode in ("missing", "source-mismatch", "wrong-owner"):
+        for mode in ("missing", "missing-monitor", "missing-source-path", "source-mismatch", "wrong-owner"):
             with self.subTest(mode=mode):
                 changed_source = copy.deepcopy(details)
                 changed_monitor = copy.deepcopy(monitor)
-                if mode == "missing":
+                if mode in ("missing", "missing-monitor"):
                     changed_source.pop("checkout_binding")
                     changed_monitor["source_value"].pop("checkout_binding")
                     changed_monitor.get("recovery", {}).pop("checkout_binding", None)
+                elif mode == "missing-source-path":
+                    changed_monitor.pop("details_source")
                 else:
                     changed_source["checkout_binding"] = decoy
                     if mode == "wrong-owner":
@@ -1095,6 +1097,8 @@ const {harness,snapshot} = require(process.argv[1]);
                         changed_monitor.get("recovery", {}).pop("checkout_binding", None)
                 self.maintainer.write_json(self.source, changed_source)
                 self.maintainer.write_json(monitor_path, changed_monitor)
+                if mode == "missing-monitor":
+                    monitor_path.unlink()
                 with self.publications(directory) as emitted:
                     with self.assertRaisesRegex(ValueError, "binding"):
                         self.resume_registered(directory, checkout)
@@ -1103,7 +1107,10 @@ const {harness,snapshot} = require(process.argv[1]);
                 self.assertEqual((directory / "endpoint.json").read_bytes(), endpoint)
                 self.assertEqual((directory / "reply-route.json").read_bytes(), route)
                 self.assertEqual(self.maintainer.read_json(self.source), changed_source)
-                self.assertEqual(self.maintainer.read_json(monitor_path), changed_monitor)
+                if mode == "missing-monitor":
+                    self.assertFalse(monitor_path.exists())
+                else:
+                    self.assertEqual(self.maintainer.read_json(monitor_path), changed_monitor)
                 self.assertEqual(self.registry.path.read_bytes(), registry)
                 self.assertEqual(default.path.read_bytes(), default_bytes)
 

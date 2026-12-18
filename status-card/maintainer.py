@@ -322,7 +322,11 @@ def retained_card_source(directory, checkout, task, before):
 
     monitor = read_json(directory / "monitor.json")
     if not monitor:
+        if before.get("execution", {}).get("state") == "verified":
+            raise ValueError("Recorded flight publication needs its retained checkout binding")
         return None
+    if not isinstance(monitor, dict):
+        raise ValueError("Recorded card publication has an invalid checkout binding source")
     if (monitor.get("task") != task or monitor.get("checkout") != str(checkout.resolve())
             or monitor.get("directory") != str(directory)):
         raise ValueError("Recorded card publication belongs to another task or checkout")
@@ -337,6 +341,8 @@ def retained_card_source(directory, checkout, task, before):
     source = monitor.get("details_source")
     if source is not None and (not isinstance(source, str) or not Path(source).is_absolute()):
         raise ValueError("Recorded details source must be an absolute path")
+    if binding is not None and source is None:
+        raise ValueError("Recorded checkout binding needs its registered details source")
     current = json.loads(Path(source).read_text(encoding="utf-8")) if source else {}
     if not isinstance(current, dict):
         raise ValueError("Expected the recorded details source to be an object")
