@@ -129,6 +129,45 @@ class CardCliTests(unittest.TestCase):
                 self.assertIn("Pinned runtime bytes changed", result["error"])
                 self.assertEqual(self.files(), before)
 
+    def test_configured_runtime_missing_pin_refused_before_execution(self):
+        for action in ("doctor", "init", "card"):
+            with self.subTest(action=action):
+                if action != "doctor":
+                    self.setUp()  # Independent runtime and installed project for each entry point.
+                selected, old_marker, alternative, alternative_marker = self.select_runtime_fixture()
+                _, drift_marker = self.runtime_wrapper("drift", alternative, launcher=selected)
+                pin_path = self.project / ".flightcheck/distribution.json"
+                self.assertTrue(pin_path.is_file())
+                pin_path.unlink()
+                # Preserve the actual old private transaction records elsewhere;
+                # no accessible installer journal may rescue the missing identity.
+                private_state = Path(self.environ["FLIGHTCHECK_INSTALLER_STATE_DIR"])
+                self.assertTrue(private_state.is_dir())
+                private_state.rename(self.root / "retained-private-installer-state")
+                self.assertFalse(private_state.exists())
+                before = self.files()
+                if action == "card":
+                    arguments = ["card", "--project", self.project, "--task", "missing-runtime-pin",
+                                 "--details", self.details(), "--execution", "local"]
+                elif action == "doctor":
+                    arguments = ["doctor", self.project]
+                else:
+                    arguments = ["init", self.project, "--agent", "both", "--config", self.config,
+                                 "--plan", self.plan_path]
+                run = subprocess.run([str(self.tool / "bin/flightcheck"), *map(str, arguments), "--json"],
+                                     cwd=self.project, env=self.environ, capture_output=True, text=True, timeout=60)
+                result = json.loads(run.stdout)
+                self.assertFalse(any(marker.exists() for marker in (old_marker, drift_marker, alternative_marker)),
+                                 "An installed project with missing integrity evidence must never start its runtime")
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("Missing packaged FlightCheck distribution pin", result["error"])
+                self.assertIn(".flightcheck/distribution.json", result["error"])
+                if action == "card":
+                    self.assertEqual(result["status"], "unavailable")
+                    self.assertNotIn("http", result["footer"])
+                self.assertEqual(self.files(), before)
+                self.assertFalse(pin_path.exists())
+
     def test_installed_connect_needs_no_local_project_and_survives_cli_removal(self):
         self.plan();self.apply()
         details=self.details()

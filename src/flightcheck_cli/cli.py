@@ -147,7 +147,9 @@ def installed_runtime_pin(module, root, state, *, config_raw=None):
     """Bind the packaged pin to the installed configuration before execution."""
     raw, _ = tx.file_state(module, root, PIN)
     if raw is None:
-        return None
+        raise ValueError("Missing packaged FlightCheck distribution pin: " + PIN
+                         + ". Preserve the project and restore its recorded pin before running packaged runtime commands. "
+                         + "For a genuine direct-source installation, use its installed verifier and source helpers.")
     pin = parse_distribution_pin(raw)
     if pin["source_revision"] != state["source"]["revision"]:
         raise ValueError("Distribution pin and installed source disagree")
@@ -170,10 +172,10 @@ def make_plan(module, source, manifest, bundle_id, root, agent, supplied):
         raise ValueError("An interrupted installation needs flightcheck recover before planning")
     old, _ = tx.file_state(module, root, PIN)
     installed = module.read_state(root)
-    if old is not None:
-        if not installed:
-            raise ValueError("Preserve and reconcile modified/unmanaged files before applying: " + PIN)
+    if installed:
         installed_runtime_pin(module, root, installed)
+    elif old is not None:
+        raise ValueError("Preserve and reconcile modified/unmanaged files before applying: " + PIN)
     canonical = module.load_manifest()
     result, config, operations = module.plan_installation(source, root, canonical, agent, configuration_input)
     runtime = runtime_identity(config, root)
@@ -729,11 +731,10 @@ def doctor(module, root):
     pin = installed_runtime_pin(module, root, state)
     installed = load_installer(script)
     result = installed.verify(root, installed.load_manifest())
-    if pin is not None:
-        # Detect a changed observation during the installed smoke check as well.
-        if installed_runtime_pin(module, root, state) != pin:
-            raise ValueError("Distribution pin changed during verification")
-        result["distribution"] = pin
+    # Detect a changed observation during the installed smoke check as well.
+    if installed_runtime_pin(module, root, state) != pin:
+        raise ValueError("Distribution pin changed during verification")
+    result["distribution"] = pin
     return result
 
 
@@ -767,8 +768,6 @@ def doctor_during_apply(module, root):
     # The active journal is expected here; never recursively enter doctor/pending.
     state = module.read_state(root)
     pin = installed_runtime_pin(module, root, state)
-    if pin is None:
-        raise ValueError("Distribution pin missing during installation verification")
     result = module.verify(root, module.load_manifest())
     if installed_runtime_pin(module, root, state) != pin:
         raise ValueError("Project runtime changed during installation")

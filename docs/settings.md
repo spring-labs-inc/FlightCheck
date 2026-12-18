@@ -362,10 +362,15 @@ alter the project's PATH.
 
 Structural Settings operations never execute a configured interpreter, including
 an unavailable pin. A changed executable blocks ordinary configuration updates
-and package upgrades. Packaged Doctor and local card commands compare the recorded
-executable identity before probing or launching the project interpreter. A
-missing or physically changed executable fails with recovery guidance, without
-selecting another interpreter from PATH. Doctor additionally verifies the installed
+and package upgrades. Packaged Doctor and local card commands require the
+existing distribution pin and compare the recorded executable identity before
+probing or launching the project interpreter. Repeated packaged setup has the
+same requirement. A missing
+`.flightcheck/distribution.json` blocks these packaged runtime paths, including
+when the installed project was originally configured from source. Preserve the
+project and restore its actual recorded pin for a packaged installation. A
+missing or physically changed executable with a retained pin fails with recovery
+guidance, without selecting another interpreter from PATH. Doctor additionally verifies the installed
 helpers and card HTTP smoke check. A successful card operation establishes the
 observed helper execution and card result for that invocation.
 
@@ -377,8 +382,8 @@ atomic guarantee against simultaneous external replacement of an executable.
 A project must record relevant environment inputs and dependencies in its own
 check configuration and evidence fingerprints where they affect the result.
 
-For a missing or drifted pin, obtain the saved revision without probing the
-interpreter using `flightcheck inspect /path/to/project` (the configuration
+For a missing or drifted interpreter with the distribution pin intact, obtain
+the saved revision without probing the interpreter using `flightcheck inspect /path/to/project` (the configuration
 revision). Use the separate existing terminal operation to select an existing
 Python. Runtime preview checks that revision and owner reference before probing
 the proposed interpreter. Review the external plan and explicitly authorize
@@ -398,9 +403,12 @@ flightcheck doctor /path/to/project
 Direct-source setup also records a chosen path and observed Python version in
 `project.json` and the installed verifier uses that path. A source-only
 installation has no packaged distribution executable-hash pin, so this packaged
-pin reconciliation operation requires an existing distribution pin. The source
-setup separately supports explicit reviewed plan/apply from a pinned checkout.
-This runtime contract does not introduce a migration for those installations.
+pin reconciliation operation requires an existing distribution pin. Genuine
+direct-source projects retain their installed verifier (`python3 -B
+.flightcheck/install.py verify --target .` using the existing project Python)
+and project-local card helpers. They also retain explicit reviewed source
+plan/apply from a pinned checkout. This runtime contract does not introduce a
+migration or recreate a missing distribution pin.
 
 Plugin installation adapters (#226 Claude Code and #227 Codex) retain ownership
 of client discovery, installation and integration. They consume the existing

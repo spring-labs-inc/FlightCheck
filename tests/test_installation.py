@@ -115,8 +115,17 @@ class InstallationTests(unittest.TestCase):
             self.assertIn("tools: Read, Grep, Glob\n", native)
             self.assertIn("test_requests", native)
             self.assertTrue((self.target / (".codex/agents/workflow-" + role + "-reviewer.toml")).is_file())
+        # Genuine direct-source setup never creates a package pin. Its installed
+        # verifier must remain usable without the original checkout or global CLI.
+        pin_path = self.target / ".flightcheck/distribution.json"
+        self.assertFalse(pin_path.exists())
+        installed = self.files()
         shutil.rmtree(self.source)
-        self.assertEqual(self.cli("verify", installed=True)["status"], "ready_for_client_probe")
+        verified = self.cli("verify", installed=True)
+        self.assertEqual(verified["status"], "ready_for_client_probe")
+        self.assertEqual(verified["runtime"]["card_http"], "passed")
+        self.assertFalse(pin_path.exists())
+        self.assertEqual(self.files(), installed)
 
     def test_reinstall_preserves_policy_and_reports_conflicts(self):
         original_settings = {name: (self.target / name).read_bytes() for name in (

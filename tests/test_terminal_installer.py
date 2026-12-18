@@ -1480,15 +1480,19 @@ with installer() as (_,root,*rest):
         revision = self.runtime_revision()
         if missing:
             selected.unlink()
+            before = self.files()
             diagnostic = self.cli("config", "read", self.project)
             self.assertEqual(diagnostic["runtime"]["status"], "unavailable")
             self.assertIn("saved pin preserved", diagnostic["runtime"]["reason"])
             drift_marker = old_marker
         else:
             _, drift_marker = self.runtime_wrapper("drift", alternative, launcher=selected)
+            before = self.files()
             diagnostic = self.ordinary_config_preview(revision, expected=1)
             self.assertIn("explicit reconciliation required", diagnostic["error"])
-        before = self.files()
+        self.assertEqual(self.files(), before, "Runtime diagnosis must preserve the committed project files")
+        self.assertFalse(drift_marker.exists())
+        self.assertFalse(alternative_marker.exists())
         preview = self.runtime_preview(alternative, revision)
         if not missing:
             self.assertIn("runtime-preview", diagnostic["error"])
