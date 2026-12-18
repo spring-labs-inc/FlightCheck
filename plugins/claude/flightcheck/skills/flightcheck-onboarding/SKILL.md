@@ -35,39 +35,39 @@ Use the returned configuration status and existing policy as the source of truth
 
 For an unconfigured checkout, continue only if the user asks to configure it. Confirm the client (`claude`, or `both` if the owner requests both), persistent project Python, actual default branch, private evidence directory, policy reference, and one real non-mutating project check. Preserve existing owner instructions. Leave setup pending if these choices are unresolved. Do not run the project check during onboarding.
 
-The supported guided setup runs in the owner's normal terminal. Help the owner prepare reviewed choices and a private plan outside the checkout, or direct the owner to the interactive terminal command `/path/to/flightcheck init /path/to/project`. The interactive initializer presents its own approval prompt. For a saved explicit preview, use the actual confirmed private paths and client:
+The supported guided setup runs in the owner's normal terminal. Help the owner prepare reviewed choices and a private plan outside the checkout, or direct the owner to the interactive terminal command `/path/to/flightcheck init /path/to/project`. The interactive initializer presents its own approval prompt. For a saved explicit preview, use the actual confirmed private paths and client. `/path/to/private-dir` is a symbolic placeholder for an owner-controlled writable directory outside the checkout, Registries, and installer state:
 
 ```sh
-/path/to/flightcheck init /path/to/project --agent claude --config /private/choices.json --plan /private/install-preview.json
+/path/to/flightcheck init /path/to/project --agent claude --config /path/to/private-dir/choices.json --plan /path/to/private-dir/install-preview.json
 ```
 
 Show the exact preview, planned and unchanged paths, conflicts, the saved plan location, and both the CLI-reported plan SHA-256 and a SHA-256 of the complete saved file. The persistent project Python was confirmed above; use its exact path for `/path/to/project-python`. Compute the file digest and read the plan digest without changing the plan:
 
 ```sh
-/path/to/project-python -B -c 'import hashlib,json,sys; data=open(sys.argv[1],"rb").read(); print("file_sha256:",hashlib.sha256(data).hexdigest()); print("plan_sha256:",json.loads(data)["plan_sha256"])' /private/install-preview.json
+/path/to/project-python -B -c 'import hashlib,json,sys; data=open(sys.argv[1],"rb").read(); print("file_sha256:",hashlib.sha256(data).hexdigest()); print("plan_sha256:",json.loads(data)["plan_sha256"])' /path/to/private-dir/install-preview.json
 ```
 
 Apply only after the owner approves that exact plan path and both digests. Immediately before Apply, recheck the confirmed executable with `/path/to/flightcheck --version` and rerun the read-only digest command above. If the executable or either digest differs from the approved values, stop; prepare a fresh preview and obtain new approval. Never substitute another executable or plan. With the same path and digests verified, run:
 
 ```sh
-/path/to/flightcheck init /path/to/project --apply /private/install-preview.json
+/path/to/flightcheck init /path/to/project --apply /path/to/private-dir/install-preview.json
 /path/to/flightcheck doctor /path/to/project --json
 ```
 
-If a sandbox blocks the private installer or project writes or loopback verification, leave setup incomplete. Give the exact normal-terminal Apply command for the same reviewed plan. Re-preview after a stale plan and obtain new approval. For an interrupted installation, report that `/path/to/flightcheck recover /path/to/project` is the supported recovery route in the same state environment; await the owner's authorization before recovery. Do not use alternate paths to circumvent permissions.
+If a sandbox blocks the private installer or project writes or loopback verification, leave setup incomplete. Give the exact normal-terminal Apply command for the same reviewed plan. Re-preview to a new private file after a stale plan and obtain new approval. A refused first Apply can leave FlightCheck's empty private cooperating transaction lock; it does not apply project setup. For an interrupted installation, report that `/path/to/flightcheck recover /path/to/project` is the supported recovery route in the same state environment; await the owner's authorization before recovery. Do not use alternate paths to circumvent permissions.
 
 ## Explicit configured-project upgrade
 
 An upgrade is separate from inspection, settings changes, and plugin updates. Proceed only on explicit owner request with the confirmed project and the CLI version above. Confirm outstanding flights, the target pin, and all Registry and installer-state locations with the owner. Use the same state environment and the same `--registry` arguments, if applicable, on every operation. Keep private plans outside the project, Registries, and installer state.
 
 ```sh
-/path/to/flightcheck upgrade preview /path/to/project --plan /private/upgrade-preview.json
+/path/to/flightcheck upgrade preview /path/to/project --plan /path/to/private-dir/upgrade-preview.json
 ```
 
-Show the installed and target versions, complete source and bundle identities, proposed file changes and conflicts, the saved plan path and CLI-reported digest. Also record the SHA-256 of the complete saved plan file (use the confirmed project Python and the read-only file digest calculation above). Stop if ownership or other prerequisites block the preview. After explicit owner approval of the exact plan and both digests, recheck the same executable's version and the complete plan file digest; if either differs, stop and re-preview with new approval. Use the reviewed CLI-reported digest as `REVIEWED_PLAN_SHA256`:
+Show the installed and target versions, complete source and bundle identities, proposed file changes and conflicts, the saved plan path and CLI-reported digest. Also record the SHA-256 of the complete saved plan file (use the confirmed project Python and the read-only file digest calculation above). Stop if ownership or other prerequisites block the preview. After explicit owner approval of the exact plan path and both digests, immediately recheck the same confirmed absolute executable path and version, then rerun the read-only digest command on the exact approved plan path. If the executable path, plan path, or either digest differs from the approved values, stop and re-preview to a new private file with new approval. Never substitute another executable or plan. Use the reviewed CLI-reported digest as `REVIEWED_PLAN_SHA256`:
 
 ```sh
-/path/to/flightcheck upgrade apply /path/to/project --apply /private/upgrade-preview.json --confirm REVIEWED_PLAN_SHA256
+/path/to/flightcheck upgrade apply /path/to/project --apply /path/to/private-dir/upgrade-preview.json --confirm REVIEWED_PLAN_SHA256
 /path/to/flightcheck doctor /path/to/project --json
 ```
 

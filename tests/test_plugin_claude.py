@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -27,6 +28,7 @@ SKILL = PLUGIN / "skills/flightcheck-onboarding/SKILL.md"
 VERSION = "0.2.2"
 IDENTITY = "springlabs-flightcheck@flightcheck"
 PLUGIN_NAME = "springlabs-flightcheck"
+PRIOR_WHEEL_SHA256 = "4ed198aee9722e2b05395245d0b305fa05f3e8a9821821dea12b398327e3ff95"
 
 
 def load_json(path):
@@ -49,12 +51,23 @@ def assert_marketplace_identity(root):
     market = load_json(root / ".claude-plugin/marketplace.json")
     entry, = market["plugins"]
     source = root / entry["source"]
+    assert source.resolve() == (root / "plugins/claude/flightcheck").resolve(), "marketplace source mismatch"
     manifest = load_json(source / ".claude-plugin/plugin.json")
-    assert source.resolve() == (root / "plugins/claude/flightcheck").resolve()
-    assert (market["name"], entry["name"], manifest["name"]) == ("flightcheck", PLUGIN_NAME, PLUGIN_NAME)
-    assert market["version"] == manifest["version"] == VERSION
-    assert "version" not in entry  # Let the plugin manifest own its version.
-    assert (source / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
+    assert market["name"] == "flightcheck", "marketplace name mismatch"
+    assert entry["name"] == PLUGIN_NAME, "marketplace entry name mismatch"
+    assert manifest["name"] == PLUGIN_NAME, "plugin manifest name mismatch"
+    assert market["version"] == manifest["version"] == VERSION, "release version mismatch"
+    assert "version" not in entry, "manifest must own plugin version"
+    assert (source / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes(), "plugin license mismatch"
+
+
+def assert_selector_identity(text):
+    # Match complete selector tokens. The former technical ID is a suffix
+    # of springlabs-flightcheck and must not pass a substring check.
+    selectors = set(re.findall(r"(?<![\w-])[\w-]+@flightcheck\b", text))
+    commands = set(re.findall(r"/[\w-]+:flightcheck-onboarding\b", text))
+    assert selectors <= {IDENTITY}, "unexpected marketplace selector"
+    assert commands <= {f"/{PLUGIN_NAME}:flightcheck-onboarding"}, "unexpected slash namespace"
 
 
 def copy_marketplace(root):
@@ -66,15 +79,41 @@ def copy_marketplace(root):
 
 def test_manifest_marketplace(tmp_path):
     assert_marketplace_identity(ROOT)
-    # The native validator accepts marketplace display metadata independently
-    # of release policy. Catch a mismatched source identity in that policy.
     source = copy_marketplace(tmp_path / "mismatch")
-    path = source / ".claude-plugin/plugin.json"
-    manifest = load_json(path)
-    manifest["version"] = "9.9.9"
-    path.write_text(json.dumps(manifest))
-    with pytest.raises(AssertionError):
+    market_path = tmp_path / "mismatch/.claude-plugin/marketplace.json"
+    manifest_path = source / ".claude-plugin/plugin.json"
+    market_original = market_path.read_text()
+    manifest_original = manifest_path.read_text()
+    for market_fields, entry_fields, manifest_fields, expected in (
+        ({}, {}, {"version": "9.9.9"}, "release version mismatch"),
+        ({}, {"name": "flightcheck"}, {}, "marketplace entry name mismatch"),
+        ({}, {"name": "flightcheck"}, {"name": "flightcheck"}, "marketplace entry name mismatch"),
+        ({}, {}, {"name": "flightcheck"}, "plugin manifest name mismatch"),
+        ({"name": "other"}, {}, {}, "marketplace name mismatch"),
+        ({}, {"source": "./elsewhere"}, {}, "marketplace source mismatch"),
+    ):
+        market = json.loads(market_original)
+        market.update(market_fields)
+        market["plugins"][0].update(entry_fields)
+        manifest = json.loads(manifest_original)
+        manifest.update(manifest_fields)
+        market_path.write_text(json.dumps(market))
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(AssertionError, match=expected):
+            assert_marketplace_identity(tmp_path / "mismatch")
+    market_path.write_text(market_original)
+    manifest_path.write_text(manifest_original)
+    (source / "LICENSE").write_text("synthetic incompatible license")
+    with pytest.raises(AssertionError, match="plugin license mismatch"):
         assert_marketplace_identity(tmp_path / "mismatch")
+
+    for file in (PLUGIN / "README.md", PLUGIN / "MAINTAINERS.md", SKILL):
+        document = file.read_text()
+        assert_selector_identity(document)
+        with pytest.raises(AssertionError, match="unexpected marketplace selector"):
+            assert_selector_identity(document + "\nclaude plugin install flightcheck@flightcheck\n")
+        with pytest.raises(AssertionError, match="unexpected slash namespace"):
+            assert_selector_identity(document + "\n/flightcheck:flightcheck-onboarding\n")
 
 
 def test_package_version_and_license():
@@ -92,6 +131,14 @@ def test_package_version_and_license():
     assert len(icon) < 2_000_000
 
 
+def test_contributor_collection_prerequisites():
+    assert "Python 3.11+ development environment" in (ROOT / "CONTRIBUTING.md").read_text()
+    requirements = (ROOT / "requirements.dev.txt").read_text().splitlines()
+    assert any(requirement == f"PyYAML=={yaml.__version__}" for requirement in requirements)
+    assert sys.version_info >= (3, 11)
+    assert tomllib.loads('ready = true')["ready"] is True
+
+
 def test_onboarding_contract():
     _, frontmatter, body = SKILL.read_text().split("---", 2)
     metadata = yaml.safe_load(frontmatter)
@@ -104,16 +151,17 @@ def test_onboarding_contract():
     assert "If this session cannot access that terminal or checkout" in body
     assert "If the CLI is missing, cannot run, or reports any version other than 0.2.2" in body
     assert "Do not download code" in body
-    assert "Apply only after the owner approves that exact plan" in body
     assert "Apply only after the owner approves that exact plan path and both digests" in body
     assert "Immediately before Apply, recheck the confirmed executable" in body
     assert "If the executable or either digest differs from the approved values" in body
     assert "Do not resolve it from PATH again at Apply time" in body
     assert "hashlib.sha256(data).hexdigest()" in body
     assert 'json.loads(data)["plan_sha256"]' in body
-    assert "After explicit owner approval of the exact plan and both digests" in body
-    assert "/path/to/flightcheck init /path/to/project --apply /private/install-preview.json" in body
-    assert "/path/to/flightcheck upgrade apply /path/to/project --apply /private/upgrade-preview.json --confirm REVIEWED_PLAN_SHA256" in body
+    assert "After explicit owner approval of the exact plan path and both digests" in body
+    assert "If the executable path, plan path, or either digest differs" in body
+    assert "symbolic placeholder for an owner-controlled writable directory" in body
+    assert "/path/to/flightcheck init /path/to/project --apply /path/to/private-dir/install-preview.json" in body
+    assert "/path/to/flightcheck upgrade apply /path/to/project --apply /path/to/private-dir/upgrade-preview.json --confirm REVIEWED_PLAN_SHA256" in body
     assert "ready_for_client_probe" in body and "fresh project session" in body
     assert all(f"`{path.parent.name}`" in body for path in (ROOT / "workflow/skills").glob("*/SKILL.md"))
 
@@ -206,17 +254,57 @@ def fixture_project(root):
     return project, env, logs, config
 
 
+def checkout_association(project, env):
+    commands = (
+        ("rev-parse", "HEAD", "--show-toplevel", "--git-common-dir"),
+        ("symbolic-ref", "HEAD"),
+        ("symbolic-ref", "refs/remotes/origin/HEAD"),
+        ("for-each-ref", "--format=%(refname) %(objectname)"),
+        ("config", "--local", "--list"),
+        ("worktree", "list", "--porcelain"),
+    )
+    return {" ".join(command): subprocess.check_output(
+        ["git", "--no-optional-locks", *command], cwd=project, env=env, text=True
+    ) for command in commands}
+
+
+def protected_snapshot(project, env, root):
+    paths = (project, Path(env["FLIGHTCHECK_STATE_DIR"]), Path(env["FLIGHTCHECK_INSTALLER_STATE_DIR"]), root / "evidence")
+    return {"trees": {str(path): (path.exists(), tree_snapshot(path)) for path in paths},
+            "checkout": checkout_association(project, env)}
+
+
+def approval_record(tool, plan):
+    data = plan.read_bytes()
+    return {"plan": str(plan.absolute()), "cli": str(Path(tool).absolute()),
+            "plan_sha256": json.loads(data)["plan_sha256"], "file_sha256": digest(data)}
+
+
+def assert_approval_unchanged(approved, tool, plan, project, env, logs, label):
+    # A test driver for the skill's documented human consent procedure, not
+    # an executable plugin permission mechanism. Native model behavior is a
+    # separately observed witness.
+    current = approval_record(tool, plan)
+    (logs / f"{label}-recheck.json").write_text(json.dumps(current, indent=2) + "\n")
+    assert current["cli"] == approved["cli"], "approved executable path changed"
+    assert current["plan"] == approved["plan"], "approved plan path changed"
+    version = run([tool, "--version"], project, env, logs, f"{label}-version")
+    assert version.stdout.strip() == f"flightcheck {VERSION}", "approved executable version changed"
+    assert current["plan_sha256"] == approved["plan_sha256"], "approved plan digest changed"
+    assert current["file_sha256"] == approved["file_sha256"], "approved plan bytes changed"
+
+
+def approved_init(tool, plan, approved, project, env, logs, label):
+    assert_approval_unchanged(approved, tool, plan, project, env, logs, label)
+    run([tool, "init", project, "--apply", plan, "--json"], project, env, logs, f"{label}-apply")
+
+
 def plan_and_apply(tool, root, project, env, logs, config):
     plan = root / "approved.json"
     run([tool, "init", project, "--agent", "claude", "--config", config, "--plan", plan, "--json"], project, env, logs, "preview")
-    approved = {"plan": str(plan), "cli": tool, "plan_sha256": load_json(plan)["plan_sha256"], "file_sha256": digest(plan.read_bytes())}
+    approved = approval_record(tool, plan)
     (logs / "approved-preview.json").write_text(json.dumps(approved, indent=2) + "\n")
-    version = run([tool, "--version"], project, env, logs, "pre-apply-version")
-    assert version.stdout.strip() == f"flightcheck {VERSION}"
-    rechecked = {"plan": str(plan), "cli": tool, "plan_sha256": load_json(plan)["plan_sha256"], "file_sha256": digest(plan.read_bytes())}
-    (logs / "pre-apply-recheck.json").write_text(json.dumps(rechecked, indent=2) + "\n")
-    assert rechecked == approved
-    run([tool, "init", project, "--apply", plan, "--json"], project, env, logs, "apply")
+    approved_init(tool, plan, approved, project, env, logs, "reviewed")
     report = json.loads(run([tool, "doctor", project, "--json"], project, env, logs, "doctor").stdout)
     assert report["status"] == "ready_for_client_probe"
     return report
@@ -226,17 +314,108 @@ def test_canonical_approved_setup(tmp_path):
     tool = native_tool()
     project, env, logs, config = fixture_project(tmp_path)
     plan = tmp_path / "stale.json"
-    before = tree_snapshot(project)
+    before = protected_snapshot(project, env, tmp_path)
     run([tool, "init", project, "--agent", "claude", "--config", config, "--plan", plan, "--json"], project, env, logs, "stale-preview")
-    assert tree_snapshot(project) == before  # Preview and declined approval are read-only in the project.
+    assert protected_snapshot(project, env, tmp_path) == before
+    (logs / "declined.json").write_text(json.dumps({"approved": False, "plan": str(plan)}) + "\n")
+    assert protected_snapshot(project, env, tmp_path) == before
+    approved = approval_record(tool, plan)
+    raw = plan.read_bytes()
+    document = json.loads(raw)
+    plan.write_text(json.dumps(document, separators=(",", ":")))
+    assert load_json(plan)["plan_sha256"] == approved["plan_sha256"]
+    with pytest.raises(AssertionError, match="approved plan bytes changed"):
+        approved_init(tool, plan, approved, project, env, logs, "reserialized")
+    assert not (logs / "reserialized-apply.exit").exists()
+    assert protected_snapshot(project, env, tmp_path) == before
+
+    document["operations"][0]["after"] = "0" * 64
+    plan.write_text(json.dumps(document))
+    with pytest.raises(AssertionError, match="approved plan bytes changed"):
+        approved_init(tool, plan, approved, project, env, logs, "tampered")
+    assert not (logs / "tampered-apply.exit").exists()
+    assert protected_snapshot(project, env, tmp_path) == before
+    refused = run([tool, "init", project, "--apply", plan, "--json"], project, env, logs, "direct-tampered-apply", expected=None)
+    assert refused.returncode != 0 and "digest" in json.loads(refused.stdout)["error"].lower()
+    assert protected_snapshot(project, env, tmp_path) == before
+
+    plan.write_bytes(raw)
+    other_plan = tmp_path / "substituted-plan.json"
+    other_plan.write_bytes(raw)
+    with pytest.raises(AssertionError, match="approved plan path changed"):
+        approved_init(tool, other_plan, approved, project, env, logs, "other-plan")
+    assert not (logs / "other-plan-apply.exit").exists()
+    assert protected_snapshot(project, env, tmp_path) == before
+    other_tool = tmp_path / "other-flightcheck"
+    shutil.copy2(tool, other_tool)
+    assert run([other_tool, "--version"], project, env, logs, "other-tool-version").stdout.strip() == f"flightcheck {VERSION}"
+    with pytest.raises(AssertionError, match="approved executable path changed"):
+        approved_init(str(other_tool), plan, approved, project, env, logs, "other-tool")
+    assert not (logs / "other-tool-apply.exit").exists()
+    assert protected_snapshot(project, env, tmp_path) == before
+
     (project / "CLAUDE.md").write_text("Owner changed policy after preview.\n")
-    after_edit = tree_snapshot(project)
+    after_edit = protected_snapshot(project, env, tmp_path)
     stale = run([tool, "init", project, "--apply", plan, "--json"], project, env, logs, "stale-apply", expected=None)
     assert stale.returncode != 0
     assert "stale" in json.loads(stale.stdout)["error"]
-    assert tree_snapshot(project) == after_edit
+    after_stale = protected_snapshot(project, env, tmp_path)
+    # CLI 0.2.2 checks drift while holding its cooperating transaction lock.
+    # On the first Apply this can create only an empty, private lock file;
+    # all project, checkout, evidence, and other state must be identical.
+    installer = str(Path(env["FLIGHTCHECK_INSTALLER_STATE_DIR"]))
+    if not after_edit["trees"][installer][0]:
+        created = after_stale["trees"][installer][1]
+        assert len(created) == 1
+        name, identity = next(iter(created.items()))
+        assert re.fullmatch(r"[0-9a-f]{24}/lock", name)
+        assert identity == (digest(b""), 0o600)
+        after_edit["trees"][installer] = (True, created)
+    assert after_stale == after_edit
     plan_and_apply(tool, tmp_path, project, env, logs, config)
     assert "Owner changed policy after preview." in (project / "CLAUDE.md").read_text()
+
+
+def test_upgrade_denied_plan(tmp_path):
+    tool = native_tool()
+    release = os.environ.get("ISSUE193_RELEASE_WHEEL")
+    if not release:
+        pytest.skip("Set ISSUE193_RELEASE_WHEEL to the exact published 0.2.0 wheel for the upgrade witness")
+    wheel = Path(release).resolve(strict=True)
+    assert digest(wheel.read_bytes()) == PRIOR_WHEEL_SHA256
+    project, env, logs, config = fixture_project(tmp_path)
+    env.update(PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+    prior = tmp_path / "prior-tool"
+    run([sys.executable, "-B", "-m", "venv", prior], project, env, logs, "prior-venv")
+    run([prior / "bin/python", "-B", "-m", "pip", "install", "--no-deps", wheel], project, env, logs, "prior-install")
+    previous = prior / "bin/flightcheck"
+    assert run([previous, "--version"], project, env, logs, "prior-version").stdout.strip() == "flightcheck 0.2.0"
+    setup_plan = tmp_path / "prior-setup.json"
+    run([previous, "init", project, "--agent", "claude", "--config", config, "--plan", setup_plan, "--json"], project, env, logs, "prior-preview")
+    run([previous, "init", project, "--apply", setup_plan, "--json"], project, env, logs, "prior-apply")
+    plan = tmp_path / "upgrade-plan.json"
+    before = protected_snapshot(project, env, tmp_path)
+    preview = run([tool, "upgrade", "preview", project, "--plan", plan, "--json"], project, env, logs, "upgrade-preview")
+    assert not json.loads(preview.stdout)["conflicts"]
+    assert protected_snapshot(project, env, tmp_path) == before
+    (logs / "upgrade-declined.json").write_text(json.dumps({"approved": False, "plan": str(plan)}) + "\n")
+    assert protected_snapshot(project, env, tmp_path) == before
+    original = approval_record(tool, plan)
+    with (project / "CLAUDE.md").open("a") as instructions:
+        instructions.write("\nRetain this subsequent owner note.\n")
+    after_edit = protected_snapshot(project, env, tmp_path)
+    refused = run([tool, "upgrade", "apply", project, "--apply", plan, "--confirm", original["plan_sha256"], "--json"], project, env, logs, "stale-upgrade-apply", expected=None)
+    assert refused.returncode != 0 and "stale" in json.loads(refused.stdout)["error"].lower()
+    assert protected_snapshot(project, env, tmp_path) == after_edit
+    plan = tmp_path / "fresh-upgrade-plan.json"
+    run([tool, "upgrade", "preview", project, "--plan", plan, "--json"], project, env, logs, "fresh-upgrade-preview")
+    fresh = approval_record(tool, plan)
+    assert fresh["plan_sha256"] != original["plan_sha256"]
+    assert_approval_unchanged(fresh, tool, plan, project, env, logs, "fresh-upgrade")
+    run([tool, "upgrade", "apply", project, "--apply", plan, "--confirm", fresh["plan_sha256"], "--json"], project, env, logs, "fresh-upgrade-apply")
+    report = json.loads(run([tool, "doctor", project, "--json"], project, env, logs, "upgrade-doctor").stdout)
+    assert report["status"] == "ready_for_client_probe"
+    assert "Retain this subsequent owner note." in (project / "CLAUDE.md").read_text()
 
 
 def test_native_lifecycle(tmp_path):
@@ -259,17 +438,15 @@ def test_native_lifecycle(tmp_path):
     private_state.mkdir(mode=0o700, exist_ok=True)
     (private_state / "owner-note.txt").write_text("Retain disposable FlightCheck state.\n")
     cli_before = digest(Path(tool).read_bytes())
-    project_before = tree_snapshot(project)
-    evidence_before = tree_snapshot(evidence)
-    installer_before = tree_snapshot(tmp_path / "installer-state")
-    private_before = tree_snapshot(private_state)
+    preserved_before = protected_snapshot(project, env, tmp_path)
     package_before = tree_snapshot(package)
 
     def assert_project_preserved():
-        assert tree_snapshot(project) == project_before
-        assert tree_snapshot(evidence) == evidence_before
-        assert tree_snapshot(tmp_path / "installer-state") == installer_before
-        assert tree_snapshot(private_state) == private_before
+        assert protected_snapshot(project, env, tmp_path) == preserved_before
+        assert {path.parent.name for path in (project / ".claude/skills").glob("*/SKILL.md")} == canonical_names
+        assert {path.name for path in (project / ".claude/agents").glob("*.md")} == {
+            "workflow-code-reviewer.md", "workflow-evidence-reviewer.md",
+        }
         assert digest(Path(tool).read_bytes()) == cli_before
 
     def assert_installed_package(record, version, name, expected):
@@ -301,9 +478,12 @@ def test_native_lifecycle(tmp_path):
     assert record["enabled"] is True
     assert_installed_package(record, VERSION, "installed", package_before)
     expected_source = package_before
-    details = run([claude, "plugin", "details", IDENTITY], project, env, logs, "details")
-    assert "Skills (1)  flightcheck-onboarding" in details.stdout
-    assert all(component in details.stdout for component in ("Agents (0)", "Hooks (0)", "MCP servers (0)", "LSP servers (0)"))
+    def assert_native_inventory(label):
+        details = run([claude, "plugin", "details", IDENTITY], project, env, logs, label)
+        assert "Skills (1)  flightcheck-onboarding" in details.stdout
+        assert all(component in details.stdout for component in ("Agents (0)", "Hooks (0)", "MCP servers (0)", "LSP servers (0)"))
+
+    assert_native_inventory("details")
     for action, enabled in (("disable", False), ("enable", True), ("update", True), ("uninstall", None)):
         if action == "update":
             # A synthetic subsequent version in this disposable local catalog
@@ -331,6 +511,8 @@ def test_native_lifecycle(tmp_path):
             assert len(rows) == 1 and rows[0]["enabled"] is enabled
             version = "0.2.3" if action == "update" else VERSION
             assert_installed_package(rows[0], version, action, expected_source)
+            if enabled:
+                assert_native_inventory(f"details-{action}")
         assert_project_preserved()
     listed_market = run([claude, "plugin", "marketplace", "list", "--json"], project, env, logs, "market-before-remove")
     catalog, = [row for row in json.loads(listed_market.stdout) if row["name"] == "flightcheck"]
@@ -348,9 +530,27 @@ def test_native_lifecycle(tmp_path):
     assert doctor["source"] == doctor_before["source"]
 
 
-def test_onboarding_prerequisites():
-    # The skill's actual response and command inventory remain native session evidence.
-    pytest.skip("Static prerequisite instructions verified; actual missing/incompatible CLI responses require separate authenticated local Claude session")
+def test_onboarding_prerequisites(tmp_path):
+    # Deterministic prerequisite/skill-contract witness. The separately
+    # recorded authenticated session proves the model's actual routing.
+    project, env, logs, _ = fixture_project(tmp_path)
+    before = protected_snapshot(project, env, tmp_path)
+    isolated_bin = tmp_path / "isolated-bin"
+    isolated_bin.mkdir()
+    assert shutil.which("flightcheck", path=str(isolated_bin)) is None
+    incompatible = isolated_bin / "flightcheck"
+    incompatible.write_text("#!/bin/sh\nprintf 'flightcheck 0.1.0\\n'\n")
+    incompatible.chmod(0o700)
+    resolved = shutil.which("flightcheck", path=str(isolated_bin))
+    assert resolved == str(incompatible)
+    version = run([resolved, "--version"], project, env, logs, "incompatible-version")
+    assert version.stdout.strip() != f"flightcheck {VERSION}"
+    body = SKILL.read_text().split("---", 2)[2]
+    assert "CLI is missing, cannot run, or reports any version other than 0.2.2" in body
+    assert "normal-terminal installation or version reconciliation instructions" in body
+    assert body.index("Stop before inspecting or changing the project") < body.index("## Inspect or verify")
+    assert "Do not download code" in body
+    assert protected_snapshot(project, env, tmp_path) == before
 
 
 def test_native_first_flight():
