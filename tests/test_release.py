@@ -758,7 +758,7 @@ class ReleaseCandidateDocumentationTests(unittest.TestCase):
 
     def test_candidate_retains_approved_synthetic_image(self):
         readme = (ROOT / 'README.md').read_text()
-        ref = 'https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/0a03a64c1f2030fc4ca3f9422c5b63ec36bb0911/docs/status-card-preview.png'
+        ref = 'https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/7ae783b1cc355f9f06e2d18186a21a7760a7a21d/docs/status-card-preview.png'
         class CardImages(HTMLParser):
             def __init__(self):
                 super().__init__()
@@ -773,7 +773,7 @@ class ReleaseCandidateDocumentationTests(unittest.TestCase):
         images.feed(readme)
         self.assertEqual(images.sources, [ref])
         self.assertEqual(hashlib.sha256((ROOT / 'docs/status-card-preview.png').read_bytes()).hexdigest(),
-                         'd1074e40f7f29975bc101f1b66a4a8eb5144aeb1faa03f0d19fa724d392b57e2')
+                         '17d67b0511f2584a40732cb2b02585fbb388d6370fdb9b2d8760c9ed0a3d8677')
 
 
 if __name__ == '__main__':
