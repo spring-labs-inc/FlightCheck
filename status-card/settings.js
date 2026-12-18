@@ -498,6 +498,16 @@ function render(data) {
   help(browserSettings, "Turning this off disables Settings for everyone. Re-enable it in .flightcheck/project.json through the documented validated configuration-file procedure.");
   readers.push(result => {if (browserSettings.checked !== (data.values.browser_settings_enabled !== false)) result.browser_settings_enabled = browserSettings.checked;});
   renderResources(project);
+  if (Array.isArray(data.card_theme_choices) && data.card_theme_choices.length) {
+    const theme = simple(section("Appearance"), "card_theme", "Theme", "text", data.card_theme_choices);
+    const [system, standard, ...named] = Array.from(theme.children);
+    const bundled = node("optgroup");
+    bundled.label = "Omarchy themes";
+    bundled.append(...named);
+    theme.replaceChildren(system, standard, bundled);
+    theme.value = data.values.card_theme;
+    help(theme, "System default follows a supported palette on the machine running FlightCheck. Default uses FlightCheck’s built-in dark appearance. Named themes stay selected across system changes.");
+  }
   renderSync(section("Project board"), advanced);
   const workflow = section("Workflow"); const activation = checkbox(workflow, "activation", "Use FlightCheck by default for coding work", data.values.activation === "default-for-coding"); help(activation, "Leave off to opt in for each task.");
   readers.push(result => {const value = activation.checked ? "default-for-coding" : "opt-in"; if (value !== data.values.activation) result.activation = value;});

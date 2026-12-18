@@ -3,9 +3,12 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import stat
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from appearance import resolve_appearance, stylesheet
 from task_details import issue_stages
 from task_status import read_task, task_path
 from progress import freshness_observation
@@ -69,6 +72,10 @@ class StatusHandler(BaseHTTPRequestHandler):
             if path == f"{route}status.json":
                 self.task_status()
                 return
+            if path == f"{route}appearance.css":
+                _, appearance = self.appearance_policy()
+                self.reply(200, stylesheet(appearance), "text/css; charset=utf-8")
+                return
             assets = {
                 route: ("task.html", "text/html; charset=utf-8"),
                 "/task.js": ("task.js", "text/javascript; charset=utf-8"),
@@ -112,18 +119,101 @@ class StatusHandler(BaseHTTPRequestHandler):
         if freshness is not None:
             snapshot["freshness"] = freshness
         snapshot.pop("tracked_flights", None)
-        try:
-            route_info = json.loads((self.server.task_file.parent / "reply-route.json").read_bytes())
-            import sys
-            source = ROOT.parent / "src"
-            if not (source / "flightcheck_cli/settings.py").exists(): source = ROOT.parent / "cli"
-            sys.path.insert(0, str(source))
-            from flightcheck_cli.settings import policy_projection
-            snapshot.update(policy_projection(Path(route_info["checkout"]), "http://" + self.headers["Host"]))
-        except (OSError, ValueError, KeyError, TypeError, ImportError):
-            snapshot["browser_settings_enabled"] = False
+        policy, appearance = self.appearance_policy("http://" + self.headers["Host"])
+        snapshot.update(policy)
+        if policy.get("card_theme") is not None:
+            snapshot["card_appearance"] = appearance
+        snapshot.pop("card_theme", None)
         status = 503 if snapshot["mode"] == "flight" and not snapshot["completeness"]["ready"] else 200
         self.json_status(snapshot, status)
+
+    def appearance_policy(self, origin=None):
+        policy = self.project_policy(origin)
+        preference = policy.get("card_theme")
+        return policy, resolve_appearance(preference) if preference is not None else None
+
+    def project_policy(self, origin):
+        route_path = self.server.task_file.parent / "reply-route.json"
+        unavailable = {"browser_settings_enabled": False, "card_theme": None}
+        try:
+            try:
+                route_mode = route_path.lstat().st_mode
+            except FileNotFoundError:
+                # A genuinely standalone publication can follow system colors.
+                # Losing a previously observed or privately registered route
+                # leaves the project preference unknown.
+                if getattr(self.server, "appearance_route_observed", False):
+                    return unavailable
+                for name in ("monitor.json", "settings-session.json"):
+                    try:
+                        (route_path.parent / name).lstat()
+                        return unavailable
+                    except FileNotFoundError:
+                        continue
+                return {"browser_settings_enabled": False, "card_theme": "system"}
+            if not stat.S_ISREG(route_mode):
+                return unavailable
+            route_info = json.loads(route_path.read_bytes())
+            checkout = Path(route_info["checkout"])
+            if not self.appearance_route_matches(route_info, checkout):
+                return unavailable
+            self.server.appearance_route_observed = True
+            source = ROOT.parent / "src"
+            if not (source / "flightcheck_cli/settings.py").exists():
+                source = ROOT.parent / "cli"
+            if str(source) not in sys.path:
+                sys.path.insert(0, str(source))
+            from flightcheck_cli.settings import policy_projection
+            checkout = checkout.resolve()
+            policy = policy_projection(checkout, origin)
+            if "card_theme" in policy and policy.get("configuration_revision"):
+                # A committed preference remains readable even when browser
+                # editing or the Settings navigation connection is unavailable.
+                self.server.appearance_configured_checkout = checkout
+                return policy
+            if "project" in policy or "settings_unavailable_reason" in policy:
+                self.server.appearance_configured_checkout = checkout
+                policy["card_theme"] = None
+                return policy
+            if self.appearance_project_configured(checkout):
+                self.server.appearance_configured_checkout = checkout
+                return unavailable
+            if getattr(self.server, "appearance_configured_checkout", None) == checkout:
+                # Complete loss of a previously observed project configuration
+                # leaves its preference and Settings authority unavailable.
+                return unavailable
+            policy["card_theme"] = "system"
+            return policy
+        except (OSError, ValueError, KeyError, TypeError, ImportError):
+            return unavailable
+
+    @staticmethod
+    def appearance_project_configured(checkout):
+        directory = checkout / ".flightcheck"
+        try:
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                return True
+        except FileNotFoundError:
+            return False
+        for name in ("project.json", "installation.json", "install.py"):
+            try:
+                (directory / name).lstat()
+                return True
+            except FileNotFoundError:
+                continue
+        return False
+
+    def appearance_route_matches(self, route, checkout):
+        if (self.server.task_route != f"/task/{route.get('task')}/"
+                or not checkout.is_absolute() or not checkout.is_dir()):
+            return False
+        try:
+            host = urlsplit(route.get("host_url", ""))
+            return (host.scheme == "http" and host.hostname == "127.0.0.1"
+                    and host.port == self.server.server_port and host.path == self.server.task_route
+                    and not (host.username or host.password or host.query or host.fragment))
+        except (ValueError, TypeError, AttributeError):
+            return False
 
     def json_status(self, snapshot, status=200):
         body = json.dumps({**snapshot, "publicationPort": self.server.server_port}).encode()

@@ -45,11 +45,20 @@ const fs = require("fs"), vm = require("vm"), readline = require("readline"), as
   for (let n = 0; n < 200 && !ids.has("field-review_client"); n++) await new Promise(resolve => setTimeout(resolve, 10));
   assert(ids.has("field-review_client"), doc.getElementById("message").textContent);
 
-  assert.equal(doc.getElementById("groups").children.length,5);
+  const descendants=value=>[value,...value.children.flatMap(descendants)];
+  const groups = doc.getElementById("groups").children;
+  assert.deepEqual(groups.map(group => group.children[0].textContent), ["Project", "Appearance", "Project board", "Workflow", "Checkout & Cleanup", "Evidence & Delivery"]);
+  const appearance = groups.find(group => group.children[0].textContent === "Appearance");
+  const theme = doc.getElementById("field-card_theme");
+  assert.equal(appearance.tagName, "SECTION");
+  assert.equal(theme.tagName, "SELECT");
+  assert(descendants(appearance).includes(theme), "Theme selector belongs to Appearance");
+  assert(descendants(appearance).some(element => element.tagName === "LABEL" && element.textContent === "Theme" && element.htmlFor === theme.id));
+  assert.equal(theme.value, "system");
+  assert.equal(theme.children[0].textContent, "System default");
   for(const name of ["save","reload","recover","audit"]) assert.equal(doc.getElementById(name).tagName,"BUTTON");
   for(const name of ["preview","review","effects","reference","cancel"]) assert.equal(doc.getElementById(name),null);
   assert.equal(doc.getElementById("recovery").hidden,true);
-  const descendants=value=>[value,...value.children.flatMap(descendants)];
   const actualFetch=sandbox.fetch;
   sandbox.fetch=(target,options)=>target==="api/audit"?Promise.resolve({ok:true,json:async()=>({valid:"https://example.invalid/audit/report",rejected:"javascript:alert(1)",credentials:"https://user:secret@example.invalid/audit"})}):actualFetch(target,options);
   await doc.getElementById("audit").emit("click");
@@ -102,7 +111,7 @@ const fs = require("fs"), vm = require("vm"), readline = require("readline"), as
   doc.getElementById("field-sync-enabled").checked=true;await doc.getElementById("field-sync-enabled").emit("change");before=navigations.length;await doc.getElementById("settings").emit("submit");assert.equal(navigations.length,before);assert.match(doc.getElementById("message").textContent,/connection for this board/);
   await doc.getElementById("confirm-board").emit("click");await doc.getElementById("settings").emit("submit");assert.equal(navigations.length,before+1);await sandbox.reload();
   doc.getElementById("field-sync-enabled").checked=false;await doc.getElementById("field-sync-enabled").emit("change");await doc.getElementById("settings").emit("submit");
-  console.log(JSON.stringify({groups:5,typedFormSave:true,singleClickSave:true,cancelReturnsStatus:true,treePicker:true,conflictFocused:true,staleSaveRefused:true,concurrentChoicePreserved:true,explicitFreshSave:true}));process.exit(0);
+  console.log(JSON.stringify({groups:groups.length,appearanceThemeDefault:true,typedFormSave:true,singleClickSave:true,cancelReturnsStatus:true,treePicker:true,conflictFocused:true,staleSaveRefused:true,concurrentChoicePreserved:true,explicitFreshSave:true}));process.exit(0);
 })().catch(error=>{console.error(error.stack);process.exit(1);});
 '''
 

@@ -174,7 +174,8 @@ class Settings:
         board = current["values"].get("resources", {}).get("project_board")
         if not (details and isinstance(board, dict) and board.get("url", "").rstrip("/") == details["url"].rstrip("/") and details["project_id"] == current["values"]["status_sync"]["project_id"] and details["field"]["id"] == current["values"]["status_sync"]["field_id"]):
             details = None
-        return {"status": "configuration", **current, "context": self.context, "board_details": details,
+        appearance = {"card_theme_choices": model.CARD_THEME_CHOICES} if hasattr(model, "CARD_THEME_CHOICES") else {}
+        return {"status": "configuration", **current, **appearance, "context": self.context, "board_details": details,
                 "authorization_scope": "project" if self.project_scope else "task",
                 "repository": {"checkout": str(self.root), "git_common_dir": self.repository},
                 "runtime": cli.runtime_structure(current["values"], pin["runtime"]) if pin else {"status": "unconfigured"},
@@ -206,7 +207,7 @@ class Settings:
         changed = set(data["changes"])
         active = [row for row in self.bindings() if row["lifecycle"]["state"] in ("active", "review")]
         deferred = []
-        if self.project_scope and active:
+        if self.project_scope and active and changed != {"card_theme"}:
             deferred.append("Running checks finish with their captured settings. Active work adopts saved changes at its next safe execution boundary; unavailable or protected work waits for reconciliation.")
             if changed & {"checkout_policy", "default_branch", "protected_branches"}:
                 deferred.append("Checkout changes wait for a compatible verified checkout. Running workers stay in place.")
@@ -1091,6 +1092,7 @@ def configuration_status(service):
             cli.configuration_integrity(service.engine, service.root)
             current = cli.configuration_model(service.engine, service.root).snapshot(service.root)
             result["configuration_revision"] = current["revision"]
+            result["card_theme"] = current["values"].get("card_theme", "system")
     except (OSError, ValueError, KeyError, TypeError):
         # Fail closed for completion even if an interrupted/unavailable source
         # can still render the independent read-only Status surface.
@@ -1109,12 +1111,15 @@ def policy_projection(root, origin=None):
         result = configuration_status(service)
         enabled = result["browser_settings_enabled"]
         if enabled and origin:
-            browser_origin(origin)
-            with service.authority.locked() as state:
-                connections = [row for row in state["connections"].values() if origin in row.get("entry_origins", []) and row["expires_at"] > time.time()]
-            if connections:
-                connection = max(connections, key=lambda row: row["created_at"])
-                result["browser_settings_url"] = connection["origin"] + "/project/" + service.task + "/settings/"
+            try:
+                browser_origin(origin)
+                with service.authority.locked() as state:
+                    connections = [row for row in state["connections"].values() if origin in row.get("entry_origins", []) and row["expires_at"] > time.time()]
+                if connections:
+                    connection = max(connections, key=lambda row: row["created_at"])
+                    result["browser_settings_url"] = connection["origin"] + "/project/" + service.task + "/settings/"
+            except (OSError, ValueError, KeyError, TypeError):
+                result.update(browser_settings_enabled=False, settings_unavailable_reason="Project Settings configuration is unavailable")
         return result
     except (OSError, ValueError, KeyError, TypeError):
         return {"browser_settings_enabled": False, "settings_unavailable_reason": "Project Settings configuration is unavailable"}

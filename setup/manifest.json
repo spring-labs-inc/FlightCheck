@@ -24,6 +24,8 @@
     ["status-card/index.html", ".flightcheck/status-card/index.html", "shared"],
     ["status-card/pilot.json", ".flightcheck/status-card/pilot.json", "shared"],
     ["status-card/serve.py", ".flightcheck/status-card/serve.py", "shared"],
+    ["status-card/appearance.py", ".flightcheck/status-card/appearance.py", "shared"],
+    ["status-card/theme-palettes.json", ".flightcheck/status-card/theme-palettes.json", "shared"],
     ["status-card/task.html", ".flightcheck/status-card/task.html", "shared"],
     ["status-card/task.js", ".flightcheck/status-card/task.js", "shared"],
     ["status-card/link_metadata.py", ".flightcheck/status-card/link_metadata.py", "shared"],

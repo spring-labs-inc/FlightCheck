@@ -12,7 +12,7 @@ class CardPresentationTests(unittest.TestCase):
     def exercise(self, mode):
         node=shutil.which("node")
         self.assertIsNotNone(node,"Existing Node runtime is required for the card contract")
-        run=subprocess.run([node,str(ROOT/"tests/presentation_dom.cjs"),str(ROOT),mode],capture_output=True,text=True,timeout=20)
+        run=subprocess.run([node,str(Path(__file__).with_name("presentation_dom.cjs")),str(ROOT),mode],capture_output=True,text=True,timeout=20)
         self.assertEqual(run.returncode,0,run.stdout+run.stderr)
     def test_active_marker_prefixes(self):self.exercise("active-markers")
     def test_compact_work_link_groups(self):self.exercise("worklinks")
@@ -24,6 +24,7 @@ class CardPresentationTests(unittest.TestCase):
     def test_external_destination_details(self):self.exercise("destinations")
     def test_stage_display(self):self.exercise("display")
     def test_freshness_and_selection(self):self.exercise("freshness")
+    def test_theme_updates_preserve_selection(self):self.exercise("appearance")
 
     def producer(self,name):
         run=subprocess.run([sys.executable,'-B',str(ROOT/'tests/presentation_cases.py'),name],capture_output=True,text=True,timeout=30)

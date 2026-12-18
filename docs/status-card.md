@@ -23,6 +23,44 @@ Keep routine controller replies free of the automatic status footer. Before each
 
 The selected workflow uses desktop controls to open the card on activation and resume. The optional [tab decision helper](../status-card/task_tab.py) returns the next action from observed tabs and capabilities. Codex uses the available browser controls to carry it out. The checkout-host response, desktop forwarding, and browser render are separate checks. CLI users can open the existing task card in their regular browser. [Codex built-in browser](https://learn.chatgpt.com/docs/browser) · [Remote connections](https://learn.chatgpt.com/docs/remote-connections)
 
+### Choose a card theme
+
+Open the task card’s **Settings**, enable editing for that project, and
+choose **Appearance → Theme**. Save Changes applies the theme to the project.
+Open task cards pick up the saved choice on their next successful five-second
+status refresh. Cancel changes discards your draft. A theme-only save leaves
+active workflow configuration, evidence, and Settings permissions in place.
+The editing page retains its established Settings appearance; the theme applies
+to task status cards.
+
+- **System default** uses the active palette on the system running FlightCheck
+  when that system exposes a supported palette. A forwarded card uses the
+  worker’s palette.
+- **Default** uses FlightCheck’s fixed built-in dark appearance. System default
+  uses this same appearance when the system palette is missing, invalid or
+  unsupported, including on plain Arch without Omarchy.
+- **Named themes** use the selected palette across system changes. The choices
+  include all 23 [bundled Omarchy themes](https://omarchy.org/manual/themes/),
+  pinned to [Omarchy v4.6.1](https://github.com/omacom/omarchy/tree/9cf54d3968224fa84cb3e8e8c326b62a0f6f4a6c/themes).
+
+On Linux, FlightCheck reads the regular, user-owned
+`~/.local/state/omarchy/current/theme/colors.toml` staged by
+[Omarchy’s theme command](https://github.com/omacom/omarchy/blob/v4.6.1/bin/omarchy-theme-set).
+It reads the flat, quoted color declarations, including valid custom palettes,
+and publishes only the derived card color tokens and color scheme. Surface,
+text and status colors are adjusted for contrast where needed. Card state and
+accessible status cues are preserved. An initial stylesheet applies the palette
+before the task snapshot renders. Later theme changes arrive on successful
+status refreshes, including after a paused card reconnects.
+
+Existing project configurations without a theme use System default. Install or
+update FlightCheck through the normal project setup to obtain the Appearance
+control. A pinned older Settings adapter exposes the control after its supported
+[configuration-adapter update](settings.md). Omarchy needs no FlightCheck
+hook or additional configuration for palette following.
+
+![Synthetic FlightCheck card using the Omarchy Tokyo Night palette](omarchy-status-card-example.png)
+
 ### Start a card over SSH
 
 For ordinary activation/resume, the shared recovery routine uses the existing

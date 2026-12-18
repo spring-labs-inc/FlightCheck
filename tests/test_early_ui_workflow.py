@@ -198,7 +198,14 @@ print(json.dumps(out))'''
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         snapshots = json.loads(result.stdout)
-        dom = '''const fs=require('fs'),vm=require('vm');class N{constructor(){this.children=[];this.textContent='';this.dataset={}}append(...x){this.children.push(...x)}replaceChildren(...x){this.children=x}setAttribute(){}addEventListener(){}};const ns={};const get=id=>ns[id]||(ns[id]=new N());const c=vm.createContext({document:{getElementById:get,createElement:()=>new N(),addEventListener(){},visibilityState:'visible'},window:{addEventListener(){}},location:{pathname:'/task/early-ui/',port:'12345'},URL,Intl,AbortController,performance:{now:()=>0},setTimeout:()=>0,clearTimeout(){},fetch:()=>new Promise(()=>{})});vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),c);c.input=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));vm.runInContext('renderDetails(input)',c);console.log(JSON.stringify(get('stages').children.map(n=>({state:n.dataset.state,label:n.children[1].textContent}))));'''
+        dom = '''const fs=require('fs'),vm=require('vm');class N{
+  constructor(){this.children=[];this._text='';this.dataset={}}
+  get textContent(){return this._text+this.children.map(child=>typeof child==='string'?child:child.textContent).join('')}
+  set textContent(value){this._text=String(value);this.children=[]}
+  append(...x){this.children.push(...x)}
+  replaceChildren(...x){this._text='';this.children=x}
+  setAttribute(){}addEventListener(){}
+};const ns={};const get=id=>ns[id]||(ns[id]=new N());const c=vm.createContext({document:{getElementById:get,createElement:()=>new N(),addEventListener(){},visibilityState:'visible'},window:{addEventListener(){}},location:{pathname:'/task/early-ui/',port:'12345'},URL,Intl,AbortController,performance:{now:()=>0},setTimeout:()=>0,clearTimeout(){},fetch:()=>new Promise(()=>{})});vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),c);c.input=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));vm.runInContext('renderDetails(input)',c);console.log(JSON.stringify(get('stages').children.map(n=>({state:n.dataset.state,text:n.textContent}))));'''
         for snapshot, current in zip(snapshots, ['Plan', 'Interactive UI Approval', 'Implement']):
             self.assertEqual(tuple(snapshot['stages']), ORDER)
             self.assertEqual(snapshot.get('workflow_version'), NEW)
@@ -207,7 +214,21 @@ print(json.dumps(out))'''
             rendered=subprocess.run(['node','-e',dom,str(CARD/'task.js'),str(fixture)],env=self.env,capture_output=True,text=True,timeout=10)
             self.assertEqual(rendered.returncode,0,rendered.stderr)
             rows=json.loads(rendered.stdout)
-            self.assertEqual(tuple(row['label'].removeprefix('[ ').removesuffix(' ]') for row in rows),LABELS)
+            self.assertEqual(tuple(row['state'] for row in rows), tuple(snapshot['stages'].values()))
+            labels = []
+            for row in rows:
+                state = row['state']
+                suffix = f' ({state})'
+                self.assertTrue(row['text'].endswith(suffix), row)
+                visible = row['text'].removesuffix(suffix)
+                if state == 'current':
+                    self.assertTrue(visible.startswith('[') and visible.endswith(']'), row)
+                    labels.append(visible[1:-1].strip())
+                else:
+                    mark = {'completed':'✓', 'pending':'·', 'skipped':'-'}[state]
+                    self.assertTrue(visible.startswith(mark), row)
+                    labels.append(visible.removeprefix(mark))
+            self.assertEqual(tuple(labels), LABELS)
             self.assertEqual([i for i,row in enumerate(rows) if row['state']=='current'],[ORDER.index(current)])
         self.assertIn('columns: 2;', (CARD/'card.css').read_text())
 

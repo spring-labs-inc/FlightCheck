@@ -29,9 +29,10 @@ PRs. The reference shares its indicator's color. Navigation, disclosure and
 separate external-destination arrows retain their existing purposes. Selection adds only a contrasting border; moving focus changes
 only the focus outline. It never changes an item's status color or weight.
 
-The existing light-appearance media query supplies readable equivalents. Palette
-consumers, including Omarchy, can override semantic roles with suitable accessible
-colors rather than pinning status meanings to default hex values. Symbols,
+Task cards use the fixed dark Default or a selected/supported palette. Other
+surfaces, including Settings, keep the existing browser light-appearance rules.
+Palette consumers, including Omarchy, can override semantic roles with suitable
+accessible colors. Symbols,
 recorded status text and accessible names carry the same meaning without color.
 
 ## Work qualification and grouping

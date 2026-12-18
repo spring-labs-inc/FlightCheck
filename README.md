@@ -15,7 +15,7 @@
     09 PR & MERGE
 ```
 
-<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/0a03a64c1f2030fc4ca3f9422c5b63ec36bb0911/docs/status-card-preview.png" alt="Example task status card at Final Verdict with an APPROVE verdict and six passing local checks">
+<img align="right" width="380" src="https://raw.githubusercontent.com/spring-labs-inc/FlightCheck/7ae783b1cc355f9f06e2d18186a21a7760a7a21d/docs/status-card-preview.png" alt="Example task status card at Final Verdict with an APPROVE verdict and six passing local checks">
 
 FlightCheck is a development harness for AI coding agents, guiding changes through testing and independent review before clearing them to land.
 
