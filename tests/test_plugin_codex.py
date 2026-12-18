@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -19,6 +20,7 @@ ROOT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().
 PLUGIN = ROOT / "plugins/codex/flightcheck"
 CATALOG = ROOT / ".agents/plugins/marketplace.json"
 SKILL = PLUGIN / "skills/flightcheck-onboarding/SKILL.md"
+PLUGIN_VERSION = "0.2.2"
 CLI_VERSION = "0.2.2"
 SELECTOR = "flightcheck@flightcheck"
 ONBOARDING = "flightcheck:flightcheck-onboarding"
@@ -34,7 +36,7 @@ def verify_identity(catalog, entry_manifest):
     assert len(catalog["plugins"]) == 1
     entry = catalog["plugins"][0]
     assert entry["name"] == entry_manifest["name"] == "flightcheck"
-    assert entry_manifest["version"] == CLI_VERSION
+    assert entry_manifest["version"] == PLUGIN_VERSION
     assert entry["source"] == {"source": "local", "path": "./plugins/codex/flightcheck"}
     assert (ROOT / entry["source"]["path"]).resolve() == PLUGIN
     assert entry["policy"] == {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}
@@ -46,6 +48,12 @@ def snapshot(root, omit_git=False):
                                          stat.S_IMODE(path.stat().st_mode))
             for path in root.rglob("*") if path.is_file() and
             (not omit_git or ".git" not in path.relative_to(root).parts)}
+
+
+def verify_cache(installed, reviewed):
+    expected = {name: record[0] for name, record in snapshot(reviewed).items()}
+    actual = {name: record[0] for name, record in snapshot(installed).items()}
+    assert actual == expected, "Installed cache differs from the reviewed package bytes"
 
 
 def test_manifest_marketplace():
@@ -65,10 +73,10 @@ def test_manifest_marketplace():
         width, height = int(icon.attrib["width"]), int(icon.attrib["height"])
         assert width == height >= 48
         assert path.stat().st_size <= 5 * 1024 * 1024
-    entry_manifest["version"] = "0.2.3"
+    entry_manifest["version"] = "999.0.0"
     with pytest.raises(AssertionError):
         verify_identity(catalog, entry_manifest)
-    entry_manifest["version"] = CLI_VERSION
+    entry_manifest["version"] = PLUGIN_VERSION
     catalog["plugins"][0]["name"] = "unreviewed-plugin"
     with pytest.raises(AssertionError):
         verify_identity(catalog, entry_manifest)
@@ -76,7 +84,7 @@ def test_manifest_marketplace():
 
 def test_package_version_and_license():
     data = manifest()
-    assert data["version"] == CLI_VERSION
+    assert data["version"] == PLUGIN_VERSION
     assert data["license"] == "FSL-1.1-MIT"
     assert data["author"]["name"] == "Jeff Maddocks"
     assert (PLUGIN / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
@@ -91,12 +99,21 @@ def test_onboarding_contract():
     skill = SKILL.read_text()
     version_check = skill.index("flightcheck --version")
     assert version_check < skill.index("flightcheck inspect") < skill.index("flightcheck doctor")
-    prerequisite_response = skill.split("If the CLI prerequisite fails, stop before step 3.", 1)[1].split("3. With the compatible CLI", 1)[0]
+    prerequisite_response = skill.split("If the CLI prerequisite is missing, older, or of uncertain provenance, stop before step 3.", 1)[1].split("3. Before running inspect or Doctor", 1)[0]
     assert "final response must include all four details" in prerequisite_response
     assert "**FlightCheck CLI 0.2.2** is required" in prerequisite_response
     assert "[FlightCheck 0.2.2 terminal installation guide](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.2/setup/README.md)" in prerequisite_response
     assert "verify their chosen executable with `flightcheck --version` and explicitly invoke this onboarding skill again" in prerequisite_response
     assert "inspect, Doctor, CLI installation or upgrade, and project writes did not run" in prerequisite_response
+    assert "accepts exactly **FlightCheck CLI 0.2.2**" in skill
+    assert "Preserve the newer CLI; do not downgrade it or direct the owner to install an older CLI" in skill
+    assert skill.index("`.flightcheck/distribution.json`") < skill.index("flightcheck inspect /path/to/project")
+    assert "Preserve the newer project pin and do not downgrade the project or run inspect, Doctor, initialization, upgrade, or project writes against it" in skill
+    unsupported = skill.split("If this session cannot access the local checkout or run the necessary commands", 1)[1].split("2. Locate", 1)[0]
+    assert "FlightCheck CLI 0.2.2 is required" in unsupported
+    assert "https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.2/setup/README.md" in unsupported
+    assert "verify `flightcheck --version` and re-invoke onboarding" in unsupported
+    assert "inspect, Doctor, CLI installation or upgrade, and project writes did not run" in unsupported
     assert "If the user explicitly requested only inspection of configuration metadata, report the inspection result and stop." in skill
     assert "and the user requests readiness, verification or setup, run `flightcheck doctor /path/to/project`" in skill
     assert "A readiness or verification request stops after reporting `doctor` for a configured project" in skill
@@ -132,6 +149,7 @@ class NativeFixture:
 
     def __init__(self, tmp_path, require_cli=True):
         self.root = tmp_path
+        self.root.mkdir(parents=True, exist_ok=True)
         self.codex = os.environ.get("FLIGHTCHECK_CODEX_PLUGIN_CODEX")
         self.cli = os.environ.get("FLIGHTCHECK_CODEX_PLUGIN_CLI")
         self.old_cli = os.environ.get("FLIGHTCHECK_CODEX_PLUGIN_OLD_CLI")
@@ -181,8 +199,8 @@ class NativeFixture:
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.project), *args], check=True, capture_output=True, env=self.env, timeout=10)
 
-    def run(self, label, *argv, success=True, json_output=True):
-        result = subprocess.run(list(map(str, argv)), cwd=self.project, env=self.env, capture_output=True, text=True, timeout=60)
+    def run(self, label, *argv, success=True, json_output=True, env=None, cwd=None):
+        result = subprocess.run(list(map(str, argv)), cwd=self.project if cwd is None else cwd, env=self.env if env is None else env, capture_output=True, text=True, timeout=60)
         (self.reports / (label + ".json")).write_text(json.dumps({"argv": list(map(str, argv)), "exit_code": result.returncode,
             "stdout": result.stdout, "stderr": result.stderr}, indent=2))
         assert (result.returncode == 0) == success, result.stdout + result.stderr
@@ -206,14 +224,13 @@ class NativeFixture:
     def codex_run(self, label, *args, json_output=True):
         return self.run(label, self.codex, *args, json_output=json_output)
 
-    def install_plugin(self, label):
+    def install_plugin(self, label, reviewed=PLUGIN):
         result = self.codex_run(label, "plugin", "add", SELECTOR, "--json")
         assert result["version"] == json.loads((self.catalog_plugin / "plugin.json").read_text())["version"]
         assert result["pluginId"] == SELECTOR
         installed = Path(result["installedPath"]).resolve()
         assert installed.is_relative_to(self.codex_home)
-        source = {name: record[0] for name, record in snapshot(self.catalog_plugin).items()}
-        assert {name: record[0] for name, record in snapshot(installed).items()} == source
+        verify_cache(installed, reviewed)
         return installed
 
     def discover(self, label):
@@ -263,6 +280,35 @@ class NativeFixture:
                     process.terminate()
                 process.wait(timeout=10)
 
+    def seed_flight_state(self):
+        # A schema-valid private association is a preservation sentinel, not a completed or verified native flight.
+        record_script = """
+import hashlib,json,subprocess,sys
+from pathlib import Path
+project=Path(sys.argv[1]); state=Path(sys.argv[2]); sys.path.insert(0,str(project/'.flightcheck/scripts'))
+from flight_associations import Registry,repository_identity
+common=Path(subprocess.check_output(['git','rev-parse','--git-common-dir'],cwd=project,text=True).strip()); common=(project/common).resolve()
+registry=Registry(state/hashlib.sha256(str(common).encode()).hexdigest()[:24]/'flight-associations')
+raw=(project/'.flightcheck/project.json').read_bytes(); head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=project,text=True).strip()
+record={'schema':1,'flight':'synthetic-retained-flight','task':'synthetic-retained-task','card':'synthetic-retained-card','repository':repository_identity(project,'synthetic/local-fixture'),'issues':[],'pull_requests':[],'client':{'name':'codex','sessions':['synthetic-fixture-sentinel']},'checkout':{'path':str(project),'kind':'preserved-existing','management':'manual','branch':'main','commit':head},'children':[],'configuration':{'revision':hashlib.sha256(raw).hexdigest(),'values':json.loads(raw)},'grants':{},'delivery':{'target':None},'lifecycle':{'state':'paused','disposition':'Synthetic preservation sentinel; not verified native flight or resume'}}
+registry.save(record,expected_revision=None)
+assert registry.read()['records']==[record]
+print(json.dumps({'registry':str(registry.path),'identity':record['flight'],'state':record['lifecycle']['state']}))
+"""
+        result = self.run("synthetic-flight-state", self.project_python, "-B", "-c", record_script, self.project, self.flight_state)
+        self.registry_file = Path(result["registry"])
+        self.flight_identity = result["identity"]
+        assert self.registry_file.is_file() and self.registry_file.is_relative_to(self.flight_state)
+        assert snapshot(self.flight_state)
+
+    def verify_preserved(self, before):
+        assert self.project_snapshot() == before
+        record = json.loads(self.registry_file.read_text())["records"][0]
+        assert record["flight"] == self.flight_identity and record["lifecycle"]["state"] == "paused"
+        reviewers = self.project / ".codex/agents"
+        names = {tomllib.loads(path.read_text())["name"] for path in reviewers.glob("*.toml")}
+        assert names == {"workflow-code-reviewer", "workflow-evidence-reviewer"}
+
     def project_snapshot(self):
         return (snapshot(self.project, omit_git=True), snapshot(self.evidence), snapshot(self.state), snapshot(self.flight_state))
 
@@ -270,7 +316,17 @@ class NativeFixture:
 def test_native_lifecycle(tmp_path):
     fixture = NativeFixture(tmp_path)
     assert fixture.install_project()["status"] == "ready_for_client_probe"
+    fixture.seed_flight_state()
     before = fixture.project_snapshot()
+    assert before[1] and before[3]
+    fixture.verify_preserved(before)
+    # Deliberately alter only the disposable Registry bytes; the same preservation assertion must detect it.
+    original_registry = fixture.registry_file.read_bytes()
+    fixture.registry_file.write_bytes(original_registry + b" ")
+    with pytest.raises(AssertionError):
+        fixture.verify_preserved(before)
+    fixture.registry_file.write_bytes(original_registry)
+    fixture.verify_preserved(before)
     fixture.codex_run("marketplace-add", "plugin", "marketplace", "add", fixture.catalog, json_output=False)
     available = fixture.codex_run("plugin-available", "plugin", "list", "--marketplace", "flightcheck", "--available", "--json")
     assert [plugin["pluginId"] for plugin in available["available"]] == [SELECTOR]
@@ -280,7 +336,7 @@ def test_native_lifecycle(tmp_path):
     assert counts[ONBOARDING] == 1
     assert all(counts[name] == 1 for name in CANONICAL_SKILLS)
     assert next(skill for skill in discovered if skill["name"] == ONBOARDING)["pluginId"] == SELECTOR
-    assert fixture.project_snapshot() == before
+    fixture.verify_preserved(before)
 
     config_path = fixture.codex_home / "config.toml"
     config_before = config_path.read_text()
@@ -292,47 +348,93 @@ def test_native_lifecycle(tmp_path):
     disabled = fixture.discover("disabled-discovery")
     assert not any(skill["name"] == ONBOARDING and skill["enabled"] for skill in disabled)
     assert all(Counter(skill["name"] for skill in disabled)[name] == 1 for name in CANONICAL_SKILLS)
-    assert fixture.project_snapshot() == before
+    fixture.verify_preserved(before)
     assert installed.exists()
     config_path.write_text(config_before)
 
     # Update the disposable marketplace only; this is deliberately not a new real release.
     candidate = json.loads((fixture.catalog_plugin / "plugin.json").read_text())
-    candidate["version"] = "0.2.3"
+    candidate["version"] = "999.0.0"
     (fixture.catalog_plugin / "plugin.json").write_text(json.dumps(candidate, indent=2))
-    updated = fixture.install_plugin("plugin-update")
+    # The version-bumped update fixture is a separate deliberately reviewed test copy.
+    reviewed_update = fixture.root / "reviewed-update"
+    shutil.copytree(fixture.catalog_plugin, reviewed_update)
+    updated = fixture.install_plugin("plugin-update", reviewed=reviewed_update)
     assert updated != installed
-    assert fixture.project_snapshot() == before
+    fixture.verify_preserved(before)
 
     fixture.codex_run("plugin-remove", "plugin", "remove", SELECTOR, "--json")
     assert not updated.exists()
     uninstalled = fixture.discover("uninstalled-discovery")
     assert not any(skill["name"] == ONBOARDING for skill in uninstalled)
     assert all(Counter(skill["name"] for skill in uninstalled)[name] == 1 for name in CANONICAL_SKILLS)
-    assert fixture.project_snapshot() == before
+    fixture.verify_preserved(before)
     assert fixture.flightcheck("doctor-after-uninstall", "doctor", fixture.project)["status"] == "ready_for_client_probe"
     fixture.codex_run("marketplace-remove", "plugin", "marketplace", "remove", "flightcheck", json_output=False)
+
+
+def test_native_package_integrity(tmp_path):
+    altered = NativeFixture(tmp_path / "altered", require_cli=False)
+    altered.codex_run("altered-marketplace", "plugin", "marketplace", "add", altered.catalog, json_output=False)
+    (altered.catalog_plugin / "README.md").write_text((altered.catalog_plugin / "README.md").read_text() + "\nAltered fixture bytes.\n")
+    installed = altered.codex_run("altered-install", "plugin", "add", SELECTOR, "--json")
+    with pytest.raises(AssertionError, match="Installed cache differs from the reviewed package bytes"):
+        verify_cache(Path(installed["installedPath"]), PLUGIN)
+
+    mismatch = NativeFixture(tmp_path / "mismatch", require_cli=False)
+    data = manifest()
+    data["name"] = "unreviewed-flightcheck"
+    (mismatch.catalog_plugin / "plugin.json").write_text(json.dumps(data, indent=2))
+    with pytest.raises(AssertionError):
+        verify_identity(json.loads((mismatch.catalog / ".agents/plugins/marketplace.json").read_text()), data)
+    mismatch.codex_run("mismatch-marketplace", "plugin", "marketplace", "add", mismatch.catalog, json_output=False)
+    outcome = subprocess.run([mismatch.codex, "plugin", "add", SELECTOR, "--json"], cwd=mismatch.project,
+                             env=mismatch.env, capture_output=True, text=True, timeout=60)
+    (mismatch.reports / "mismatch-install.json").write_text(json.dumps({"argv": outcome.args,
+        "exit_code": outcome.returncode, "stdout": outcome.stdout, "stderr": outcome.stderr}, indent=2))
+    if outcome.returncode == 0:
+        with pytest.raises(AssertionError, match="Installed cache differs from the reviewed package bytes"):
+            verify_cache(Path(json.loads(outcome.stdout)["installedPath"]), PLUGIN)
 
 
 def test_onboarding_prerequisites(tmp_path):
     fixture = NativeFixture(tmp_path)
     before = fixture.project_snapshot()
-    assert shutil.which("flightcheck", path=str(fixture.root / "empty")) is None
+    empty_bin = fixture.root / "empty-bin"
+    empty_bin.mkdir()
+    assert not list(empty_bin.iterdir())
+    assert fixture.run("missing-path", "/bin/sh", "-c", "command -v flightcheck", json_output=False,
+                       env={**fixture.env, "PATH": str(empty_bin)}, success=False).strip() == ""
+    nonproject = fixture.root / "no-local-project"
+    nonproject.mkdir()
+    fixture.run("unverified-local-root", "git", "rev-parse", "--show-toplevel", cwd=nonproject,
+                json_output=False, success=False)
     version = fixture.run("cli-version", fixture.cli, "--version", json_output=False).strip()
     assert version == "flightcheck " + CLI_VERSION
     if not fixture.old_cli:
-        pytest.skip("Missing prerequisite witness for incompatible CLI; set FLIGHTCHECK_CODEX_PLUGIN_OLD_CLI to a reviewed older executable")
+        pytest.skip("Set FLIGHTCHECK_CODEX_PLUGIN_OLD_CLI to a reviewed older executable for the native version control")
     old_version = fixture.run("incompatible-cli-version", fixture.old_cli, "--version", json_output=False).strip()
-    assert old_version.startswith("flightcheck ") and old_version != version
-    skill = SKILL.read_text()
-    assert "If it is missing, incompatible, or has uncertain provenance, report that result" in skill
-    assert "Do not install or update anything automatically" in skill
-    assert "If this session cannot access the local checkout or run the necessary commands" in skill
+    assert old_version == "flightcheck 0.2.0"
+    # Model a newer version without pretending a published newer CLI exists. Any non-version command would fail.
+    newer_bin = fixture.root / "synthetic-newer-bin"
+    newer_bin.mkdir()
+    newer_executable = newer_bin / "flightcheck"
+    newer_executable.write_text('#!/bin/sh\n[ "$1" = "--version" ] || exit 97\nprintf "flightcheck 0.2.3\\n"\n')
+    newer_executable.chmod(0o700)
+    assert fixture.run("newer-cli-version", newer_executable, "--version", json_output=False).strip() == "flightcheck 0.2.3"
     assert fixture.project_snapshot() == before
     inspected = fixture.flightcheck("compatible-inspect", "inspect", fixture.project)
     assert Path(inspected["target"]).resolve() == fixture.project
     assert fixture.project_snapshot() == before
-    pytest.skip("Direct prerequisite commands and static skill contract verified; authenticated missing/incompatible-host skill invocation remains a live observation")
+    # Simulated newer installed pin, separate from the real old/current installer upgrade witness.
+    pin = fixture.project / ".flightcheck/distribution.json"
+    pin.parent.mkdir()
+    pin.write_text(json.dumps({"schema": 1, "distribution": "flightcheck", "version": "0.2.3"}))
+    newer_before = fixture.project_snapshot()
+    assert json.loads(pin.read_text())["version"] == "0.2.3"
+    assert fixture.project_snapshot() == newer_before
+    # These are command and instruction-contract controls; authenticated model invocation is a separately named live observation.
+    test_onboarding_contract()
 
 
 def test_canonical_approved_setup(tmp_path):
@@ -354,12 +456,22 @@ def test_canonical_approved_setup(tmp_path):
     if not fixture.old_cli:
         pytest.skip("Set FLIGHTCHECK_CODEX_PLUGIN_OLD_CLI for the real project upgrade witness")
     assert fixture.install_project(executable=fixture.old_cli)["status"] == "ready_for_client_probe"
+    pin = fixture.project / ".flightcheck/distribution.json"
+    old_pin = json.loads(pin.read_text())
+    assert old_pin["version"] == "0.2.0"
     configured = fixture.project_snapshot()
     upgrade_plan = fixture.root / "upgrade-plan.json"
     preview = fixture.flightcheck("upgrade-preview", "upgrade", "preview", fixture.project, "--plan", upgrade_plan)
     assert fixture.project_snapshot() == configured
     assert preview["plan_sha256"]
+    assert json.loads(pin.read_text()) == old_pin
+    assert preview["installed"] == old_pin and preview["target_pin"]["version"] == CLI_VERSION
+    fixture.flightcheck("upgrade-wrong-confirm", "upgrade", "apply", fixture.project, "--apply", upgrade_plan, "--confirm", "0" * 64, success=False)
+    assert fixture.project_snapshot() == configured
+    assert json.loads(pin.read_text()) == old_pin
     fixture.flightcheck("upgrade-apply", "upgrade", "apply", fixture.project, "--apply", upgrade_plan, "--confirm", preview["plan_sha256"])
+    assert json.loads(pin.read_text()) == preview["target_pin"]
+    assert json.loads(pin.read_text())["version"] == CLI_VERSION
     assert fixture.flightcheck("upgraded-doctor", "doctor", fixture.project)["status"] == "ready_for_client_probe"
     assert snapshot(fixture.evidence) == configured[1]
     assert (fixture.project / "AGENTS.md").read_text().startswith(original_text + "\nNew owner text.\n")

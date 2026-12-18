@@ -1,6 +1,6 @@
 # FlightCheck for Codex
 
-This skills-only plugin discovers and prepares the existing FlightCheck workflow in a local Git checkout. Version 0.2.2 targets the separately installed FlightCheck CLI 0.2.2, whose [published release](https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.2) identifies its reviewed source and artifacts. The plugin contains one explicit onboarding skill. The project-local installed instructions, skills, reviewer definitions and configuration govern development flights.
+This skills-only plugin discovers and prepares the existing FlightCheck workflow in a local Git checkout. Plugin version 0.2.2 targets the separately installed FlightCheck CLI 0.2.2, whose [published release](https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.2) identifies its reviewed source and artifacts. The plugin contains one explicit onboarding skill. The project-local installed instructions, skills, reviewer definitions and configuration govern development flights.
 
 ## Install locally
 
@@ -24,11 +24,12 @@ The plugin never installs the FlightCheck CLI automatically. Follow the terminal
 
 ```sh
 python3 -m venv /path/to/flightcheck-tool
-/path/to/flightcheck-tool/bin/python -m pip install --index-url https://pypi.org/simple flightcheck==0.2.2
+printf '%s\n' 'flightcheck==0.2.2 --hash=sha256:7a2ca7d999662158080c634f464d37ed60903b08376ba3ec409cf57d3257c797' > /path/to/flightcheck-tool/requirements.txt
+/path/to/flightcheck-tool/bin/python -m pip install --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -r /path/to/flightcheck-tool/requirements.txt
 /path/to/flightcheck-tool/bin/flightcheck --version
 ```
 
-Choose a new tool location outside every project. Inspect the [release source and artifact hashes](https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.2) using the project's trusted installation route. Use the confirmed absolute executable if it is absent from PATH. Resolve a missing or incompatible CLI through the terminal with explicit owner authorization. Do not substitute the tool environment's Python for the project's existing runtime or change existing projects when updating the tool.
+Choose a new tool location outside every project. Inspect the [release source and artifact hashes](https://github.com/spring-labs-inc/FlightCheck/releases/tag/v0.2.2) using the project's trusted installation route. Use the confirmed absolute executable if it is absent from PATH. Resolve a missing or older CLI through the terminal with explicit owner authorization. A newer CLI or newer installed project must remain at its newer version; use a compatible reviewed plugin update or the matching canonical workflow rather than downgrading. Do not substitute the tool environment's Python for the project's existing runtime or change existing projects when updating the tool.
 
 ## Three use cases
 
