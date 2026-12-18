@@ -33,13 +33,7 @@ def stored_pin(module, root):
     raw, _ = tx.file_state(module, root, cli.PIN)
     if raw is None:
         raise ValueError("No distribution pin; configure a supported packaged installation first")
-    pin = json.loads(raw)
-    if (pin.get("schema") != 1 or pin.get("distribution") != "flightcheck"
-            or not isinstance(pin.get("version"), str) or not pin["version"]
-            or not re.fullmatch(r"[a-f0-9]{64}", pin.get("bundle", ""))
-            or not re.fullmatch(r"[a-f0-9]{40}", pin.get("source_revision", ""))
-            or type(pin.get("development")) is not bool or not isinstance(pin.get("runtime"), dict)):
-        raise ValueError("Invalid installed FlightCheck distribution pin")
+    pin = cli.parse_distribution_pin(raw)
     return pin, raw
 
 

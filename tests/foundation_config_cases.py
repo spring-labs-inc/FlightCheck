@@ -16,6 +16,13 @@ PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve
 BASELINE = "952aaa74fafdcf2780e263d401235aa096e4c1ac"
 
 
+def synthetic_distribution_pin(cli, result, config):
+    """A complete synthetic package envelope for isolated common-model fixtures."""
+    return {"schema": 1, "distribution": "flightcheck", "version": "0.0.0+fixture",
+            "bundle": cli.sha(cli.encoded(result["source"])), "source_revision": result["source"]["revision"],
+            "development": True, "runtime": cli.runtime_identity(config)}
+
+
 class ConfigurationCases:
     def config_module(self, path, name):
         spec = importlib.util.spec_from_file_location(name, path)
@@ -72,7 +79,7 @@ class ConfigurationCases:
             from flightcheck_cli import cli
             current = self.config_module(PRODUCT / "setup/install.py", "foundation_current_installer")
             if distribution_pin:
-                pin = {"schema": 1, "source_revision": result["source"]["revision"], "runtime": cli.runtime_identity(config)}
+                pin = synthetic_distribution_pin(cli, result, config)
                 (root / cli.PIN).write_bytes(cli.encoded(pin))
             with patch.dict(os.environ, self.config_env):
                 yield area, root, current, module, cli, values
