@@ -1303,6 +1303,70 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(self.assert_preserved_resume(directory, prior, endpoint, route)["links"], prior["links"])
         self.retain_observations("registered-resume-lock.json", {"attempts": attempts, "preparations": preparations, "emitted": emitted})
 
+    def test_registered_resume_rejects_candidate_rollover_at_retry_acquisition(self):
+        directory, checkout, _, default, prior = self.registered_resume_fixture(external=True)
+        # Retain an isolated existing Settings authority record at its actual
+        # native storage location. This fixture creates no live connection.
+        src = str(ROOT / "src")
+        sys.path.insert(0, src)
+        self.addCleanup(lambda: sys.path.remove(src))
+        from flightcheck_cli.settings import BrowserAuthority
+        from flightcheck_cli.source import encoded, sha
+        state = patch.dict(os.environ, FLIGHTCHECK_INSTALLER_STATE_DIR=str(self.root / "installer-state"))
+        state.start()
+        self.addCleanup(state.stop)
+        repository = str(self.maintainer.git_path(checkout, "--path-format=absolute", "--git-common-dir"))
+        project = sha(encoded({"root": str(checkout), "repository": repository}))
+        authority = BrowserAuthority(SimpleNamespace(root=checkout, project=project))
+        now = time.time()
+        with authority.locked() as record:
+            record["connections"]["fixture-retained-settings"] = {
+                "origin": "http://127.0.0.1:43101", "recovery_url": "http://127.0.0.1:43102/settings/open",
+                "expires_at": now + 120, "local": False, "entry_origins": [], "created_at": now}
+
+        protected = {path: path.read_bytes() for path in (directory / "status.json", directory / "endpoint.json",
+                directory / "reply-route.json", directory / "monitor.json", self.source,
+                self.registry.path, default.path, authority.path)}
+        product = checkout / "product.txt"
+        initial_product = product.read_bytes()
+        intervening = b"Candidate rolled over immediately before the successful retry lock.\n"
+        rollovers = []
+
+        def change_at_acquisition(attempt, _lock):
+            if attempt == 2:
+                self.assertEqual(self.maintainer.candidate(checkout), prior["candidate"])
+                self.assertEqual(product.read_bytes(), initial_product)
+                self.assertEqual({path: path.read_bytes() for path in protected}, protected)
+                product.write_bytes(intervening)
+                rollovers.append(self.maintainer.candidate(checkout))
+
+        denial = None
+        with self.publications(directory) as emitted, self.resume_lock_conflict(
+                directory, release=lambda: self.assertEqual(emitted, []), before_acquire=change_at_acquisition) as attempts:
+            try:
+                self.resume_registered(directory, checkout)
+            except ValueError as error:
+                denial = str(error)
+        current = self.progress.snapshot(directory, CARD)
+        actual_candidate = self.maintainer.candidate(checkout)
+        preserved = {str(path): {"before": hashlib.sha256(content).hexdigest(),
+                                  "after": hashlib.sha256(path.read_bytes()).hexdigest()} for path, content in protected.items()}
+        self.retain_observations("registered-resume-retry-commit-candidate.json", {
+            "attempts": attempts, "before_candidate": prior["candidate"], "rollovers": rollovers,
+            "actual_candidate": actual_candidate, "denial": denial, "emitted": emitted,
+            "snapshot_after": current, "protected_file_hashes": preserved,
+            "intervening_checkout_sha256": hashlib.sha256(product.read_bytes()).hexdigest()})
+        self.assertEqual(attempts, [False, True])
+        self.assertEqual(len(rollovers), 1)
+        self.assertNotEqual(rollovers[0], prior["candidate"])
+        self.assertEqual(actual_candidate, rollovers[0])
+        self.assertEqual(product.read_bytes(), intervening)
+        self.assertEqual(emitted, [], "A stale candidate must not publish after successful retry acquisition")
+        self.assertRegex(denial or "", "Checkout changed during card preparation")
+        self.assertEqual(current, prior)
+        for path, content in protected.items():
+            self.assertEqual(path.read_bytes(), content, str(path))
+
     def test_registered_resume_persistent_contention_preserves_snapshot(self):
         directory, checkout, _, _, prior = self.registered_resume_fixture()
         route = (directory / "reply-route.json").read_bytes()

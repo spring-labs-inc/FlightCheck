@@ -460,6 +460,8 @@ def show_card(checkout, state, args):
                 except LinksPublicationConflict as error:
                     conflict = error
                 else:
+                    if retained is not None and candidate(checkout) != current:
+                        raise ValueError("Checkout changed during card preparation; prepare the current candidate")
                     publish_locked(snapshot, data, details, record_verdict=bool(args.verdict))
                     break
         if attempt + 1 == attempts or time.monotonic() >= limits[0]:
