@@ -355,6 +355,11 @@ def retained_card_source(directory, checkout, task, before):
     if (not isinstance(binding, dict) or not isinstance(binding.get("registry"), str)
             or not Path(binding["registry"]).is_absolute() or not isinstance(binding.get("flight"), str)):
         raise ValueError("Recorded card publication has an invalid checkout binding")
+    if source is not None and registered.get("checkout_binding") != binding:
+        if registered.get("checkout_binding") is not None:
+            raise ValueError("Recorded details source has an invalid checkout binding")
+        if binding["registry"] != str(registry_for(checkout, None).directory):
+            raise ValueError("Recorded external checkout binding needs its registered details source declaration")
     if source is None:
         # A ready card seeded from the default Registry can have no details
         # file. The worker request and route establish that prior publication;

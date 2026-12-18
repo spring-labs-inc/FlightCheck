@@ -2241,7 +2241,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
 
     def test_public_registered_recovery_rejects_source_less_external_authority(self):
         observations = []
-        for mode in ("recovery-only", "mismatched-source"):
+        for mode in ("recovery-only", "unbound-source", "mismatched-source"):
             with self.subTest(mode=mode), self.flight("remote", installed_settings=True):
                 browser, env = self.browser_fixture()
                 monitor_path = self.directory / "monitor.json"
@@ -2253,6 +2253,12 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                     monitor.pop("details_source")
                     monitor.pop("source_value")
                     monitor_path.write_text(json.dumps(monitor))
+                elif mode == "unbound-source":
+                    details = json.loads(self.details.read_text())
+                    details.pop("checkout_binding")
+                    monitor["source_value"] = details
+                    monitor_path.write_text(json.dumps(monitor))
+                    self.details.write_text(json.dumps(details))
                 else:
                     details = json.loads(self.details.read_text())
                     details["checkout_binding"]["flight"] = "unrelated-flight"

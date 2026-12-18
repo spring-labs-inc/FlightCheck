@@ -1148,13 +1148,23 @@ const {harness,snapshot} = require(process.argv[1]);
         self.assertEqual(result["publication"], "verified", result)
         self.assertEqual(self.maintainer.read_json(directory / "monitor.json")["recovery"]["candidate"], candidate)
         refreshed = self.assert_preserved_resume(directory, advanced, endpoint, route)
+        # An explicitly registered details file may omit a binding when its
+        # source is the exact default Registry obtained by the worker.
+        result = self.public_prepare(checkout, self.source)
+        self.assertEqual(result["publication"], "verified", result)
+        with_source = self.maintainer.read_json(directory / "monitor.json")
+        self.assertEqual(with_source["details_source"], str(self.source))
+        self.assertNotIn("checkout_binding", with_source["source_value"])
+        for adapter in (False, True):
+            self.assertEqual(self.public_prepare(checkout, adapter=adapter)["publication"], "verified")
+        self.assert_preserved_resume(directory, refreshed, endpoint, route)
         self.assertEqual(self.registry.path.read_bytes(), registry)
-        self.retain_observations("registered-source-less-default.json", {"registration": registered, "prior": prior, "current": current, "advanced": refreshed})
+        self.retain_observations("registered-source-less-default.json", {"registration": registered, "prior": prior, "current": current, "advanced": refreshed, "default_source": with_source})
 
     def test_public_registered_recovery_rejects_source_less_external_authority(self):
         observations = []
         for adapter in (False, True):
-            for mode in ("recovery-only", "mismatched-source"):
+            for mode in ("recovery-only", "unbound-source", "mismatched-source"):
                 with self.subTest(adapter=adapter, mode=mode), self.isolated_publication_case() as case:
                     directory, checkout, details, default, prior = case.registered_resume_fixture(external=True, public=True)
                     monitor_path = directory / "monitor.json"
@@ -1164,6 +1174,12 @@ const {harness,snapshot} = require(process.argv[1]);
                         monitor.pop("details_source")
                         monitor.pop("source_value")
                         case.maintainer.write_json(monitor_path, monitor)
+                    elif mode == "unbound-source":
+                        altered = copy.deepcopy(details)
+                        altered.pop("checkout_binding")
+                        monitor["source_value"] = altered
+                        case.maintainer.write_json(monitor_path, monitor)
+                        case.maintainer.write_json(case.source, altered)
                     else:
                         altered = copy.deepcopy(details)
                         altered["checkout_binding"] = {"registry": str(default.directory), "flight": "default-owner"}
