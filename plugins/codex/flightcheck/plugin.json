@@ -24,7 +24,7 @@
         "capabilities": ["Local project readiness", "Setup guidance", "Project upgrade guidance"],
         "websiteURL": "https://github.com/spring-labs-inc/FlightCheck",
         "supportURL": "https://github.com/spring-labs-inc/FlightCheck/issues",
-        "privacyPolicyURL": "https://github.com/spring-labs-inc/FlightCheck/blob/main/plugins/codex/flightcheck/PRIVACY.md",
+        "privacyPolicyURL": "https://github.com/spring-labs-inc/FlightCheck/blob/b04d7e4be916e29e5920bd094bce79b0fffd5f4b/plugins/codex/flightcheck/PRIVACY.md",
         "termsOfServiceURL": "https://github.com/spring-labs-inc/FlightCheck/blob/main/LICENSE",
         "defaultPrompt": [
           "Check whether my local project is ready to use FlightCheck.",
