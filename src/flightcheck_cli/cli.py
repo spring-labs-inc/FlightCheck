@@ -147,7 +147,7 @@ def installed_runtime_pin(module, root, state, *, config_raw=None):
     """Bind the packaged pin to the installed configuration before execution."""
     raw, _ = tx.file_state(module, root, PIN)
     if raw is None:
-        raise ValueError("Missing packaged FlightCheck distribution pin: " + PIN
+        raise ValueError("Existing installation differs. Missing packaged FlightCheck distribution pin: " + PIN
                          + ". Preserve the project and restore its recorded pin before running packaged runtime commands. "
                          + "For a genuine direct-source installation, use its installed verifier and source helpers.")
     pin = parse_distribution_pin(raw)
