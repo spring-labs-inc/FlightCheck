@@ -25,7 +25,8 @@ PLUGIN = ROOT / "plugins/claude/flightcheck"
 MARKET = ROOT / ".claude-plugin/marketplace.json"
 SKILL = PLUGIN / "skills/flightcheck-onboarding/SKILL.md"
 VERSION = "0.2.2"
-IDENTITY = "flightcheck@flightcheck"
+IDENTITY = "springlabs-flightcheck@flightcheck"
+PLUGIN_NAME = "springlabs-flightcheck"
 
 
 def load_json(path):
@@ -50,7 +51,7 @@ def assert_marketplace_identity(root):
     source = root / entry["source"]
     manifest = load_json(source / ".claude-plugin/plugin.json")
     assert source.resolve() == (root / "plugins/claude/flightcheck").resolve()
-    assert (market["name"], entry["name"], manifest["name"]) == ("flightcheck",) * 3
+    assert (market["name"], entry["name"], manifest["name"]) == ("flightcheck", PLUGIN_NAME, PLUGIN_NAME)
     assert market["version"] == manifest["version"] == VERSION
     assert "version" not in entry  # Let the plugin manifest own its version.
     assert (source / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
@@ -80,6 +81,9 @@ def test_package_version_and_license():
     manifest = load_json(PLUGIN / ".claude-plugin/plugin.json")
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert manifest["version"] == project["version"] == VERSION
+    assert manifest["name"] == PLUGIN_NAME
+    assert manifest["displayName"] == "FlightCheck"
+    assert manifest["icon"] == "./.claude-plugin/icon.png"
     assert manifest["license"] == project["license"] == "FSL-1.1-MIT"
     assert (PLUGIN / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
     icon = (PLUGIN / manifest["icon"]).read_bytes()
@@ -95,15 +99,21 @@ def test_onboarding_contract():
     assert metadata["disable-model-invocation"] is True
     assert "allowed-tools" not in metadata  # No plugin-supplied permission grant.
     assert f"precisely FlightCheck {VERSION}" in body
-    assert body.index("flightcheck --version") < body.index("flightcheck inspect /path/to/project --json")
+    assert body.index("/path/to/flightcheck --version") < body.index("/path/to/flightcheck inspect /path/to/project --json")
     assert "Stop before inspecting or changing the project" in body
     assert "If this session cannot access that terminal or checkout" in body
     assert "If the CLI is missing, cannot run, or reports any version other than 0.2.2" in body
     assert "Do not download code" in body
     assert "Apply only after the owner approves that exact plan" in body
-    assert "After explicit owner approval of the exact plan and digest" in body
-    assert "flightcheck init /path/to/project --apply /private/install-preview.json" in body
-    assert "flightcheck upgrade apply /path/to/project --apply /private/upgrade-preview.json --confirm REVIEWED_PLAN_SHA256" in body
+    assert "Apply only after the owner approves that exact plan path and both digests" in body
+    assert "Immediately before Apply, recheck the confirmed executable" in body
+    assert "If the executable or either digest differs from the approved values" in body
+    assert "Do not resolve it from PATH again at Apply time" in body
+    assert "hashlib.sha256(data).hexdigest()" in body
+    assert 'json.loads(data)["plan_sha256"]' in body
+    assert "After explicit owner approval of the exact plan and both digests" in body
+    assert "/path/to/flightcheck init /path/to/project --apply /private/install-preview.json" in body
+    assert "/path/to/flightcheck upgrade apply /path/to/project --apply /private/upgrade-preview.json --confirm REVIEWED_PLAN_SHA256" in body
     assert "ready_for_client_probe" in body and "fresh project session" in body
     assert all(f"`{path.parent.name}`" in body for path in (ROOT / "workflow/skills").glob("*/SKILL.md"))
 
@@ -115,7 +125,7 @@ def test_no_duplicate_assets():
     assert not ({"skills", "agents", "commands", "hooks", "mcpServers", "lspServers", "dependencies"} & entry.keys())
     assert {path.relative_to(PLUGIN).as_posix() for path in PLUGIN.rglob("*") if path.is_file()} == {
         ".claude-plugin/plugin.json", "LICENSE", "README.md", "PRIVACY.md", "MAINTAINERS.md",
-        "assets/icon.png", "skills/flightcheck-onboarding/SKILL.md",
+        ".claude-plugin/icon.png", "skills/flightcheck-onboarding/SKILL.md",
     }
     assert not any(path.is_symlink() for path in PLUGIN.rglob("*"))
     canonical_names = {path.parent.name for path in (ROOT / "workflow/skills").glob("*/SKILL.md")}
@@ -129,6 +139,8 @@ def test_package_disclosures():
     readme = (PLUGIN / "README.md").read_text()
     assert len(readme.split("## Three use cases")[1].split("## ")[0].split("\n\n")) >= 3
     assert all(case in readme for case in ("Prepare a new project", "Verify an existing project", "Review a project upgrade"))
+    assert f"claude plugin install {IDENTITY}" in readme
+    assert f"/{PLUGIN_NAME}:flightcheck-onboarding" in readme
     assert "The publisher operates no plugin data service" in (PLUGIN / "PRIVACY.md").read_text()
     maintainer = (PLUGIN / "MAINTAINERS.md").read_text()
     assert "Keep automatic publication disabled" in maintainer
@@ -197,9 +209,17 @@ def fixture_project(root):
 def plan_and_apply(tool, root, project, env, logs, config):
     plan = root / "approved.json"
     run([tool, "init", project, "--agent", "claude", "--config", config, "--plan", plan, "--json"], project, env, logs, "preview")
+    approved = {"plan": str(plan), "cli": tool, "plan_sha256": load_json(plan)["plan_sha256"], "file_sha256": digest(plan.read_bytes())}
+    (logs / "approved-preview.json").write_text(json.dumps(approved, indent=2) + "\n")
+    version = run([tool, "--version"], project, env, logs, "pre-apply-version")
+    assert version.stdout.strip() == f"flightcheck {VERSION}"
+    rechecked = {"plan": str(plan), "cli": tool, "plan_sha256": load_json(plan)["plan_sha256"], "file_sha256": digest(plan.read_bytes())}
+    (logs / "pre-apply-recheck.json").write_text(json.dumps(rechecked, indent=2) + "\n")
+    assert rechecked == approved
     run([tool, "init", project, "--apply", plan, "--json"], project, env, logs, "apply")
-    report = run([tool, "doctor", project, "--json"], project, env, logs, "doctor")
-    assert json.loads(report.stdout)["status"] == "ready_for_client_probe"
+    report = json.loads(run([tool, "doctor", project, "--json"], project, env, logs, "doctor").stdout)
+    assert report["status"] == "ready_for_client_probe"
+    return report
 
 
 def test_canonical_approved_setup(tmp_path):
@@ -225,7 +245,7 @@ def test_native_lifecycle(tmp_path):
     if not claude:
         pytest.skip("Native Claude Code executable is required for marketplace lifecycle qualification")
     project, env, logs, config = fixture_project(tmp_path)
-    plan_and_apply(tool, tmp_path, project, env, logs, config)
+    doctor_before = plan_and_apply(tool, tmp_path, project, env, logs, config)
     canonical_names = {path.parent.name for path in (ROOT / "workflow/skills").glob("*/SKILL.md")}
     assert {path.parent.name for path in (project / ".claude/skills").glob("*/SKILL.md")} == canonical_names
     assert {path.name for path in (project / ".claude/agents").glob("*.md")} == {
@@ -235,10 +255,37 @@ def test_native_lifecycle(tmp_path):
     assert_marketplace_identity(tmp_path / "marketplace")
     evidence = tmp_path / "evidence"
     (evidence / "owner-note.txt").write_text("Retain disposable prior evidence.\n")
+    private_state = tmp_path / "private-state"
+    private_state.mkdir(mode=0o700, exist_ok=True)
+    (private_state / "owner-note.txt").write_text("Retain disposable FlightCheck state.\n")
+    cli_before = digest(Path(tool).read_bytes())
     project_before = tree_snapshot(project)
     evidence_before = tree_snapshot(evidence)
     installer_before = tree_snapshot(tmp_path / "installer-state")
+    private_before = tree_snapshot(private_state)
     package_before = tree_snapshot(package)
+
+    def assert_project_preserved():
+        assert tree_snapshot(project) == project_before
+        assert tree_snapshot(evidence) == evidence_before
+        assert tree_snapshot(tmp_path / "installer-state") == installer_before
+        assert tree_snapshot(private_state) == private_before
+        assert digest(Path(tool).read_bytes()) == cli_before
+
+    def assert_installed_package(record, version, name, expected):
+        assert record["version"] == record["folderVersion"] == version
+        assert Path(record["readFromFolder"]).resolve() == package.resolve()
+        assert tree_snapshot(package) == expected
+        cache = Path(record["installPath"])
+        assert cache.is_absolute()
+        assert cache.is_relative_to(Path(env["CLAUDE_CONFIG_DIR"]) / "plugins/cache")
+        cache_manifest = cache / ".claude-plugin/plugin.json"
+        if cache_manifest.is_file():
+            assert cache_manifest.read_bytes() == (package / ".claude-plugin/plugin.json").read_bytes()
+        observation = {"selector": record["id"], "version": version, "readFromFolder": str(package),
+                       "installPath": str(cache), "cache_present": cache.exists(),
+                       "loaded_source_files": tree_snapshot(package), "cache_files": tree_snapshot(cache)}
+        (logs / f"package-{name}.json").write_text(json.dumps(observation, indent=2) + "\n")
 
     for name, command in (
         ("plugin-validate", ("plugin", "validate", "--strict", "--json", str(package))),
@@ -248,14 +295,12 @@ def test_native_lifecycle(tmp_path):
         ("install", ("plugin", "install", "--json", IDENTITY)),
     ):
         run([claude, *command], project, env, logs, name)
-        assert tree_snapshot(project) == project_before
-        assert tree_snapshot(evidence) == evidence_before
-        assert tree_snapshot(tmp_path / "installer-state") == installer_before
+        assert_project_preserved()
     installed = run([claude, "plugin", "list", "--json"], project, env, logs, "installed")
     record, = [row for row in json.loads(installed.stdout) if row["id"] == IDENTITY]
-    assert record["version"] == VERSION and record["enabled"] is True
-    assert Path(record["readFromFolder"]).resolve() == package.resolve()
-    assert tree_snapshot(package) == package_before
+    assert record["enabled"] is True
+    assert_installed_package(record, VERSION, "installed", package_before)
+    expected_source = package_before
     details = run([claude, "plugin", "details", IDENTITY], project, env, logs, "details")
     assert "Skills (1)  flightcheck-onboarding" in details.stdout
     assert all(component in details.stdout for component in ("Agents (0)", "Hooks (0)", "MCP servers (0)", "LSP servers (0)"))
@@ -271,6 +316,8 @@ def test_native_lifecycle(tmp_path):
             market = load_json(market_path)
             market["version"] = "0.2.3"
             market_path.write_text(json.dumps(market))
+            expected_source = tree_snapshot(package)
+            assert {path for path in package_before if package_before[path] != expected_source[path]} == {".claude-plugin/plugin.json"}
         result = run([claude, "plugin", action, "--json", IDENTITY], project, env, logs, action)
         if action == "update":
             outcome = json.loads(result.stdout)
@@ -282,13 +329,23 @@ def test_native_lifecycle(tmp_path):
             assert not rows
         else:
             assert len(rows) == 1 and rows[0]["enabled"] is enabled
-            if action == "update":
-                assert rows[0]["version"] == rows[0]["folderVersion"] == "0.2.3"
-        assert tree_snapshot(project) == project_before
-        assert tree_snapshot(evidence) == evidence_before
-        assert tree_snapshot(tmp_path / "installer-state") == installer_before
-    doctor = run([tool, "doctor", project, "--json"], project, env, logs, "doctor-after-uninstall")
-    assert json.loads(doctor.stdout)["status"] == "ready_for_client_probe"
+            version = "0.2.3" if action == "update" else VERSION
+            assert_installed_package(rows[0], version, action, expected_source)
+        assert_project_preserved()
+    listed_market = run([claude, "plugin", "marketplace", "list", "--json"], project, env, logs, "market-before-remove")
+    catalog, = [row for row in json.loads(listed_market.stdout) if row["name"] == "flightcheck"]
+    assert catalog["source"] == "directory"
+    assert Path(catalog["path"]).resolve() == (tmp_path / "marketplace").resolve()
+    run([claude, "plugin", "marketplace", "remove", "--json", "flightcheck"], project, env, logs, "market-remove")
+    remaining_market = run([claude, "plugin", "marketplace", "list", "--json"], project, env, logs, "market-after-remove")
+    assert all(row["name"] != "flightcheck" for row in json.loads(remaining_market.stdout))
+    assert_project_preserved()
+    version_after = run([tool, "--version"], project, env, logs, "tool-after-market-remove")
+    assert version_after.stdout.strip() == f"flightcheck {VERSION}"
+    doctor = json.loads(run([tool, "doctor", project, "--json"], project, env, logs, "doctor-after-uninstall").stdout)
+    assert doctor["status"] == "ready_for_client_probe"
+    assert doctor["distribution"] == doctor_before["distribution"]
+    assert doctor["source"] == doctor_before["source"]
 
 
 def test_onboarding_prerequisites():

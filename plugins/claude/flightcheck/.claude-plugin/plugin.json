@@ -1,5 +1,5 @@
 {
-  "name": "flightcheck",
+  "name": "springlabs-flightcheck",
   "displayName": "FlightCheck",
   "version": "0.2.2",
   "description": "Explicit onboarding for FlightCheck projects in local Claude Code. Inspect, plan setup, or verify the installed workflow using the FlightCheck CLI.",
@@ -18,5 +18,5 @@
     "project-setup",
     "code-review"
   ],
-  "icon": "./assets/icon.png"
+  "icon": "./.claude-plugin/icon.png"
 }
