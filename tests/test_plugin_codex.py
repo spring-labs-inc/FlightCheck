@@ -91,6 +91,12 @@ def test_onboarding_contract():
     skill = SKILL.read_text()
     version_check = skill.index("flightcheck --version")
     assert version_check < skill.index("flightcheck inspect") < skill.index("flightcheck doctor")
+    prerequisite_response = skill.split("If the CLI prerequisite fails, stop before step 3.", 1)[1].split("3. With the compatible CLI", 1)[0]
+    assert "final response must include all four details" in prerequisite_response
+    assert "**FlightCheck CLI 0.2.2** is required" in prerequisite_response
+    assert "[FlightCheck 0.2.2 terminal installation guide](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.2/setup/README.md)" in prerequisite_response
+    assert "verify their chosen executable with `flightcheck --version` and explicitly invoke this onboarding skill again" in prerequisite_response
+    assert "inspect, Doctor, CLI installation or upgrade, and project writes did not run" in prerequisite_response
     assert "If the user explicitly requested only inspection of configuration metadata, report the inspection result and stop." in skill
     assert "and the user requests readiness, verification or setup, run `flightcheck doctor /path/to/project`" in skill
     assert "A readiness or verification request stops after reporting `doctor` for a configured project" in skill
