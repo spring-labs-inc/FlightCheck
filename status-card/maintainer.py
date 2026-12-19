@@ -316,45 +316,166 @@ def start_listener(snapshot, data, port, deadline=None, *, commit_endpoint=None)
         process.stdout.close()
 
 
+def retained_card_source(directory, checkout, task, before):
+    """Read the already registered publication authority for an implicit resume."""
+    from progress import LINK_SOURCE_FIELDS
+    from work_links import registry_for, registry_stamp
+
+    monitor = read_json(directory / "monitor.json")
+    if not monitor:
+        if before.get("execution", {}).get("state") == "verified":
+            raise ValueError("Recorded flight publication needs its retained checkout binding")
+        return None
+    if not isinstance(monitor, dict):
+        raise ValueError("Recorded card publication has an invalid checkout binding source")
+    if (monitor.get("task") != task or monitor.get("checkout") != str(checkout.resolve())
+            or monitor.get("directory") != str(directory)):
+        raise ValueError("Recorded card publication belongs to another task or checkout")
+    registered = monitor.get("source_value", {})
+    recovery = monitor.get("recovery", {})
+    if not isinstance(registered, dict) or not isinstance(recovery, dict):
+        raise ValueError("Recorded card publication has an invalid checkout binding source")
+    binding = registered.get("checkout_binding")
+    recovery_binding = recovery.get("checkout_binding")
+    if binding and recovery_binding and binding != recovery_binding:
+        raise ValueError("Recorded card publication has conflicting checkout bindings")
+    source = monitor.get("details_source")
+    if source is not None and (not isinstance(source, str) or not Path(source).is_absolute()):
+        raise ValueError("Recorded details source must be an absolute path")
+    current = json.loads(Path(source).read_text(encoding="utf-8")) if source else {}
+    if not isinstance(current, dict):
+        raise ValueError("Expected the recorded details source to be an object")
+    if source and current.get("checkout_binding") != registered.get("checkout_binding"):
+        raise ValueError("Recorded details source has changed its checkout binding")
+    binding = binding or recovery_binding
+    if binding is None:
+        if before.get("execution", {}).get("state") == "verified":
+            raise ValueError("Recorded flight publication needs its retained checkout binding")
+        return None
+    if (not isinstance(binding, dict) or not isinstance(binding.get("registry"), str)
+            or not Path(binding["registry"]).is_absolute() or not isinstance(binding.get("flight"), str)):
+        raise ValueError("Recorded card publication has an invalid checkout binding")
+    if source is not None and registered.get("checkout_binding") != binding:
+        if registered.get("checkout_binding") is not None:
+            raise ValueError("Recorded details source has an invalid checkout binding")
+        if binding["registry"] != str(registry_for(checkout, None).directory):
+            raise ValueError("Recorded external checkout binding needs its registered details source declaration")
+    if source is None:
+        # A ready card seeded from the default Registry can have no details
+        # file. The worker request and route establish that prior publication;
+        # a recovery-only pointer cannot substitute for an external source.
+        route = read_json(directory / "reply-route.json")
+        execution = before.get("execution", {})
+        context = recovery.get("context")
+        checkout_path = str(checkout.resolve())
+        default_binding = (str(registry_for(checkout, None).directory) == binding["registry"]
+                           and recovery_binding == binding and registered in ({}, {"checkout_binding": binding}))
+        verified_execution = (before.get("task") == task and before.get("completeness", {}).get("ready")
+                              and execution.get("state") == "verified" and execution.get("candidate") == before.get("candidate")
+                              and execution.get("path") == checkout_path)
+        # The monitor can advance the verified snapshot between worker
+        # requests; the request's candidate records its earlier observation.
+        worker_request = (recovery.get("source") == "worker" and recovery.get("task") == task
+                          and recovery.get("checkout") == checkout_path
+                          and re.fullmatch(r"[a-f0-9]{64}", str(recovery.get("candidate", "")))
+                          and type(recovery.get("requested_at")) in (int, float))
+        matching_route = (isinstance(context, dict) and route.get("context") == context
+                          and context.get("host") == execution.get("host")
+                          and context.get("repository") == str(git_path(checkout, "--path-format=absolute", "--git-common-dir"))
+                          and route.get("task") == task and route.get("checkout") == checkout_path
+                          and route.get("execution") == recovery.get("execution"))
+        if not (default_binding and verified_execution and worker_request and matching_route):
+            raise ValueError("Recorded checkout binding needs its registered details source")
+    elif "source_value" not in monitor:
+        raise ValueError("Recorded checkout binding needs its registered details source")
+    registry = registry_for(checkout, binding)
+    authority = str(registry.path), registry_stamp(registry.path)
+    if authority[1] is None:
+        raise ValueError("Recorded checkout binding Registry is unavailable")
+    fields = {key: current[key] for key in LINK_SOURCE_FIELDS if key in current}
+    fields["checkout_binding"] = binding
+    return {"source": source, "value": current, "fields": fields, "authority": authority}
+
+
 def show_card(checkout, state, args):
     directory = task_dir(state, args.task)
     snapshot = directory / "status.json"
     endpoint_file = directory / "endpoint.json"
-    from link_metadata import prepare_publication, check_publication_base, work_links_current
+    from link_metadata import (PREPARE_SECONDS, LinksPublicationConflict, prepare_publication,
+                               check_publication_base, work_links_current)
     from task_status import publication_lock
     before = read_task(snapshot) if snapshot.exists() else {}
     original_details = json.loads(args.details.read_text(encoding="utf-8")) if args.details else {}
     if not isinstance(original_details, dict):
         raise ValueError("Expected a details object")
+    retained = retained_card_source(directory, checkout, args.task, before) if not args.details else None
+    inputs = retained["fields"] if retained is not None else original_details
     prepared_candidate = candidate(checkout)
-    details = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": prepared_candidate},
-                                   original_details, checkout, before=before)
-    current = candidate(checkout)
-    if current != prepared_candidate:
-        raise ValueError("Checkout changed during card preparation; prepare the current candidate")
-    details.pop("branch", None)
-    details.pop("worktree", None)
-    binding = details.pop("checkout_binding", None)
-    details.update(checkout_details(checkout, args.task, binding, current))
-    if not work_links_current(details, lambda: candidate(checkout) == current):
-        raise ValueError("Checkout or Work Links associations changed during preparation; prepare the current flight")
-    with publication_lock(directory, immediate=True) as acquired:
-        if not acquired:
-            raise ValueError("Card publication is busy; prepare the current checkout again")
-        previous = read_task(snapshot) if snapshot.exists() else {}
-        data = {
-            "mode": "flight",
-            "task": args.task, "title": args.title if args.title is not None else previous.get("title", "FlightCheck " + args.task),
-            "summary": args.summary if args.summary is not None else previous.get("summary", ""),
-            "candidate": current,
-            "verdict": args.verdict or previous.get("verdict"),
-            "verdict_candidate": args.verdict_candidate if args.verdict else previous.get("verdict_candidate"),
-            "verdict_evidence": previous.get("verdict_evidence"),
-        }
-        check_publication_base(before, previous, data, details)
-        if args.details and json.loads(args.details.read_text(encoding="utf-8")) != original_details:
-            raise ValueError("Details source changed during card preparation")
-        publish_locked(snapshot, data, details, record_verdict=bool(args.verdict))
+    previous_candidate = before.get("candidate")
+    limits = (time.monotonic() + PREPARE_SECONDS, [0]) if retained is not None else None
+    attempts = 3 if retained is not None else 1
+    initial_associations = None
+    for attempt in range(attempts):
+        details = prepare_publication(snapshot, {"mode": "flight", "task": args.task, "candidate": prepared_candidate},
+                                       inputs, checkout, before=before, limits=limits)
+        associations = {key: details.get(key) for key in ("_work_links_registry", "_work_links_checkouts")}
+        if retained is not None:
+            if associations["_work_links_registry"] != retained["authority"] or (attempt and associations != initial_associations):
+                raise ValueError("Work Links associations changed during preparation; prepare the current flight")
+            initial_associations = associations
+        current = candidate(checkout)
+        if current != prepared_candidate:
+            raise ValueError("Checkout changed during card preparation; prepare the current candidate")
+        details.pop("branch", None)
+        details.pop("worktree", None)
+        binding = details.pop("checkout_binding", None)
+        details.update(checkout_details(checkout, args.task, binding, current))
+        if retained is not None and (details["execution"]["state"] != "verified"
+                                     or details["execution"].get("path") != str(checkout.resolve())):
+            raise ValueError("Recorded flight publication needs its verified checkout binding")
+        if not work_links_current(details, lambda: candidate(checkout) == current):
+            raise ValueError("Checkout or Work Links associations changed during preparation; prepare the current flight")
+        if attempt and time.monotonic() >= limits[0]:
+            raise conflict
+        with publication_lock(directory, immediate=True) as acquired:
+            if not acquired:
+                conflict = ValueError("Card publication is busy; prepare the current checkout again")
+            else:
+                previous = read_task(snapshot) if snapshot.exists() else {}
+                data = {
+                    "mode": "flight",
+                    "task": args.task, "title": args.title if args.title is not None else previous.get("title", "FlightCheck " + args.task),
+                    "summary": args.summary if args.summary is not None else previous.get("summary", ""),
+                    "candidate": current,
+                    "verdict": args.verdict or previous.get("verdict"),
+                    "verdict_candidate": args.verdict_candidate if args.verdict else previous.get("verdict_candidate"),
+                    "verdict_evidence": previous.get("verdict_evidence"),
+                }
+                if args.details and json.loads(args.details.read_text(encoding="utf-8")) != original_details:
+                    raise ValueError("Details source changed during card preparation")
+                if retained is not None and retained_card_source(directory, checkout, args.task, previous) != retained:
+                    raise ValueError("Recorded details source changed during card preparation")
+                try:
+                    check_publication_base(before, previous, data, details)
+                except LinksPublicationConflict as error:
+                    conflict = error
+                else:
+                    if retained is not None and candidate(checkout) != current:
+                        raise ValueError("Checkout changed during card preparation; prepare the current candidate")
+                    publish_locked(snapshot, data, details, record_verdict=bool(args.verdict))
+                    break
+        if attempt + 1 == attempts or time.monotonic() >= limits[0]:
+            raise conflict
+        # Retry a transient preimage or lock conflict only with fresh inputs.
+        # A changed authority/candidate still requires explicit reconciliation.
+        if not work_links_current(details, lambda: candidate(checkout) == prepared_candidate):
+            raise ValueError("Checkout or Work Links associations changed during preparation; prepare the current flight")
+        time.sleep(min(.05, max(0, limits[0] - time.monotonic())))
+        before = read_task(snapshot)
+        if before["task"] != args.task or retained_card_source(directory, checkout, args.task, before) != retained:
+            raise ValueError("Recorded details source changed during card preparation")
+        if before["candidate"] not in (previous_candidate, prepared_candidate):
+            raise ValueError("Candidate changed during metadata preparation")
     # Listener recovery must not hold up status producers for its 15s budget.
     # A separate lock serializes service ownership; card.lock only protects
     # snapshot and metadata reads/commits inside that lifecycle operation.
