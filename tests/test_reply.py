@@ -49,11 +49,26 @@ class ReplyTests(unittest.TestCase):
             cwd=self.checkout, env=self.env, text=True, stderr=subprocess.DEVNULL).strip()
 
     def stop_listeners(self):
+        pending = set()
         for pid in self.listeners:
             try:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            else:
+                pending.add(pid)
+        # A successful signal does not establish that the listener has stopped
+        # writing private status. Wait before TemporaryDirectory removes it.
+        deadline = time.monotonic() + 5
+        while pending and time.monotonic() < deadline:
+            for pid in tuple(pending):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pending.remove(pid)
+            if pending:
+                time.sleep(.02)
+        self.assertFalse(pending, f"Disposable card listeners did not stop: {pending}")
 
     def api(self, command, *args, expected=0, env=None, cwd=None):
         if command == "prepare" and "--context" not in args:

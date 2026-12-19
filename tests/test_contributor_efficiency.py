@@ -330,6 +330,7 @@ print(json.dumps(rows))
     def test_failed_or_missing_required_audit_blocks_review(self):
         with self.fixture():
             path = self.worktree(self.area / 'selected', 'topic')
+            self.configure(path, review_policy={'code_review': True, 'detailed_evidence': True, 'evidence_review': True})
             self.adopt(path)
             candidate = self.git(path, 'rev-parse', 'HEAD')
             # Keep the recorder's valid checkout binding separate from the

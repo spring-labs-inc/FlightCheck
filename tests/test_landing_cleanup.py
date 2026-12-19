@@ -74,7 +74,9 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                         for reason in ("unfinished_work", "checked_out")
                     },
                 }
-            config = {"checkout_policy": self.checkout_policy, "cleanup_policy": cleanup}
+            # These landing and cleanup witnesses exercise the independently reviewed route.
+            config = {"checkout_policy": self.checkout_policy, "cleanup_policy": cleanup,
+                      "review_policy": {"code_review": True, "detailed_evidence": True, "evidence_review": True}}
             self.configure(self.root, **config)
             record = self.record(self.root)
             record["checkout"] = {"path": str(self.source), "branch": self.topic, "commit": self.base,
