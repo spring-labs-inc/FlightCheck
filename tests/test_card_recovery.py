@@ -1160,6 +1160,126 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             self.wait_endpoint(first["user_url"], self.task, current["candidate"])
             self.assertEqual((self.area / "browser-requests.jsonl").read_bytes(), opening)
 
+    def test_invalid_browser_state_reports_local_recovery_action(self):
+        for component in ("state-root", "profiles-directory"):
+            with self.subTest(component=component), self.flight("remote", prepare=False):
+                browser, env = self.browser_fixture()
+                root = Path(env["FLIGHTCHECK_STATE_DIR"])
+                root.mkdir(mode=0o700)
+                directory = root
+                if component == "profiles-directory":
+                    directory = root / "connection-profiles"
+                    directory.mkdir(mode=0o700)
+                directory.chmod(0o755)
+                registry = self.registry.path.read_bytes()
+
+                code, result = self.recover("browser", browser, env)
+
+                self.assertEqual((code, result["status"]), (1, "blocked"))
+                self.assertFalse(self.ssh_records.exists(), "Invalid local storage must block before SSH")
+                self.assertFalse((self.area / "browser-requests.jsonl").exists())
+                self.assertEqual(self.registry.path.read_bytes(), registry)
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(list(directory.iterdir()), [])
+                self.assertEqual(result["failed_layer"], "browser-state-directory", result)
+                action = result["next_action"]
+                self.assertEqual(action["machine"], socket.gethostname())
+                self.assertEqual(action["action"], "make-private-directory", result)
+                self.assertEqual(action["path"], str(directory))
+                self.assertIn("private", action["instruction"].lower())
+                self.assertNotIn("codex", action, "Repeating recovery alone cannot fix file permissions")
+
+    def test_invalid_browser_state_disclosure_respects_local_context(self):
+        with self.flight("remote", prepare=False):
+            browser, env = self.browser_fixture()
+            directory = self.area / "synthetic-local-private-state"
+            directory.mkdir(mode=0o755)
+            directory.chmod(0o755)
+            env.update(FLIGHTCHECK_STATE_DIR=str(directory), SSH_CONNECTION="fixture worker context")
+            before = self.registry.path.read_bytes()
+
+            code, result = self.recover("browser", browser, env)
+
+            self.assertEqual((code, result["status"], result["failed_layer"]),
+                             (1, "blocked", "browser-machine-execution"))
+            self.assertNotIn(str(directory), json.dumps(result))
+            self.assertFalse(self.ssh_records.exists())
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+            self.assertEqual(self.registry.path.read_bytes(), before)
+
+    def expire_fixture_producer(self, directory):
+        monitor_path = directory / "monitor.json"
+        monitor = json.loads(monitor_path.read_text())
+        self.stop_owned_pid(monitor.get("pid"))
+        snapshot_path = directory / "status.json"
+        snapshot = json.loads(snapshot_path.read_text())
+        expired = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5))
+        snapshot["freshness"]["owner_expires_at"] = expired
+        snapshot_path.write_text(json.dumps(snapshot))
+
+    def test_expired_producer_reports_only_worker_resume_action(self):
+        with self.flight("remote"):
+            self.expire_fixture_producer(self.directory)
+            browser, env = self.browser_fixture()
+            before = self.protected_flight_state()
+
+            code, result = self.recover("browser", browser, env, ("--ssh", "fixture-worker"))
+
+            self.assertEqual((code, result["status"], result["failed_layer"]),
+                             (1, "blocked", "worker-producer"), result)
+            self.assertEqual(result["next_action"]["machine"], socket.gethostname())
+            self.assertEqual(result["next_action"]["context"], "existing worker flight")
+            self.assertEqual(self.ssh_forwards(), [])
+            self.assertFalse((self.area / "browser-requests.jsonl").exists())
+            self.assertEqual(self.protected_flight_state(), before)
+
+    def test_selected_recovery_does_not_open_preexisting_unrequested_siblings(self):
+        with self.flight("remote"):
+            neighbor, prior = self.second_live_flight()
+            neighbor_directory, = (self.area / "neighbor-state").glob("*/tasks/flight-b")
+            self.expire_fixture_producer(neighbor_directory)
+            protected = {name: (neighbor_directory / name).read_bytes()
+                         for name in ("status.json", "monitor.json", "endpoint.json", "reply-route.json")}
+            browser, env = self.browser_fixture()
+
+            code, selected = self.recover("browser", browser, env,
+                                          ("--ssh", "fixture-worker", "--checkout", str(self.checkout),
+                                           "--task", self.task))
+            self.assertEqual(code, 0, selected)
+            self.wait_endpoint(selected["user_url"], self.task, selected["candidate"])
+            self.assertEqual(selected["discovery"], "active")
+
+            deadline = time.monotonic() + 18
+            results = self.area / "ssh-results.jsonl"
+            state = Path(env["FLIGHTCHECK_STATE_DIR"])
+            while time.monotonic() < deadline:
+                # The watcher atomically records discovery only after a full
+                # polling cycle, after processing every returned target.
+                if list(state.glob("connection-profiles/*/discovery.json")):
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("The owned discovery watcher did not finish a poll")
+
+            announcements = []
+            for line in results.read_text().splitlines():
+                call = json.loads(line)
+                if call["returncode"] or "recovery-targets" not in call["args"][-1]:
+                    continue
+                announcements.extend(row for row in json.loads(call["stdout"])["targets"]
+                                     if row["task"] == "flight-b")
+            self.assertTrue(any(row["checkout"] == str(neighbor) and row["candidate"] == prior["candidate"]
+                                and row["producer_state"] == "expired" and not row["resume_eligible"]
+                                for row in announcements), announcements)
+            records = [json.loads(path.read_text()) for path in state.glob("connections/*/connection.json")]
+            self.assertEqual([record["task"] for record in records], [self.task], records)
+            self.assertEqual(len(self.ssh_forwards()), 1)
+            requests = (self.area / "browser-requests.jsonl").read_text().splitlines()
+            self.assertEqual(len(requests), 1)
+            self.assertIn("/task/" + self.task + "/", requests[0])
+            self.assertEqual({name: (neighbor_directory / name).read_bytes() for name in protected}, protected)
+
+
     def test_browser_profile_denials_do_not_start_transport(self):
         with self.flight("remote"):
             browser, env, first = self.connected_browser()

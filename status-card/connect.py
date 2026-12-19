@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -190,14 +191,39 @@ def available(number):
     return True
 
 
-def connection_state():
+def private_connection_directory(path, *, recovery=False):
+    try:
+        return maintainer.private_dir(path)
+    except ValueError as error:
+        if not recovery:
+            raise
+        try:
+            metadata = path.lstat()
+        except OSError:
+            # The failed directory may have disappeared or changed ownership.
+            # Retain the original privacy diagnostic when its identity is uncertain.
+            raise error from None
+        if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                or not metadata.st_mode & 0o077):
+            raise
+        machine = socket.gethostname()
+        instruction = "Make this directory private to the current user by removing group and other access (mode 0700)."
+        raise ConnectionUnavailable(
+            "browser-state-directory",
+            f"On {machine}, the local browser state directory {path} is not private. {instruction}",
+            next_action={"machine": machine, "context": "browser execution",
+                         "action": "make-private-directory", "path": str(path), "instruction": instruction},
+        ) from None
+
+
+def connection_state(*, recovery=False):
     base = Path(os.environ.get("FLIGHTCHECK_STATE_DIR") or
                 Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "flightcheck")
     if not base.is_absolute():
         raise ValueError("Connection state must use an absolute private directory")
     if base.is_symlink():
         raise ValueError("Connection state cannot use a symlink directory")
-    return maintainer.private_dir(base).resolve()
+    return private_connection_directory(base, recovery=recovery).resolve()
 
 
 def resolve_profile(args):
@@ -206,13 +232,13 @@ def resolve_profile(args):
     recovery = getattr(args, "recovery", False)
     if not getattr(args, "checkout", None) and not recovery:
         raise ValueError("Select the exact recorded flight checkout with --checkout; a transport profile cannot select execution ownership")
-    profiles = connection_state() / "connection-profiles"
+    profiles = connection_state(recovery=recovery) / "connection-profiles"
     name = getattr(args, "profile", None)
     if name and not re.fullmatch(r"[a-f0-9]{24}", name):
         raise ValueError("Choose the recorded 24-character connection profile ID")
     selected, renamed = [], []
     if profiles.exists():
-        maintainer.private_dir(profiles)
+        private_connection_directory(profiles, recovery=recovery)
         paths = [profiles / (name + ".json")] if name else sorted(profiles.glob("*.json"))
         for path in paths:
             if path.is_symlink() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o077:
@@ -1693,7 +1719,7 @@ def watch_requests(args, stop, ready):
                 target_failures = []
                 for row in observed["targets"][:32]:
                     key = row["checkout"], row["task"]
-                    if seen.get(key, 0) >= row["requested_at"]:
+                    if row.get("resume_eligible") is not True or seen.get(key, 0) >= row["requested_at"]:
                         continue
                     try:
                         child = target_args(args, row, automatic=True)
