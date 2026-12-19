@@ -2,7 +2,7 @@
 
 const byId = (id) => document.getElementById(id);
 const setText = (id, value) => { byId(id).textContent = value; };
-const verdicts = new Set(["APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS", "REVISE"]);
+const verdicts = new Set(["APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS", "REVISE", "CHECKS_PASSED"]);
 const taskPath = location.pathname;
 const defaultSettingsURL = "settings/";
 function settingsDestination(value) {
@@ -239,6 +239,11 @@ function renderDetails(data) {
   const { candidate, stages = {}, links = [], checks = [], ci = [], history = [] } = data;
   const stageEntries = Object.entries(stages);
   renderWorkLinks(links, data.issue_stages ?? {}, data);
+  const policy = data.review_policy;
+  if (byId("review-policy")) {
+    byId("review-policy").hidden = !policy;
+    if (policy) setText("review-policy", `CODE review ${policy.code_review ? "on" : "off"} · Detailed evidence collection ${policy.detailed_evidence ? "on" : "off"} · EVIDENCE review ${policy.evidence_review ? "on" : "off"}`);
+  }
   const fingerprint = JSON.stringify([candidate, stageEntries, data.stage_updated_at, checks, ci, history]);
   if (fingerprint !== lastDetails) {
     fill("stages", stageEntries, (entry) => stageRow(entry, data.stage_updated_at?.[entry[0]], data.stage_labels?.[entry[0]] ?? entry[0]));
@@ -510,8 +515,11 @@ async function refresh() {
     setText("summary", data.summary);
     identityValue("candidate", data.candidate, "Candidate", data.candidate.slice(0, 12) || "Pending");
     renderExecution(data, !status.current);
-    setText("verdict", current ? data.verdict : "Pending");
-    byId("verdict").dataset.state = current ? "recorded" : "pending";
+    const noEvidenceReview = data.review_policy?.evidence_review === false;
+    if (byId("verdict-label")) setText("verdict-label", noEvidenceReview ? "Recorded disposition" : "Recorded verdict");
+    const permitted = current && (noEvidenceReview ? data.verdict === "CHECKS_PASSED" : data.verdict !== "CHECKS_PASSED");
+    setText("verdict", permitted ? (data.verdict === "CHECKS_PASSED" ? "Checks passed · EVIDENCE review skipped" : data.verdict) : "Pending");
+    byId("verdict").dataset.state = permitted ? "recorded" : "pending";
     renderDetails(data);
     workLinksNotice = typeof data.work_links_notice === "string" ? data.work_links_notice : "";
     const settingsURL = settingsDestination(data.browser_settings_url);

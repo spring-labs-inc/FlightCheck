@@ -207,7 +207,9 @@ class Settings:
         changed = set(data["changes"])
         active = [row for row in self.bindings() if row["lifecycle"]["state"] in ("active", "review")]
         deferred = []
-        if self.project_scope and active and changed != {"card_theme"}:
+        if "review_policy" in changed:
+            deferred.append("Review and evidence preferences apply to new flights. Active flights retain their captured requirements.")
+        if self.project_scope and active and changed - {"card_theme", "review_policy"}:
             deferred.append("Running checks finish with their captured settings. Active work adopts saved changes at its next safe execution boundary; unavailable or protected work waits for reconciliation.")
             if changed & {"checkout_policy", "default_branch", "protected_branches"}:
                 deferred.append("Checkout changes wait for a compatible verified checkout. Running workers stay in place.")
@@ -215,10 +217,12 @@ class Settings:
                 deferred.append("Affected checks and delivery assumptions need validation; unaffected accepted evidence remains available.")
             if any(row["configuration"]["values"].get("status_sync", {}).get("mode") != "disabled" for row in active):
                 deferred.append("Synchronization needs its existing exact-revision authority reconciled before further writes. Saving does not expand permissions.")
+        scope = ("Persistent review preferences for new flights in this project" if changed == {"review_policy"}
+                 else "Persistent settings for this project, applying to current and future work")
         return {"status": "configuration_preview", "plan_id": identifier, "revision": current["revision"],
                 "target_revision": sha(encoded(plan["configuration"])),
                 "changes": {k: {"before": current["values"].get(k), "after": plan["configuration"].get(k)} for k in data["changes"]},
-                "effects": {"scope": "Persistent settings for this project, applying to current and future work", "operations": plan["operations"],
+                "effects": {"scope": scope, "operations": plan["operations"],
                             "deferred": deferred,
                             "revalidation": "Affected configuration assumptions only; unaffected accepted evidence remains reusable"}}
 

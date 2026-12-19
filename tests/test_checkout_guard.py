@@ -368,13 +368,18 @@ class CheckoutGuardTests(CheckoutCases, unittest.TestCase):
     def test_configuration(self):
         with self.fixture():
             path = self.worktree(self.area / "selected", "topic")
+            self.configure(path, review_policy={"code_review": True, "detailed_evidence": True, "evidence_review": True})
             self.adopt(path)
             old = self.registry.get("fixture")
-            defaults = self.configure(path, checkout_policy={"mode": "worktree-required", "git_fallback": False})
+            defaults = self.configure(path, checkout_policy={"mode": "worktree-required", "git_fallback": False},
+                                      review_policy={"code_review": False, "detailed_evidence": False, "evidence_review": False})
             self.assertEqual(self.registry.get("fixture")["configuration"], old["configuration"])
             pinned = self.verify(path)
             self.assertEqual(pinned["status"], "verified")
             self.assertEqual(pinned["configuration_revision"], old["configuration"]["revision"])
+            forged = copy.deepcopy(old); forged["configuration_history"] = [defaults]
+            with self.assertRaisesRegex(ValueError, "initial configuration"):
+                self.registry.save(forged, expected_revision=self.registry.read()["revision"])
             with self.assertRaises(ValueError):
                 self.associations.reconfigure(old, defaults, "")
             updated = self.associations.reconfigure(old, defaults, "Owner explicit flight configuration")
@@ -386,7 +391,10 @@ class CheckoutGuardTests(CheckoutCases, unittest.TestCase):
             self.assertEqual(current["configuration"], defaults)
             self.assertEqual(current["configuration_history"], [old["configuration"]])
             self.assertEqual(current["grants"], old["grants"])
-            self.assertEqual(self.verify(path)["status"], "verified")
+            observed = self.verify(path)
+            self.assertEqual(observed["status"], "verified")
+            self.assertEqual(observed["review_policy"], pinned["review_policy"])
+            self.assertEqual(observed["review_policy"], {"code_review": True, "detailed_evidence": True, "evidence_review": True})
 
     def test_compatibility(self):
         # This method intentionally never imports the new module. Identical tests

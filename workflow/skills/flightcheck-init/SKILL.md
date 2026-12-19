@@ -44,10 +44,12 @@ Start with this settings menu. Show a short current-value or pending-status summ
 4. Tracker, project board, and resources
 5. Checkout and cleanup policy
 6. Private evidence location
-7. Reviewer and delivery settings
+7. Review, detailed evidence and delivery settings
 8. EXIT
 
 When the user selects an option, show its relevant saved, defaulted or pending settings. Let them select a specific setting when needed. Ask a focused question about its current value and supported choices, with a Keep option. Surface a missing required value as pending. Return to the menu after Keep, cancellation, or a completed approved update. Refresh saved values after applying changes. On EXIT, end the interview without applying anything else or asking another question.
+
+For review settings, use the saved `review_policy` flags `code_review`, `detailed_evidence`, and `evidence_review`. Fresh adopters receive true, false, false. Existing projects without that field retain all three true. When collection is disabled, clear EVIDENCE review; enabling collection leaves EVIDENCE review off until explicitly selected. Show the complete pending `review_policy` before applying an authorized update. Active flights keep their captured requirements, and required checks and delivery gates remain effective.
 
 Start this interview after configuration Read succeeds even if runtime verification is unavailable. If doctor is blocked, report its status separately and give the exact normal-terminal command. Continue reviewing readable settings.
 

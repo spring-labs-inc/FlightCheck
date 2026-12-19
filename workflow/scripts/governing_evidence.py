@@ -29,8 +29,13 @@ def request_digest(request):
 def required(root, task=None):
     contract = root / CONTRACT
     state = root / STATE
-    return (state.exists() or state.is_symlink()
-            or (contract.exists() and read(contract).get("governing_evidence") is True)
+    captured = read(contract) if contract.exists() else {}
+    policy = captured.get("review_policy")
+    if policy is not None and policy.get("detailed_evidence") is False:
+        if state.exists() or state.is_symlink() or captured.get("governing_evidence") is True:
+            raise ValueError("Review-disabled capture conflicts with retained governing evidence obligations")
+        return False
+    return (state.exists() or state.is_symlink() or captured.get("governing_evidence") is True
             or (task is not None and task.get("governing_evidence") is True))
 
 

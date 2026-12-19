@@ -1,6 +1,6 @@
 # A small first FlightCheck flight
 
-Use an existing Python behavioral witness first. Expect to choose setup and delivery, run preflight, obtain an independent Plan challenge, run the native check, inspect its control/spec bindings, and obtain real review. The goal is to preserve an existing contract, not to manufacture a green review or solve a large feature at the same time.
+Use an existing Python behavioral witness first. This full-protocol rehearsal intentionally uses all three review settings enabled. For ordinary new adopter flights, follow the captured [review policy](../../../workflow/docs/development-workflow.md#review-policy), whose defaults enable CODE only. Expect to choose setup and delivery, run preflight, obtain an independent Plan challenge, run the native check, inspect its control/spec bindings, and obtain real review. The goal is to preserve an existing contract, not to manufacture a green review or solve a large feature at the same time.
 
 Fresh flights follow Plan → UI Approval → Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review → Final Verdict → PR & Merge. Make a lightweight interactive prototype and check its loading/interactions during Plan, then approve UI before full implementation. Non-UI work records explicit Not applicable; valid reuse and scoped owner waiver stay distinct. Keep historical flights on their captured order and renew approval only for affected material UI departures.
 
@@ -33,7 +33,7 @@ Use the task's exact `request.command`, `fingerprint_command`, scope and artifac
 
 CODE, when applicable, precedes the remaining authoritative checks and the separate EVIDENCE review. Each reviewer uses an enforced read-only session with hooks disabled and required source/evidence readable. Return raw JSON as the complete native final message: no fences, prose or model-authored abridgment. The controller retains the client's original final-message export with `capture_review.py --input PATH --evidence-dir EVIDENCE --kind review --validate`, then passes its returned capture path directly to `handoff.py verdict` for final EVIDENCE. Use `handoff.py requests` only for applicable non-final responses. Structural validation is not approval. Preserve the native session/transcript alongside that exact message. A mock JSON plumbing rehearsal must be labeled synthetic and can never serve as the real final review.
 
-## Default review protocol
+## Full evidence review protocol
 
 With the merged source containing this change, the first preflight of a genuinely new flight freezes `review_protocol: "incremental-v1"` in the private `acceptance-contract.json`. Do not add an opt-in field: new CODE/final packets automatically include a compact `incremental_evidence` view with the current full/repair diff, changed proof, unresolved obligations and acceptance-to-dependency bindings. Removing mutable `task.incremental` cannot downgrade the frozen protocol. Existing markerless contracts retain legacy behavior and compatibility with explicit incremental configuration; legacy proof without accepted bindings is not invented or reconstructed.
 

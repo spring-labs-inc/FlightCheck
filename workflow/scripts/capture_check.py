@@ -112,7 +112,7 @@ def same_checkout(before, after):
 def valid_configuration_dependencies(dependencies, context):
     if dependencies is None:
         return True
-    roots = {"resources", "activation", "activation_reference", "nit_tracker", "policy_reference", "cleanup_policy", "checkout_policy", "protected_branches", "default_branch", "preview", "evidence_dir", "reviewer_access", "review_client", "delivery", "checks", "python", "observed_python", "required_runtimes", "status_sync"}
+    roots = {"resources", "activation", "activation_reference", "nit_tracker", "policy_reference", "cleanup_policy", "checkout_policy", "protected_branches", "default_branch", "preview", "evidence_dir", "reviewer_access", "review_client", "delivery", "checks", "python", "observed_python", "required_runtimes", "status_sync", "review_policy"}
     allowed = set((context or {}).get("configuration_dependency_paths", roots))
     return isinstance(dependencies, list) and all(isinstance(key, str) and key in allowed for key in dependencies)
 

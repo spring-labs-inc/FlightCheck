@@ -587,18 +587,50 @@ def _verify_landing_collection(record, validation, worker):
     raise LifecycleError("Governing evidence changed since the verdict; collect it and obtain a current review")
 
 
+def _verify_landing_disposition(record, validation, worker, policy):
+    """Require a fresh verified check disposition when the final review is off."""
+    try:
+        binding = validation["disposition_binding"]
+        root = Path(record["configuration"]["values"]["evidence_dir"]).resolve(strict=True)
+        task = (root / binding["task"]).resolve(strict=True)
+        if root not in task.parents:
+            raise ValueError("Task path is outside the configured evidence directory")
+        script = ("import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                  "from handoff import landing_disposition; "
+                  "print(json.dumps(landing_disposition(Path(sys.argv[2]), Path(sys.argv[3]))))")
+        command = [sys.executable, "-B", "-c", script, str(Path(__file__).resolve().parent), str(task), str(root)]
+        result = subprocess.run(command, cwd=worker["path"], capture_output=True, text=True, timeout=180)
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or "Current disposition could not be read")
+        packet = json.loads(result.stdout)
+        if (packet["candidate"] == validation["candidate"] and packet["review_policy"] == policy
+                and packet["ready"] is True
+                and packet["disposition_basis_sha256"] == binding["basis_sha256"]):
+            return
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        raise LifecycleError("Cannot verify the flight's current check disposition: " + str(error)) from error
+    raise LifecycleError("Check disposition changed; obtain the current verified disposition before landing")
+
+
 def _landing_validation(registry, record, validation, current=None):
     if not isinstance(validation, dict):
         raise LifecycleError("Supply the current handoff verdict validation")
+    from project_config import captured_review_policy
+    policy = captured_review_policy(record)
     verdict = validation.get("verdict")
-    if (verdict not in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")
-            or validation.get("ready_for_approval") is not True or validation.get("blockers") != []):
-        raise LifecycleError("Landing requires the current verified verdict and any candidate-specific owner approval")
-    if verdict == "APPROVE_WITH_OBSERVATIONS" and (
-            validation.get("owner_approval_required") is not True
-            or not isinstance(validation.get("observations_sha256"), str)
-            or not re.fullmatch("[a-f0-9]{64}", validation["observations_sha256"])):
-        raise LifecycleError("Landing requires the handoff validation for the current candidate's observations")
+    if policy["evidence_review"]:
+        if (verdict not in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")
+                or validation.get("ready_for_approval") is not True or validation.get("blockers") != []):
+            raise LifecycleError("Landing requires the current verified verdict and any candidate-specific owner approval")
+        if verdict == "APPROVE_WITH_OBSERVATIONS" and (
+                validation.get("owner_approval_required") is not True
+                or not isinstance(validation.get("observations_sha256"), str)
+                or not re.fullmatch("[a-f0-9]{64}", validation["observations_sha256"])):
+            raise LifecycleError("Landing requires the handoff validation for the current candidate's observations")
+    elif (verdict is not None or validation.get("review_policy") != policy
+          or validation.get("disposition") != "CHECKS_PASSED" or validation.get("ready") is not True
+          or validation.get("blockers") != [] or not isinstance(validation.get("disposition_binding"), dict)):
+        raise LifecycleError("Landing requires the current verified check disposition for the review-disabled flight")
     context = validation.get("checkout_context")
     worker = context.get("checkout") if isinstance(context, dict) else None
     if (not isinstance(worker, dict) or context.get("status") != "verified" or context.get("role") != "main"
@@ -616,7 +648,10 @@ def _landing_validation(registry, record, validation, current=None):
     if (current["commit"] != head or current["branch"] != worker["branch"]
             or current["git_dir"] != worker.get("git_dir") or current["dirty"] or current["untracked"]):
         raise LifecycleError("Flight worker changed since review; obtain a verdict for its current source")
-    _verify_landing_collection(record, validation, worker)
+    if policy["evidence_review"]:
+        _verify_landing_collection(record, validation, worker)
+    else:
+        _verify_landing_disposition(record, validation, worker, policy)
     return {"head": head, "candidate": validation["candidate"],
             "observations_sha256": validation.get("observations_sha256")}
 
@@ -691,7 +726,7 @@ def record_landing(checkout, registry, flight, decision, *, validation=None):
         _open_landing_pr(root, record, prepared["pull_request"], candidate_binding, target)
     scopes = _landing_grant_scope(decision)
     grants = record["grants"]
-    if validation is not None and validation.get("evidence_collection"):
+    if validation is not None and (validation.get("evidence_collection") or validation.get("disposition_binding")):
         # A separately validated provider grant does not change the execution
         # proof that was already collected for this exact source candidate.
         projection = landing.setdefault("evidence_grant_projection", {

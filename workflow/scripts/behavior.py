@@ -35,7 +35,9 @@ def case_spec(case, criteria, independent=False, field="case"):
     return case
 
 
-def acceptance_cases(task):
+def acceptance_cases(task, root=None):
+    from proof import effective_review_policy
+    detailed = effective_review_policy(task, root)["detailed_evidence"]
     known = {item["id"] for item in task["acceptance"]}
     gates = {gate["id"]: gate for gate in task["gates"]}
     result, seen = [], set()
@@ -58,6 +60,10 @@ def acceptance_cases(task):
                 raise ValueError("Behavior cases belong to an automated behavior criterion")
             continue
         cases = item.get("cases")
+        if not detailed and (cases is None or cases == []):
+            # The native required gate and its asserted behavior remain proof.
+            # Detailed individual test/control rows are optional in this policy.
+            continue
         if not isinstance(cases, list) or not cases:
             raise ValueError("Behavior acceptance needs explicit observable cases")
         for case_index, raw in enumerate(cases):
@@ -98,14 +104,18 @@ def record_plan(task, root, path):
         fcntl.flock(lock, fcntl.LOCK_EX)
         raw, proposal, _ = response(root, path, "challenge")
         scope = challenge_brief(task)["scope_sha256"]
+        from proof import effective_review_policy
+        policy = effective_review_policy(task, root)
         if proposal["role"] not in ("CODE", "EVIDENCE") or proposal["scope_sha256"] != scope:
             fail("challenge.scope_sha256", "independent challenge plan must match this task contract")
+        if not policy["code_review" if proposal["role"] == "CODE" else "evidence_review"]:
+            raise ValueError("Independent challenge reviewer is disabled for this flight")
         nonempty(proposal["coverage"])
         if not isinstance(proposal["cases"], list) or not proposal["cases"]:
             raise ValueError("Independent challenge plan needs concrete cases")
         known = {item["id"] for item in task["acceptance"]}
         proposed, ids = [], set()
-        reserved = {case["id"] for case in acceptance_cases(task)}
+        reserved = {case["id"] for case in acceptance_cases(task, root)}
         for index, case in enumerate(proposal["cases"]):
             case_spec(case, known, independent=True, field=f"challenge.cases[{index}]")
             if case["id"] in ids or case["id"] in reserved:
@@ -191,13 +201,16 @@ def qualified_control(task, root, case, check, mapping):
 def status(task, root, checks):
     from proof import ledger
     from disposition import verified as withdrawal_verified, key as withdrawal_key
-    base = acceptance_cases(task)
+    base = acceptance_cases(task, root)
     by_gate = {check["id"]: check for check in checks}
     gates = {gate["id"]: gate for gate in task["gates"]}
     state = challenge_ledger(root)
     dispositions = ledger(root)
     blockers, rows = [], []
-    if base and state is None:
+    from proof import effective_review_policy
+    policy = effective_review_policy(task, root)
+    if (base and state is None and policy["detailed_evidence"]
+            and (policy["code_review"] or policy["evidence_review"])):
         blockers.append("independent challenge plan")
     if state and state["scope_sha256"] != challenge_brief(task)["scope_sha256"]:
         return {"cases": [], "blockers": ["independent challenge scope"]}

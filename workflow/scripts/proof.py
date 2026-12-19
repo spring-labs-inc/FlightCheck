@@ -22,6 +22,32 @@ LEGACY_WORKFLOW = "legacy-v1"
 CURRENT_WORKFLOW = "ui-after-plan-v1"
 
 
+def effective_review_policy(task, root=None):
+    """Read the flight policy from its verified checkout or retained contract.
+
+    Markerless contracts and standalone callers preserve the historical policy.
+    A mutable task cannot override either the original selected checkout or the
+    policy already frozen at preflight.
+    """
+    from project_config import normalize_review_policy
+    path = root / "acceptance-contract.json" if root is not None else None
+    captured = read(path) if path is not None and path.exists() else None
+    context = task.get("_checkout_context") or {}
+    selected = (normalize_review_policy(context.get("review_policy"))
+                if context.get("status") == "verified" else None)
+    if captured is not None:
+        policy = normalize_review_policy(captured.get("review_policy"))
+        if selected is not None and normalize_review_policy(selected) != policy:
+            raise ValueError("Captured review policy differs from the verified flight checkout")
+    elif selected is not None:
+        policy = normalize_review_policy(selected)
+    else:
+        policy = normalize_review_policy(task.get("review_policy"))
+    if "review_policy" in task and normalize_review_policy(task["review_policy"]) != policy:
+        raise ValueError("Captured review policy cannot change during a flight; retain it on resume")
+    return policy
+
+
 def workflow_version(task, root=None, *, fresh=False):
     """A captured contract wins over mutable task defaults, including old flights."""
     path = root / "acceptance-contract.json" if root is not None else None
@@ -58,7 +84,7 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def criteria(task):
+def criteria(task, root=None):
     items = task["acceptance"]
     if not isinstance(items, list) or not items:
         raise ValueError("Acceptance needs structured criteria with IDs, descriptions, and proofs")
@@ -90,7 +116,7 @@ def criteria(task):
             else:
                 raise ValueError("Unknown acceptance verification method")
     from behavior import acceptance_cases
-    acceptance_cases(task)
+    acceptance_cases(task, root)
     return items
 
 
@@ -138,6 +164,8 @@ def review_protocol(root):
 
 
 def incremental_configuration(task, root):
+    if not effective_review_policy(task, root)["detailed_evidence"]:
+        return None
     protocol = review_protocol(root)
     if protocol == "legacy" and "incremental" not in task:
         from governing_evidence import required
@@ -168,13 +196,18 @@ def freeze(task, root, amendment=None):
     validate_config(task, root)
     path = root / "acceptance-contract.json"
     previous = read(path) if path.exists() else None
+    policy = effective_review_policy(task, root)
     incremental_configuration(task, root)
+    if not policy["detailed_evidence"] and task.get("governing_evidence") is True:
+        raise ValueError("Detailed evidence is disabled; do not request optional governing evidence collection")
     baseline = task.get("baseline_candidate", (previous or {}).get("baseline_candidate", task["candidate"]))
     nonempty(baseline)
     if previous is not None and "baseline_candidate" not in previous and "baseline_candidate" not in task:
         raise ValueError("Legacy flight needs its retained original baseline_candidate for explicit contract migration")
-    contract = {"acceptance": criteria(task), "required_gates": sorted(g["id"] for g in task["gates"]),
+    contract = {"acceptance": criteria(task, root), "required_gates": sorted(g["id"] for g in task["gates"]),
                 "gates": gate_contracts(task), "baseline_candidate": baseline}
+    if previous is None or "review_policy" in previous:
+        contract["review_policy"] = policy
     version = workflow_version(task, root, fresh=True)
     if previous is None or "workflow_version" in previous:
         contract["workflow_version"] = version
@@ -210,10 +243,11 @@ def freeze(task, root, amendment=None):
 
 def contract_status(task, root):
     try:
-        items = criteria(task)
+        items = criteria(task, root)
         contract = read(root / "acceptance-contract.json")
         review_protocol(root)
         workflow_version(task, root)
+        effective_review_policy(task, root)
         valid = (contract["acceptance"] == items
                  and preserves_gates(contract, gate_contracts(task))
                  and isinstance(contract.get("baseline_candidate"), str)
@@ -306,15 +340,32 @@ def _record_review(task, root, path, before_record=None):
             raise ValueError("Native review is incomplete")
     if review["candidate"] != task["candidate"] or review["role"] not in ("CODE", "EVIDENCE"):
         raise ValueError("Reviewer role or candidate does not match")
+    policy = effective_review_policy(task, root)
+    if not policy["code_review" if review["role"] == "CODE" else "evidence_review"]:
+        raise ValueError("Native reviewer role is disabled by the captured review policy")
     if review.get("phase") not in (None, "code", "final", "disposition"):
         raise ValueError("Unknown native review phase")
-    known = {c["id"] for c in criteria(task)}
+    known = {c["id"] for c in criteria(task, root)}
     if incremental_configuration(task, root) is not None:
         from handoff import build_packet, code_review_packet
         packet = (code_review_packet(task, root) if review.get("phase") == "code"
+                  or (not policy["evidence_review"] and review["role"] == "CODE")
                   else build_packet(task, root, final=True))
         if review.get("decision_basis_sha256") != packet["incremental_evidence"]["decision_basis_sha256"]:
             raise ValueError("Native incremental review needs the current decision_basis_sha256")
+        if (not policy["evidence_review"] and review["role"] == "CODE" and review.get("phase") == "code"
+                and packet.get("action") == "blocked"):
+            raise ValueError("Native CODE review needs verified current proof and reviewer access")
+    elif not policy["detailed_evidence"]:
+        if review["role"] != "CODE" or review.get("phase") not in ("code", "disposition"):
+            raise ValueError("Only a CODE review or its disposition is available without detailed evidence")
+        from handoff import code_review_packet
+        packet = code_review_packet(task, root)
+        compact = packet["code_evidence"]
+        if (compact["access_status"] == "pending"
+                or (review.get("phase") == "code" and packet.get("action") == "blocked")
+                or review.get("decision_basis_sha256") != compact["decision_basis_sha256"]):
+            raise ValueError("Native CODE review needs the current compact decision basis and verified access")
     dependencies = {"criterion-" + key for key in known}
     for item in review["findings"] + review["test_requests"]:
         if any(key not in dependencies for key in item.get("dependency_ids", [])):
@@ -481,7 +532,7 @@ def verdict_status(task, root, packet, review, native_review_sha256=None):
     if incremental_configuration(task, root) is not None:
         if review.get("decision_basis_sha256") != packet["incremental_evidence"]["decision_basis_sha256"]:
             blockers.append("current incremental decision basis")
-    expected_ids = {c["id"] for c in criteria(task)}
+    expected_ids = {c["id"] for c in criteria(task, root)}
     assessments = review.get("criteria", [])
     if (not isinstance(assessments, list) or len(assessments) != len(expected_ids)
             or any(not isinstance(c, dict) for c in assessments)
@@ -676,6 +727,44 @@ def checkpoint_context(root, record):
                 verdict="REVISE")
 
 
+
+def reviewer_access(task, root, manifest, report_name):
+    """Verify the actual reviewer boundary against current manifest bytes."""
+    manifest_sha = content_hash(manifest)
+    access_status = "pending"
+    access_delta = [row["path"] for row in manifest["files"]]
+    try:
+        report = read(inside(root, report_name))
+        entries = report["files"]
+        access = {entry["path"]: entry for entry in entries}
+        if (not nonempty(report["session"]) or report["boundary"]["read_only"] is not True
+                or report["boundary"]["write_rejected"] is not True or len(access) != len(entries)):
+            raise ValueError("Actual reviewer access report is incomplete")
+        access_delta = [row["path"] for row in manifest["files"]
+                        if not row["sha256"] or access.get(row["path"], {}).get("readable") is not True
+                        or access.get(row["path"], {}).get("sha256") != row["sha256"]]
+        manifest_changed = report["manifest_sha256"] != manifest_sha
+        declared = task.get("reviewer_access")
+        # An explicit declaration binds even an exact manifest match. Saved
+        # flights without a declaration can only use an exact report.
+        if (manifest_changed or "reviewer_access" in task) and (
+                not isinstance(declared, dict) or declared.get("session") != report["session"]
+                or declared.get("boundary") != report["boundary"]):
+            access_delta = [row["path"] for row in manifest["files"]]
+            raise ValueError("Reviewer session or boundary changed or is undeclared")
+        if manifest_changed:
+            if access_delta:
+                raise ValueError("Changed or new required files need a fresh actual probe")
+            access_status = "reused"
+        elif access_delta:
+            raise ValueError("Actual reviewer access does not cover the current manifest")
+        else:
+            access_status = "verified"
+    except (OSError, KeyError, TypeError, ValueError):
+        access_status = "pending"
+    return manifest_sha, access_status, access_delta if access_status == "pending" else []
+
+
 def incremental_status(task, root, packet, target="final"):
     """Derive current proof dependencies and a bounded actual-client access contract.
 
@@ -762,11 +851,12 @@ def incremental_status(task, root, packet, target="final"):
                 relevant.add(gate)
     checks = {key: value for key, value in all_checks.items() if key in relevant}
     from governing_evidence import required
-    code_scope = target == "code" and required(root, task)
+    terminal_code = target == "code" and not effective_review_policy(task, root)["evidence_review"]
+    code_scope = target == "code" and (required(root, task) or terminal_code)
     scoped_cases = [row for row in packet.get("behavior_evidence", {}).get("cases", [])
                     if not code_scope or row.get("gate") is None or row["gate"] in relevant]
     required_evidence = []
-    known_criteria = {item["id"] for item in criteria(task)}
+    known_criteria = {item["id"] for item in criteria(task, root)}
     declarations = configuration.get("required_evidence", [])
     if not isinstance(declarations, list):
         raise ValueError("incremental.required_evidence must be an array")
@@ -787,7 +877,7 @@ def incremental_status(task, root, packet, target="final"):
                                   "criteria": sorted(selected), "phase": phase})
     required_evidence.sort(key=content_hash)
     current = []
-    for item in criteria(task):
+    for item in criteria(task, root):
         gate_ids = sorted({proof["gate"] for proof in item["proofs"] if proof["kind"] == "check"})
         evidence = []
         for gate_id in gate_ids:
@@ -876,12 +966,18 @@ def incremental_status(task, root, packet, target="final"):
              for row in scoped_cases]
     basis = {"candidate": task["candidate"], "target": target, "review_protocol": review_protocol(root),
              "diff_sha256": digest(inside(root, task["diff"])), "scope": task.get("scope"),
-             "acceptance": criteria(task), "gates": gate_contracts(task), "dependencies": dependencies,
+             "acceptance": criteria(task, root), "gates": gate_contracts(task), "dependencies": dependencies,
              "governing_checks": governing_checks, "required_evidence": required_evidence,
              "cases": cases, "obligations": state, "request_checks": task.get("request_checks", {}),
              "regressions": task.get("regressions", {}), "case_controls": task.get("case_controls", {}),
              "decisions": task.get("decisions", []), "preview": task.get("preview"),
              "delivery": task["delivery"], "prerequisite_blockers": list(packet.get("blockers", []))}
+    if terminal_code:
+        basis["code_assessment_scope"] = packet["code_assessment_scope"]
+        # Proof from an authoritative-only case belongs to its later gate. Do
+        # not force CODE to rerun when that deferred case completes.
+        basis["case_controls"] = {case["id"]: task.get("case_controls", {}).get(case["id"], {})
+                                  for case in scoped_cases if case["id"] in task.get("case_controls", {})}
     if "governing_jobs" in packet:
         basis["governing_jobs"] = packet["governing_jobs"]
         basis["acceptance_contract_sha256"] = digest(inside(root, "acceptance-contract.json"))
@@ -893,37 +989,8 @@ def incremental_status(task, root, packet, target="final"):
                 "decision_basis_sha256": content_hash(basis),
                 "accepted_validation_sha256": content_hash(accepted["record"]) if accepted and "record" in accepted else None,
                 "files": [files[key] for key in sorted(files)]}
-    manifest_sha = content_hash(manifest)
-    access_status = "pending"
-    access_delta = [row["path"] for row in manifest["files"]]
-    try:
-        report = read(inside(root, configuration["access_report"]))
-        entries = report["files"]
-        access = {entry["path"]: entry for entry in entries}
-        if (not nonempty(report["session"]) or report["boundary"]["read_only"] is not True
-                or report["boundary"]["write_rejected"] is not True or len(access) != len(entries)):
-            raise ValueError("Actual reviewer access report is incomplete")
-        access_delta = [row["path"] for row in manifest["files"]
-                        if not row["sha256"] or access.get(row["path"], {}).get("readable") is not True
-                        or access.get(row["path"], {}).get("sha256") != row["sha256"]]
-        manifest_changed = report["manifest_sha256"] != manifest_sha
-        declared = task.get("reviewer_access")
-        # An explicit declaration binds even an exact manifest match. Saved
-        # flights without a declaration can only use an exact report.
-        if (manifest_changed or "reviewer_access" in task) and (
-                not isinstance(declared, dict) or declared.get("session") != report["session"]
-                or declared.get("boundary") != report["boundary"]):
-            access_delta = [row["path"] for row in manifest["files"]]
-            raise ValueError("Reviewer session or boundary changed or is undeclared")
-        if manifest_changed:
-            if access_delta:
-                raise ValueError("Changed or new required files need a fresh actual probe")
-            access_status = "reused"
-        elif access_delta:
-            raise ValueError("Actual reviewer access does not cover the current manifest")
-        else:
-            access_status = "verified"
-    except (OSError, KeyError, TypeError, ValueError):
+    manifest_sha, access_status, access_delta = reviewer_access(task, root, manifest, configuration["access_report"])
+    if access_status == "pending":
         blockers.append("incremental reviewer access")
     return {"accepted_context": prior, "access_report": configuration["access_report"],
             "dependencies": current, "delta": [row for row in current if row["state"] != "accepted"],

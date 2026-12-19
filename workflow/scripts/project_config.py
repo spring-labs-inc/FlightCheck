@@ -47,9 +47,9 @@ CARD_THEME_CHOICES = (
     ("starship", "Starship"),
 )
 MUTABLE = {"card_theme", "browser_settings_enabled", "checkout_policy", "protected_branches", "default_branch", "checks", "resources", "status_sync",
-           "activation", "activation_reference", "required_runtimes", "preview", "cleanup_policy",
+           "activation", "activation_reference", "required_runtimes", "preview", "cleanup_policy", "review_policy",
            "evidence_dir", "reviewer_access", "review_client", "delivery", "nit_tracker", "policy_reference"}
-PUBLIC = {"browser_settings_enabled", "checkout_policy", "protected_branches", "default_branch", "activation"}
+PUBLIC = {"browser_settings_enabled", "checkout_policy", "protected_branches", "default_branch", "activation", "review_policy"}
 HOST = {"python", "observed_python", "evidence_dir", "checks", "reviewer_access", "delivery",
         "policy_reference", "activation_reference", "nit_tracker"}
 
@@ -105,6 +105,26 @@ def text(value, name):
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
         raise ValueError("Invalid configuration field: " + name)
     return value
+
+
+def normalize_review_policy(value=None, *, fresh=False):
+    """Missing preferences retain the established rigorous workflow unless setup is new."""
+    if value is None:
+        return {"code_review": True, "detailed_evidence": not fresh, "evidence_review": not fresh}
+    fields = {"code_review", "detailed_evidence", "evidence_review"}
+    if (not isinstance(value, dict) or set(value) != fields
+            or any(type(value[field]) is not bool for field in fields)):
+        raise ValueError("review_policy requires code_review, detailed_evidence and evidence_review booleans")
+    if value["evidence_review"] and not value["detailed_evidence"]:
+        raise ValueError("EVIDENCE review requires detailed evidence collection")
+    return copy.deepcopy(value)
+
+
+def captured_review_policy(record):
+    """Use the configuration captured when the flight began, never later project preferences."""
+    # Reconfiguration appends previous snapshots to immutable Registry history.
+    initial = (record.get("configuration_history") or [record["configuration"]])[0]
+    return normalize_review_policy(initial["values"].get("review_policy"))
 
 
 def cleanup_policy(value):
@@ -187,7 +207,7 @@ def sync_schema():
     return SimpleNamespace(**namespace)
 
 
-def normalize(root, supplied, detected=None, origin="legacy", trusted_metadata=False, probe_runtime=True):
+def normalize(root, supplied, detected=None, origin="legacy", trusted_metadata=False, probe_runtime=True, *, fresh_adopter=None):
     root = Path(root).resolve()
     if not isinstance(supplied, dict):
         raise ValueError("Configuration must be an object")
@@ -199,6 +219,10 @@ def normalize(root, supplied, detected=None, origin="legacy", trusted_metadata=F
     value.setdefault("card_theme", "system")
     if not isinstance(value["card_theme"], str) or value["card_theme"] not in dict(CARD_THEME_CHOICES):
         raise ValueError("card_theme must select System default, Default, or a bundled theme")
+    if "review_policy" in value and value["review_policy"] is None:
+        raise ValueError("review_policy must be an object")
+    fresh = origin == "setup" and not trusted_metadata if fresh_adopter is None else fresh_adopter
+    value["review_policy"] = normalize_review_policy(value.get("review_policy"), fresh=fresh)
     value.setdefault("activation", "opt-in")
     value.setdefault("delivery", "No provider writes without owner approval")
     value.setdefault("python", detected.get("python"))
@@ -370,7 +394,7 @@ def propose(root, current, changes, expected_revision, reference, runtime_observ
     if runtime_observation is not None:
         value["observed_python"] = copy.deepcopy(runtime_observation)
     for key, change in changes.items():
-        if key in ("resources", "cleanup_policy", "checkout_policy") and isinstance(change, dict):
+        if key in ("resources", "cleanup_policy", "checkout_policy", "review_policy") and isinstance(change, dict):
             value[key] = {**copy.deepcopy(value.get(key, {})), **copy.deepcopy(change)}
             if key == "checkout_policy" and value[key].get("branch_prefix", "") is None:
                 value[key].pop("branch_prefix")

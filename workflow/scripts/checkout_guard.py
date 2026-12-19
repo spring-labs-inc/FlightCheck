@@ -23,7 +23,7 @@ import launch_detection
 from flight_associations import (
     AssociationError, Registry, encoded, no_links, repository_identity, reservation_conflicts, validate_record,
 )
-from project_config import META, normalize, protected, dependency_paths
+from project_config import META, normalize, captured_review_policy, protected, dependency_paths
 
 
 class CheckoutError(ValueError):
@@ -584,7 +584,8 @@ def _report(registry, revision, record, state, phase, policy):
             "registry": str(registry.directory), "registry_revision": revision,
             "checkout_binding": binding, "phase": phase, "repository": copy.deepcopy(record["repository"]),
             "checkout": copy.deepcopy(state), "role": identity["role"],
-            "configuration_revision": record["configuration"]["revision"], "base": copy.deepcopy(guard["base"]),
+            "configuration_revision": record["configuration"]["revision"], "review_policy": captured_review_policy(record),
+            "base": copy.deepcopy(guard["base"]),
             "policy": policy, "binding_digest": binding_digest,
             "head_binding": _digest({"binding_digest": binding_digest, "commit": state["commit"]}),
             "execution_digest": _digest(execution),
