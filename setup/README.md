@@ -333,6 +333,8 @@ The browser machine needs the installed FlightCheck CLI containing `card recover
 
 The agent uses `flightcheck card recover --json --machine browser` in that browser-machine session. The worker uses `flightcheck card recover --json --project . --machine worker` from the confirmed execution checkout. A compatible saved profile supplies known transport settings. Recovery uses the worker’s registered project and can reconnect an unowned route when exactly one current project matches. If multiple projects match, select the intended one. If a route already belongs to a project, recovery preserves that binding and reports when the project is unavailable. A configured project with only installed helpers can use its configured Python and `.flightcheck/status-card/recovery.py` instead of the CLI. The browser-machine CLI needs no local project installation or FlightCheck source checkout.
 
+If recovery reports `browser-state-directory` with a `make-private-directory` action, correct the reported user-owned local directory on the browser machine by removing group and other access (mode `0700`) before invoking recovery again. The helper checks this prerequisite before starting any SSH connection or browser open. It leaves directory permissions unchanged.
+
 To make the skill available before any project is configured on the browser machine, explicitly install only `workflow/skills/flightcheck-card` at user scope through the native skill mechanism. With GitHub CLI, select the reviewed commit containing this skill and use one of:
 
 ```sh
@@ -342,7 +344,7 @@ gh skill install spring-labs-inc/FlightCheck workflow/skills/flightcheck-card --
 
 Replace `REVIEWED_COMMIT` with that reviewed commit; a published tag predating the skill cannot supply it. Confirm your client's options with `gh skill install --help`. The built-in Codex `$skill-installer` can install the same repository/path. This is a one-time owner-approved skill setup and needs no local source checkout. Keep an existing conflicting skill and reconcile it explicitly; do not use `--force`. The skill's instructions are self-contained; the installed CLI supplies the helper. Installing the CLI does not silently install user-scope skills.
 
-A live connector can recover its interrupted owned SSH child. A surviving discovery watcher can restart an existing flight's monitor after it releases ownership and the worker registers a fresh, verified resume request. For a fully stopped connector, macOS browser machines can opt in to the startup path below. The result distinguishes browser-machine execution, authenticated profile/project, connector startup, verified endpoint and actual rendering.
+A live connector can recover its interrupted owned SSH child. A surviving discovery watcher can restart an existing flight's monitor after it releases ownership and the worker registers a fresh, verified resume request. Automatic opening of another registered flight also requires an eligible current worker request; expired or ineligible requests do not trigger opening. For a fully stopped connector, macOS browser machines can opt in to the startup path below. The result distinguishes browser-machine execution, authenticated profile/project, connector startup, verified endpoint and actual rendering.
 
 #### Opt in to automatic SSH resume on macOS
 
