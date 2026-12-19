@@ -58,7 +58,7 @@ When CODE is enabled, apply the ordinary material-risk decision. Without detaile
 collection, a required CODE review uses the compact `code_evidence` packet, its
 current decision-basis digest and read-only access manifest, with the same native
 CODE response and `requests` capture path. Do not assemble the incremental final
-review packet just to obtain CODE review. Execute all required authoritative gates.
+review packet just to obtain CODE review. With EVIDENCE disabled, provide sufficient assessments for the required criterion and case IDs in `code_assessment_scope`. Later-only assessments may remain deferred while their required gates still need to pass. Changed required proof or unavailable reviewer access makes the earlier CODE judgment stale. Execute all required authoritative gates.
 `code-review` and `review` return `review_skipped: true` with action `skip` for
 the respective disabled review. Mark that stage skipped; do not launch a reviewer
 or assemble its packet when disabled.

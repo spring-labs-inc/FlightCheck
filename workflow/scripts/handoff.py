@@ -411,6 +411,65 @@ def implementation_brief(task, root=None):
     return brief
 
 
+def code_gate_ids(task, state):
+    """The cheap stage plus gates explicitly mapped to historical CODE obligations."""
+    relevant = {gate["id"] for gate in task["gates"] if gate.get("phase") == "cheap"}
+    for group, mapping, gate_key in (("requests", "request_checks", "gate"),
+                                     ("findings", "regressions", "after_gate")):
+        for key, row in state[group].items():
+            if row["role"] == "CODE":
+                gate = task.get(mapping, {}).get(key, {}).get(gate_key)
+                if gate:
+                    relevant.add(gate)
+    return relevant
+
+
+def code_assessment_scope(task, root, behavior):
+    """Identify claims that the current CODE stage is in a position to judge.
+
+    Authoritative-only native proofs retain their later gate. They do not
+    retroactively enlarge the early CODE scope when those checks complete.
+    """
+    relevant = code_gate_ids(task, ledger(root))
+    required_cases, deferred_cases = [], []
+    case_criteria = set()
+    for case in behavior["cases"]:
+        applicable = case.get("gate") in relevant
+        (required_cases if applicable else deferred_cases).append(case["id"])
+        if applicable:
+            case_criteria.add(case["criterion"])
+    required, deferred = [], []
+    for criterion in task["acceptance"]:
+        applicable = criterion["id"] in case_criteria or any(
+            proof["kind"] != "check" or proof.get("gate") in relevant for proof in criterion["proofs"])
+        (required if applicable else deferred).append(criterion["id"])
+    return {"required_criteria": sorted(required), "deferred_criteria": sorted(deferred),
+            "required_cases": sorted(required_cases), "deferred_cases": sorted(deferred_cases)}
+
+
+def code_assessment_blockers(scope, review):
+    """A sole CODE judgment must sufficiently assess every applicable claim."""
+    blockers = []
+    for field, required_key, deferred_key, label in (
+            ("criteria", "required_criteria", "deferred_criteria", "criterion"),
+            ("case_assessments", "required_cases", "deferred_cases", "case")):
+        required = set(scope[required_key])
+        known = required | set(scope[deferred_key])
+        rows = review.get(field, [])
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            blockers.append("CODE assessment:invalid " + label + " assessments")
+            continue
+        by_id = {row.get("id"): row for row in rows}
+        if len(by_id) != len(rows) or set(by_id) - known:
+            blockers.append("CODE assessment:duplicate or unknown " + label)
+        for name in sorted(required):
+            row = by_id.get(name, {})
+            if (row.get("sufficient") is not True or not isinstance(row.get("reason"), str)
+                    or not row["reason"].strip()):
+                blockers.append("CODE assessment:" + label + ":" + name)
+    return blockers
+
+
 def _code_review_packet(task, root):
     candidate = task["candidate"]
     if not isinstance(candidate, str) or not candidate.strip():
@@ -428,6 +487,17 @@ def _code_review_packet(task, root):
     recovery = recovery_plan(task, root, all_checks, "code")
     packet["recovery"] = recovery
     packet["behavior_evidence"] = recovery["behavior_evidence"]
+    if not effective_review_policy(task, root)["evidence_review"]:
+        scope = code_assessment_scope(task, root, packet["behavior_evidence"])
+        packet["code_assessment_scope"] = scope
+        case_blockers = ["CODE proof:case:" + row["id"] for row in packet["behavior_evidence"]["cases"]
+                         if row["id"] in scope["required_cases"] and not row["verified"]]
+        acceptance = acceptance_status(task, root, all_checks)
+        owner_blockers = ["CODE proof:owner:" + row["id"] for row in acceptance["criteria"]
+                          if any(proof["kind"] == "owner" and proof["status"] != "verified"
+                                 for proof in row["proofs"])]
+        if case_blockers or owner_blockers:
+            return dict(packet, action="blocked", blockers=case_blockers + owner_blockers)
     if recovery["state"] == "infrastructure_error":
         return dict(packet, action="blocked", blockers=recovery["blockers"])
     if cheap:
@@ -497,25 +567,29 @@ def compact_code_evidence(task, root, packet):
         files[str(path)] = {"path": str(path), "sha256": sha}
         return sha
 
+    def require_receipt(reference):
+        path = evidence_path(root, reference)
+        require(path)
+        require(path.parent / "output.log")
+        try:
+            for index, _ in enumerate(read_json(path)["request"]["artifacts"]):
+                require(path.parent / f"artifact-{index}")
+        except (OSError, KeyError, TypeError, ValueError):
+            blockers.append("CODE receipt:" + str(path))
+
     require(task["diff"])
     require("acceptance-contract.json")
     state = ledger(root)
-    relevant = {gate["id"] for gate in task["gates"] if gate.get("phase") == "cheap"}
+    relevant = code_gate_ids(task, state)
     for group, mapping, gate_key in (("requests", "request_checks", "gate"),
                                      ("findings", "regressions", "after_gate")):
         for key, row in state[group].items():
             if row["role"] != "CODE":
                 continue
             proof = task.get(mapping, {}).get(key, {})
-            if proof.get(gate_key):
-                relevant.add(proof[gate_key])
             require("reviews/" + row["review_sha256"] + ".json")
             if proof.get("before"):
-                receipt_path = evidence_path(root, proof["before"])
-                require(receipt_path)
-                require(receipt_path.parent / "output.log")
-                for index, _ in enumerate(read_json(receipt_path)["request"]["artifacts"]):
-                    require(receipt_path.parent / f"artifact-{index}")
+                require_receipt(proof["before"])
             if proof.get("exception"):
                 require(proof["exception"])
     checks = []
@@ -532,19 +606,36 @@ def compact_code_evidence(task, root, packet):
             binding["reuse_sha256"] = require(check["reuse"])
         for path in check.get("artifacts", {}).values():
             require(path)
+        if "coverage" in gate:
+            require(gate["coverage"]["baseline"])
         checks.append(binding)
     for criterion in task["acceptance"]:
         for proof in criterion["proofs"]:
             if proof["kind"] == "owner":
                 require(proof["reference"])
+    scope = packet["code_assessment_scope"]
+    required_cases = [row for row in packet["behavior_evidence"]["cases"] if row["id"] in scope["required_cases"]]
+    controls = {row["id"]: task.get("case_controls", {}).get(row["id"], {}) for row in required_cases}
+    for control in controls.values():
+        if control.get("receipt"):
+            require_receipt(control["receipt"])
+    if any(row["origin"] == "challenge" for row in required_cases):
+        from behavior import challenge_ledger
+        require("challenge-plan.json")
+        plan = challenge_ledger(root)
+        for row in required_cases:
+            if row["origin"] == "challenge":
+                require("challenges/" + plan["cases"][row["id"]]["plan_sha256"] + ".json")
+    required_files = [files[key] for key in sorted(files)]
     basis = {"candidate": task["candidate"], "review_policy": effective_review_policy(task, root),
-             "target": "code", "diff": packet["diff"], "checks": checks,
+             "target": "code", "diff": packet["diff"], "checks": checks, "required_files": required_files,
+             "code_assessment_scope": scope, "required_cases": required_cases, "case_controls": controls,
              "acceptance_contract_sha256": files[str(evidence_path(root, "acceptance-contract.json"))]["sha256"],
              "obligations": state, "request_checks": task.get("request_checks", {}),
              "regressions": task.get("regressions", {}), "decisions": task.get("decisions", []),
              "preview": task.get("preview"), "delivery": task["delivery"]}
     manifest = {"candidate": task["candidate"], "target": "code", "decision_basis_sha256": content_hash(basis),
-                "files": [files[key] for key in sorted(files)]}
+                "files": required_files}
     report_name = "reviewer-access.json"
     manifest_sha, access_status, delta = reviewer_access(task, root, manifest, report_name)
     if access_status == "pending":
@@ -632,6 +723,11 @@ def early_code_status(task, root):
             packet = code_review_packet(task, root)
             current = code_decision_basis(packet)
             if current and current == review["decision_basis_sha256"]:
+                if not policy["evidence_review"]:
+                    if packet.get("action") == "blocked":
+                        return None, "Current CODE proof or reviewer access is not verified"
+                    if code_assessment_blockers(packet["code_assessment_scope"], review):
+                        return None, "Current CODE judgment lacks sufficient applicable assessments"
                 return receipt, None
             return None, "The early CODE decision basis changed; obtain a current CODE review"
     except (OSError, KeyError, TypeError, ValueError):
@@ -1070,29 +1166,31 @@ def main():
                             "Final review was not recorded: " + str(error))):
                         raise ValueError(str(error) + "; claim checkpoint not recorded and prior reuse superseded") from error
                     raise
-                if (args.mode == "requests" and review.get("phase") == "code" and review["role"] == "CODE"
-                        and review["verdict"] in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")):
+                assessment_blockers = []
+                if args.mode == "requests" and review.get("phase") == "code" and review["role"] == "CODE":
                     code = code_review_packet(task, root)
                     basis = code_decision_basis(code)
-                    if code["action"] != "blocked" and basis and basis == review.get("decision_basis_sha256"):
+                    approving = review["verdict"] in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")
+                    terminal = not policy["evidence_review"]
+                    if terminal and approving:
+                        assessment_blockers = code_assessment_blockers(code["code_assessment_scope"], review)
+                    if terminal or (approving and code["action"] != "blocked" and basis
+                                    and basis == review.get("decision_basis_sha256")):
+                        # The latest actual native CODE judgment is retained for
+                        # a terminal disposition, including incomplete judgments
+                        # and REVISE; neither can leave a stale prior pass current.
                         sha = digest(args.review)
                         write_json(root / "early-code-current.json", {"reference": "reviews/" + sha + ".json",
                                    "sha256": sha, "diff_sha256": code["diff"]["sha256"],
                                    "contract_sha256": digest(root / "acceptance-contract.json")})
-                elif (args.mode == "requests" and not policy["evidence_review"]
-                        and review.get("phase") == "code" and review["role"] == "CODE" and review["verdict"] == "REVISE"):
-                    # Record an actual newest CODE REVISE rather than allowing
-                    # an earlier same-candidate approval to remain current.
-                    sha = digest(args.review)
-                    write_json(root / "early-code-current.json", {"reference": "reviews/" + sha + ".json",
-                               "sha256": sha, "diff_sha256": digest(evidence_path(root, task["diff"])),
-                               "contract_sha256": digest(root / "acceptance-contract.json")})
                 final_packet = (build_packet(task, root, final=True) if policy["evidence_review"]
                                 else workflow_disposition(task, root))
                 packet = (verdict_status(task, root, final_packet, review, digest(args.review)) if args.mode == "verdict"
                           else {"candidate": task["candidate"], **final_packet["review_obligations"]})
                 packet["checkout_context"] = context
                 packet["review_policy"] = policy
+                if assessment_blockers:
+                    packet["code_assessment_blockers"] = assessment_blockers
                 if args.mode == "verdict":
                     packet["workflow_prerequisite"] = final_packet["workflow_prerequisite"]
                     if tracked and packet["ready_for_approval"]:

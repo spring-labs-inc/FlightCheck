@@ -353,6 +353,9 @@ def _record_review(task, root, path, before_record=None):
                   else build_packet(task, root, final=True))
         if review.get("decision_basis_sha256") != packet["incremental_evidence"]["decision_basis_sha256"]:
             raise ValueError("Native incremental review needs the current decision_basis_sha256")
+        if (not policy["evidence_review"] and review["role"] == "CODE" and review.get("phase") == "code"
+                and packet.get("action") == "blocked"):
+            raise ValueError("Native CODE review needs verified current proof and reviewer access")
     elif not policy["detailed_evidence"]:
         if review["role"] != "CODE" or review.get("phase") not in ("code", "disposition"):
             raise ValueError("Only a CODE review or its disposition is available without detailed evidence")
@@ -848,7 +851,8 @@ def incremental_status(task, root, packet, target="final"):
                 relevant.add(gate)
     checks = {key: value for key, value in all_checks.items() if key in relevant}
     from governing_evidence import required
-    code_scope = target == "code" and required(root, task)
+    terminal_code = target == "code" and not effective_review_policy(task, root)["evidence_review"]
+    code_scope = target == "code" and (required(root, task) or terminal_code)
     scoped_cases = [row for row in packet.get("behavior_evidence", {}).get("cases", [])
                     if not code_scope or row.get("gate") is None or row["gate"] in relevant]
     required_evidence = []
@@ -968,6 +972,12 @@ def incremental_status(task, root, packet, target="final"):
              "regressions": task.get("regressions", {}), "case_controls": task.get("case_controls", {}),
              "decisions": task.get("decisions", []), "preview": task.get("preview"),
              "delivery": task["delivery"], "prerequisite_blockers": list(packet.get("blockers", []))}
+    if terminal_code:
+        basis["code_assessment_scope"] = packet["code_assessment_scope"]
+        # Proof from an authoritative-only case belongs to its later gate. Do
+        # not force CODE to rerun when that deferred case completes.
+        basis["case_controls"] = {case["id"]: task.get("case_controls", {}).get(case["id"], {})
+                                  for case in scoped_cases if case["id"] in task.get("case_controls", {})}
     if "governing_jobs" in packet:
         basis["governing_jobs"] = packet["governing_jobs"]
         basis["acceptance_contract_sha256"] = digest(inside(root, "acceptance-contract.json"))
