@@ -262,7 +262,7 @@ flightcheck doctor /path/to/project
 
 Review the installed and target versions, source commits and bundle hashes, changed paths, text diffs, file hashes and modes. The owner confirms by passing the digest printed with the private plan. When using a custom plan path, choose a new file in a private directory outside the project, Registries and installer state. Use the before and after hashes to review binary files. Apply checks the installed pin and plan again and serializes writes with activation through the reviewed Registries. It refuses open flight ownership in the clone, unresolved reservations covering the checkout, conflicting owner edits and paths used by configured resources. Reconcile conflicts and review a fresh preview.
 
-The installed workflow and helpers change in place. Settings and their provenance stay byte-for-byte, and managed instruction blocks retain surrounding text. Apply preserves existing modes and stores private before-images outside the checkout. Retain the private installer state and the evidence, worktrees and resources belonging to existing flights.
+The installed workflow and helpers change in place. Saved settings and their provenance stay byte-for-byte; existing projects without the new review settings retain all three enabled, and managed instruction blocks retain surrounding text. Apply preserves existing modes and stores private before-images outside the checkout. Retain the private installer state and the evidence, worktrees and resources belonging to existing flights.
 
 If Apply or rollback stops, run `flightcheck upgrade recover /path/to/project` using the same tool and state environment. Recovery restores a prepared transaction to its verified pre-operation state. For a committed transaction, recovery verifies the completed state and publishes the receipt. If recovery finds a conflicting edit or damaged backup, it preserves the backup and activation reservation for owner reconciliation. You can safely repeat recovery.
 
@@ -538,6 +538,7 @@ Reuse decisions already present in project policy. Ask the owner about only the 
 - **Activation:** opt-in is the default. Use `default-for-coding` only with a recorded explicit owner decision. Ordinary questions remain outside the workflow.
 - **Delivery:** default to no provider writes without approval. Record the exact grant if commits, pushes, PR creation, nit issues or merge are authorized. A passing verdict does not expand that grant.
 - **Evidence:** an absolute, owner-only directory outside the checkout, and any narrowly scoped client read access needed by reviewers. No global read permission is installed automatically.
+- **Review policy:** In the [Workflow Settings](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/settings.md#workflow), new adopters default to CODE review on, detailed evidence collection off and EVIDENCE review off. Enable detailed collection independently or before enabling EVIDENCE review. Changing these settings applies to new flights and preserves existing captured requirements. All required checks, basic check outcomes and delivery conditions still apply.
 - **Checks and interpreter:** the project's actual non-mutating commands, selected Python and cheap/authoritative phases. Run formatters/autofix separately before freezing a candidate; the installer does not run those commands.
 - **Default branch and nit tracker:** use the detected branch when available; otherwise resolve it explicitly. Record the actual tracker and any permissions needed to write there.
 
@@ -610,7 +611,7 @@ python3 -B .flightcheck/install.py verify --target .
 
 Expected: `status: ready_for_client_probe`. Verification checks the entire required inventory and recorded hashes, validates project configuration/interpreter, invokes the real installed tools, publishes a synthetic nine-stage snapshot in private scratch, and tests its real loopback HTTP route and printed task link. Missing or modified required components return incomplete and a nonzero exit. This works without keeping the original source checkout on disk.
 
-`project.json` records choices; it does not create per-flight task contracts, fingerprints, baseline reports or reviewer verdicts. Configure those using the installed `.flightcheck/docs/development-workflow.md`. Reusable language-specific evidence adapters are separate work in #57.
+`project.json` records choices including the review defaults, captured at Plan for each new flight. It does not create per-flight task contracts, fingerprints, baseline reports or reviewer verdicts. Configure those using the installed `.flightcheck/docs/development-workflow.md`. Reusable language-specific evidence adapters are separate work in #57.
 
 ## 6. Verify the client in a fresh session
 
@@ -619,7 +620,7 @@ Use the surface-specific setup above and retain a separate qualification record 
 Installation and HTTP tests do not prove that a client loaded its instructions, restricted reviewer tools or rendered the card. Start a fresh Claude/Codex session in the target checkout, especially after creating the first agent definitions. Use the installed client's discovery tools to inspect effective instructions, skill and role availability.
 
 1. Ask an ordinary question; it must stay outside a flight. Select a small task through `$flightcheck` (Codex) or `/flightcheck` (Claude), or verify the explicitly approved default-for-coding route.
-2. Probe each reviewer with synthetic canaries: required packet/evidence reads must work and writes, secrets, native check execution and provider tools must be unavailable. Inspect active hook sources too. Preserve existing settings; request only the narrow missing evidence access the project requires. Keep review pending if the boundary cannot be enforced.
+2. For enabled reviewer roles, probe each reviewer with synthetic canaries: required packet/evidence reads must work and writes, secrets, native check execution and provider tools must be unavailable. Inspect active hook sources too. Preserve existing settings; request only the narrow missing evidence access the project requires. Keep review pending if the boundary cannot be enforced.
 3. Follow `.flightcheck/docs/status.md` to prepare a real task card before each controller reply and check the exact draft with `.flightcheck/status-card/reply.py check --task TASK_ID --phase update --reply-file /private/reply.txt`. Test all phases, including approval pauses, blockers and repair/resume. Ordinary chat and raw reviewer JSON must remain unchanged. Do not claim a Stop hook intercepts intermediate or interrupted replies without an observed native capability test. A TUI can keep using the terminal while the user opens the printed card URL in a browser. For SSH/remote checkouts, use approved localhost forwarding; do not expose the listener to the network.
 4. Record host HTTP publication and browser reachability/rendering separately. Keep one task URL on resume. Test a stopped listener and a changed candidate; an old verdict must become Pending.
 5. Rehearse the documented handoff path before provider writes. Label any mock reviewer output as a plumbing test; it does not establish real approval.
@@ -637,7 +638,7 @@ Record tested client/runtime versions, observed capabilities and outstanding blo
 
 ## Claude Code qualification procedure
 
-Use this guide for a contributor checkout or a real existing-project trial. The installer supplies Claude adapters and the browser card. [Qualification status](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/claude-trial-status.json) distinguishes observations and accepted scope from untested combinations; Python/HTTP success alone does not establish native Claude support. Keep a new project's qualification pending until its real trial is reviewed and accepted.
+Use this guide for a contributor checkout or a real existing-project trial with all three review settings enabled, to exercise the full review and evidence path. The installer supplies Claude adapters and the browser card. [Qualification status](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/claude-trial-status.json) distinguishes observations and accepted scope from untested combinations; Python/HTTP success alone does not establish native Claude support. Keep a new project's qualification pending until its real trial is reviewed and accepted.
 
 ### Contributor setup
 

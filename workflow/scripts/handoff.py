@@ -22,7 +22,7 @@ from behavior import challenge_brief, proposal_packet, record_plan, status as be
 from disposition import review_packet as disposition_packet
 from proof import (ledger, incremental_status, incremental_configuration, review_protocol,
                    declared_dependencies, claim_checkpoint, INCREMENTAL_PROTOCOL)
-from proof import content_hash, workflow_version, CURRENT_WORKFLOW
+from proof import content_hash, workflow_version, CURRENT_WORKFLOW, effective_review_policy, reviewer_access, owner_decision
 
 LEGACY_STAGES = ("Plan", "Implement", "Cheap Tests", "Interactive UI Approval",
                  "Independent Code Review", "Authoritative Gates", "Skeptical Evidence Review",
@@ -81,10 +81,11 @@ def save_checkpoint(task_path, saved_task, root, checkpoint, report):
 def checkout_task(task, root, phase):
     """Bind a selected execution context through existing review dependencies."""
     result = copy.deepcopy(task)
-    guard_phase = "review" if phase in ("review", "code-review", "verdict", "requests", "disposition-review") else "implementation"
+    guard_phase = "review" if phase in ("review", "code-review", "verdict", "requests", "disposition", "disposition-review") else "implementation"
     context = verify_checkout(Path.cwd(), task, task.get("_checkout_context"), guard_phase)
     result["_checkout_context"] = context
-    if checkout_identity(context) is not None and root is not None:
+    if (checkout_identity(context) is not None and root is not None
+            and effective_review_policy(result, root)["detailed_evidence"]):
         identity = checkout_identity(context)
         raw = (json.dumps(identity, sort_keys=True, indent=2) + "\n").encode()
         sha = hashlib.sha256(raw).hexdigest()
@@ -404,6 +405,7 @@ def implementation_brief(task, root=None):
     if task.get("preview") is not None:
         brief["preview"] = task["preview"]
     brief["review_protocol"] = review_protocol(root)
+    brief.update(policy_packet(task, root))
     if incremental_configuration(task, root) is not None:
         brief["dependency_map"] = declared_dependencies(task)
     return brief
@@ -463,9 +465,107 @@ def _code_review_packet(task, root):
     return packet
 
 
+def policy_packet(task, root):
+    policy = effective_review_policy(task, root)
+    return {"candidate": task["candidate"], "review_policy": policy,
+            "routing": {"code_review": "conditional" if policy["code_review"] else "skipped",
+                        "detailed_evidence": "collect" if policy["detailed_evidence"] else "skipped",
+                        "evidence_review": "review" if policy["evidence_review"] else "disposition"}}
+
+
+def skipped_review(task, root, role):
+    return {**policy_packet(task, root), "action": "skip", "review_skipped": True,
+            "role": role, "reason": f"Independent {role} review is disabled for this flight"}
+
+
+def compact_code_evidence(task, root, packet):
+    """Bind a CODE-only review to the current diff and basic required receipts.
+
+    No final evidence packet, claim checkpoints, or optional behavior-control
+    manifests are assembled. Explicitly configured checks/artifacts and retained
+    reviewer obligations still govern the review.
+    """
+    files, blockers = {}, []
+
+    def require(reference):
+        path = evidence_path(root, str(reference))
+        try:
+            sha = digest(path)
+        except OSError:
+            sha = None
+            blockers.append("CODE access:" + str(path))
+        files[str(path)] = {"path": str(path), "sha256": sha}
+        return sha
+
+    require(task["diff"])
+    require("acceptance-contract.json")
+    state = ledger(root)
+    relevant = {gate["id"] for gate in task["gates"] if gate.get("phase") == "cheap"}
+    for group, mapping, gate_key in (("requests", "request_checks", "gate"),
+                                     ("findings", "regressions", "after_gate")):
+        for key, row in state[group].items():
+            if row["role"] != "CODE":
+                continue
+            proof = task.get(mapping, {}).get(key, {})
+            if proof.get(gate_key):
+                relevant.add(proof[gate_key])
+            require("reviews/" + row["review_sha256"] + ".json")
+            if proof.get("before"):
+                receipt_path = evidence_path(root, proof["before"])
+                require(receipt_path)
+                require(receipt_path.parent / "output.log")
+                for index, _ in enumerate(read_json(receipt_path)["request"]["artifacts"]):
+                    require(receipt_path.parent / f"artifact-{index}")
+            if proof.get("exception"):
+                require(proof["exception"])
+    checks = []
+    for gate in configured_gates(task["gates"]):
+        if gate["id"] not in relevant:
+            continue
+        check = gate_status(root, gate, task["candidate"], final=True, checkout_context=task.get("_checkout_context"))
+        binding = {key: check.get(key) for key in ("id", "status", "effective_inputs", "exit_code")}
+        if check.get("receipt"):
+            binding["receipt_sha256"] = require(check["receipt"])
+        if check.get("output"):
+            require(check["output"])
+        if check.get("reuse"):
+            binding["reuse_sha256"] = require(check["reuse"])
+        for path in check.get("artifacts", {}).values():
+            require(path)
+        checks.append(binding)
+    for criterion in task["acceptance"]:
+        for proof in criterion["proofs"]:
+            if proof["kind"] == "owner":
+                require(proof["reference"])
+    basis = {"candidate": task["candidate"], "review_policy": effective_review_policy(task, root),
+             "target": "code", "diff": packet["diff"], "checks": checks,
+             "acceptance_contract_sha256": files[str(evidence_path(root, "acceptance-contract.json"))]["sha256"],
+             "obligations": state, "request_checks": task.get("request_checks", {}),
+             "regressions": task.get("regressions", {}), "decisions": task.get("decisions", []),
+             "preview": task.get("preview"), "delivery": task["delivery"]}
+    manifest = {"candidate": task["candidate"], "target": "code", "decision_basis_sha256": content_hash(basis),
+                "files": [files[key] for key in sorted(files)]}
+    report_name = "reviewer-access.json"
+    manifest_sha, access_status, delta = reviewer_access(task, root, manifest, report_name)
+    if access_status == "pending":
+        blockers.append("CODE reviewer access")
+    return {"decision_basis_sha256": manifest["decision_basis_sha256"], "access_manifest": manifest,
+            "access_manifest_sha256": manifest_sha, "access_report": report_name,
+            "access_status": access_status, "access_delta": delta, "blockers": blockers}
+
+
+def code_decision_basis(packet):
+    evidence = packet.get("code_evidence") or packet.get("incremental_evidence")
+    return evidence.get("decision_basis_sha256") if evidence else None
+
+
 def code_review_packet(task, root):
     task = checkout_task(task, root, "code-review")
+    policy = effective_review_policy(task, root)
+    if not policy["code_review"]:
+        return skipped_review(task, root, "CODE")
     packet = _code_review_packet(task, root)
+    packet["review_policy"] = policy
     packet["checkout_context"] = task["_checkout_context"]
     packet["review_protocol"] = review_protocol(root)
     packet["workflow_prerequisite"] = workflow_prerequisite(task, root)
@@ -479,16 +579,44 @@ def code_review_packet(task, root):
         if incremental["blockers"]:
             packet["action"] = "blocked"
             packet["blockers"] = packet.get("blockers", []) + incremental["blockers"]
+    elif not policy["detailed_evidence"] and not contract_status(task, root)[1]:
+        compact = compact_code_evidence(task, root, packet)
+        packet["code_evidence"] = compact
+        if compact["blockers"]:
+            packet["action"] = "blocked"
+            packet["blockers"] = packet.get("blockers", []) + compact["blockers"]
     return packet
 
 
 def early_code_status(task, root):
+    policy = effective_review_policy(task, root)
+    if not policy["code_review"]:
+        return None, None
     decision = task.get("early_code_decision")
+    if not policy["evidence_review"] and (not isinstance(decision, dict)
+            or decision.get("candidate") != task["candidate"]
+            or type(decision.get("required")) is not bool
+            or not isinstance(decision.get("reason"), str) or not decision["reason"].strip()):
+        return None, "Record the current early CODE decision and reason"
     repair_requires_code = ((task.get("final_review") or {}).get("verdict") == "REVISE"
                             and (task.get("repair_assessment") or {}).get("early_code") is True)
     explicitly_required = isinstance(decision, dict) and decision.get("required") is True
     if not explicitly_required and not repair_requires_code:
-        return None, None
+        if policy["evidence_review"]:
+            return None, None
+        try:
+            retained = read_json(root / "early-code-current.json")
+            recorded = read_json(evidence_path(root, retained["reference"]))
+            if recorded["candidate"] != task["candidate"]:
+                return None, None
+            # A current review actually performed cannot be erased by changing
+            # the conditional decision to 'not required'. Verify it below.
+        except FileNotFoundError:
+            if not (root / "early-code-current.json").exists():
+                return None, None
+            return None, "Retained current CODE judgment cannot be verified"
+        except (OSError, KeyError, TypeError, ValueError):
+            return None, "Retained current CODE judgment cannot be verified"
     if explicitly_required and decision.get("candidate") != task["candidate"]:
         return None, "Reassess the need for early CODE for the current candidate"
     try:
@@ -501,13 +629,42 @@ def early_code_status(task, root):
                 and not any(finding["severity"] == "BLOCKER" for finding in review["findings"])
                 and receipt["diff_sha256"] == digest(evidence_path(root, task["diff"]))
                 and receipt["contract_sha256"] == digest(root / "acceptance-contract.json")):
-            current = code_review_packet(task, root)["incremental_evidence"]["decision_basis_sha256"]
-            if current == review["decision_basis_sha256"]:
+            packet = code_review_packet(task, root)
+            current = code_decision_basis(packet)
+            if current and current == review["decision_basis_sha256"]:
                 return receipt, None
             return None, "The early CODE decision basis changed; obtain a current CODE review"
     except (OSError, KeyError, TypeError, ValueError):
         pass
-    return None, "Run required independent early CODE before final review"
+    return None, "Run required independent early CODE before final disposition or review"
+
+
+def code_observation_status(task, root, receipt, obligations):
+    """A final disposition retains the existing owner observation gate for CODE."""
+    if not receipt:
+        return None, None
+    review = read_json(evidence_path(root, receipt["reference"]))
+    findings = review.get("findings", [])
+    exceptions = obligations.get("owner_exceptions", [])
+    severities = {finding["severity"] for finding in findings}
+    if exceptions:
+        severities.add("CONCERN")
+    routed = ("REVISE" if "BLOCKER" in severities else "APPROVE_WITH_OBSERVATIONS" if "CONCERN" in severities
+              else "APPROVE_WITH_NITS" if "NIT" in severities else "APPROVE")
+    if review["verdict"] != routed:
+        return None, "CODE decision does not match its findings"
+    if routed != "APPROVE_WITH_OBSERVATIONS":
+        return None, None
+    observations = {"findings": [finding for finding in findings if finding["severity"] == "CONCERN"],
+                    "regression_exceptions": exceptions}
+    sha = hashlib.sha256(json.dumps(observations, sort_keys=True).encode()).hexdigest()
+    report = {"observations": observations, "observations_sha256": sha, "owner_approval": None}
+    try:
+        report["owner_approval"] = owner_decision(root, task["observation_approval"], task["candidate"],
+                                                  "observations_sha256", sha)
+    except (OSError, KeyError, TypeError, ValueError):
+        return report, "explicit owner approval of CODE observations"
+    return report, None
 
 
 def collection_basis(task, root, packet):
@@ -521,6 +678,11 @@ def collection_basis(task, root, packet):
 
 def build_packet(task, root, final):
     task = checkout_task(task, root, "review" if final else "resume")
+    policy = effective_review_policy(task, root)
+    if final and not policy["evidence_review"]:
+        return skipped_review(task, root, "EVIDENCE")
+    if not final and not policy["evidence_review"]:
+        return workflow_disposition(task, root)
     candidate = task["candidate"]
     saved = task.get("saved_candidate")
     preview = preview_status(task["preview"])
@@ -535,7 +697,7 @@ def build_packet(task, root, final):
     packet = {
         "candidate": candidate, "saved_candidate": saved, "candidate_changed": saved != candidate,
         "preview": preview, "checks": checks, "blockers": blockers,
-        "review_protocol": review_protocol(root),
+        "review_protocol": review_protocol(root), "review_policy": policy,
         "checkout_context": task["_checkout_context"], "workflow_prerequisite": prerequisite,
     }
     acceptance = acceptance_status(task, root, checks)
@@ -584,6 +746,95 @@ def build_packet(task, root, final):
     return packet
 
 
+def workflow_disposition(task, root):
+    """Verify a current flight with no independent EVIDENCE judgment.
+
+    This result reports check readiness only. It deliberately contains no
+    reviewer verdict and cannot create or substitute an accepted review context.
+    """
+    task = checkout_task(task, root, "disposition")
+    policy = effective_review_policy(task, root)
+    if policy["evidence_review"]:
+        raise ValueError("Independent EVIDENCE review is enabled; use the normal verdict gate")
+    candidate = task["candidate"]
+    checks = [gate_status(root, gate, candidate, final=True, checkout_context=task.get("_checkout_context"))
+              for gate in configured_gates(task["gates"])]
+    blockers = [check["id"] for check in checks if check["status"] not in ("passed", "reused")]
+    prerequisite = workflow_prerequisite(task, root)
+    blockers.extend(prerequisite["review_blockers"])
+    acceptance = acceptance_status(task, root, checks)
+    obligations = obligations_status(task, root, checks)
+    behavior = ({"cases": [], "blockers": []} if acceptance.get("reason")
+                else behavior_status(task, root, checks))
+    blockers.extend(acceptance["blockers"] + obligations["blockers"] + behavior["blockers"])
+    # An explicitly configured review-only proof cannot be treated as satisfied
+    # just because its independent final reviewer was disabled. Use a verified
+    # owner or native check proof when such a requirement remains applicable.
+    for criterion in acceptance["criteria"]:
+        if any(proof["status"] == "review-required" for proof in criterion["proofs"]):
+            blockers.append("explicit review proof:" + criterion["id"])
+    if task.get("resume_state", {}).get("phase") == "awaiting_disposition":
+        resume_task = dict(task, resume_state=dict(task["resume_state"], phase="awaiting_final_review"))
+    else:
+        resume_task = task
+    blockers.extend(resume_blockers(resume_task))
+    code_receipt, code_blocker = early_code_status(task, root)
+    if code_blocker:
+        blockers.append(code_blocker)
+    code_status = ("skipped" if not policy["code_review"] else "current" if code_receipt
+                   else "required" if code_blocker else "not-required")
+    observations, observation_blocker = code_observation_status(task, root, code_receipt, obligations)
+    if observation_blocker:
+        blockers.append(observation_blocker)
+    packet = {**policy_packet(task, root), "review_skipped": True, "checks": checks,
+              "code_review": code_status, "checkout_context": task["_checkout_context"],
+              "workflow_prerequisite": prerequisite, "acceptance_evidence": acceptance,
+              "review_obligations": obligations, "behavior_evidence": behavior,
+              "early_code_receipt": code_receipt, "code_observations": observations}
+    collection = governing.snapshot(root, task)
+    if collection["required"]:
+        diff = evidence_path(root, task["diff"])
+        packet.update(governing_jobs=collection["jobs"], diff={"path": str(diff), "sha256": digest(diff)})
+        basis = collection_basis(task, root, packet)
+        confirmed = collection["confirmation"] == {"candidate": candidate, "basis_sha256": basis}
+        packet["evidence_collection"] = {"basis_sha256": basis, "confirmed": confirmed,
+                                         "outstanding": collection["outstanding"]}
+        blockers.extend("governing job " + row["job"] + ": " + row["reason"]
+                        for row in collection["outstanding"])
+        blockers.extend("governing job " + job["id"] + ": refresh unsuccessful work"
+                        for job in collection["latest"] if job["collection"]["outcome"] not in ("passed", "reused"))
+        if not confirmed:
+            blockers.append("Explicitly confirm the current governing evidence")
+    packet["blockers"] = sorted(set(blockers))
+    packet["ready"] = not blockers
+    packet["disposition"] = "CHECKS_PASSED" if packet["ready"] else "PENDING"
+    cheap = {gate["id"] for gate in task["gates"] if gate.get("phase") == "cheap"}
+    cheap_passed = all(check["status"] in ("passed", "reused") for check in checks if check["id"] in cheap)
+    packet["route"] = ("disposition" if packet["ready"] else "repair" if any(check.get("current_failure") for check in checks)
+                       else "code_review" if code_blocker and cheap_passed and not prerequisite["review_blockers"]
+                       else "collect_evidence" if collection["required"] and not packet["evidence_collection"]["confirmed"]
+                       and all(check["status"] in ("passed", "reused") for check in checks)
+                       else "resume_work")
+    # Bind an exact current observation for the separate owner landing gate.
+    # File/digest integrity is reverified in the recorded checkout at landing.
+    packet["disposition_basis_sha256"] = content_hash({"candidate": candidate, "policy": policy,
+        "contract": digest(evidence_path(root, "acceptance-contract.json")), "checks": checks,
+        "acceptance": acceptance, "obligations": obligations, "behavior": behavior,
+        "code": code_receipt, "code_decision": task.get("early_code_decision"), "code_observations": observations,
+        "collection": packet.get("evidence_collection"), "delivery": task["delivery"],
+        "preview": task.get("preview"), "resume": task.get("resume_state"), "blockers": packet["blockers"]})
+    return packet
+
+
+def landing_disposition(task_path, evidence_dir):
+    """Reobserve the disposition while the landing controller owns its lock."""
+    global _GATE_STATUS
+    _GATE_STATUS = {}
+    root = evidence_directory(evidence_dir, Path.cwd())
+    result = workflow_disposition(read_json(task_path), root)
+    return {key: result[key] for key in ("candidate", "review_policy", "ready", "disposition_basis_sha256")}
+
+
 def landing_collection(task_path, evidence_dir):
     """Observe the final basis while the landing controller owns the lock."""
     global _GATE_STATUS
@@ -623,7 +874,7 @@ def preflight(task, root, amendment=None):
                         checkout_context=task.get("_checkout_context"))
     if check["status"] != "passed":
         raise ValueError("Evidence preflight receipt could not be verified")
-    result = {"candidate": task["candidate"], "contract": contract, "evidence": str(root),
+    result = {**policy_packet(task, root), "contract": contract, "evidence": str(root),
               "checkout_context": task["_checkout_context"],
               "probe": check, "ready": True, "review_protocol": review_protocol(root),
               "reviewer_access": "The adapter must separately verify read access and write rejection in the actual reviewer client."}
@@ -666,7 +917,7 @@ def main():
     _GATE_STATUS = {}
     parser = argparse.ArgumentParser(description=__doc__)
     evidence_modes = ("evidence-register", "evidence-collect", "evidence-confirm")
-    parser.add_argument("mode", choices=("preflight", "resume", "review", "code-review", "checks", "brief", "requests", "verdict", "next-action", "challenge-brief", "challenges", "challenge-review", "disposition-review", "schema", "refresh", *evidence_modes))
+    parser.add_argument("mode", choices=("policy", "preflight", "resume", "review", "code-review", "checks", "brief", "requests", "verdict", "next-action", "challenge-brief", "challenges", "challenge-review", "disposition", "disposition-review", "schema", "refresh", *evidence_modes))
     parser.add_argument("--task", type=Path)
     parser.add_argument("--kind", choices=("challenge", "review", "coverage"), help="Machine-readable JSON Schema to export")
     parser.add_argument("--candidate", help="New candidate identity for refresh only; frozen requirements stay unchanged")
@@ -687,7 +938,7 @@ def main():
         parser.error("--candidate is only available during refresh")
     if args.mode != "schema" and args.task is None:
         parser.error("--task is required except for schema export")
-    if args.mode not in ("brief", "challenge-brief", "schema") and args.evidence_dir is None:
+    if args.mode not in ("brief", "challenge-brief", "schema", "policy") and args.evidence_dir is None:
         parser.error("--evidence-dir is required for receipt and review commands")
     final = args.mode == "review"
     if args.mode in ("requests", "verdict", "challenges", "challenge-review") and args.review is None:
@@ -706,7 +957,7 @@ def main():
         task = read_json(args.task)
         # Guard before probes, contract writes, reviewer recording or approval.
         # Schema export above remains independent of a checkout/selected flight.
-        guard_phase = "review" if args.mode in ("review", "code-review", "verdict", "requests", "disposition-review") else "implementation"
+        guard_phase = "review" if args.mode in ("review", "code-review", "verdict", "requests", "disposition", "disposition-review") else "implementation"
         context = verify_checkout(Path.cwd(), task, phase=guard_phase)
         task["_checkout_context"] = context
         route_root = args.evidence_dir.resolve() if args.evidence_dir else args.task.resolve().parent
@@ -717,18 +968,35 @@ def main():
                                       blockers=[route["reason"]], workflow_prerequisite=route,
                                       checkout_context=context), indent=2))
                 return 1
-        if args.mode == "brief":
+        policy = effective_review_policy(task, route_root)
+        if args.mode == "policy":
+            packet = policy_packet(task, route_root)
+        elif args.mode == "code-review" and not policy["code_review"]:
+            packet = skipped_review(task, route_root, "CODE")
+        elif args.mode == "review" and not policy["evidence_review"]:
+            packet = skipped_review(task, route_root, "EVIDENCE")
+        elif args.mode == "brief":
             packet = implementation_brief(task, route_root)
         elif args.mode == "challenge-brief":
-            packet = challenge_brief(task)
+            packet = (challenge_brief(task) if policy["detailed_evidence"] and (policy["code_review"] or policy["evidence_review"])
+                      else {**policy_packet(task, route_root), "action": "skip", "review_skipped": True,
+                            "reason": "Independent Plan challenge is not enabled for this flight"})
         else:
             root = evidence_directory(args.evidence_dir, Path.cwd(), create=args.mode == "preflight")
-            if args.mode in (*evidence_modes, "review", "resume", "verdict", "requests", "refresh", "preflight", "challenges") or (
+            if args.mode in (*evidence_modes, "review", "resume", "verdict", "requests", "refresh", "preflight", "challenges", "disposition") or (
                     args.mode == "next-action" and args.target == "final"):
                 boundary.enter_context(governing.transaction(root))
                 task = read_json(args.task)
                 task["_checkout_context"] = context
             task = checkout_task(task, root, args.mode)
+            policy = effective_review_policy(task, root)
+            if args.mode in evidence_modes and not policy["detailed_evidence"]:
+                raise ValueError("Detailed evidence collection is disabled for this flight")
+            if args.mode == "verdict" and not policy["evidence_review"]:
+                raise ValueError("Independent EVIDENCE review is disabled; use disposition")
+            if args.mode in ("challenges", "challenge-review") and (not policy["detailed_evidence"]
+                    or not (policy["code_review"] or policy["evidence_review"])):
+                raise ValueError("Independent Plan challenge is not enabled for this flight")
             if args.mode == "preflight":
                 packet = preflight(task, root, args.amend_contract)
             elif args.mode == "evidence-register":
@@ -741,7 +1009,8 @@ def main():
             elif args.mode == "evidence-confirm":
                 if not governing.required(root, task):
                     raise ValueError("Register governing evidence before confirming its collection")
-                current = build_packet(task, root, final=True)
+                current = (build_packet(task, root, final=True) if policy["evidence_review"]
+                           else workflow_disposition(task, root))
                 collection = current["evidence_collection"]
                 packet = governing.confirm(root, task["candidate"], collection["basis_sha256"], collection)
             elif args.mode == "refresh":
@@ -801,18 +1070,29 @@ def main():
                             "Final review was not recorded: " + str(error))):
                         raise ValueError(str(error) + "; claim checkpoint not recorded and prior reuse superseded") from error
                     raise
-                if (args.mode == "requests" and tracked and review.get("phase") == "code" and review["role"] == "CODE"
+                if (args.mode == "requests" and review.get("phase") == "code" and review["role"] == "CODE"
                         and review["verdict"] in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")):
                     code = code_review_packet(task, root)
-                    if code["action"] != "blocked" and code["incremental_evidence"]["decision_basis_sha256"] == review["decision_basis_sha256"]:
+                    basis = code_decision_basis(code)
+                    if code["action"] != "blocked" and basis and basis == review.get("decision_basis_sha256"):
                         sha = digest(args.review)
                         write_json(root / "early-code-current.json", {"reference": "reviews/" + sha + ".json",
                                    "sha256": sha, "diff_sha256": code["diff"]["sha256"],
                                    "contract_sha256": digest(root / "acceptance-contract.json")})
-                final_packet = build_packet(task, root, final=True)
+                elif (args.mode == "requests" and not policy["evidence_review"]
+                        and review.get("phase") == "code" and review["role"] == "CODE" and review["verdict"] == "REVISE"):
+                    # Record an actual newest CODE REVISE rather than allowing
+                    # an earlier same-candidate approval to remain current.
+                    sha = digest(args.review)
+                    write_json(root / "early-code-current.json", {"reference": "reviews/" + sha + ".json",
+                               "sha256": sha, "diff_sha256": digest(evidence_path(root, task["diff"])),
+                               "contract_sha256": digest(root / "acceptance-contract.json")})
+                final_packet = (build_packet(task, root, final=True) if policy["evidence_review"]
+                                else workflow_disposition(task, root))
                 packet = (verdict_status(task, root, final_packet, review, digest(args.review)) if args.mode == "verdict"
                           else {"candidate": task["candidate"], **final_packet["review_obligations"]})
                 packet["checkout_context"] = context
+                packet["review_policy"] = policy
                 if args.mode == "verdict":
                     packet["workflow_prerequisite"] = final_packet["workflow_prerequisite"]
                     if tracked and packet["ready_for_approval"]:
@@ -870,15 +1150,36 @@ def main():
                         packet["review_superseded"] = read_json(args.task)["review_superseded"]
             elif args.mode == "checks":
                 packet = check_plan(task, root)
+            elif args.mode == "disposition" or (args.mode == "resume" and not policy["evidence_review"]):
+                packet = workflow_disposition(task, root)
+                if args.mode == "disposition" and packet["ready"]:
+                    task_file = args.task.resolve()
+                    if root not in task_file.parents or args.task.is_symlink():
+                        raise ValueError("Disposition needs its task file inside the private evidence directory")
+                    packet["disposition_binding"] = {"task": str(task_file.relative_to(root)),
+                                                     "basis_sha256": packet["disposition_basis_sha256"]}
             elif args.mode == "resume" and governing.required(root, task):
                 packet = build_packet(task, root, final=True)
                 packet["route"] = packet["final_readiness"]["route"]
             elif args.mode == "next-action":
                 checks = [gate_status(root, gate, task["candidate"], final=True, checkout_context=task.get("_checkout_context"))
                           for gate in configured_gates(task["gates"])]
-                packet = recovery_plan(task, root, checks, args.target)
+                target = "final" if args.target == "code" and not policy["code_review"] else args.target
+                packet = recovery_plan(task, root, checks, target)
+                if target == "final" and not policy["evidence_review"]:
+                    disposition = workflow_disposition(task, root)
+                    packet.update(route=disposition["route"], ready_for_review=False,
+                                  ready_for_disposition=disposition["ready"], blockers=disposition["blockers"])
+                    if disposition["ready"]:
+                        packet.update(state="ready", action="disposition")
+                    elif disposition["route"] == "code_review":
+                        packet.update(state="needs_review", action="code_review")
+                    elif disposition["route"] == "collect_evidence":
+                        packet.update(state="waiting", action="wait")
+                    elif packet["action"] == "review":
+                        packet.update(state="waiting", action="wait")
                 packet["workflow_prerequisite"] = workflow_prerequisite(task, root)
-                if args.target == "final" and governing.required(root, task):
+                if target == "final" and policy["evidence_review"] and governing.required(root, task):
                     final_packet = build_packet(task, root, final=True)
                     readiness = final_packet["final_readiness"]
                     packet.update(final_readiness=readiness, ready_for_review=readiness["ready"],
@@ -910,13 +1211,16 @@ def main():
         verify_checkout(Path.cwd(), task, context, guard_phase)
         if args.mode != "challenge-brief":
             packet.setdefault("checkout_context", context)
+            packet.setdefault("review_policy", policy)
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.exit(2, f"Cannot build handoff packet: {error}\n")
     finally:
         boundary.close()
     print(json.dumps(packet, indent=2))
-    return int(packet.get("action") == "blocked" or (final and not args.prepare and not packet["ready_for_review"])
-               or (args.mode == "verdict" and not packet["ready_for_approval"]))
+    return int(packet.get("action") == "blocked"
+               or (final and not args.prepare and not packet.get("review_skipped") and not packet["ready_for_review"])
+               or (args.mode == "verdict" and not packet["ready_for_approval"])
+               or (args.mode == "disposition" and not packet["ready"]))
 
 
 if __name__ == "__main__":

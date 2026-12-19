@@ -65,6 +65,7 @@ class SettingsTests(unittest.TestCase):
         with self.config_fixture() as (area, root, engine, installed, cli, supplied):
             service = self.service(engine, root)
             initial = service.read()
+            self.assertEqual(initial["values"]["review_policy"], {"code_review": True, "detailed_evidence": False, "evidence_review": False})
             self.assertEqual(initial["values"], self.config_cli("read", root)["values"])
             self.assertEqual(engine.inspect_project(root)["configuration"]["revision"], initial["revision"])
             self.save(service, {"review_client": "Separate read-only reviewer", "resources": {"runbook": "docs/runbook.md"}})
@@ -113,6 +114,8 @@ class SettingsTests(unittest.TestCase):
                     prior_service.preview({"changes": {"review_client": "new"}, "expected_revision": cli.sha(canonical), "reference": "Owner"})
                 # Use the clean current fixture source, not an uncommitted control tree.
                 adapter_engine = self.config_module(area / "source/setup/install.py", "new_adapter_fixture")
+                upgraded = adapter_engine.configuration(adopter, json.loads(canonical))
+                self.assertEqual(upgraded["review_policy"], {"code_review": True, "detailed_evidence": True, "evidence_review": True})
                 plan, _ = cli.configuration_adapter_plan(adapter_engine, adopter, cli.sha(canonical), "Explicit owner adapter update")
                 touched = adopter / ".flightcheck/scripts/project_config.py"; mode = stat.S_IMODE(touched.stat().st_mode)
                 touched.chmod(mode ^ 0o100)
@@ -136,6 +139,9 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual((adopter / ".flightcheck" / logo).read_bytes(), (PRODUCT / logo).read_bytes())
                 self.assertEqual((adopter / cli.PIN).read_bytes(), pin)
                 self.assertEqual((adopter / old.CONFIG).read_bytes(), canonical)
+                self.assertEqual(prior_service.read()["values"]["review_policy"], {"code_review": True, "detailed_evidence": True, "evidence_review": True})
+                with self.assertRaisesRegex(ValueError, "full-project source upgrade"):
+                    cli.configuration_plan(adapter_engine, adopter, {"review_policy": {"code_review": True, "detailed_evidence": False, "evidence_review": False}}, cli.sha(canonical), "Owner preference")
                 after = json.loads((adopter / old.STATE).read_bytes())
                 self.assertEqual(after["source"], before_state["source"])
                 for p, value in protected.items(): self.assertEqual((adopter / p).read_bytes(), value, p)
@@ -159,6 +165,12 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(service.read()["repository"]["checkout"], str(root))
             self.save(service, {"resources": {"style_guide": "docs/style.md", "logs": {"unavailable": "No approved lookup route"}}, "activation": "default-for-coding", "activation_reference": "Owner activation", "required_runtimes": ["Node from existing project"], "preview": "Existing preview command; record only", "review_client": "Codex", "reviewer_access": "Independent read-only boundary, actual probes required", "delivery": "Reviewed PR only; no grant", "nit_tracker": "Private owner notes", "policy_reference": "Existing project rules", "evidence_dir": str(area / "new-evidence")})
             read = service.read(); values = read["values"]
+            with self.assertRaisesRegex(ValueError, "requires detailed evidence"):
+                service.preview({"changes": {"review_policy": {"evidence_review": True}}, "expected_revision": read["revision"], "reference": "Owner"})
+            self.assertEqual(service.read()["revision"], read["revision"])
+            self.save(service, {"review_policy": {"code_review": False, "detailed_evidence": True, "evidence_review": False}})
+            self.assertEqual(service.read()["values"]["review_policy"], {"code_review": False, "detailed_evidence": True, "evidence_review": False})
+            self.assertEqual(engine.configuration(root, supplied)["review_policy"], service.read()["values"]["review_policy"])
             for key in ("resources", "activation", "required_runtimes", "preview", "review_client", "reviewer_access", "delivery", "nit_tracker", "policy_reference", "evidence_dir"):
                 metadata = values["_flightcheck"]["fields"][key]; self.assertTrue(metadata["confirmed"], key); self.assertEqual(metadata["source"], "explicit-update"); self.assertEqual(metadata["last_validation"]["status"], "valid")
             before_style = copy.deepcopy(values["_flightcheck"]["fields"]["resources.style_guide"])

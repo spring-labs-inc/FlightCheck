@@ -161,6 +161,8 @@ def project_model(root=None):
 
 def configuration(root, supplied):
     try:
+        if not isinstance(supplied, dict):
+            raise SetupError("Configuration must be an object")
         saved = safe_path(root, CONFIG)
         previous = read_state(root)
         raw = saved.read_bytes() if saved.exists() else None
@@ -175,7 +177,19 @@ def configuration(root, supplied):
         # A full source upgrade installs this source's common model. Its new
         # policy fields must be validated even when the prior adapter predates
         # them; caller-supplied internal metadata never establishes authority.
-        config = project_model().normalize(root, supplied, inspect_project(root), origin="setup", trusted_metadata=trusted)
+        # An upgrade inherits the recorded review preference (including the
+        # established rigorous workflow when an older project has no field).
+        model = project_model()
+        inherited_review = isinstance(prior, dict) and "review_policy" in prior and "review_policy" not in supplied
+        if inherited_review:
+            supplied = dict(supplied, review_policy=prior["review_policy"])
+        config = model.normalize(root, supplied, inspect_project(root), origin="setup",
+                                 trusted_metadata=trusted, fresh_adopter=prior is None)
+        if inherited_review and previous:
+            # Preserve the reviewed preference's provenance, not a new claim
+            # that the caller supplied it just because setup carried it forward.
+            prior_model = model.normalize(root, prior, trusted_metadata=True, probe_runtime=False)
+            config[model.META]["fields"]["review_policy"] = prior_model[model.META]["fields"]["review_policy"]
         if previous:
             metadata = prior.get("_flightcheck", {})
             if not isinstance(metadata, dict):

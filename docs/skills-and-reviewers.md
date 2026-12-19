@@ -16,12 +16,12 @@ Healthy configured cards launch automatically. Card recovery may need the same s
 
 The former `develop-change` name is retired with no alias. See [branded skills and upgrades](../setup/README.md#branded-skills-discovery-and-upgrades).
 
-Adopting projects use explicit selection by default. The installer also supplies two reviewer roles that the workflow invokes at the applicable stage.
+Adopting projects use explicit selection by default. The installer also supplies two reviewer roles that the [captured review policy](../workflow/docs/development-workflow.md#review-policy) invokes at the applicable stage.
 
 | Reviewer role | Purpose |
 | --- | --- |
-| [workflow-code-reviewer](../workflow/reviewers/workflow-code-reviewer.toml) | Early code review when the change meets the workflow's risk criteria. |
-| [workflow-evidence-reviewer](../workflow/reviewers/workflow-evidence-reviewer.toml) | Independent final review of the current change, acceptance criteria, and verified evidence. |
+| [workflow-code-reviewer](../workflow/reviewers/workflow-code-reviewer.toml) | Early code review when enabled and the change meets the workflow's risk criteria. |
+| [workflow-evidence-reviewer](../workflow/reviewers/workflow-evidence-reviewer.toml) | Independent final review of the current change, acceptance criteria, and verified detailed evidence when enabled. |
 
 Fresh flights follow Plan → UI Approval → Implement → Cheap Tests → Code Review → Authoritative Gates → Evidence Review → Final Verdict → PR & Merge. Make a lightweight interactive prototype and check its loading/interactions during Plan, then approve UI before full implementation. Non-UI work records explicit Not applicable; valid reuse and scoped owner waiver stay distinct. Keep historical flights on their captured order and renew approval only for affected material UI departures.
 

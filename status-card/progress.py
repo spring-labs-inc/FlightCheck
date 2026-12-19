@@ -638,11 +638,12 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                                             for key in LINK_SOURCE_FIELDS)
     if prepared_candidate != current_candidate or not same_source:
         prepared = None
-    execution = None
+    execution = policy = None
     if value is not None:
         try:
             identity = maintainer.checkout_details(checkout, observed["task"], value.get("checkout_binding"), current_candidate)
             execution = normalize_details({"execution": identity["execution"]})["execution"]
+            policy = identity.get("review_policy")
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             pass
     # Checkout verification can be slow. The final lock protects only the
@@ -665,7 +666,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
         config_changed = any(config.get(key) != observed.get(key) for key in
                              ("task", "checkout", "details_source", "source_value", "recovery"))
         publication_changed = any(data.get(key) != previous.get(key) for key in
-                                  ("candidate", *LINK_SOURCE_FIELDS, "work_links_notice", "execution"))
+                                  ("candidate", *LINK_SOURCE_FIELDS, "work_links_notice", "execution", "review_policy"))
         if config_changed or publication_changed:
             return True
         candidate_changed = current_candidate != data["candidate"]
@@ -683,6 +684,12 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 # Execution belongs to the recorded flight projection, even when
                 # that projection has not changed since the previous source tick.
                 details.pop("execution", None)
+                # The declared review policy comes from the same immutable flight
+                # association, never a conflicting monitored details draft.
+                if policy is not None:
+                    details.pop("review_policy", None)
+                    if policy != data.get("review_policy"):
+                        details["review_policy"] = policy
                 if execution is not None and execution != data.get("execution"):
                     # Refresh selected-flight identity without replacing source-owned
                     # legacy branch/worktree metadata during provider work.

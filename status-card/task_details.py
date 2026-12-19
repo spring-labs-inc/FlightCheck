@@ -21,6 +21,16 @@ CURRENT_STAGE_NAMES = (STAGE_NAMES[0], STAGE_NAMES[3], *STAGE_NAMES[1:3], *STAGE
 STAGE_LABELS = {"Interactive UI Approval": "UI Approval", "Independent Code Review": "Code Review",
                 "Skeptical Evidence Review": "Evidence Review"}
 STAGE_STATES = ("completed", "current", "skipped", "pending")
+REVIEW_STAGES = {"code_review": "Independent Code Review", "evidence_review": "Skeptical Evidence Review"}
+
+
+def review_policy(value):
+    names = {"code_review", "detailed_evidence", "evidence_review"}
+    if not isinstance(value, dict) or value.keys() != names or any(type(flag) is not bool for flag in value.values()):
+        raise ValueError("Expected the three captured review policy flags")
+    if value["evidence_review"] and not value["detailed_evidence"]:
+        raise ValueError("EVIDENCE review requires detailed evidence collection")
+    return dict(value)
 
 
 def task_id(value):
@@ -211,10 +221,13 @@ def stage_order(version=LEGACY_WORKFLOW):
     return CURRENT_STAGE_NAMES if version == CURRENT_WORKFLOW else STAGE_NAMES
 
 
-def stages(value, version=LEGACY_WORKFLOW):
+def stages(value, version=LEGACY_WORKFLOW, policy=None):
     if not isinstance(value, dict) or value.keys() - set(STAGE_NAMES):
         raise ValueError("Expected FlightCheck workflow stage names")
     result = {name: choice(value.get(name, "pending"), STAGE_STATES) for name in stage_order(version)}
+    for flag, stage in REVIEW_STAGES.items():
+        if policy is not None and not policy[flag]:
+            result[stage] = "skipped"
     if sum(state == "current" for state in result.values()) > 1:
         raise ValueError("Only one workflow stage can be current")
     active = False
@@ -240,6 +253,8 @@ def normalize_details(data):
     if "workflow_version" in data:
         stage_order(data["workflow_version"])
         result["workflow_version"] = data["workflow_version"]
+    if "review_policy" in data:
+        result["review_policy"] = review_policy(data["review_policy"])
     if "check_plan" in data:
         plan = data["check_plan"]
         if not isinstance(plan, list) or any(not isinstance(name, str) for name in plan):
@@ -263,7 +278,7 @@ def normalize_details(data):
         if data.get(key) is not None:
             result[key] = short_text(data[key])
     if "stages" in data:
-        result["stages"] = stages(data["stages"], data.get("workflow_version", LEGACY_WORKFLOW))
+        result["stages"] = stages(data["stages"], data.get("workflow_version", LEGACY_WORKFLOW), result.get("review_policy"))
         declared = data.get("stages_declared", list(data["stages"]))
         if not isinstance(declared, list) or any(name not in STAGE_NAMES for name in declared):
             raise ValueError("Expected declared FlightCheck stages")
@@ -292,14 +307,18 @@ def update_details(previous, details, candidate):
     if not isinstance(details, dict) or details.keys() - {
         "branch", "worktree", "execution", "links", "checks", "ci", "events", "stages", "stage_updated_at", "tracked_flights",
         "check_plan", "checks_unavailable", "links_unavailable", "work_links_notice",
-        "workflow_version",
+        "workflow_version", "review_policy",
     }:
         raise ValueError("Expected a details object with supported task status fields")
     version = previous.get("workflow_version", LEGACY_WORKFLOW) if previous else details.get("workflow_version", CURRENT_WORKFLOW)
     if previous and details.get("workflow_version", version) != version:
         raise ValueError("Captured workflow order cannot change during a flight")
+    if "review_policy" in previous and "review_policy" in details and details["review_policy"] != previous["review_policy"]:
+        raise ValueError("Captured review policy cannot change during card publication")
     # Missing-version saved snapshots retain their exact legacy representation.
     selected = dict(details)
+    if "review_policy" in previous:
+        selected.setdefault("review_policy", previous["review_policy"])
     if not previous or "workflow_version" in previous:
         selected["workflow_version"] = version
     update = normalize_details(selected)

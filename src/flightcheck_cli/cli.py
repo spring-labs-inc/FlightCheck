@@ -56,7 +56,12 @@ DEVELOPMENT_DOCS = ("CONTRIBUTING.md", "DEVELOPMENT.md", "docs/development.md", 
 CONTRIBUTOR_PATHS = ("AGENTS.md", "CONTRIBUTING.md", "pyproject.toml", "setup/install.py",
                      "src/flightcheck_cli/cli.py", "workflow/skills/flightcheck/SKILL.md")
 ADAPTER_COMPONENTS = (
-    "workflow/scripts/project_config.py", "workflow/scripts/status_sync_config.py", "workflow/scripts/flight_associations.py", "workflow/scripts/checkout_guard.py", "workflow/scripts/capture_check.py", "workflow/scripts/handoff.py", "workflow/scripts/flight_lifecycle.py", "setup/install.py",
+    "workflow/scripts/project_config.py", "workflow/scripts/status_sync_config.py",
+    "workflow/scripts/flight_associations.py", "workflow/scripts/checkout_guard.py", "workflow/scripts/launch_detection.py",
+    "workflow/scripts/capture_check.py", "workflow/scripts/handoff.py", "workflow/scripts/proof.py",
+    "workflow/scripts/behavior.py", "workflow/scripts/recovery.py", "workflow/scripts/governing_evidence.py",
+    "workflow/scripts/disposition.py", "workflow/scripts/configuration.py", "workflow/scripts/handoff_schema.py",
+    "workflow/scripts/flight_lifecycle.py", "setup/install.py",
     "src/flightcheck_cli/__init__.py", "src/flightcheck_cli/cli.py", "src/flightcheck_cli/transaction.py",
     "src/flightcheck_cli/source.py", "src/flightcheck_cli/settings.py",
     "status-card/appearance.py", "status-card/theme-palettes.json",
@@ -938,6 +943,18 @@ def configuration_plan(module, root, changes, expected_revision, reference, runt
         raise ValueError("Configuration revision changed after validation; preview again")
     config = model.propose(root, current, changes, expected_revision, reference,
                            **({"runtime_observation": runtime["observed_python"]} if runtime else {}))
+    if ("review_policy" in changes and state.get("configuration_adapter")
+            and config["review_policy"] != model.normalize_review_policy()):
+        # A bounded adapter migration keeps the verified workflow guide and
+        # client instructions from their original source. Do not offer a
+        # policy those older instructions cannot follow without upgrading them.
+        instructions = [".flightcheck/docs/development-workflow.md"]
+        if state["agent"] in ("codex", "both"):
+            instructions.append(".agents/skills/flightcheck/SKILL.md")
+        if state["agent"] in ("claude", "both"):
+            instructions.append(".claude/skills/flightcheck/SKILL.md")
+        if any(b"handoff.py policy" not in (validated.get(name, (None, None))[0] or b"") for name in instructions):
+            raise ValueError("The pinned workflow predates optional review settings. Run an explicit full-project source upgrade before changing the review policy.")
     for name in model.PRIVATE_FILES:
         tracked = module.git(root, "ls-files", "--", name)
         if tracked:
@@ -1093,10 +1110,11 @@ def configuration_apply(module, root, reviewed, allow_runtime_execution=False, r
                 raise ValueError("Explicit configuration-adapter update required for project settings adoption")
             locator = associations.Registry(configuration_registry(module, root, registry))
             target_revision = sha(module.project_model(root).encoded(reviewed["configuration"]))
-            # Appearance is projected directly from committed preferences.
-            # Carry only earlier pending workflow decisions across an
-            # appearance-only revision, retaining their original authority.
-            carry = {"carry_from_revision": reviewed["expected_revision"]} if set(reviewed["changes"]) == {"card_theme"} else {}
+            # Appearance is projected immediately; review preferences are for
+            # future flights. Carry earlier pending workflow decisions across
+            # these revisions without granting a new active-flight adoption.
+            future_only = set(reviewed["changes"]) <= {"card_theme", "review_policy"}
+            carry = {"carry_from_revision": reviewed["expected_revision"]} if future_only else {}
             adoption_result = locator.queue_configuration(root, target_revision, reviewed["reference"],
                                                            transaction_state=private, flight=flight, **carry)
         def verify_configuration():

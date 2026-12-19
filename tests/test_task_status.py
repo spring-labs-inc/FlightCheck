@@ -97,6 +97,38 @@ class TaskStatusTests(unittest.TestCase):
         self.snapshot.unlink()
         self.assertEqual(self.request(status_url)[0], 503)
 
+    def test_disabled_review_disposition_is_candidate_bound_and_requires_current_passes(self):
+        details = self.snapshot.with_name("details.json")
+        data = complete("first", "Final Verdict")
+        data["review_policy"] = {"code_review": False, "detailed_evidence": False, "evidence_review": False}
+        for name in data["stages"]:
+            if name not in ("Final Verdict", "PR & Merge"):
+                data["stages"][name] = "completed"
+        data["checks"][0]["state"] = "passed"
+        details.write_text(json.dumps(data))
+        args = ("--mode", "flight", "--candidate", "first", "--details", str(details))
+        self.publish(*args, "--verdict", "APPROVE", "--verdict-candidate", "first")
+        current = json.loads(self.snapshot.read_text())
+        self.assertEqual(current["verdict"], "Pending")
+        self.assertEqual(current["stages"]["Independent Code Review"], "skipped")
+        self.assertEqual(current["stages"]["Skeptical Evidence Review"], "skipped")
+        self.publish(*args, "--verdict", "CHECKS_PASSED", "--verdict-candidate", "first")
+        current = json.loads(self.snapshot.read_text())
+        self.assertEqual(current["verdict"], "CHECKS_PASSED")
+        self.assertEqual(current["review_policy"], data["review_policy"])
+        data["checks"][0]["state"] = "failed"
+        details.write_text(json.dumps(data))
+        self.publish(*args, "--verdict", "CHECKS_PASSED", "--verdict-candidate", "first")
+        self.assertEqual(json.loads(self.snapshot.read_text())["verdict"], "Pending")
+        self.publish("--mode", "flight", "--candidate", "second")
+        current = json.loads(self.snapshot.read_text())
+        self.assertEqual(current["verdict"], "Pending")
+        self.assertEqual(current["review_policy"], data["review_policy"])
+        data["review_policy"]["code_review"] = True
+        details.write_text(json.dumps(data))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish("--mode", "flight", "--candidate", "second", "--details", str(details))
+
     def test_default_listener_serves_only_the_synthetic_example(self):
         url = self.start()
         status, body = self.request(url + "status.json")

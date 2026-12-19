@@ -16,7 +16,7 @@ from http.client import HTTPConnection, HTTPException
 from html.parser import HTMLParser
 from pathlib import Path
 
-from task_details import task_id
+from task_details import review_policy, task_id
 from task_status import (VERDICTS, chat_status, normalize, publication_lock, publish_locked, read_task, task_path,
                          validate_task_url)
 
@@ -31,7 +31,7 @@ MARKDOWN_MARKER = re.compile(r">|(?:[-+*]|\d+[.)]|#{1,6})(?=[ \t])")
 STATUS_FOOTER = re.compile(r"^FlightCheck:[ \t]+(?:\[)?(?:&lt;|<)[ \t]*status[ \t]*/(?:&gt;|>)")
 EMPHASIS = r"(?:\*{1,3}|_{1,3})"
 VERDICT_LINE = re.compile(
-    rf"^{EMPHASIS}?Verdict{EMPHASIS}?[ \t]*:[ \t]*(?P<value>[^\r\n]*)",
+    rf"^{EMPHASIS}?(?:Verdict|Final disposition){EMPHASIS}?[ \t]*:[ \t]*(?P<value>[^\r\n]*)",
     re.I,
 )
 
@@ -56,6 +56,7 @@ def checkout_details(checkout, task=None, binding=None, current=None):
     if task is None:
         return legacy
     current = current or candidate(checkout)
+    policy = {}
     execution = {"state":"unknown", "candidate":current,
                  "reason":"No recorded identity is available for the displayed flight."}
     try:
@@ -64,6 +65,7 @@ def checkout_details(checkout, task=None, binding=None, current=None):
         sys.path.insert(0, str(helpers))
         from flight_associations import Registry
         from checkout_guard import default_registry, observe
+        from project_config import captured_review_policy
         registry = Registry(binding["registry"]) if binding else default_registry(checkout)
         records = registry.read()["records"]
         record = registry.get(binding["flight"]) if binding else next((row for row in records if row["card"] == task), None)
@@ -90,12 +92,14 @@ def checkout_details(checkout, task=None, binding=None, current=None):
                 execution = {"state":"verified", "candidate":current, "path":str(checkout),
                              "kind":"worktree" if actual["git_dir"] != actual["git_common_dir"] else "checkout",
                              "branch":actual["branch"], "commit":actual["commit"], "host":actual["execution_host"]}
+            if "configuration" in record:
+                policy["review_policy"] = review_policy(captured_review_policy(record))
         elif binding:
             raise ValueError("Selected flight identity is missing")
     except (OSError, ValueError, KeyError, TypeError, StopIteration, ImportError, subprocess.SubprocessError):
         execution = {"state":"unknown", "candidate":current,
                      "reason":"Recorded flight identity is unavailable or mismatched; reconcile its existing checkout binding."}
-    return {**legacy, "execution":execution}
+    return {**legacy, "execution":execution, **policy}
 
 
 def candidate(checkout):
@@ -218,7 +222,7 @@ def current_card(task, port, expected_candidate, publication_port=None, timeout=
 def card_matches(status, data):
     fields = ("branch", "worktree", "execution", "stages", "stages_declared", "stage_updated_at", "links", "checks", "ci", "history",
               "mode", "completeness", "check_plan", "checks_unavailable", "links_unavailable", "work_links_notice",
-              "verdict", "verdict_candidate", "verdict_evidence")
+              "review_policy", "verdict", "verdict_candidate", "verdict_evidence")
     freshness = data.get("freshness")
     observed = status.get("freshness", {})
     protocol = (not freshness or (all(observed.get(key) == value for key, value in freshness.items()
@@ -429,7 +433,10 @@ def show_card(checkout, state, args):
         details.pop("branch", None)
         details.pop("worktree", None)
         binding = details.pop("checkout_binding", None)
-        details.update(checkout_details(checkout, args.task, binding, current))
+        identity = checkout_details(checkout, args.task, binding, current)
+        if "review_policy" in identity and "review_policy" in details and details["review_policy"] != identity["review_policy"]:
+            raise ValueError("Card review policy does not match the captured flight")
+        details.update(identity)
         if retained is not None and (details["execution"]["state"] != "verified"
                                      or details["execution"].get("path") != str(checkout.resolve())):
             raise ValueError("Recorded flight publication needs its verified checkout binding")

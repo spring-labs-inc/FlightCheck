@@ -16,7 +16,7 @@ saved changes at its next safe execution boundary. Incompatible checkout policy,
 frozen work or work on another host waits for reconciliation. Settings never moves
 a running worker, rewrites historical results or expands its permissions. Only
 affected checks and assumptions need revalidation; unaffected accepted evidence
-remains available under the existing incremental review rules.
+remains available under the existing incremental review rules. The review settings described below are captured on each flight and apply only to new flights.
 
 ## Open, enable and renew editing
 
@@ -215,15 +215,35 @@ silently bind authority to the new revision or reset retries.
 
 ## Workflow
 
+The three review and evidence checkboxes share the canonical project setting
+`review_policy`. New adopters receive CODE review enabled, detailed evidence
+collection disabled, and EVIDENCE review disabled. Existing configured projects
+without this field retain the previous fully enabled policy. Active flights keep
+their captured requirements when the project defaults change. Required project
+checks, basic outcomes, workflow status and delivery gates are always retained.
+
 | Control | Purpose and default | Choices, scope and effect |
 | --- | --- | --- |
 | Use FlightCheck by default for coding work | Activation policy; default unchecked (`opt-in`). | Checked means `default-for-coding`; the authorized Save records the activation decision internally. Only managed activation instructions change; surrounding project instructions survive. |
+| Enable CODE review | Independent code review when the workflow calls for it; default checked. | `review_policy.code_review`. Turning it off skips the CODE reviewer and its review-only preparation; the other settings remain independent. |
+| Enable detailed evidence collection | Collect detailed acceptance evidence, controls and applicable review inputs; default unchecked. | `review_policy.detailed_evidence`. Turning it off clears and disables EVIDENCE review; re-enabling collection leaves EVIDENCE review unchecked until selected. Required checks, basic outcomes and explicitly required proof remain. |
+| Enable EVIDENCE review | Independent review of the code and collected evidence; default unchecked. | `review_policy.evidence_review`. Only available when detailed collection is enabled. Collection can remain enabled without EVIDENCE review. |
 | Check name | Human label for one required check. | Setup requires actual project checks; a newly added row starts blank and must be completed. Host-specific check declaration, not a command execution. |
 | Command | Existing non-mutating check's argument list. | Quote arguments containing spaces; shell expansion is not evaluated. Preserve existing command arguments unless changed. Save does not run the command. A changed check requires affected validation at adoption. |
 | Classification | When that check is authoritative. | **Cheap check** (`cheap`, new-row default) or **Authoritative check** (`authoritative`). This labels evidence expectations; a cheap check cannot substitute for a required authoritative gate. |
 | Add check | Add one draft check row. | New row has empty name/command and Cheap classification. Complete it before Save; it is not silently a runnable default. |
-| Remove | Remove that check from the draft list. | No persistence until Save; the common model still requires a nonempty valid check list. Mandatory workflow gates/guards are not optional switches. |
+| Remove | Remove that check from the draft list. | No persistence until Save; the common model still requires a nonempty valid check list. Required native and delivery gates and checkout guards remain effective. |
 | UI preview instructions | Project-specific instructions for the existing preview capability. | May initially be unset; if configured, use nonempty instructions. This records data, never starts a preview or forwarding framework. A change invalidates only affected preview assumptions. |
+
+A configuration-file update uses the existing revision-checked operation, for
+example with the new adopter defaults represented as:
+
+```json
+{"review_policy":{"code_review":true,"detailed_evidence":false,"evidence_review":false}}
+```
+
+An inconsistent combination (`evidence_review: true` with `detailed_evidence: false`)
+is rejected before persistence. See the [workflow routing contract](https://github.com/spring-labs-inc/FlightCheck/blob/main/workflow/docs/development-workflow.md#review-policy).
 
 ## Checkout & Cleanup
 

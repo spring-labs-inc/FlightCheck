@@ -42,6 +42,13 @@ class ProjectSettingsTests(CheckoutCases, unittest.TestCase):
             first = self.run_capture(old_args)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             old_path, old_receipt = self.receipt('alpha'); old_bytes = old_path.read_bytes()
+            original = self.registry.get('fixture')
+            review_policy = {'code_review': False, 'detailed_evidence': False, 'evidence_review': False}
+            review = self.save(owner, {'review_policy': review_policy})
+            self.assertEqual(review['values']['review_policy'], review_policy)
+            self.assertEqual(review['adoption']['queued'], [])
+            self.assertEqual(self.registry.get('fixture'), original, 'Future-only policy does not rebind active work')
+            self.assertEqual(old_path.read_bytes(), old_bytes)
             task = self.task([self.gate('alpha')]); self.handoff('preflight', task)
             paused = self.registry.get('fixture'); paused['lifecycle']['state'] = 'paused'
             self.registry.save(paused, expected_revision=self.registry.read()['revision'])

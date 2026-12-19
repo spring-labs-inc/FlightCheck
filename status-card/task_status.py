@@ -14,7 +14,9 @@ from urllib.parse import urlsplit
 from task_details import (STAGE_NAMES, CURRENT_WORKFLOW, STAGE_LABELS, normalize_details,
                           task_id, update_details, timestamp, short_text)
 
-VERDICTS = ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS", "REVISE")
+REVIEW_VERDICTS = ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS", "REVISE")
+CHECKS_PASSED = "CHECKS_PASSED"
+VERDICTS = (*REVIEW_VERDICTS, CHECKS_PASSED)
 
 
 @contextmanager
@@ -103,7 +105,31 @@ def completeness(data):
 
 def evidence_identity(data):
     fields = ("candidate", "check_plan", "checks_unavailable", "checks", "ci")
-    return hashlib.sha256(json.dumps({key: data.get(key) for key in fields}, sort_keys=True).encode()).hexdigest()
+    basis = {key: data.get(key) for key in fields}
+    if "review_policy" in data and not all(data["review_policy"].values()):
+        basis["review_policy"] = data["review_policy"]
+    return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
+
+
+def disposition_matches_policy(data, verdict):
+    policy = data.get("review_policy")
+    if policy is None or policy["evidence_review"]:
+        return verdict in REVIEW_VERDICTS
+    if verdict != CHECKS_PASSED:
+        return False
+    stages = data.get("stages", {})
+    if stages.get("Skeptical Evidence Review") != "skipped" or any(
+        stages.get(name) not in ("completed", "skipped")
+        for name in STAGE_NAMES if name not in ("Final Verdict", "PR & Merge")
+    ):
+        return False
+    # A current success without final review still needs each planned check's
+    # actual current pass. Pending, failed, interrupted and stale observations
+    # cannot be hidden behind a success label.
+    rows = {row["name"]: row for row in data.get("checks", [])
+            if row["candidate"] == data["candidate"] and not row["stale"]}
+    return bool(data.get("check_plan")) and all(name in rows and rows[name]["state"] == "passed"
+                                               for name in data["check_plan"])
 
 
 def task_path(task):
@@ -132,7 +158,7 @@ def normalize(data):
     state = {"mode": mode, "candidate": candidate, **details}
     ready = completeness(state)
     current = (ready["ready"] and candidate and data.get("verdict_candidate") == candidate
-               and verdict in VERDICTS and data.get("verdict_evidence") == evidence_identity(state))
+               and disposition_matches_policy(state, verdict) and data.get("verdict_evidence") == evidence_identity(state))
     if stage_map is not None:
         current = current and stage_map["Final Verdict"] in ("current", "completed")
     if any(row["candidate"] == candidate and row["state"] == "running" and row["kind"] != "controller"
@@ -182,7 +208,8 @@ def chat_status(data, url, phase):
         return ""
     status = f"FlightCheck: {label}"
     if phase == "end" and data["verdict"] in VERDICTS:
-        status = f"Verdict: {data['verdict']}\n\n" + status
+        label = "Final disposition" if data["verdict"] == CHECKS_PASSED else "Verdict"
+        status = f"{label}: {data['verdict']}\n\n" + status
     return status
 
 

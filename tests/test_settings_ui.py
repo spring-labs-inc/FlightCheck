@@ -98,6 +98,11 @@ const fs = require("fs"), vm = require("vm"), readline = require("readline"), as
   doc.getElementById("field-review_client").value="Codex";
   let before=navigations.length;await doc.getElementById("settings").emit("submit");assert.equal(navigations.length,before+1);assert.equal(navigations.at(-1),new URL("../",setup.base).href);await sandbox.reload();
   doc.getElementById("field-activation").checked=true;
+  const codeReview=doc.getElementById("field-review-code_review"), details=doc.getElementById("field-review-detailed_evidence"), evidenceReview=doc.getElementById("field-review-evidence_review");
+  assert.equal(codeReview.checked,true);assert.equal(details.checked,false);assert.equal(evidenceReview.checked,false);assert.equal(evidenceReview.disabled,true);
+  details.checked=true;await details.emit("change");assert.equal(evidenceReview.disabled,false);evidenceReview.checked=true;
+  details.checked=false;await details.emit("change");assert.equal(evidenceReview.checked,false);assert.equal(evidenceReview.disabled,true);
+  details.checked=true;await details.emit("change");assert.equal(evidenceReview.checked,false);assert.equal(evidenceReview.disabled,false);codeReview.checked=false;evidenceReview.checked=true;
   doc.getElementById("field-check-command-0").value="python3 -B -m unittest 'tests with spaces'";doc.getElementById("field-check-phase-0").value="authoritative";
   doc.getElementById("field-checkout-mode").value="worktree-required";doc.getElementById("field-checkout-fallback").checked=true;doc.getElementById("field-cleanup-local_branches").checked=true;
   doc.getElementById("field-resource-project_board").value="https://github.com/orgs/example/projects/7";await doc.getElementById("field-resource-project_board").emit("input");await doc.getElementById("discover-board").emit("click");assert.match(doc.getElementById("board-name").textContent,/Team delivery/);assert.equal(doc.getElementById("board-manual").hidden,true);
@@ -226,6 +231,7 @@ class SettingsUIEventsTests(unittest.TestCase):
                     self.assertEqual(values['checks'][0]['command'], ['python3', '-B', '-m', 'unittest', 'tests with spaces'])
                     self.assertEqual(values['checks'][0]['phase'], 'authoritative')
                     self.assertEqual(values['activation'], 'default-for-coding')
+                    self.assertEqual(values['review_policy'], {'code_review': False, 'detailed_evidence': True, 'evidence_review': True})
                     self.assertIn('#settings-', values['activation_reference'])
                     self.assertTrue(values['cleanup_policy']['local_branches'])
                     self.assertFalse(values['cleanup_policy']['remote_branches'])

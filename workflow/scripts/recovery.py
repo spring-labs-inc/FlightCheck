@@ -7,7 +7,7 @@ asks again. A missing prerequisite is an actionable state, never approval.
 from pathlib import Path
 
 from proof import (contract_status, ledger, obligations_status, retained_artifact,
-                   report_tests, test_names)
+                   report_tests, test_names, effective_review_policy)
 from behavior import status as behavior_status
 from disposition import pending as refutation
 
@@ -165,7 +165,7 @@ def _plan(task, root, checks, target):
             obligations=obligations["blockers"])
     result["actions"] = actions
     if target == "final":
-        result["review_route"] = review_route(task, actions)
+        result["review_route"] = review_route(task, actions, effective_review_policy(task, root))
         result["remaining_blockers"] = remaining_blockers(task, obligations, behavior, statuses, required,
                                                           result["review_route"])
     result["blockers"] = obligations["blockers"] + sorted(
@@ -187,7 +187,7 @@ def _plan(task, root, checks, target):
     return result
 
 
-def review_route(task, actions):
+def review_route(task, actions, policy=None):
     """Route a repaired flight proportionately, using the recorded early-CODE decision.
 
     A final-review repair returns to the same independent final reviewer unless
@@ -196,6 +196,12 @@ def review_route(task, actions):
     """
     if any(a["action"] == "repair" for a in actions):
         return {"next": "repair", "reason": "A current required check failed; repair before any review"}
+    if policy is not None:
+        if not policy["evidence_review"]:
+            return {"next": "disposition", "reason": "Independent EVIDENCE review is disabled for this flight"}
+        if not policy["code_review"]:
+            return {"next": "final", "session": (task.get("final_review") or {}).get("session"),
+                    "reason": "Independent CODE review is disabled for this flight"}
     prior = task.get("final_review")
     if not (isinstance(prior, dict) and prior.get("verdict") == "REVISE"
             and all(isinstance(prior.get(key), str) and prior[key].strip() for key in ("session", "candidate"))):

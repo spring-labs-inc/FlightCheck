@@ -20,8 +20,8 @@
 FlightCheck is a development harness for AI coding agents, guiding changes through testing and independent review before clearing them to land.
 
 - **See where the work stands.** A live status card shows the current stage, check results, verdict, and linked issues.
-- **Follow a consistent workflow.** Each flight moves through planning with lightweight interactive prototyping, UI approval when needed, implementation and cheap checks, followed by broader testing and skeptical review.
-- **Make delivery decisions explicit.** The final verdict determines whether the change lands under the project’s delivery rules, returns for repair, or needs a user decision.
+- **Follow a consistent workflow.** Each flight moves through planning with lightweight interactive prototyping, UI approval when needed, implementation and cheap checks, followed by broader testing and the configured reviews.
+- **Make delivery decisions explicit.** The final disposition determines whether the change lands under the project’s delivery rules, returns for repair, or needs a user decision.
 - **Carry evidence into every review.** Fingerprinted check results and original output pass between stages, helping reviewers catch defects and identify stale or incomplete evidence before approving a change.
 
 <br clear="right">
@@ -32,10 +32,10 @@ FlightCheck is a development harness for AI coding agents, guiding changes throu
 - **02 UI APPROVAL:** approve the intended UI before full implementation. Record explicit Not applicable for non-UI work; valid approval reuse and an explicit scoped owner waiver remain distinct. Seek approval only for affected material later UI departures.
 - **03 IMPLEMENT:** make the scoped change using the approved design.
 - **04 CHEAP TESTS:** run focused, inexpensive checks. Deterministic testing is always scripted and run by the agent, never delegated to the user.
-- **05 CODE REVIEW:** run an early skeptical CODE review when the change’s risk or uncertainty warrants it, helping catch defects before broader testing.
+- **05 CODE REVIEW:** when enabled, run an early skeptical CODE review when the change’s risk or uncertainty warrants it, helping catch defects before broader testing.
 - **06 AUTHORITATIVE GATES:** run the remaining required project checks, including applicable regression, integration, and visual checks.
-- **07 EVIDENCE REVIEW:** independently review the current change, acceptance criteria, and verified evidence. Every flight receives this final code and evidence review.
-- **08 FINAL VERDICT:** use the review findings to determine whether the change is ready to land, needs repair, or requires a user decision.
+- **07 EVIDENCE REVIEW:** when enabled, independently review the current change, acceptance criteria, and verified detailed evidence.
+- **08 FINAL VERDICT:** use the required check outcomes and applicable review findings to determine whether the change is ready to land, needs repair, or requires a user decision.
 - **09 PR & MERGE:** create or update the pull request and merge under the project’s delivery rules after the required checks and approvals pass.
 
 | Verdict | Action |
@@ -44,6 +44,9 @@ FlightCheck is a development harness for AI coding agents, guiding changes throu
 | `APPROVE_WITH_NITS` | Track the nits, then begin authorized landing. |
 | `APPROVE_WITH_OBSERVATIONS` | Ask the owner to approve the specific observations before landing. |
 | `REVISE` | Return to the plan or implementation and renew affected checks and reviews. |
+| `CHECKS_PASSED` (disposition) | EVIDENCE review was disabled; current required checks and applicable CODE obligations passed. Begin authorized landing after verifying delivery prerequisites. |
+
+In the Status card’s Workflow Settings, new adopters default to **CODE review on**, **detailed evidence collection off** and **EVIDENCE review off**. EVIDENCE review requires detailed collection, and CODE is independent. These settings apply to new flights; existing projects and active flights keep their prior review requirements. All required checks and basic check outcomes remain in force.
 
 Handoffs carry check receipts and original output between stages. Fingerprints tie each result to the code, command, coverage, and environment that produced it. Before review or reuse, FlightCheck verifies those records and identifies missing, changed, or failed evidence. Repairs renew the affected checks and reviews while preserving earlier results for inspection.
 

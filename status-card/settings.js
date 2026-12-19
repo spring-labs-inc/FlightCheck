@@ -202,7 +202,7 @@ function select(control, choices, selected) {
   for (const [value, label] of choices) {const option = node("option", label); option.value = value; control.append(option);}
   control.value = selected ?? "";
 }
-function field(parent, key, label, value, type = "text", choices) {
+function field(parent, key, label, value, type = "text", choices, inlineHelp = false) {
   const row = node("div"); row.className = "settings-field";
   const caption = node("label", label); caption.htmlFor = "field-" + key;
   const control = node(choices ? "select" : type === "textarea" ? "textarea" : "input"); control.id = "field-" + key; control.dataset.key = key;
@@ -210,8 +210,14 @@ function field(parent, key, label, value, type = "text", choices) {
   else if (type === "checkbox") {control.type = "checkbox"; control.checked = Boolean(value);}
   else {if (type !== "textarea") control.type = type; control.value = value ?? "";}
   labels[key] = label;
-  if (type === "checkbox") {row.className += " settings-toggle"; row.append(control, caption);} else {const value = node("div"); value.className = "settings-value"; value.append(control); control._settingsValue = value; row.append(caption, value);}
-  const hint = node("span"); hint.id = "hint-" + key; hint.className = "settings-hint"; row.append(hint);
+  const hint = node("span"); hint.id = "hint-" + key; hint.className = "settings-hint";
+  if (type === "checkbox") {
+    row.className += " settings-toggle";
+    if (inlineHelp) {
+      row.className += " settings-inline-help";
+      const copy = node("div"); copy.append(caption, hint); row.append(control, copy);
+    } else row.append(control, caption, hint);
+  } else {const value = node("div"); value.className = "settings-value"; value.append(control); control._settingsValue = value; row.append(caption, value, hint);}
   control.setAttribute("aria-describedby", hint.id);
   control._settingsRow = row; parent.append(row); return control;
 }
@@ -223,8 +229,28 @@ function simple(parent, key, label, type = "text", choices) {
     else if (!value && current.values[key]) throw new Error(label + " cannot be empty");
   }); return control;
 }
-function checkbox(parent, key, label, value) {return field(parent, key, label, value, "checkbox");}
+function checkbox(parent, key, label, value, inlineHelp = false) {return field(parent, key, label, value, "checkbox", undefined, inlineHelp);}
 function help(control, text) {byId("hint-" + control.dataset.key).textContent = text;}
+function renderReviewPolicy(workflow, policy) {
+  // An older, still-pinned Settings adapter must be upgraded before editing this policy.
+  if (!policy) return;
+  workflow.append(node("p", "Required project checks, basic test outcomes and workflow status are always retained. These settings apply to new flights. Active flights keep their captured requirements."));
+  const code = checkbox(workflow, "review-code_review", "Enable CODE review", policy.code_review, true);
+  help(code, "Run an independent code review when the workflow calls for it.");
+  const details = checkbox(workflow, "review-detailed_evidence", "Enable detailed evidence collection", policy.detailed_evidence, true);
+  help(details, "Collect detailed test and acceptance evidence for inspection.");
+  const evidence = checkbox(workflow, "review-evidence_review", "Enable EVIDENCE review", policy.evidence_review, true);
+  help(evidence, "Run an independent review of the code and collected evidence.");
+  function dependency() {
+    if (!details.checked) evidence.checked = false;
+    evidence.disabled = !details.checked;
+  }
+  details.addEventListener("change", dependency); dependency();
+  readers.push(result => {
+    const value = {code_review: code.checked, detailed_evidence: details.checked, evidence_review: details.checked && evidence.checked};
+    if (Object.keys(value).some(key => value[key] !== policy[key])) result.review_policy = value;
+  });
+}
 function quote(argument) {return /^[A-Za-z0-9_./:=@%-]+$/.test(argument) ? argument : "'" + argument.replace(/'/g, "'\\''") + "'";}
 function commandText(command) {return command.map(quote).join(" ");}
 function commandArgs(text) {
@@ -509,7 +535,8 @@ function render(data) {
     help(theme, "System default follows a supported palette on the machine running FlightCheck. Default uses FlightCheck’s built-in dark appearance. Named themes stay selected across system changes.");
   }
   renderSync(section("Project board"), advanced);
-  const workflow = section("Workflow"); const activation = checkbox(workflow, "activation", "Use FlightCheck by default for coding work", data.values.activation === "default-for-coding"); help(activation, "Leave off to opt in for each task.");
+  const workflow = section("Workflow"); renderReviewPolicy(workflow, data.values.review_policy);
+  const activation = checkbox(workflow, "activation", "Use FlightCheck by default for coding work", data.values.activation === "default-for-coding"); help(activation, "Leave off to opt in for each task.");
   readers.push(result => {const value = activation.checked ? "default-for-coding" : "opt-in"; if (value !== data.values.activation) result.activation = value;});
   renderChecks(workflow); simple(workflow, "preview", "UI preview instructions", "textarea");
   const checkout = section("Checkout & Cleanup"), policy = data.values.checkout_policy;
@@ -539,12 +566,12 @@ function render(data) {
   byId("capabilities").textContent = "Runtime validation: " + data.runtime.status + ". Configuration decisions and validation are retained internally.";
   byId("provenance").replaceChildren();
   for (const [key, meta] of Object.entries(data.values._flightcheck?.fields || {})) {const detail = node("p", key + ": " + meta.source + " · " + meta.scope + " · " + (meta.confirmed ? "confirmed" : "suggestion") + " · validation: " + meta.last_validation.status + " (" + meta.last_validation.validator + ")"); byId("provenance").append(detail);}
-  const suggestions = Object.entries(data.values._flightcheck?.fields || {}).filter(([key, meta]) => !meta.confirmed && (key.startsWith("resources.") || ["activation", "checks", "preview", "checkout_policy", "cleanup_policy", "status_sync", "required_runtimes", "evidence_dir", "review_client", "reviewer_access", "delivery", "nit_tracker", "policy_reference"].includes(key))).map(([key]) => key);
+  const suggestions = Object.entries(data.values._flightcheck?.fields || {}).filter(([key, meta]) => !meta.confirmed && (key.startsWith("resources.") || ["activation", "checks", "preview", "checkout_policy", "cleanup_policy", "review_policy", "status_sync", "required_runtimes", "evidence_dir", "review_client", "reviewer_access", "delivery", "nit_tracker", "policy_reference"].includes(key))).map(([key]) => key);
   if (suggestions.length) {
     const confirm = checkbox(byId("provenance"), "confirm-suggestions", "Confirm displayed suggestions", false);
     readers.push(result => {if (confirm.checked) for (const key of suggestions) {if (key.startsWith("resources.")) {const name = key.slice(10); result.resources = {[name]: data.values.resources[name], ...result.resources};} else if (!(key in result)) result[key] = data.values[key];}});
   }
-  rememberContext(); showAccess("editing"); message("Changes apply to this project. Active work adopts them at its next safe boundary.");
+  rememberContext(); showAccess("editing"); message("Changes apply to this project. Active work adopts applicable changes at its next safe boundary.");
 }
 async function reload() {render(await api("read"));}
 function changes() {const result = {}; for (const reader of readers) reader(result); if (!Object.keys(result).length) throw new Error("Change a value before saving"); return result;}

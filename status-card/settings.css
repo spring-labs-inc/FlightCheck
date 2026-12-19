@@ -11,6 +11,9 @@
 .settings-toggle input[type="checkbox"] { width: auto; }
 .settings-toggle label { display: inline; margin: 0; }
 .settings-toggle .settings-hint { flex-basis: 100%; }
+.settings-toggle.settings-inline-help { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem; }
+.settings-inline-help .settings-hint { display: inline; margin: 0 0 0 .25rem; }
+.settings-inline-help input:disabled + div label { color: var(--muted); }
 .settings-actions { display: flex; flex-wrap: wrap; gap: .6rem; margin: 1rem 0; }
 .settings-card button { cursor: pointer; padding: .35rem .6rem; font: inherit; border: 1px solid var(--frame); border-radius: .4rem; background: var(--raised); color: var(--ink); }
 .settings-card #preview, .settings-card #save { background: #164f64; color: #fff; border-color: #164f64; }

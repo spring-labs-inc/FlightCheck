@@ -394,8 +394,9 @@ class Registry:
         revision. Retrying the same intent is idempotent; superseded intents are
         retained. Existing work, leases, history and authority stay unchanged.
 
-        A display-only Save can carry an already-committed workflow intent to
-        its next canonical revision without initiating a new adoption.
+        A display or future-flight preference Save can carry an already-
+        committed workflow intent to its next canonical revision without
+        initiating a new adoption.
         """
         root = no_links(Path(root).resolve(strict=True))
         if not re.fullmatch(r"[0-9a-f]{64}", revision):
@@ -403,7 +404,7 @@ class Registry:
         text(reference, "project settings decision")
         if carry_from_revision is not None and (not isinstance(carry_from_revision, str)
                                                 or not re.fullmatch(r"[0-9a-f]{64}", carry_from_revision)):
-            raise AssociationError("Appearance carry requires the exact prior canonical revision")
+            raise AssociationError("Preference carry requires the exact prior canonical revision")
         state = no_links(Path(transaction_state).resolve(strict=True))
         if state.name != digest(str(root).encode())[:24] or stat.S_IMODE(state.stat().st_mode) & 0o077:
             raise AssociationError("Settings intent needs this project's existing private transaction locator")
@@ -496,6 +497,9 @@ class Registry:
                 raise AssociationError("A flight cannot silently change repository identity")
             if old and record.get("configuration_history", [])[:len(old.get("configuration_history", []))] != old.get("configuration_history", []):
                 raise AssociationError("Preserve the prior configuration history")
+            if (old and not old.get("configuration_history") and record.get("configuration_history")
+                    and record["configuration_history"][0] != old["configuration"]):
+                raise AssociationError("The first configuration history snapshot must preserve the flight's initial configuration")
             if old and record.get("settings_adoptions", []) != old.get("settings_adoptions", []):
                 prior = old.get("settings_adoptions", [])
                 added = record.get("settings_adoptions", [])
