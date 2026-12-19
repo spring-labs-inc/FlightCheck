@@ -487,7 +487,7 @@ def parent_number(cache, scope, task, issue, limits, now, fetch):
     return cache_write(path, entry)["parent"]
 
 
-def prepare_publication(path, data, details, project=None, *, fetch=True, before=None):
+def prepare_publication(path, data, details, project=None, *, fetch=True, before=None, limits=None):
     """Prepare confirmed work and its details together, outside card.lock."""
     result = copy.deepcopy(details)
     if data.get("mode") != "flight":
@@ -499,7 +499,7 @@ def prepare_publication(path, data, details, project=None, *, fetch=True, before
     requested = details.get("links", before.get("links", []))
     raw = [link(row) for row in requested]
     checkout = Path(project or Path.cwd()).resolve()
-    limits = time.monotonic() + PREPARE_SECONDS, [0]
+    limits = limits or (time.monotonic() + PREPARE_SECONDS, [0])
     now = time.time()
     cache_dir = Path(path).parent / "link-metadata"
     selected = None
@@ -579,13 +579,17 @@ def work_links_current(details, controller_matches=None):
         return False
 
 
+class LinksPublicationConflict(ValueError):
+    """A concurrent link selection requires a fresh publication observation."""
+
+
 def check_publication_base(before, current, data, details):
     """A delayed lookup cannot overwrite a newer task/candidate/link selection."""
     if not work_links_registry_current(details):
         raise ValueError("Work Links associations changed during preparation; prepare the current flight")
-    details.pop("_work_links_registry", None)
-    details.pop("_work_links_checkouts", None)
     if not current:
+        details.pop("_work_links_registry", None)
+        details.pop("_work_links_checkouts", None)
         return
     if current['task'] != data['task']:
         raise ValueError('Metadata preparation belongs to another task')
@@ -593,4 +597,18 @@ def check_publication_base(before, current, data, details):
         raise ValueError('Candidate changed during metadata preparation')
     if ('links' in details and association_key(current.get('links', [])) != association_key(before.get('links', []))
             and association_key(details['links']) != association_key(current.get('links', []))):
-        raise ValueError('Links changed during metadata preparation')
+        raise LinksPublicationConflict('Links changed during metadata preparation')
+    if 'links' in details:
+        prior = dict(zip(association_key(before.get('links', [])), before.get('links', [])))
+        live = dict(zip(association_key(current.get('links', [])), current.get('links', [])))
+        for key, row in zip(association_key(details['links']), details['links']):
+            latest = live.get(key, {}).get('metadata', {})
+            incoming = row.get('metadata', {})
+            if (latest != prior.get(key, {}).get('metadata', {}) and latest.get('candidate') == data['candidate']
+                    and latest.get('observed_at')):
+                latest_at = seconds(latest['observed_at'])
+                incoming_at = seconds(incoming['observed_at']) if incoming.get('observed_at') else None
+                if incoming_at is None or latest_at > incoming_at or (latest_at == incoming_at and latest != incoming):
+                    raise ValueError('Work Link metadata changed during preparation')
+    details.pop("_work_links_registry", None)
+    details.pop("_work_links_checkouts", None)
