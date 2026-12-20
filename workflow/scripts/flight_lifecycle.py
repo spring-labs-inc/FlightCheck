@@ -17,6 +17,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -518,13 +519,51 @@ def runtime_inventory(control_checkout, registry, flight):
                 "authority": "read-only inventory"}
     rows = []
     registered_running = {}
+    owned_checkouts = {row["path"] for row in (record["checkout"], *record["children"])}
+
+    def foreign_connector(ledger, resource):
+        # Connection state is shared across repositories. Both independent
+        # ownership observations must identify an unrelated route before its
+        # generation can be excluded. A conflicting selected checkout blocks.
+        if (ledger.parent in card_roots or resource.get("kind") not in ("supervisor", "forward")
+                or resource.get("owner") != str(ledger.parent) or resource.get("scope") != str(ledger.parent)):
+            return False
+        checkout = resource.get("checkout")
+        if not isinstance(checkout, str) or not Path(checkout).is_absolute() or checkout in owned_checkouts:
+            return False
+        try:
+            connection = runtime.read_record(ledger.parent / "connection.json")
+            context = connection.get("confirmation", {}).get("context", {})
+            repository = context.get("repository")
+            host = context.get("host")
+            if (connection.get("task") != record["card"] or not isinstance(repository, str)
+                    or not Path(repository).is_absolute() or repository == record["repository"]["git_common_dir"]
+                    or not isinstance(host, str) or not host):
+                return False
+            if host == socket.gethostname():
+                common = _out(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                if str(Path(common).resolve(strict=True)) != repository:
+                    return False
+            # Match a live registration to the independently confirmed route;
+            # a verified absent generation remains historical evidence there.
+            result = runtime.reconcile(ledger / (resource["id"] + ".json"), scope=ledger.parent)
+            if result["resource"] != resource:
+                return False
+            if result["state"] == "absent":
+                return True
+            field = "pid" if resource["kind"] == "forward" else "supervisor_pid"
+            return (result["state"] == "running" and connection.get(field) == resource["process"]["pid"]
+                    and (resource["kind"] != "forward" or connection.get("local_port") == resource["port"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            return False
+
     for ledger in sorted(ledgers):
         observed = set()
         for path in runtime.entries(ledger):
             observed.add(path)
             try:
                 resource = runtime.read_record(path)
-                if resource.get("task") != record["card"]:
+                if resource.get("task") != record["card"] or foreign_connector(ledger, resource):
                     continue
                 item = _artifact({"kind": "runtime_process", "identity": str(path),
                                   "runtime_sha256": runtime.digest(resource), "runtime_kind": resource["kind"]})
@@ -542,7 +581,8 @@ def runtime_inventory(control_checkout, registry, flight):
         for generation in runtime.launch_dispositions(ledger, ledger.parent, None, observed):
             resource = generation.get("intent") or generation.get("resource")
             if resource is not None and resource.get("task") == record["card"]:
-                rows.append(generation)
+                if not foreign_connector(ledger, resource):
+                    rows.append(generation)
             elif resource is None and ledger.parent in card_roots:
                 rows.append(generation)
     # Pre-registration cards and forwards still need disposition. A legacy PID

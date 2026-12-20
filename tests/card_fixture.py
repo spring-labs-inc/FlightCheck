@@ -57,18 +57,35 @@ def verify_runtime_fixture(root):
     # A nested compatibility fixture may intentionally clear the inherited
     # qualification environment. Its own private registration still applies.
     local_results = []
+    observed_ledgers = {}
+
+    def local_ledgers():
+        current = {}
+        for ledger in root.rglob("runtime-resources"):
+            if external and ledger == Path(external):
+                continue
+            if ledger.is_symlink() or not ledger.is_dir() or ledger != ledger.resolve():
+                raise AssertionError(f"Runtime teardown could not be verified; retained {root}: invalid local ledger {ledger}")
+            identity = runtime.owner_identity(ledger)
+            if ledger in observed_ledgers and observed_ledgers[ledger] != identity:
+                raise AssertionError(f"Runtime teardown could not be verified; retained {root}: replaced local ledger {ledger}")
+            current[ledger] = identity
+        if observed_ledgers.keys() - current.keys():
+            raise AssertionError(f"Runtime teardown could not be verified; retained {root}: local ledger disappeared")
+        observed_ledgers.update(current)
+        return sorted(current)
+
     for _ in range(3):
-        ledgers = [ledger for ledger in root.rglob("runtime-resources")
-                   if ledger.is_dir() and not ledger.is_symlink() and (not external or ledger != Path(external))]
+        ledgers = local_ledgers()
         if not ledgers:
             break
         local_results = [row for ledger in ledgers
                          for row in runtime.reconcile_scope(ledger, scope=ledger.parent, stop=True)]
         # Other fixture-owned producer ledgers can be stopped later in the
         # first pass. Recheck the complete local inventory before removing it.
-        final = [row for ledger in root.rglob("runtime-resources") if ledger.is_dir() and not ledger.is_symlink()
-                 and (not external or ledger != Path(external))
+        final = [row for ledger in local_ledgers()
                  for row in runtime.reconcile_scope(ledger, scope=ledger.parent, stop=True)]
+        local_ledgers()  # Recheck the exact observed directories before disposal.
         local_results = final
         if all(row["state"] == "absent" for row in final):
             break

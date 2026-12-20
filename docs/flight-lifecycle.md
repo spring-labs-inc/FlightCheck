@@ -248,8 +248,10 @@ until its exact disposition is observed. The controller rechecks the complete
 original ledger inventory and terminal dispositions immediately before scratch
 disposal, and retains that final observation. An unmatched detached launch
 reservation, missing ledger, changed scratch, or live/unverified worker prevents
-verified teardown. An
-unresolved teardown fails qualification and retains the scratch for recovery.
+verified teardown. A compatibility fixture's own local ledger must also remain
+an exact directory through its final scan. A missing, replaced or linked ledger
+prevents disposal. An unresolved teardown fails qualification and retains the
+scratch for recovery.
 Older qualification receipts retain their historical format.
 
 Use the normal lifecycle inventory from stable same-clone control:
@@ -264,7 +266,10 @@ their generation digests in the existing owner cleanup or retention inventory.
 A valid grant and verified delivery remain required for normal `apply`. Stop
 publishers and connector supervisors before their associated listeners or
 forwards, verify disposal, and preserve the private records, snapshots and
-required evidence. A missing, replaced or out-of-grant runtime remains
+required evidence. Registered connectors in shared connection state are scoped
+by the recorded checkout and independently confirmed repository; a demonstrably
+foreign route is excluded from the selected inventory. Conflicting ownership
+still prevents cleanup. A missing, replaced or out-of-grant runtime remains
 unresolved. A legacy observation is covered by a registered resource only when
 the actual running generation, owner, kind and endpoint agree. A terminal
 registration cannot hide a live replacement that reuses its PID. An occupied
