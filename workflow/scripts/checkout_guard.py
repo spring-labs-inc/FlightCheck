@@ -506,6 +506,18 @@ def _execution_policy(record, state, policy):
     if state.get("branch"):
         names.add(state["branch"])
     for item in record.get("cleanup", {}).get("inventory", []):
+        if not isinstance(item, dict):
+            return None
+        if item.get("kind") == "runtime_process":
+            # A normalized runtime generation adds no Git branch scope. Its
+            # ownership and disposal authorization remain lifecycle checks.
+            from flight_lifecycle import _artifact
+            try:
+                if _artifact(item) != item:
+                    return None
+            except (TypeError, ValueError):
+                return None
+            continue
         if item.get("kind") not in ("worktree", "local_branch", "remote_branch"):
             return None
         if item.get("kind") in ("local_branch", "remote_branch"):

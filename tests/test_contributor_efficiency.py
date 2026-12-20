@@ -411,6 +411,86 @@ print(json.dumps(rows))
             self.assertFalse(result['cleanup_authorized'])
             self.assertIn('Registry repository fixture/other conflicts with origin fixture/repo', result['reason'])
 
+    def test_runtime_cleanup_registration_preserves_check_reuse(self):
+        with self.fixture(runtime_cleanup=True):
+            self.transport()
+            path = self.worktree(self.area / 'selected', 'topic')
+            evidence = self.area / 'recorded-checks'
+            policy = {'code_review': False, 'detailed_evidence': False, 'evidence_review': False}
+            self.configure(path, review_policy=policy, evidence_dir=str(evidence))
+            self.adopt(path)
+            life = self.feature('flight_lifecycle')
+            helper = self.module('capture_check')
+            candidate = self.git(path, 'rev-parse', 'HEAD')
+            inputs = [path / 'existing.txt']
+            result, _ = self._record(path, 'runtime-policy', inputs, dependencies=None)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            run = evidence / json.loads((evidence / 'gate-runtime-policy.json').read_text())
+            receipt = json.loads((run / 'run.json').read_text())
+            before = receipt['checkout_context_after']
+            (evidence / 'candidate.diff').write_text('Fixture landing')
+            task = evidence / 'task.json'
+            task.write_text(json.dumps({
+                'scope': 'Fixture runtime cleanup registration', 'candidate': candidate,
+                'saved_candidate': candidate, 'review_policy': policy,
+                'plan': {'complete': True}, 'preview': {'applicable': False, 'reason': 'Non-UI fixture'},
+                'checkout_binding': before['checkout_binding'],
+                'gates': [{'id': 'runtime-policy', 'phase': 'cheap', 'request': receipt['request']}],
+                'acceptance': [{'id': 'fixture', 'kind': 'policy', 'description': 'Fixture check passes',
+                    'proofs': [{'kind': 'check', 'gate': 'runtime-policy', 'assertion': 'Native fixture check passes'}]}],
+                'diff': 'candidate.diff', 'delivery': 'Fixture landing',
+                'resume_state': {'phase': 'awaiting_disposition', 'pending_work': False,
+                                 'pending_decisions': False, 'active_processes': False},
+            }))
+
+            def handoff(mode):
+                outcome = subprocess.run([sys.executable, '-B', str(PRODUCT / 'workflow/scripts/handoff.py'),
+                    mode, '--task', str(task), '--evidence-dir', str(evidence)], cwd=path,
+                    env=self.env, capture_output=True, text=True, timeout=45)
+                self.assertEqual(outcome.returncode, 0, outcome.stdout + outcome.stderr)
+                return json.loads(outcome.stdout)
+
+            self.assertTrue(handoff('preflight')['ready'])
+            disposition = handoff('disposition')
+            self.assertEqual(disposition['disposition'], 'CHECKS_PASSED')
+            record = self.registry.get('fixture')
+            owner = self.registry.directory.parent / 'tasks' / record['card']
+            owner.mkdir(parents=True, mode=0o700)
+            runtime = life._runtime_module()
+            local_env = dict(self.env)
+            for name in (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY,
+                         runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION):
+                local_env.pop(name, None)
+            register = ('import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); '
+                        'from runtime_resources import Runtime; '
+                        'Runtime("monitor", sys.argv[2], Path(sys.argv[3]), checkout=sys.argv[4])')
+            subprocess.run([sys.executable, '-B', '-c', register, str(PRODUCT / 'status-card'),
+                            record['card'], str(owner), str(path)], env=local_env, check=True, timeout=10)
+            resource, = life.runtime_inventory(self.root, self.registry, 'fixture')['resources']
+            self.assertEqual(resource['state'], 'absent')
+            runtime_item = resource['artifact']
+            branch = 'refs/heads/topic'
+            decision = {'schema': 1, 'authority': 'owner', 'choice': 'Land and clean up',
+                        'reference': 'Fixture owner grants exact runtime cleanup', 'flight': 'fixture',
+                        'repository': record['repository'], 'target': 'trunk',
+                        'inventory': [{'kind': 'local_branch', 'identity': branch},
+                                      {'kind': 'remote_branch', 'identity': branch, 'remote': 'origin'}, runtime_item]}
+            life.record_landing(self.root, self.registry, 'fixture', decision, validation=disposition)
+            after = self.guard.verify(path, self.registry, 'fixture')
+            self.assertEqual(after['binding_digest'], before['binding_digest'])
+            self.assertTrue(helper.same_checkout(before, after))
+            self.assertEqual(handoff('disposition')['disposition_basis_sha256'], disposition['disposition_basis_sha256'])
+            reused, _ = self._record(path, 'runtime-policy', inputs, dependencies=None)
+            self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+            self.assertIn('Check reused:', reused.stdout)
+            self.assertEqual(json.loads((evidence / 'gate-runtime-policy.json').read_text()), run.name)
+
+            for malformed in (dict(runtime_item, runtime_sha256='invalid'),
+                              {'kind': 'native_operation', 'identity': 'unknown-scope'}):
+                saved = self.registry.get('fixture')
+                saved['cleanup']['inventory'][-1] = malformed
+                self.assertIsNone(self.guard._execution_policy(saved, after['checkout'], after['policy']))
+
     def test_unrelated_policy_preserves_midrun_and_reuse(self):
         with self.fixture():
             path = self.worktree(self.area / 'selected', 'topic'); self.adopt(path)
