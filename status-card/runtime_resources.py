@@ -321,9 +321,10 @@ def reconcile(path, *, scope, stop=False, timeout=5):
     return dict(result, state="unresolved", reason="Registered runtime did not exit after its stop request")
 
 
-def launch_dispositions(ledger, scope, owner_root):
-    """An unregistered detached launch is unresolved unless its direct owner proved exit."""
+def launch_dispositions(ledger, scope, owner_root, observed):
+    """Account for every reservation against the records actually observed this pass."""
     results = []
+    reported = set()
     for path in Path(ledger).glob("*.intent"):
         try:
             intent = read_record(path)
@@ -335,6 +336,10 @@ def launch_dispositions(ledger, scope, owner_root):
             if record.exists():
                 if read_record(record).get("intent_sha256") != digest(intent):
                     raise ValueError("Runtime registration has no matching original launch reservation")
+                if record not in observed:
+                    reported.add(record)
+                    results.append({"intent": intent, "state": "unresolved",
+                                    "reason": "Runtime registered after the observed inventory; reconcile its exact generation"})
                 continue
             try:
                 abandoned = read_record(path.with_suffix(".abandoned"))
@@ -344,6 +349,20 @@ def launch_dispositions(ledger, scope, owner_root):
                 results.append({"intent": intent, "state": "absent", "reason": "Direct owner verified startup exit without registration"})
             else:
                 results.append({"intent": intent, "state": "unresolved", "reason": "Detached launch has no reconciled generation or verified startup exit"})
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
+    # Reobserve records after reservations, including direct registrations that
+    # have no launch intent. A generation missing from the earlier observation
+    # never supplies a terminal disposition simply by appearing in the ledger.
+    for path in entries(ledger):
+        if path in observed or path in reported:
+            continue
+        try:
+            record = read_record(path)
+            if owner_root is not None and not Path(record["owner"]).is_relative_to(Path(owner_root).resolve()):
+                continue
+            results.append({"resource": record, "state": "unresolved",
+                            "reason": "Runtime registration changed during inventory; reconcile its exact generation"})
         except (OSError, ValueError, KeyError, TypeError) as error:
             results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
     return results
@@ -369,7 +388,7 @@ def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
                 seen.add(path)
                 results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
         if not selected:
-            return results + launch_dispositions(ledger, scope, owner_root)
+            return results + launch_dispositions(ledger, scope, owner_root, seen)
         # Stop publishers/supervisors first to prevent replacement listeners.
         for _, _, path in sorted(selected):
             seen.add(path)
@@ -379,4 +398,4 @@ def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
                 results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
     if stop:
         results.append({"state": "unresolved", "reason": "Runtime registration did not settle during teardown"})
-    return results + launch_dispositions(ledger, scope, owner_root)
+    return results + launch_dispositions(ledger, scope, owner_root, seen)

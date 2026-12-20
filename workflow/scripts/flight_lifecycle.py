@@ -514,7 +514,9 @@ def runtime_inventory(control_checkout, registry, flight):
     rows = []
     registered_pids = set()
     for ledger in sorted(ledgers):
+        observed = set()
         for path in runtime.entries(ledger):
+            observed.add(path)
             try:
                 resource = runtime.read_record(path)
                 if resource.get("task") != record["card"]:
@@ -527,11 +529,11 @@ def runtime_inventory(control_checkout, registry, flight):
                 rows.append({"artifact": item, "state": result["state"], "reason": result["reason"]})
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 rows.append({"record": str(path), "state": "unresolved", "reason": str(error)})
-        for generation in runtime.launch_dispositions(ledger, ledger.parent, None):
-            intent = generation.get("intent")
-            if intent is not None and intent.get("task") == record["card"]:
+        for generation in runtime.launch_dispositions(ledger, ledger.parent, None, observed):
+            resource = generation.get("intent") or generation.get("resource")
+            if resource is not None and resource.get("task") == record["card"]:
                 rows.append(generation)
-            elif intent is None and ledger.parent in card_roots:
+            elif resource is None and ledger.parent in card_roots:
                 rows.append(generation)
     # Pre-registration cards and forwards still need disposition. A legacy PID
     # or endpoint is discovery evidence only, never an automatic kill grant.

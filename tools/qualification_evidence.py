@@ -198,7 +198,7 @@ def verify_shard(directory, index, assignment, plugins, inputs, spec_digest, att
     }
 
 
-def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False):
+def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False, settled=False):
     """Verify the original registered-generation disposition for the shard roots."""
     report_path = directory / "runtime-cleanup.json"
     report = read_json(report_path)
@@ -279,6 +279,14 @@ def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False
         if strict:
             require(intents == {path.name for path in ledger.glob("*.intent")},
                     "Runtime cleanup omitted an original detached launch reservation")
+        if settled:
+            final = scope.get("final_observation")
+            require(isinstance(final, list) and all(row.get("state") == "absent" and bool(row.get("reason"))
+                                                    for row in final), "Final runtime settlement is unresolved or unavailable")
+            def generations(rows):
+                return sorted(json.dumps(row.get("resource") or row["intent"], sort_keys=True) for row in rows)
+            require(generations(final) == generations(scope["resources"]),
+                    "Final runtime settlement omitted or changed an original generation")
     return {"sha256": sha256(report_path), "plan_sha256": sha256(directory / "runtime-plan.json"), "resources": len(seen)}
 
 
@@ -335,7 +343,8 @@ def verify(directory):
             "Verified native outcomes do not match independent inventory")
     result = {"coverage": totals, "subtests": dict(subtest_totals), "shards": shards, "identities": len(expected)}
     runtime_policy = inputs["policy"].get("runtime_cleanup")
-    if runtime_policy in ("registered-v1", "registered-v2"):
+    if runtime_policy in ("registered-v1", "registered-v2", "registered-v3"):
         result["runtime_cleanup"] = verify_runtime_cleanup(directory, attempt, inputs["candidate"], [first_root, second_root],
-                                                           strict=runtime_policy == "registered-v2")
+                                                           strict=runtime_policy in ("registered-v2", "registered-v3"),
+                                                           settled=runtime_policy == "registered-v3")
     return result

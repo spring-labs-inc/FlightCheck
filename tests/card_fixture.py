@@ -68,11 +68,11 @@ def verify_runtime_fixture(root):
         # first pass. Recheck the complete local inventory before removing it.
         final = [row for ledger in root.rglob("runtime-resources") if ledger.is_dir() and not ledger.is_symlink()
                  and (not external or ledger != Path(external))
-                 for row in runtime.reconcile_scope(ledger, scope=ledger.parent)]
+                 for row in runtime.reconcile_scope(ledger, scope=ledger.parent, stop=True)]
         local_results = final
         if all(row["state"] == "absent" for row in final):
             break
-    if external and local_results:
+    if external:
         results = runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root)
     results.extend(local_results)
     if external:

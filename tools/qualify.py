@@ -41,7 +41,7 @@ STATE_DIRS = {
 }
 POLICY = {"scope": list(NATIVE_ARGS), "shards": 2, "plugins_auto_loaded": False,
           "serial_workers": True, "git": "independent-clones", "umask": "022",
-          "runtime_cleanup": "registered-v2"}
+          "runtime_cleanup": "registered-v3"}
 
 
 def ambient():
@@ -408,6 +408,19 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
         scopes.append({"scope": str(scope), "resources": results})
     clean = not blockers and all(row["state"] in ("stopped", "absent") for scope in scopes for row in scope["resources"])
     if clean:
+        # All selected producers have been stopped. Recheck the original
+        # retained ledgers before disposal, including their complete generation
+        # inventory, so a late registration cannot inherit another receipt.
+        for name, scope in zip(("c", "1", "2"), scopes):
+            try:
+                final = runtime_resources.reconcile_scope(ledger / name, scope=Path(scope["scope"]))
+                scope["final_observation"] = final
+                if (any(row["state"] != "absent" for row in final)
+                        or sorted(runtime_resources.digest(row.get("resource") or row["intent"]) for row in final)
+                        != sorted(runtime_resources.digest(row.get("resource") or row["intent"]) for row in scope["resources"])):
+                    blockers.append("Runtime generation inventory changed before scratch disposal: " + name)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                blockers.append("Runtime settlement could not be verified: " + name + ": " + str(error))
         fresh_blockers, _ = plan_observation(plan, output, scratch)
         blockers.extend(fresh_blockers)
         clean = not blockers
