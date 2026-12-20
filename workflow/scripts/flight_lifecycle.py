@@ -509,13 +509,17 @@ def runtime_inventory(control_checkout, registry, flight):
     bases = {registry.directory.parent.parent, Path(record["configuration"]["values"]["evidence_dir"]) / "status-card"}
     if os.environ.get("FLIGHTCHECK_STATE_DIR"):
         bases.add(Path(os.environ["FLIGHTCHECK_STATE_DIR"]).resolve())
+    runtime = _runtime_module()
     for base in bases:
-        connection_roots.update(path.parent for path in (base / "connections").glob("*/connection.json"))
-        ledgers.update((base / "connections").glob("*/runtime-resources"))
+        connections = base / "connections"
+        connection_roots.update(path.parent for path in connections.glob("*/connection.json"))
+        # A durable binding can survive the loss of both the mutable route
+        # metadata and its runtime ledger. Discover it independently.
+        connection_roots.update(path.parent for path in connections.glob("*/" + runtime.LOCAL_LEDGER_BINDING))
+        ledgers.update(connections.glob("*/runtime-resources"))
     ledgers.update(owner / "runtime-resources" for owner in connection_roots)
     if not any(ledger.exists() for ledger in ledgers) and not any(root.exists() for root in card_roots) and not connection_roots:
         return {"flight": flight, "resources": [], "authority": "no registered local card runtime"}
-    runtime = _runtime_module()
     if any(other["flight"] != flight and other.get("card") == record["card"]
            and other["repository"] == record["repository"] and other["lifecycle"]["state"] != "closed"
            for other in state["records"]):

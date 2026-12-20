@@ -441,6 +441,11 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
             blockers.append("Local fixture runtime teardown unresolved: " + local["scope"])
             blockers.extend(local["blockers"])
     clean = not blockers and all(row["state"] in ("stopped", "absent") for scope in scopes for row in scope["resources"])
+    report = {"schema": 1, "attempt": attempt, "scratch": str(scratch), "scopes": scopes,
+              "local_scopes": local_scopes, "workers": workers, "blockers": blockers, "clean": clean,
+              "scratch_disposition": "pending" if clean else "retained"}
+    report_path = output / report_name
+    write_json(report_path, report)
     if clean:
         # All selected producers have been stopped. Recheck the original
         # retained ledgers before disposal, including their complete generation
@@ -460,14 +465,16 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
             if not final["clean"] or local_scope_generation_proof(local) != local_scope_generation_proof(final):
                 blockers.append("Local fixture runtime inventory changed before scratch disposal: " + local["scope"])
                 blockers.extend(final["blockers"])
+        # Publication of the pending receipt is itself an interruption point.
+        # Reobserve every prepared original scope at the disposal boundary.
         fresh_blockers, _ = plan_observation(plan, output, scratch)
         blockers.extend(fresh_blockers)
+        if not scratch.exists() and not verified_prior_removal(plan, output):
+            blockers.append("Original runtime scratch disappeared before verified disposal")
         clean = not blockers
-    report = {"schema": 1, "attempt": attempt, "scratch": str(scratch), "scopes": scopes,
-              "local_scopes": local_scopes, "workers": workers, "blockers": blockers, "clean": clean,
-              "scratch_disposition": "pending" if clean else "retained"}
-    report_path = output / report_name
-    write_json(report_path, report)
+        if not clean:
+            report.update(clean=False, scratch_disposition="retained")
+            write_json(report_path, report)
     if clean:
         if scratch.exists():
             if directory_identity(scratch) != plan["scratch_identity"]:
