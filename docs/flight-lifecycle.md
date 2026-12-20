@@ -229,7 +229,11 @@ For merge, squash and rebase delivery, every source-changed path must have the
 required blob, mode or deletion at that integration commit. The integration commit
 must remain reachable from the currently observed target. Unrelated or later
 legitimate target edits do not undo historical integration; new source-branch work
-blocks cleanup. An ancestry count, patch-id, pushed label or whole-tree comparison
+blocks cleanup. For a normal two-parent provider merge with the delivered source
+as its second parent, FlightCheck verifies the reviewed source delta from the
+unique merge base with the first parent. That base must descend from the original
+flight pin, which remains recorded separately. Other merge shapes retain the
+original pinned-base preservation check. An ancestry count, patch-id, pushed label or whole-tree comparison
 alone cannot establish this proof. A missing upstream or deleted remote branch
 must not defeat otherwise proven integration. Missing objects or uncertain proof
 remain concrete blockers; the observer never fetches them automatically.
@@ -372,6 +376,39 @@ while the artifacts still exist. It then records the frozen scope and owner
 intent together and returns the amendment ID for `reconcile-owner`. Preparation
 performs no removal. Registry release requires the actual owner result, fresh
 absence of the approved artifacts, and the original owner decision reference.
+
+### Owner closeout of a synthetic test-only baseline
+
+An explicitly test-only, normally launched, Git-managed synthetic baseline may
+have an unregistered cleanup obligation without a PR delivery. Its original
+source must still be the exact launch pin, contained by the current protected
+default target. The baseline must have no linked issues, PRs, delivery authority,
+children or remote topic. The original private launch proposal, client observation
+and verified receipt must bind the original Registry, Git launch and test-only
+purpose. A separate owner approval is required for its exact local artifacts.
+
+Use `lifecycle prepare-synthetic` from the recorded stable control with the same
+private input options as `prepare-owner`. Its approval scope includes `flight`,
+`repository`, `purpose: "synthetic-test-only"`, `source_base` (original pin),
+`original_disposition` (the original test-only registration wording),
+`worktree` (recorded checkout plus `git_dir`), `topic` (full local ref), `target`
+(protected default branch name), `endpoint`, `directories`, `ignored_files`, and
+`launch`. The latter contains evidence pointers for `proposal`,
+`client_observation` and `receipt`. Supply the external safe-leave observation,
+complete recovery and private-file preservation as for the owner removal route.
+For the handoff, supply `test_baseline` in place of `source_acceptance`, a private
+receipt with `schema: 1`, `kind: "test_baseline"`, the exact `flight`,
+`source_head`, `purpose: "synthetic-test-only"`, `verified: true` and `files`
+(evidence pointers). Retain the same `helper_runtime`, `card_history` and
+`private_preservation` receipts.
+
+The preparation freezes only the worktree and exact local topic lease. Leave
+the worker safely, have the owner recheck its original directory, source/ref
+and recorded leases before removing either approved artifact, and report the
+actual result using `reconcile-owner`. `checkout release` requires the original
+synthetic owner decision reference, current verified artifact absence and
+preserved evidence. A synthetic disposition has no PR merge or accepted source
+delivery and confers no remote operation authority.
 
 For manual removal, the result names `schema: 1`, `flight`, the returned
 `amendment`, `method: "owner_cli"`, `native_archive_performed: false`, an
