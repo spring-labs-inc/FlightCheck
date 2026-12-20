@@ -262,26 +262,52 @@ class HistoricalMergeTests(LifecycleCases, unittest.TestCase):
                     )
                     self.assertFalse(report["verified"], report)
 
-        # Exercise the ordinary saved landing path: a provider report assigning
-        # a later same-tree commit to the same merged PR cannot replace the
-        # prior authenticated provider merge in that record.
+        # The ordinary caller must require the exact frozen provider merge
+        # to be an ancestor of the advertised target even when trees match.
         from test_landing_cleanup import LandingCleanupTests
         fixture = LandingCleanupTests(methodName="test_integration")
         self.addCleanup(fixture.doCleanups)
         with fixture.landing_world():
-            original = fixture.merged_for_retention()
-            frozen = original["landing"]["verified_delivery"]
-            exact_merge = frozen["merge_commit"]
-            fixture.git(fixture.root, "commit", "--allow-empty", "-qm", "Equivalent tree, different integration identity")
-            substitute = fixture.git(fixture.root, "rev-parse", "HEAD")
-            self.assertNotEqual(substitute, exact_merge)
-            self.assertEqual(fixture.git(fixture.root, "rev-parse", substitute + "^{tree}"),
-                             fixture.git(fixture.root, "rev-parse", exact_merge + "^{tree}"))
-            fixture.merge = substitute
-            fixture.provider_pr(merged=True)
-            fixture.publish_target()
+            fixture.record_landing(fixture.decision(cleanup=False))
+            fixture.prepare()
+            fixture.integrate(publish_target=False)
+            before = fixture.registry.get("fixture")
+            exact_merge = fixture.merge
+            tree = fixture.git(fixture.root, "rev-parse", exact_merge + "^{tree}")
+            parent = fixture.git(fixture.root, "rev-parse", exact_merge + "^1")
+            unrelated = fixture.git(fixture.root, "commit-tree", tree, "-p", parent,
+                                    "-m", "Matching tree without confirmed merge ancestry")
+            self.assertEqual(fixture.git(fixture.root, "rev-parse", unrelated + "^{tree}"), tree)
+            fixture.run_git(fixture.root, "merge-base", "--is-ancestor", exact_merge, unrelated, expected=1)
+            fixture.git(fixture.root, "push", "--quiet", "origin", unrelated + ":refs/heads/trunk")
             blocked = fixture.finish()
             self.assertFalse(blocked["complete"], blocked)
-            self.assertIn("Verified delivery differs from the already recorded merge", blocked["blockers"])
+            self.assertIn("Actual target no longer contains the pinned integration commit", blocked["blockers"])
+            self.assertEqual(fixture.registry.get("fixture"), before)
+            self.assertEqual(before["cleanup"]["operations"], [])
+            self.assertTrue(fixture.source.is_dir())
+
+            # A same-tree descendant of both commits can advance the actual
+            # remote by fast-forward, preserving the fixed provider merge.
+            descendant = fixture.git(fixture.root, "commit-tree", tree, "-p", exact_merge, "-p", unrelated,
+                                     "-m", "Same tree with confirmed merge ancestry")
+            fixture.run_git(fixture.root, "merge-base", "--is-ancestor", exact_merge, descendant)
+            self.assertEqual(fixture.git(fixture.root, "rev-parse", descendant + "^{tree}"), tree)
+            fixture.git(fixture.root, "push", "--quiet", "origin", descendant + ":refs/heads/trunk")
+            accepted = fixture.finish()
+            self.assertTrue(accepted["integration"]["verified"], accepted)
+            original = fixture.registry.get("fixture")
+            frozen = original["landing"]["verified_delivery"]
+            self.assertEqual(frozen["merge_commit"], exact_merge)
+            self.assertEqual(frozen["head"], before["landing"]["prepared"]["head"])
+            self.assertEqual(frozen["source_base"], before["landing"]["prepared"]["source_base"])
+
+            # Independently substituting a same-tree descendant as the PR
+            # integration must not replace the previously verified delivery.
+            fixture.merge = descendant
+            fixture.provider_pr(merged=True)
+            changed_provider = fixture.finish()
+            self.assertFalse(changed_provider["complete"], changed_provider)
+            self.assertIn("Verified delivery differs from the already recorded merge", changed_provider["blockers"])
             self.assertEqual(fixture.registry.get("fixture"), original)
             self.assertTrue(fixture.source.is_dir())

@@ -335,3 +335,10 @@ class SyntheticCloseoutTests(DeferredDispositionCases, unittest.TestCase):
             self.assertFalse(self.source.exists())
             for line in self.git_calls.read_text().splitlines()[before:]:
                 self.assertNotIn("push", json.loads(line)["args"])
+
+        procedure = (Path(__file__).resolve().parents[1] / "docs/flight-lifecycle.md").read_text()
+        section = procedure.split("### Owner closeout of a synthetic test-only baseline", 1)[1].split(
+            "For manual removal", 1)[0]
+        self.assertIn("immediately before removing the worktree", section)
+        self.assertIn("After the worktree has\nbeen removed, use the frozen expected OID", section)
+        self.assertNotIn("immediately before either owner action", section)

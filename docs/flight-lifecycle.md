@@ -408,10 +408,13 @@ receipt with `schema: 1`, `kind: "test_baseline"`, the exact `flight`,
 `private_preservation` receipts.
 
 The preparation freezes only the worktree and exact local topic lease. Leave
-the worker safely, then repeat the same preparation with the frozen evidence and
-verify a current safely-left observation immediately before either owner action.
-The owner must check the original directory and ref lease, and use a Git
-compare-and-delete with the exact expected OID for the local branch. Report the
+the worker safely, then repeat the same preparation with the frozen evidence
+and verify a current safely-left observation immediately before removing the worktree.
+Check the original directory and ref lease before removal. After the worktree has
+been removed, use the frozen expected OID for a Git compare-and-delete of the local
+branch. If that lease fails or the worktree is still present, stop and reconcile the
+actual result. Repeating preparation after removal requires the removed directory
+identities and therefore cannot reauthorize the branch action. Report the
 actual result using `reconcile-owner`. `checkout release` requires the original
 synthetic owner decision reference, current verified artifact absence and
 preserved evidence. A synthetic disposition has no PR merge or accepted source
