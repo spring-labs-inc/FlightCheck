@@ -1400,7 +1400,7 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
                         "recorded_identity": obligation["identity"]}
             if kind == "native_operation":
                 identity.update(operation=obligation["identity"], requested_name=obligation.get("requested_name"))
-            elif kind in ("worktree", "external_output"):
+            elif kind in ("worktree", "external_output", "runtime_process"):
                 identity["path"] = obligation["identity"]
             else:
                 identity.update(ref=obligation["identity"], remote=obligation.get("remote"),

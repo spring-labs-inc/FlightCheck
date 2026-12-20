@@ -198,6 +198,50 @@ def verify_shard(directory, index, assignment, plugins, inputs, spec_digest, att
     }
 
 
+def verify_runtime_cleanup(directory, attempt, candidate, roots):
+    """Verify the original registered-generation disposition for the shard roots."""
+    report_path = directory / "runtime-cleanup.json"
+    report = read_json(report_path)
+    bound(report, "runtime cleanup", attempt=attempt, clean=True, scratch_disposition="removed")
+    scratch = Path(report["scratch"])
+    plan = read_json(directory / "runtime-plan.json")
+    bound(plan, "runtime plan", attempt=attempt, candidate=candidate, scratch=str(scratch))
+    require(scratch.is_absolute() and roots == [scratch / "1", scratch / "2"],
+            "Runtime cleanup does not match the verified shard roots")
+    scopes = report.get("scopes")
+    require(isinstance(scopes, list) and len(scopes) == 3,
+            "Runtime cleanup must account for collection and both shards")
+    seen = set()
+    for name, scope in zip(("c", "1", "2"), scopes):
+        expected_scope = scratch / name
+        require(scope.get("scope") == str(expected_scope) and isinstance(scope.get("resources"), list),
+                "Runtime disposition scope differs from the recorded worker")
+        ledger = directory / "runtime-resources" / name
+        require(ledger.is_dir() and not ledger.is_symlink(), "Runtime resource ledger is unavailable")
+        expected_files = {path.name for path in ledger.glob("*.json")}
+        actual_files = set()
+        for row in scope["resources"]:
+            require(row.get("state") in ("stopped", "absent") and bool(row.get("reason")),
+                    "Unresolved registered runtime resource")
+            record = row.get("resource")
+            require(isinstance(record, dict) and record.get("scope") == str(expected_scope)
+                    and Path(record["owner"]).is_relative_to(expected_scope), "Runtime resource owner differs")
+            identifier = record["id"]
+            require(isinstance(identifier, str) and len(identifier) == 32
+                    and all(char in "0123456789abcdef" for char in identifier) and identifier not in seen,
+                    "Unrecognized or duplicate runtime resource generation")
+            seen.add(identifier)
+            filename = identifier + ".json"
+            actual_files.add(filename)
+            require(read_json(ledger / filename) == record, "Original runtime record changed")
+            outcome = read_json(ledger / (identifier + ".outcome"))
+            record_digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+            require(outcome == {"record_sha256": record_digest, "state": "verified_absent"},
+                    "Runtime generation has no verified absence receipt")
+        require(actual_files == expected_files, "Runtime cleanup omitted or invented registered resources")
+    return {"sha256": sha256(report_path), "plan_sha256": sha256(directory / "runtime-plan.json"), "resources": len(seen)}
+
+
 def verify(directory):
     """Recompute the governing result directly from retained native evidence."""
     directory = Path(directory)
@@ -249,4 +293,7 @@ def verify(directory):
         nodes.sort()
     require({node for nodes in totals.values() for node in nodes} == expected,
             "Verified native outcomes do not match independent inventory")
-    return {"coverage": totals, "subtests": dict(subtest_totals), "shards": shards, "identities": len(expected)}
+    result = {"coverage": totals, "subtests": dict(subtest_totals), "shards": shards, "identities": len(expected)}
+    if inputs["policy"].get("runtime_cleanup") == "registered-v1":
+        result["runtime_cleanup"] = verify_runtime_cleanup(directory, attempt, inputs["candidate"], [first_root, second_root])
+    return result

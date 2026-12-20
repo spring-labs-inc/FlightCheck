@@ -168,7 +168,7 @@ def retained_artifacts(record):
         row = copy.deepcopy(original)
         text(row.get("id"), "retained artifact id")
         text(row.get("identity"), "retained artifact identity")
-        if row.get("kind") not in ("worktree", "local_branch", "remote_branch", "native_operation", "external_output"):
+        if row.get("kind") not in ("worktree", "local_branch", "remote_branch", "native_operation", "external_output", "runtime_process"):
             raise AssociationError("Retained artifact kind is unsupported")
         if row.get("operation_state") not in ("blocked", "failed", "unknown"):
             raise AssociationError("Retained operation outcome must remain blocked, failed or unknown")
@@ -217,7 +217,7 @@ def retained_artifacts(record):
             values = reservations.setdefault(key, [])
             if not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() or "\0" in value for value in values):
                 raise AssociationError("Retained reservation identities must be explicit strings")
-        if row["kind"] == "external_output":
+        if row["kind"] in ("external_output", "runtime_process"):
             reservations["paths"] = sorted(set([*reservations["paths"], row["identity"]]))
         elif row["kind"] == "worktree":
             reservations["paths"] = sorted(set([*reservations["paths"], row["identity"]]))

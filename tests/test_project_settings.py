@@ -196,7 +196,7 @@ class ProjectSettingsTests(CheckoutCases, unittest.TestCase):
             self.assertEqual(self.registry.path.read_bytes(), raw)
 
     def test_project_session_without_flight_and_inherited_main_tracker(self):
-        with self.config_fixture() as (area, root, engine, installed, cli, supplied):
+        with self.config_fixture(runtime_cleanup=True) as (area, root, engine, installed, cli, supplied):
             from flightcheck_cli import settings
             service = settings.Settings(engine, root, reference='Owner authorizes project settings')
             self.assertEqual(service.read()['status'], 'configuration')
@@ -237,9 +237,8 @@ class ProjectSettingsTests(CheckoutCases, unittest.TestCase):
                 self.assertEqual(json.loads(again.stdout)['endpoint'], publication['endpoint'])
                 connection.close()
             finally:
-                # This fixture owns only the listener it just launched. No inherited
-                # artifact, worker, reservation or client process is touched.
-                os.kill(endpoint['pid'], signal.SIGTERM)
+                from card_fixture import verify_runtime_fixture
+                verify_runtime_fixture(area)
             with settings.project_server(service, PRODUCT / 'status-card') as server:
                 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                 try:

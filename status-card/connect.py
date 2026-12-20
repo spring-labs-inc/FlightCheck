@@ -614,12 +614,12 @@ RECOVERY_ATTEMPTS = 3
 RECOVERY_DEADLINE = 15
 
 
-def stop_child(process):
+def stop_child(process, timeout=7):
     # A saved PID is never an ownership handle. Only this runtime's child is.
     if process is not None and process.poll() is None:
         process.terminate()
         try:
-            process.wait(timeout=3)
+            process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=3)
@@ -641,16 +641,61 @@ def release_forward(args, process):
 
 
 def start_forward(args, directory, local_port, remote_port):
+    from runtime_resources import GENERATION, await_registration
     forward = f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}"
-    with (directory / "ssh.log").open("ab") as log:
-        return subprocess.Popen(
-            ["ssh", "-N", "-T", "-S", "none", "-o", "ControlMaster=no",
-             "-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no",
-             "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-             "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
-             "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-             "-L", forward, "--", args.ssh], stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+    command = ["ssh", "-N", "-T", "-S", "none", "-o", "ControlMaster=no",
+               "-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no",
+               "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+               "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
+               "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+               "-L", forward, "--", args.ssh]
+    generation = uuid.uuid4().hex
+    environment = dict(os.environ, **{GENERATION: generation})
+    # The independent forward owner keeps the actual SSH child handle even
+    # when its route supervisor ends or is interrupted.
+    fd, request = tempfile.mkstemp(prefix="forward-", suffix=".json", dir=directory)
+    with os.fdopen(fd, "w") as stream:
+        json.dump({"command": command, "port": local_port, "task": getattr(args, "task", None) or "project-settings",
+                   "checkout": args.checkout}, stream)
+    try:
+        with (directory / "ssh.log").open("ab") as log:
+            process = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--own-forward", request],
+                                       env=environment, stdin=subprocess.DEVNULL, stdout=log,
+                                       stderr=log, start_new_session=True)
+        try:
+            await_registration(process, directory, "forward", generation)
+        except BaseException:
+            stop_child(process)
+            raise
+        return process
+    finally:
+        Path(request).unlink(missing_ok=True)
+
+
+def own_forward(request):
+    from runtime_resources import GENERATION, Runtime
+    request = Path(request)
+    data = json.loads(request.read_text())
+    request.unlink(missing_ok=True)
+    child = None
+
+    def interrupted(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    try:
+        environment = dict(os.environ)
+        environment.pop(GENERATION, None)
+        child = subprocess.Popen(data["command"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 env=environment)
+        resource = Runtime("forward", data["task"], request.parent, port=data["port"],
+                           checkout=data["checkout"], child_process=child)
+        while child.poll() is None and not resource.stop_requested():
+            time.sleep(.05)
+        return child.returncode or 0
+    finally:
+        stop_child(child, timeout=3)
 
 
 class RouteMismatch(ValueError):
@@ -1328,7 +1373,7 @@ def bind_helpers(directory):
     # Installed CLI source is materialized in a temporary directory. Bind only
     # the imported Python helpers privately so later bounded probes survive
     # that directory disappearing; this is not a project installation.
-    names = ("connect.py", "maintainer.py", "task_status.py", "task_details.py", "settings_opener.py", "task_tab.py")
+    names = ("connect.py", "maintainer.py", "task_status.py", "task_details.py", "settings_opener.py", "task_tab.py", "runtime_resources.py")
     sources = {name: Path(__file__).with_name(name).read_bytes() for name in names}
     identity = hashlib.sha256(json.dumps({name: hashlib.sha256(body).hexdigest()
                                          for name, body in sources.items()}, sort_keys=True).encode()).hexdigest()
@@ -1397,14 +1442,37 @@ def connect(args, *, resolved=False):
 
 
 def internal_main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--own-forward":
+        return own_forward(sys.argv[2])
     if len(sys.argv) == 3 and sys.argv[1] == "--supervise":
-        args = argparse.Namespace(**json.loads(Path(sys.argv[2]).read_text()))
-        Path(sys.argv[2]).unlink(missing_ok=True)
+        from runtime_resources import Runtime
+        request = Path(sys.argv[2])
+        args = argparse.Namespace(**json.loads(request.read_text()))
+        request.unlink(missing_ok=True)
+        resource = Runtime("supervisor", getattr(args, "task", None) or "project-settings",
+                           request.parent, checkout=args.checkout)
+        stopped = threading.Event()
+
         def interrupted(signum, frame):
             raise SystemExit(0)
+
+        def watch_stop():
+            while not stopped.wait(.1):
+                if resource.stop_requested():
+                    # Only this process signals itself; the existing finally
+                    # path releases its own SSH child using the live handle.
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
+
         signal.signal(signal.SIGTERM, interrupted)
         signal.signal(signal.SIGINT, interrupted)
-        return supervise(args)
+        watcher = threading.Thread(target=watch_stop, daemon=True)
+        watcher.start()
+        try:
+            return supervise(args)
+        finally:
+            stopped.set()
+            watcher.join()
     if len(sys.argv) == 4 and sys.argv[1] == "--probe-forward":
         from http.client import HTTPConnection
         connection = HTTPConnection("127.0.0.1", port(sys.argv[2]), timeout=.75)

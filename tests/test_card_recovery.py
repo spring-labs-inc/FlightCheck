@@ -37,7 +37,7 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
     @contextlib.contextmanager
     def flight(self, execution="local", prepare=True, legacy_helper=False, installed_settings=False,
                settings_enabled=True, work_links=True):
-        with self.fixture():
+        with self.fixture(runtime_cleanup=True):
             # Every fixture owns its clone index, Registry, state and services.
             # No test reads or changes the contributor's private default index.
             self.env.update(XDG_STATE_HOME=str(self.area / "xdg"))
@@ -131,33 +131,10 @@ class CardRecoveryTests(CheckoutCases, unittest.TestCase):
         with (self.area / "ssh-probes.lock").open("rb") as probes:
             fcntl.flock(probes, fcntl.LOCK_EX)
 
-        # Stop supervisors before producers/listeners so no owned watchdog can
-        # recreate resources while TemporaryDirectory removes fixture files.
-        records = []
-        for path in self.area.rglob("connection.json"):
-            try:
-                records.append(json.loads(path.read_text()))
-            except (OSError, ValueError):
-                pass
-        for row in records:
-            self.stop_owned_pid(row.get("supervisor_pid"))
-        for path in self.area.rglob("monitor.json"):
-            try:
-                self.stop_owned_pid(json.loads(path.read_text()).get("pid"))
-            except (OSError, ValueError):
-                pass
-        for row in records:
-            self.stop_owned_pid(row.get("pid"))
-        if hasattr(self, "ssh_records") and self.ssh_records.exists():
-            for line in self.ssh_records.read_text().splitlines():
-                row = json.loads(line)
-                if "-N" in row["args"]:
-                    self.stop_owned_pid(row["pid"])
-        for path in self.area.rglob("endpoint.json"):
-            try:
-                self.stop_owned_pid(json.loads(path.read_text()).get("pid"))
-            except (OSError, ValueError):
-                pass
+        # The registered supervisor, forward and task generations are selected
+        # only within this fixture's private ownership scope.
+        from card_fixture import verify_runtime_fixture
+        verify_runtime_fixture(self.area)
 
     def stop_owned_pid(self, pid):
         if not isinstance(pid, int):

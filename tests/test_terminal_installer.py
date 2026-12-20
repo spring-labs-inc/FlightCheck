@@ -73,9 +73,9 @@ class TerminalInstallerTests(unittest.TestCase):
             raise AssertionError(r.stdout + r.stderr)
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="terminal-project-")
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name).resolve()
+        from card_fixture import cleanup_runtime_fixture
+        self.root = Path(tempfile.mkdtemp(prefix="terminal-project-")).resolve()
+        self.addCleanup(cleanup_runtime_fixture, self.root)
         self.project = self.root / "project"
         self.project.mkdir()
         self.environ = dict(self.env, FLIGHTCHECK_INSTALLER_STATE_DIR=str(self.root / "private-state"))

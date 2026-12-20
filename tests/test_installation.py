@@ -23,9 +23,9 @@ from card_fixture import initialized_details
 
 class InstallationTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        from card_fixture import cleanup_runtime_fixture
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(cleanup_runtime_fixture, self.root)
         self.source = self.root / "source"
         self.target = self.root / "project"
         self.source.mkdir()

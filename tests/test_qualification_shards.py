@@ -22,7 +22,7 @@ SCOPE = "Comprehensive standalone exact-inventory two-shard qualification"
 ARTIFACTS = [
     "coverage.json", "spec.json", "manifest.json", "collection.json", "collection.log",
     "shard-1.json", "shard-1-phases.json", "shard-1.log",
-    "shard-2.json", "shard-2-phases.json", "shard-2.log", "aggregate.json",
+    "shard-2.json", "shard-2-phases.json", "shard-2.log", "aggregate.json", "runtime-cleanup.json", "runtime-plan.json",
 ]
 
 
@@ -62,6 +62,8 @@ def create_candidate(area, source, files=None, *, transform_runner=None):
     for name in ("qualify.py", "qualification_worker.py", "qualification_evidence.py",
                  "qualification_timings.json"):
         shutil.copy2(PRODUCT / "tools" / name, repo / "tools" / name)
+    (repo / "status-card").mkdir()
+    shutil.copy2(PRODUCT / "status-card/runtime_resources.py", repo / "status-card/runtime_resources.py")
     shutil.copytree(PRODUCT / "workflow/scripts", repo / "workflow/scripts",
                     ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(PRODUCT / "requirements.dev.txt", repo)
@@ -376,8 +378,8 @@ import hashlib, json, subprocess, sys
 from pathlib import Path
 
 selected = Path(Path(sys.argv[1]).read_text())
-inputs = {file.name: hashlib.sha256(file.read_bytes()).hexdigest()
-          for file in sorted(selected.iterdir()) if file.is_file()}
+inputs = {str(file.relative_to(selected)): hashlib.sha256(file.read_bytes()).hexdigest()
+          for file in sorted(selected.rglob("*")) if file.is_file()}
 print(json.dumps({"candidate": subprocess.check_output(["git", "rev-parse", "HEAD"],
       text=True).strip(), "selected_pair": str(selected), "inputs": inputs}, sort_keys=True))
 """
@@ -445,15 +447,15 @@ def test_native_nonoverlap_rejected(tmp_path, verifier):
 
     def serial_schedule(source):
         overlap = (
-            "            jobs = [(scratch, children.start(*invocation)) for scratch, invocation in plans]\n"
-            "            children.wait([job for _, job in jobs])"
+            "                jobs = [(scratch, children.start(*invocation)) for scratch, invocation in plans]\n"
+            "                children.wait([job for _, job in jobs])"
         )
         sequential = (
-            "            jobs = []\n"
-            "            for scratch, invocation in plans:\n"
-            "                job = children.start(*invocation)\n"
-            "                children.wait([job])\n"
-            "                jobs.append((scratch, job))"
+            "                jobs = []\n"
+            "                for scratch, invocation in plans:\n"
+            "                    job = children.start(*invocation)\n"
+            "                    children.wait([job])\n"
+            "                    jobs.append((scratch, job))"
         )
         assert source.count(overlap) == 1
         return source.replace(overlap, sequential)

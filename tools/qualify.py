@@ -18,6 +18,9 @@ import uuid
 
 from qualification_evidence import partition, read_json, sha256, verify, write_json
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "status-card"))
+import runtime_resources
+
 NATIVE_ARGS = ("-v", "-p", "no:cacheprovider", "--durations=0", "tests")
 SOURCES = ("tests", "workflow/tests")
 GATE = "contributor-suite"
@@ -25,7 +28,7 @@ SCOPE = "Comprehensive standalone exact-inventory two-shard qualification"
 ARTIFACTS = (
     "coverage.json", "spec.json", "manifest.json", "collection.json", "collection.log",
     "shard-1.json", "shard-1-phases.json", "shard-1.log",
-    "shard-2.json", "shard-2-phases.json", "shard-2.log", "aggregate.json",
+    "shard-2.json", "shard-2-phases.json", "shard-2.log", "aggregate.json", "runtime-cleanup.json", "runtime-plan.json",
 )
 INHERITED = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
@@ -37,7 +40,8 @@ STATE_DIRS = {
     "PIPX_HOME": "pipx", "PIPX_BIN_DIR": "pipx-bin", "GH_CONFIG_DIR": "gh",
 }
 POLICY = {"scope": list(NATIVE_ARGS), "shards": 2, "plugins_auto_loaded": False,
-          "serial_workers": True, "git": "independent-clones", "umask": "022"}
+          "serial_workers": True, "git": "independent-clones", "umask": "022",
+          "runtime_cleanup": "registered-v1"}
 
 
 def ambient():
@@ -185,6 +189,8 @@ class Children:
 
 def prepare_worker(root, scratch, log, request, shard=None):
     cwd, env = isolated_clone(root, scratch, request["inputs"]["candidate"])
+    ledger = runtime_resources.private_directory(log.parent / "runtime-resources" / scratch.name)
+    env.update({runtime_resources.SCOPE: str(scratch.resolve()), runtime_resources.LEDGER: str(ledger)})
     target = scratch / "request.json"
     write_json(target, request)
     target.chmod(0o400)
@@ -259,6 +265,62 @@ def brief_error(error):
     return " ".join(str(error).split())[:300]
 
 
+def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-cleanup.json"):
+    """Retain a replayable disposal report outside the shard scratch root."""
+    ledger = output / "runtime-resources"
+    scopes = []
+    for name in ("c", "1", "2"):
+        scope = scratch / name
+        results = runtime_resources.reconcile_scope(ledger / name, scope=scope, stop=True)
+        scopes.append({"scope": str(scope), "resources": results})
+    clean = all(row["state"] in ("stopped", "absent") for scope in scopes for row in scope["resources"])
+    report = {"schema": 1, "attempt": attempt, "scratch": str(scratch), "scopes": scopes,
+              "clean": clean, "scratch_disposition": "pending" if clean else "retained"}
+    report_path = output / report_name
+    write_json(report_path, report)
+    if clean:
+        if scratch.exists():
+            shutil.rmtree(scratch)
+            report["scratch_disposition"] = "removed"
+        else:
+            report["scratch_disposition"] = "already_absent"
+        write_json(report_path, report)
+    else:
+        raise ValueError("Registered runtime resources remain unresolved; scratch retained at " + str(scratch))
+    return report
+
+
+def runtime_recovery(root, output, *, resume=False, expected_plan=None):
+    """Preview/retry the original disposable scope without rewriting gate evidence."""
+    plan_path = output / "runtime-plan.json"
+    plan = read_json(plan_path)
+    scratch = Path(plan["scratch"])
+    if (plan.get("schema") != 1 or not scratch.is_absolute() or scratch != scratch.resolve()
+            or not scratch.name.startswith("fc-q-") or plan.get("host") != platform.node()
+            or plan.get("uid") != os.geteuid()
+            or plan.get("common_dir") != git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")):
+        raise ValueError("Qualification runtime plan has invalid scope or host identity")
+    if scratch.exists() and (scratch.stat().st_uid != os.geteuid() or stat.S_IMODE(scratch.stat().st_mode) & 0o077):
+        raise ValueError("Qualification scratch identity is no longer private")
+    controller = plan["controller"]
+    if runtime_resources.process_identity(controller["pid"]) == controller:
+        raise ValueError("Original qualification controller remains active; preserve its runtime")
+    if resume:
+        recorder = output.parent / "run.json"
+        if recorder.exists():
+            receipt = read_json(recorder)
+            if receipt.get("candidate") != plan["candidate"] or receipt.get("cwd") != plan["checkout"]:
+                raise ValueError("Original recorder identity differs from the runtime cleanup plan")
+        if expected_plan != sha256(plan_path):
+            raise ValueError("Retry must name the exact approved original runtime plan digest")
+        # Keep the original recorder/aggregate and previous recovery attempts.
+        return cleanup_runtime_root(output, scratch, plan["attempt"], report_name="runtime-recovery-" + uuid.uuid4().hex + ".json")
+    return {"attempt": plan["attempt"], "scratch": str(scratch), "plan_sha256": sha256(plan_path),
+            "scopes": [{"scope": str(scratch / name), "resources": runtime_resources.reconcile_scope(
+                output / "runtime-resources" / name, scope=scratch / name)} for name in ("c", "1", "2")],
+            "authority": "read-only preview; retry requires the exact approved original plan"}
+
+
 def qualify(root, output, collect_only=False):
     attempt = uuid.uuid4().hex
     began = time.monotonic()
@@ -266,44 +328,66 @@ def qualify(root, output, collect_only=False):
     temp_parent = Path(tempfile.gettempdir()).resolve()
     if temp_parent.is_relative_to(root.resolve()):
         raise ValueError("Native temporary state must be outside the checkout")
-    with Children() as children, tempfile.TemporaryDirectory(prefix="fc-q-", dir=temp_parent) as path:
-        path = Path(path)
-        try:
+    controller = runtime_resources.process_identity(os.getpid())
+    if controller is None:
+        raise ValueError("Qualification controller identity unavailable")
+    path = Path(tempfile.mkdtemp(prefix="fc-q-", dir=temp_parent))
+    write_json(output / "runtime-plan.json", {"schema": 1, "attempt": attempt, "candidate": inputs["candidate"],
+                                              "scratch": str(path), "host": platform.node(), "uid": os.geteuid(),
+                                              "checkout": str(root), "common_dir": git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                                              "controller": controller})
+    children = Children()
+    failure = None
+    try:
+        with children:
             manifest = collect(root, output, path / "c", attempt, inputs, children)
-            if collect_only:
-                print(f"Collected {len(manifest['inventory'])} unique native identities. Evidence: {output}")
-                return 0
-            request_sha = sha256(output / "manifest.json")
-            plans = []
-            for number in (1, 2):
-                scratch = path / str(number)
-                plans.append((scratch, prepare_worker(root, scratch, output / f"shard-{number}.log",
-                                                      manifest, number)))
-            jobs = [(scratch, children.start(*invocation)) for scratch, invocation in plans]
-            children.wait([job for _, job in jobs])
-            for number, (scratch, job) in enumerate(jobs, start=1):
-                shard_receipt(output, scratch, attempt, number, request_sha, job, children.interrupt)
-            if children.interrupt:
-                raise ValueError("Controller was interrupted")
-            if effective_inputs(root) != inputs:
-                raise ValueError("The controller candidate or effective inputs changed during qualification")
-            result = verify(output)
-            write_json(output / "coverage.json", result["coverage"])
-            duration = time.monotonic() - began
-            write_json(output / "aggregate.json", {"schema": 1, "attempt": attempt, "passed": True,
-                                                   "collection_to_aggregate_seconds": duration,
-                                                   "result": result})
-            subtests = sum(result["subtests"].values())
-            print(f"Verified {len(manifest['inventory'])} native identities and {subtests} subtests "
-                  f"in two isolated shards ({duration:.2f}s). Evidence: {output}")
-            return 0
-        except (OSError, ValueError, KeyError, TypeError) as error:
             if not collect_only:
-                write_json(output / "aggregate.json", {"schema": 1, "attempt": attempt, "passed": False,
-                                                       "collection_to_aggregate_seconds": time.monotonic() - began,
-                                                       "error": brief_error(error)})
-            print(f"Qualification blocked. {brief_error(error)}. Evidence: {output}", file=sys.stderr)
-            return 128 + children.interrupt if children.interrupt else 1
+                request_sha = sha256(output / "manifest.json")
+                plans = []
+                for number in (1, 2):
+                    scratch = path / str(number)
+                    plans.append((scratch, prepare_worker(root, scratch, output / f"shard-{number}.log",
+                                                          manifest, number)))
+                jobs = [(scratch, children.start(*invocation)) for scratch, invocation in plans]
+                children.wait([job for _, job in jobs])
+                for number, (scratch, job) in enumerate(jobs, start=1):
+                    shard_receipt(output, scratch, attempt, number, request_sha, job, children.interrupt)
+                if children.interrupt:
+                    raise ValueError("Controller was interrupted")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        failure = error
+    finally:
+        # The Children context has reaped all known workers before disposable
+        # resources are examined. The evidence ledger is outside scratch.
+        try:
+            cleanup_runtime_root(output, path, attempt)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            failure = ValueError(str(failure) + "; " + str(error)) if failure else error
+    try:
+        if failure:
+            raise failure
+        if collect_only:
+            print(f"Collected {len(manifest['inventory'])} unique native identities. Evidence: {output}")
+            return 0
+        if effective_inputs(root) != inputs:
+            raise ValueError("The controller candidate or effective inputs changed during qualification")
+        result = verify(output)
+        write_json(output / "coverage.json", result["coverage"])
+        duration = time.monotonic() - began
+        write_json(output / "aggregate.json", {"schema": 1, "attempt": attempt, "passed": True,
+                                               "collection_to_aggregate_seconds": duration,
+                                               "result": result})
+        subtests = sum(result["subtests"].values())
+        print(f"Verified {len(manifest['inventory'])} native identities and {subtests} subtests "
+              f"in two isolated shards ({duration:.2f}s). Evidence: {output}")
+        return 0
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        if not collect_only:
+            write_json(output / "aggregate.json", {"schema": 1, "attempt": attempt, "passed": False,
+                                                   "collection_to_aggregate_seconds": time.monotonic() - began,
+                                                   "error": brief_error(error)})
+        print(f"Qualification blocked. {brief_error(error)}. Evidence: {output}", file=sys.stderr)
+        return 128 + children.interrupt if children.interrupt else 1
 
 
 def private_directory(path, root, create=False):
@@ -357,12 +441,23 @@ def main():
     mode.add_argument("--collect-only", action="store_true", help="Freeze the same inventory without executing tests")
     mode.add_argument("--fingerprint", action="store_true", help="Report candidate and effective inputs to the recorder")
     mode.add_argument("--verify", type=Path, metavar="REPORTS", help="Independently verify an original reports directory")
+    mode.add_argument("--runtime-preview", type=Path, metavar="REPORTS", help="Read-only interrupted runtime cleanup preview")
+    mode.add_argument("--resume-runtime-cleanup", type=Path, metavar="REPORTS", help="Retry an explicitly approved original disposable runtime scope")
+    parser.add_argument("--runtime-plan-sha256", help="Exact approved original runtime plan digest for cleanup retry")
     args = parser.parse_args()
+    if args.runtime_plan_sha256 is not None and args.resume_runtime_cleanup is None:
+        parser.error("--runtime-plan-sha256 requires --resume-runtime-cleanup")
     if args.job is not None and (args.evidence_dir is None or args.collect_only
-                                 or args.verify is not None or args.fingerprint):
+                                 or args.verify is not None or args.fingerprint or args.runtime_preview is not None
+                                 or args.resume_runtime_cleanup is not None):
         parser.error("--job requires a full qualification with --evidence-dir")
     root = Path.cwd()
     try:
+        if args.runtime_preview is not None or args.resume_runtime_cleanup is not None:
+            output = private_directory(args.runtime_preview or args.resume_runtime_cleanup, root)
+            print(json.dumps(runtime_recovery(root, output, resume=args.resume_runtime_cleanup is not None,
+                                              expected_plan=args.runtime_plan_sha256), indent=2))
+            return 0
         if args.verify is not None:
             result = verify(args.verify)
             aggregate = read_json(args.verify / "aggregate.json")

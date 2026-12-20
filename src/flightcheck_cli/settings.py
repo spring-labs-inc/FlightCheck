@@ -1257,9 +1257,18 @@ def main(argv, engine):
         service.legacy_expires_at = binding.get("expires_at", path.stat().st_mtime + 30 * 60)
         base = Path(engine.__file__).resolve().parent
         assets = base / "status-card" if base.name == ".flightcheck" else base.parent / "status-card"
+        sys.path.insert(0, str(assets))
+        from runtime_resources import Runtime
         with project_server(service, assets) as server:
+            # Project Settings has separate project ownership and is never
+            # selected as a flight task listener. Qualification can still
+            # dispose of its explicitly isolated project fixture.
+            resource = Runtime("project-settings", "project-settings", path.parent,
+                               port=server.server_port, checkout=root)
             tx.atomic(path.parent / "endpoint.json", encoded({"pid": os.getpid(), "port": server.server_port, "route": server.route, "project": service.project}))
-            server.serve_forever()
+            server.timeout = .2
+            while not resource.stop_requested():
+                server.handle_request()
         return 0
     if not args.card_status:
         launched = project_launch(engine, root, args.authorize_local_settings, args.registry)

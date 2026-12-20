@@ -31,14 +31,13 @@ class CardCliTests(unittest.TestCase):
 
     def setUp(self):
         terminal.TerminalInstallerTests.setUp(self)
-        self.addCleanup(self.stop_cards)
+        state = Path(self.values['evidence_dir']) / 'status-card'
+        self.environ['FLIGHTCHECK_STATE_DIR'] = str(state)
+        self.addCleanup(self.stop_cards, state)
 
-    def stop_cards(self):
-        for path in Path(self.values['evidence_dir']).glob('status-card/*/tasks/*/endpoint.json'):
-            try:
-                os.kill(json.loads(path.read_text())['pid'], signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+    def stop_cards(self, state):
+        from card_fixture import verify_runtime_fixture
+        verify_runtime_fixture(state)
 
     def details(self):
         code="import sys;from pathlib import Path;sys.path.insert(0,'.flightcheck/status-card');import maintainer;print(maintainer.candidate(Path('.')))"

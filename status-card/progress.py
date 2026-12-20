@@ -193,10 +193,25 @@ def start_monitor(directory):
         suffix = f"/status-card/progress.py monitor --directory {directory} --token {config['token']}"
         if len(fields) == 2 and fields[0] == str(os.geteuid()) and fields[1].endswith(suffix):
             return
+    from runtime_resources import GENERATION, await_registration
+    generation = uuid.uuid4().hex
+    environment = dict(os.environ, **{GENERATION: generation})
     with (directory / "monitor.log").open("ab") as log:
         child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "monitor",
                                   "--directory", str(directory), "--token", config["token"]],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                                 env=environment)
+    try:
+        await_registration(child, directory, "monitor", generation)
+    except BaseException:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        raise
     config["pid"] = child.pid
     maintainer.write_json(directory / "monitor.json", config)
 
@@ -742,6 +757,12 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
 
 
 def monitor(directory, token):
+    from runtime_resources import Runtime
+    import maintainer
+    config = maintainer.read_json(directory / "monitor.json")
+    if config.get("token") != token:
+        return
+    resource = Runtime("monitor", config["task"], directory, checkout=config.get("checkout"))
     runtime = LeaseClock()
     recovery = ListenerRecovery(directory, token)
     metadata = LinkPreparation()
@@ -765,7 +786,8 @@ def monitor(directory, token):
     heartbeat.start()
     next_tick = time.monotonic()
     try:
-        while not stopped.is_set() and monitor_step(directory, token, probe=False, runtime=runtime, metadata=metadata):
+        while (not stopped.is_set() and not resource.stop_requested()
+               and monitor_step(directory, token, probe=False, runtime=runtime, metadata=metadata)):
             next_tick = max(next_tick + cadence, time.monotonic())
             stopped.wait(max(0, next_tick - time.monotonic()))
     finally:

@@ -1,5 +1,6 @@
 """Truthful complete initialization for disposable active-flight fixtures."""
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -35,3 +36,62 @@ def initialized_details(checkout, path, args, stage="Plan", card_path="status-ca
         details["links_unavailable"].pop(row["kind"], None)
     path.write_text(json.dumps(details))
     return ["--details", str(path), *args]
+
+
+def verify_runtime_fixture(root):
+    """Stop and verify only runtime generations registered for this fixture."""
+    import importlib.util
+    import os
+    from pathlib import Path
+
+    root = Path(root).resolve()
+    product = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1]))
+    spec = importlib.util.spec_from_file_location("fixture_runtime_resources", product / "status-card/runtime_resources.py")
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+    external = os.environ.get(runtime.LEDGER)
+    results = []
+    if external:
+        results.extend(runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root))
+    # A nested compatibility fixture may intentionally clear the inherited
+    # qualification environment. Its own private registration still applies.
+    local_results = []
+    for _ in range(3):
+        ledgers = [ledger for ledger in root.rglob("runtime-resources")
+                   if ledger.is_dir() and not ledger.is_symlink() and (not external or ledger != Path(external))]
+        if not ledgers:
+            break
+        local_results = [row for ledger in ledgers
+                         for row in runtime.reconcile_scope(ledger, scope=ledger.parent, stop=True)]
+        # Other fixture-owned producer ledgers can be stopped later in the
+        # first pass. Recheck the complete local inventory before removing it.
+        final = [row for ledger in root.rglob("runtime-resources") if ledger.is_dir() and not ledger.is_symlink()
+                 and (not external or ledger != Path(external))
+                 for row in runtime.reconcile_scope(ledger, scope=ledger.parent)]
+        local_results = final
+        if all(row["state"] == "absent" for row in final):
+            break
+    if external and local_results:
+        results = runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root)
+    results.extend(local_results)
+    unresolved = [row for row in results if row["state"] not in ("stopped", "absent")]
+    if unresolved:
+        raise AssertionError(f"Runtime teardown could not be verified; retained {root}: {unresolved}")
+    return results
+
+
+def cleanup_runtime_fixture(root):
+    """Preserve the scratch area if verified teardown cannot complete."""
+    import shutil
+    verify_runtime_fixture(root)
+    shutil.rmtree(root)
+
+
+@contextlib.contextmanager
+def owned_fixture_directory(prefix):
+    import tempfile
+    root = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield root
+    finally:
+        cleanup_runtime_fixture(root)

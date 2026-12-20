@@ -221,6 +221,78 @@ A failed or unknown operation may qualify only for expressly approved retention;
 it never becomes successful removal. Merely emitting a native-action request is
 not an attempted cleanup or evidence of an unknown native outcome.
 
+## Runtime ownership and reconciliation
+
+Card listeners, local publishers, browser-machine SSH supervisors and their
+forwards can outlive the process that launched them. New task listeners and
+publishers register a private runtime generation before readiness. The record
+binds the task, owning directory, cleanup scope, host, effective UID, actual
+process identity and the recorded loopback port when applicable. The connection
+supervisor owns its live SSH child handle. Project Settings connections and
+shared discovery watchers have separate project/connection leases and must not
+be inferred to belong to a task merely because they use the same state root.
+
+A task's private `runtime-resources` records and stop/absence receipts are
+retained with its card history. Normal qualification sets a separate explicit
+scope and durable runtime ledger for each collection or shard. Fixture cleanup
+requests the registered generation to exit and checks process and endpoint
+absence before removing its scratch. A private cooperative request addresses one
+generation rather than sending a signal to a saved PID. The qualification
+controller reaps its worker children, verifies all remaining registered resources
+before disposing of the outer scratch, and retains `runtime-plan.json`,
+`runtime-cleanup.json` and the original generation records in its reports.
+Unverified runtime teardown fails qualification and retains the scratch for
+recovery. Older qualification receipts retain their historical format.
+
+Use the normal lifecycle inventory from stable same-clone control:
+
+```sh
+python3 -B setup/install.py lifecycle runtime-inventory --checkout CONTROL \
+  --registry REGISTRY --flight FLIGHT
+```
+
+The inventory is read-only. Include the exact `runtime_process` artifacts and
+their generation digests in the existing owner cleanup or retention inventory.
+A valid grant and verified delivery remain required for normal `apply`. Stop
+publishers and connector supervisors before their associated listeners or
+forwards, verify disposal, and preserve the private records, snapshots and
+required evidence. A missing, replaced or out-of-grant runtime remains
+unresolved. Local cleanup cannot claim a browser-machine SSH resource stopped
+without the actual local connection identity and verified outcome. A retained
+final route requires an explicit retention decision; the retained card snapshot
+and history require no live listener.
+
+An interrupted qualification's original plan remains outside scratch. Inspect
+it without action using `tools/qualify.py --runtime-preview REPORTS`. With the
+exact authorized original plan digest, use `--resume-runtime-cleanup REPORTS
+--runtime-plan-sha256 DIGEST` from the same clone after its original controller
+has exited. Recovery writes separate receipts and never converts the original
+failed or interrupted qualification into a pass.
+
+For older detached fixture listeners, first collect an explicit request list
+with the owning recorded flight, actual PID, task, terminal recorder `run.json`,
+shard number and exact absent shard scratch root. Run
+`lifecycle historical-runtime-preview --inventory REQUESTS` with the normal
+controller, Registry and flight arguments. The preview requires a closed owner,
+original receipt and shard/manifest/native phase/log digest bindings, an exact
+listener command within the absent scratch, and a verified IPv4 loopback
+endpoint owned by that same process. Incomplete ownership, unavailable receipts,
+active/resumable owners and ambiguous endpoints remain unresolved. No process
+name, parent PID or age is alone sufficient. Keep the preview privately.
+
+Historical cleanup is separately authorized by the owner for the exact eligible
+resource IDs and preview digest. Use `lifecycle historical-runtime-apply --plan
+PLAN --decision DECISION --result RESULT` with the normal controller arguments.
+The decision contains `authority: "owner"`, the actual `reference`,
+`plan_sha256` (the canonical JSON digest shown by the preview), and the exact
+approved `resources` IDs. The original grant and receipt persist across retry;
+identity, endpoint and receipt evidence are revalidated before any signal. Linux
+uses a PID-specific process handle when available. Other supported POSIX hosts
+recheck identity immediately before SIGTERM; their native PID signaling has a
+remaining observation-to-signal race, so use this historical path only for
+individually verified, separately approved resources. No broad process sweep or
+escalating signal is performed. Ambiguous results preserve the current owner.
+
 ## Verified disposition inside PR & Merge
 
 Cleanup follows the confirmed actual merge. The observer checks repository,

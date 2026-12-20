@@ -34,9 +34,9 @@ spec.loader.exec_module(capture)
 
 class ProgressTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        from card_fixture import cleanup_runtime_fixture
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(cleanup_runtime_fixture, self.root)
         self.checkout = self.root / "checkout"
         self.checkout.mkdir()
         (self.checkout / "README").write_text("fixture\n")

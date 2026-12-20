@@ -34,9 +34,12 @@ class ConfigurationCases:
         return subprocess.check_output(["git", "--no-optional-locks", "-C", str(root), *args], env=self.config_env, text=True).strip()
 
     @contextlib.contextmanager
-    def config_fixture(self, legacy=False, *, distribution_pin=True):
+    def config_fixture(self, legacy=False, *, distribution_pin=True, runtime_cleanup=False):
         self.assertTrue((PRODUCT / "workflow/scripts/project_config.py").is_file(), "Shared configuration model is required")
-        with tempfile.TemporaryDirectory(prefix="foundation-config-") as tmp:
+        from card_fixture import owned_fixture_directory
+        context = (owned_fixture_directory(prefix="foundation-config-") if runtime_cleanup
+                   else tempfile.TemporaryDirectory(prefix="foundation-config-"))
+        with context as tmp:
             area = Path(tmp).resolve()
             source, root = area / "source", area / "project"
             source.mkdir(); root.mkdir()

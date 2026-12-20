@@ -20,9 +20,9 @@ ROOT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().
 
 class MaintainerCardTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        root = Path(scratch.name)
+        from card_fixture import cleanup_runtime_fixture
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(cleanup_runtime_fixture, root)
         self.checkout = root / "maintainer checkout"
         self.checkout.mkdir()
         self.readme = self.checkout / "README.md"
@@ -96,7 +96,6 @@ class MaintainerCardTests(unittest.TestCase):
         self.readme.write_text("Change made in this turn\n")
         self.assertEqual(self.hook("Stop", "implementation", "Edited.")["decision"], "block")
         footer = self.card()
-        self.addCleanup(self.stop_listener, self.endpoint()["pid"])
         self.assertIn(b"<html", self.request(footer))
         self.assertEqual(json.loads(self.request(footer, "status.json"))["task"], "test-change")
         self.assertEqual(self.hook("Stop", "implementation", "Edited.\n\n" + footer), {})
@@ -119,7 +118,6 @@ class MaintainerCardTests(unittest.TestCase):
     def test_resume_restores_a_stopped_listener_at_the_same_url(self):
         footer = self.card("--summary", "Keep this summary on resume.")
         pid = self.endpoint()["pid"]
-        self.addCleanup(self.stop_listener, pid)
         self.stop_listener(pid)
         route = urlsplit(footer.rsplit("(", 1)[1].rstrip(")"))
         deadline = time.monotonic() + 3
@@ -137,14 +135,12 @@ class MaintainerCardTests(unittest.TestCase):
 
         self.assertEqual(self.card(), footer)
         restarted_pid = self.endpoint()["pid"]
-        self.addCleanup(self.stop_listener, restarted_pid)
         self.assertNotEqual(restarted_pid, pid)
         self.assertEqual(json.loads(self.request(footer, "status.json"))["summary"],
                          "Keep this summary on resume.")
 
     def test_omitted_title_preserves_prepared_heading_under_shared_lock(self):
         footer = self.card()
-        self.addCleanup(self.stop_listener, self.endpoint()["pid"])
         command = [sys.executable, "-B", "status-card/maintainer.py", "card", "--task", "test-change"]
         resumed = subprocess.run(command, cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
@@ -169,12 +165,10 @@ class MaintainerCardTests(unittest.TestCase):
         )
         footer = self.card()
         old = self.endpoint()
-        self.addCleanup(self.stop_listener, old["pid"])
         server.write_text(original)
         legacy.unlink()
         self.assertEqual(self.card(), footer)
         new = self.endpoint()
-        self.addCleanup(self.stop_listener, new["pid"])
         self.assertEqual(new["port"], old["port"])
         self.assertNotEqual(new["pid"], old["pid"])
         self.assertIn("heartbeat_age_seconds", json.loads(self.request(footer, "status.json"))["freshness"])
@@ -184,7 +178,6 @@ class MaintainerCardTests(unittest.TestCase):
         details = self.state.parent / "legacy-details.json"
         details.write_text(json.dumps({"worktree": "old label"}))
         footer = self.card("--details", str(details))
-        self.addCleanup(self.stop_listener, self.endpoint()["pid"])
 
         primary = json.loads(self.request(footer, "status.json"))
         self.assertEqual(primary["branch"], "codex/primary-label")
@@ -227,7 +220,6 @@ class MaintainerCardTests(unittest.TestCase):
         self.run_git("switch", "--detach")
         footer = self.card()
         legacy_pid = self.endpoint()["pid"]
-        self.addCleanup(self.stop_listener, legacy_pid)
         self.assertNotIn("branch", json.loads(self.request(footer, "status.json")))
 
         server.write_text(server_source)
@@ -235,7 +227,6 @@ class MaintainerCardTests(unittest.TestCase):
         self.run_git("switch", "codex/upgrade-label")
         self.assertEqual(self.card(), footer)
         upgraded_pid = self.endpoint()["pid"]
-        self.addCleanup(self.stop_listener, upgraded_pid)
         self.assertNotEqual(upgraded_pid, legacy_pid)
         self.assertEqual(json.loads(self.request(footer, "status.json"))["branch"], "codex/upgrade-label")
         self.assertEqual(self.card(), footer)
@@ -259,14 +250,12 @@ class MaintainerCardTests(unittest.TestCase):
         )
         footer = self.card()
         legacy_pid = self.endpoint()["pid"]
-        self.addCleanup(self.stop_listener, legacy_pid)
         server.write_text(source)
         legacy_source.unlink()
         details = self.state.parent / "activity-details.json"
         details.write_text(json.dumps({"stages": {"Implement": "current"}}))
         self.assertEqual(self.card("--details", str(details)), footer)
         upgraded_pid = self.endpoint()["pid"]
-        self.addCleanup(self.stop_listener, upgraded_pid)
         self.assertNotEqual(upgraded_pid, legacy_pid)
         snapshot = json.loads(self.request(footer, "status.json"))
         self.assertIn("Implement", snapshot["stage_updated_at"])
@@ -289,14 +278,12 @@ class MaintainerCardTests(unittest.TestCase):
         )
         footer = self.card()
         legacy_pid = self.endpoint()["pid"]
-        self.addCleanup(self.stop_listener, legacy_pid)
         server.write_text(source)
         legacy_source.unlink()
         details = self.state.parent / "stage-details.json"
         details.write_text(json.dumps({"stages": {"Plan": "completed", "Implement": "current"}}))
         self.assertEqual(self.card("--details", str(details)), footer)
         upgraded_pid = self.endpoint()["pid"]
-        self.addCleanup(self.stop_listener, upgraded_pid)
         self.assertNotEqual(upgraded_pid, legacy_pid)
         snapshot = json.loads(self.request(footer, "status.json"))
         self.assertEqual(list(snapshot["stages"])[:2], ["Plan", "Interactive UI Approval"])
@@ -305,7 +292,6 @@ class MaintainerCardTests(unittest.TestCase):
         details = self.state.parent / "repair-details.json"
         details.write_text(json.dumps({"stages": {"Final Verdict": "completed", "PR & Merge": "current"}}))
         footer = self.card("--details", str(details))
-        self.addCleanup(self.stop_listener, self.endpoint()["pid"])
         original = json.loads(self.request(footer, "status.json"))
         self.assertEqual(self.card("--details", str(details), "--verdict", "APPROVE",
                                    "--verdict-candidate", original["candidate"]), footer)
