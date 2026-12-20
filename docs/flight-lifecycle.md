@@ -300,12 +300,11 @@ The decision contains `authority: "owner"`, the actual `reference`,
 approved `resources` IDs. The original grant and receipt persist across retry;
 identity, endpoint and receipt evidence are revalidated before any signal.
 Previously completed outcomes must bind the exact originally approved resource
-and recorded verification; inconsistent outcomes require reconciliation. Linux
-uses a PID-specific process handle when available. Other supported POSIX hosts
-recheck identity immediately before SIGTERM; their native PID signaling has a
-remaining observation-to-signal race, so use this historical path only for
-individually verified, separately approved resources. No broad process sweep or
-escalating signal is performed. Ambiguous results preserve the current owner.
+and recorded verification; inconsistent outcomes require reconciliation. New
+historical termination requires a process-generation handle, such as Linux
+pidfd signaling. When that capability is unavailable, the receipt remains
+unresolved and preserves the current owner. No numeric PID fallback, broad
+process sweep or escalating signal is performed.
 
 ## Verified disposition inside PR & Merge
 

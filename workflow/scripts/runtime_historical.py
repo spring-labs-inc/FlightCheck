@@ -247,24 +247,22 @@ def apply(registry, plan, decision, results_path, runtime):
                           reason="Original process absent; current endpoint preserved and checked")
         elif observed != original:
             result = dict(state="unresolved", reason="Historical identity, authority evidence or endpoint changed")
+        elif not (callable(getattr(os, "pidfd_open", None)) and callable(getattr(signal, "pidfd_send_signal", None))):
+            result = dict(state="unresolved", reason="Generation-bound historical signaling is unavailable; preserve current owner")
         else:
-            # Save intent before acting. Linux uses a process-specific handle;
-            # other POSIX hosts reobserve exact identity immediately before TERM.
+            # Save intent before obtaining a process-specific handle. A numeric
+            # PID cannot safely identify the original generation after preview.
             report["results"][identifier] = {"state": "started", "resource": original,
                  "resource_sha256": runtime.digest(original), "observed_at": time.time(), "reason": "Exact historical cleanup intent"}
             runtime.write_record(results_path, report)
             pid = original["process"]["pid"]
             fd = None
             try:
-                if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-                    fd = os.pidfd_open(pid)
+                fd = os.pidfd_open(pid)
                 current, = preview(registry, [original["request"]], runtime)["resources"]
                 if current != original or runtime.process_identity(pid) != original["process"]:
                     raise ValueError("Historical process changed immediately before termination")
-                if fd is not None:
-                    signal.pidfd_send_signal(fd, signal.SIGTERM)
-                else:
-                    os.kill(pid, signal.SIGTERM)
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
                 deadline = time.monotonic() + 5
                 while runtime.process_identity(pid) == original["process"] and time.monotonic() < deadline:
                     time.sleep(.05)
