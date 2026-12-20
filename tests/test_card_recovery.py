@@ -2429,7 +2429,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
             flock = fcntl.flock
 
             def observe_drain(lock, operation):
-                if lock.name == str(self.area / "ssh-probes.lock") and operation == fcntl.LOCK_EX:
+                if getattr(lock, "name", None) == str(self.area / "ssh-probes.lock") and operation == fcntl.LOCK_EX:
                     try:
                         flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:

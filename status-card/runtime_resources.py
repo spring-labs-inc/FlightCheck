@@ -661,6 +661,59 @@ def local_scope_generation_proof(scope):
             for ledger in scope["ledgers"]]
 
 
+def empty_qualification_archive(ledger, root):
+    """Recognize a nested, disposed report with no runtime generations.
+
+    A qualification report groups its external ledgers under the same basename
+    as a local ledger. Copies of an inert report can retain the original paths;
+    neither a nonempty nor an unverified archive is excluded from settlement.
+    """
+    names = ("c", "1", "2")
+    expected = {name + suffix for name in names for suffix in ("", ".binding.json", ".binding.lock")}
+    if {path.name for path in ledger.iterdir()} != expected:
+        return False
+    try:
+        plan = read_record(ledger.parent / "runtime-plan.json")
+        cleanup = read_record(ledger.parent / "runtime-cleanup.json")
+        scratch = Path(plan["scratch"])
+        if (plan["schema"] != 2 or plan["runtime_policy"] != "registered-v5"
+                or plan["host"] != socket.gethostname() or not scratch.is_relative_to(root)
+                or scratch.exists() or scratch.is_symlink()
+                or cleanup["attempt"] != plan["attempt"] or cleanup["scratch"] != str(scratch)
+                or cleanup["clean"] is not True or cleanup["blockers"]
+                or cleanup["scratch_disposition"] not in ("removed", "already_absent")
+                or set(plan["workers"]) != set(names)
+                or any(row["state"] != "terminal" for row in plan["workers"].values())):
+            return False
+        scopes = {row["scope"]: row for row in cleanup["scopes"]}
+        local = {row["scope"]: row for row in cleanup["local_scopes"]}
+        for name in names:
+            child = ledger / name
+            metadata = child.lstat()
+            if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                    or stat.S_IMODE(metadata.st_mode) & 0o077 or any(child.iterdir())):
+                return False
+            lock = (ledger / (name + ".binding.lock")).lstat()
+            if (not stat.S_ISREG(lock.st_mode) or lock.st_uid != os.geteuid()
+                    or stat.S_IMODE(lock.st_mode) & 0o077):
+                return False
+            binding = read_record(ledger / (name + ".binding.json"))
+            original = plan["ledgers"][name]
+            scope = str(scratch / name)
+            if (binding != {"schema": 1, "scope": scope, "host": plan["host"],
+                            "ledger": original["path"], "generations": {},
+                            "ledger_identity": {key: original["identity"][key] for key in ("device", "inode")}}
+                    or scopes[scope]["binding"] != binding or scopes[scope]["resources"]
+                    or scopes[scope]["final_binding"] != binding or scopes[scope]["final_observation"]
+                    or local[scope]["clean"] is not True or local[scope]["ledgers"]
+                    or local[scope]["final_observation"]["clean"] is not True
+                    or local[scope]["final_observation"]["ledgers"]):
+                return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
 def reconcile_local_scope(root, *, stop=False):
     """Settle compatibility ledgers inside an exact disposable fixture scope.
 
@@ -697,6 +750,8 @@ def reconcile_local_scope(root, *, stop=False):
                     verify_local_ledger(ledger.parent)
                     binding = read_local_binding(ledger.parent)
                     bindings[ledger] = binding
+            if binding is None and ledger not in observed and empty_qualification_archive(ledger, root):
+                continue
             previous = observed_bindings.get(ledger)
             if previous is not None:
                 def creation(value):

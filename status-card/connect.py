@@ -658,16 +658,24 @@ def start_forward(args, directory, local_port, remote_port):
         json.dump({"command": command, "port": local_port, "task": task,
                    "checkout": args.checkout}, stream)
     process = None
+    log_path = directory / "ssh.log"
+    log_start = log_path.stat().st_size if log_path.exists() else 0
     try:
-        with (directory / "ssh.log").open("ab") as log:
+        with log_path.open("ab") as log:
             process = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--own-forward", request],
                                        env=launch.environment, stdin=subprocess.DEVNULL, stdout=log,
                                        stderr=log, start_new_session=True)
         try:
             await_registration(process, directory, "forward", launch.generation)
-        except BaseException:
+        except BaseException as error:
+            exit_code = process.poll()
             stop_child(process)
             launch.abandoned(process)
+            if isinstance(error, ValueError) and exit_code is not None and exit_code != 0:
+                with log_path.open("rb") as log:
+                    log.seek(max(log_start, log_path.stat().st_size - 4096))
+                    diagnostic = log.read(4096).decode("utf-8", errors="replace")
+                raise ssh_failure("SSH forward", exit_code, diagnostic, log_path) from error
             raise
         return process
     except OSError:
