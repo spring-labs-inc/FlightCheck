@@ -275,7 +275,8 @@ their generation digests in the existing owner cleanup or retention inventory.
 A valid grant and verified delivery remain required for normal `apply`. Stop
 publishers and connector supervisors before their associated listeners or
 forwards, verify disposal, and preserve the private records, snapshots and
-required evidence. Registered connectors in shared connection state are scoped
+required evidence. Selected local ownership must still match its original ledger
+and generation binding before landing or cleanup. Registered connectors in shared connection state are scoped
 by the recorded checkout and independently confirmed repository; a demonstrably
 foreign route is excluded from the selected inventory. Conflicting ownership
 still prevents cleanup. A missing, replaced or out-of-grant runtime remains
@@ -297,7 +298,9 @@ exact authorized original plan digest, use `--resume-runtime-cleanup REPORTS
 has exited. The preview identifies surviving native workers and incomplete
 ledger or directory ownership evidence. Recovery cannot stop or dispose of
 scratch under those conditions. Recovery writes separate receipts and never converts the original
-failed or interrupted qualification into a pass.
+failed or interrupted qualification into a pass. An absent original scratch path
+supports an already-absent result only with a retained verified prior removal
+for that exact attempt.
 
 For older detached fixture listeners, first collect an explicit request list
 with the owning recorded flight, actual PID, task, terminal recorder `run.json`,

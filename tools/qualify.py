@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 
-from qualification_evidence import partition, read_json, sha256, verify, write_json
+from qualification_evidence import partition, read_json, sha256, verify, verify_local_runtime_cleanup, write_json
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "status-card"))
 import runtime_resources
@@ -129,6 +129,7 @@ class RuntimePlan:
                      "scratch": str(scratch), "scratch_identity": directory_identity(scratch),
                      "host": platform.node(), "uid": os.geteuid(), "checkout": str(root),
                      "common_dir": git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                     "runtime_policy": inputs["policy"]["runtime_cleanup"],
                      "controller": controller, "ledgers": {}, "scopes": {}, "workers": {}}
         self.save()
         for name in ("c", "1", "2"):
@@ -163,6 +164,24 @@ class RuntimePlan:
         self.save()
 
 
+def verified_prior_removal(plan, output):
+    """An absent pathname is completion only with a retained verified removal."""
+    reports = [output / "runtime-cleanup.json", *sorted(output.glob("runtime-recovery-*.json"))]
+    for path in reports:
+        try:
+            report = read_json(path)
+            if (report.get("schema") != 1 or report.get("attempt") != plan["attempt"]
+                    or report.get("scratch") != plan["scratch"] or report.get("clean") is not True
+                    or report.get("blockers") != [] or report.get("scratch_disposition") != "removed"):
+                continue
+            if plan.get("runtime_policy") == "registered-v4" or "local_scopes" in report:
+                verify_local_runtime_cleanup(report, Path(plan["scratch"]), set(), plan["host"])
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return False
+
+
 def plan_observation(plan, output, scratch):
     """Return concrete blockers before any cooperative stop or scratch removal."""
     blockers = []
@@ -172,7 +191,8 @@ def plan_observation(plan, output, scratch):
         if scratch_identity != plan["scratch_identity"]:
             blockers.append("Original scratch directory identity changed")
     except FileNotFoundError:
-        pass  # No physical removal can occur; ledger/worker proof still applies.
+        if not verified_prior_removal(plan, output):
+            blockers.append("Original runtime scratch is absent without a verified prior removal")
     except (OSError, ValueError, KeyError) as error:
         blockers.append("Original scratch identity unavailable: " + str(error))
     for name in ("c", "1", "2"):
@@ -403,12 +423,6 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
     if plan.get("schema") != 2 or plan.get("attempt") != attempt or plan.get("scratch") != str(scratch):
         raise ValueError("Exact current qualification runtime plan is required")
     blockers, workers = plan_observation(plan, output, scratch)
-    if not scratch.exists():
-        original = output / "runtime-cleanup.json"
-        previous = read_json(original) if original.is_file() else {}
-        if report_name == "runtime-cleanup.json" or (not previous.get("clean") and any(
-                scope.get("ledgers") or scope.get("blockers") for scope in previous.get("local_scopes", []))):
-            blockers.append("Original local runtime scope is absent before verified disposal")
     ledger = output / "runtime-resources"
     scopes = []
     for name in ("c", "1", "2"):

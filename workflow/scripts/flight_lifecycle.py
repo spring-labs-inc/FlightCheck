@@ -466,6 +466,9 @@ def _runtime_scope(registry, record, item):
             or path.parent != owner / "runtime-resources" or resource.get("kind") != item["runtime_kind"]
             or runtime.digest(resource) != item["runtime_sha256"]):
         raise LifecycleError("Runtime generation does not match the selected flight and frozen grant")
+    binding = owner / runtime.LOCAL_LEDGER_BINDING
+    if resource.get("local_binding") or binding.exists() or binding.is_symlink():
+        runtime.verify_local_ledger(owner)
     if resource["kind"] in ("listener", "monitor"):
         if owner not in _runtime_card_roots(registry, record) or (resource.get("checkout") is not None
                 and resource["checkout"] not in owned_checkouts):
@@ -509,6 +512,7 @@ def runtime_inventory(control_checkout, registry, flight):
     for base in bases:
         connection_roots.update(path.parent for path in (base / "connections").glob("*/connection.json"))
         ledgers.update((base / "connections").glob("*/runtime-resources"))
+    ledgers.update(owner / "runtime-resources" for owner in connection_roots)
     if not any(ledger.exists() for ledger in ledgers) and not any(root.exists() for root in card_roots) and not connection_roots:
         return {"flight": flight, "resources": [], "authority": "no registered local card runtime"}
     runtime = _runtime_module()
@@ -557,7 +561,27 @@ def runtime_inventory(control_checkout, registry, flight):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             return False
 
+    def selected_ledger(ledger):
+        if ledger.parent in card_roots:
+            return True
+        try:
+            connection = runtime.read_record(ledger.parent / "connection.json")
+            if connection.get("task") != record["card"]:
+                return False
+            context = connection.get("confirmation", {}).get("context", {})
+            repository = context.get("repository")
+            return not isinstance(repository, str) or not Path(repository).is_absolute() or repository == record["repository"]["git_common_dir"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False  # Per-generation ownership checks still apply below.
+
     for ledger in sorted(ledgers):
+        binding = ledger.parent / runtime.LOCAL_LEDGER_BINDING
+        if selected_ledger(ledger) and (binding.exists() or binding.is_symlink()):
+            try:
+                runtime.verify_local_ledger(ledger.parent)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                rows.append({"record": str(binding), "state": "unresolved", "reason": str(error)})
+                continue
         observed = set()
         for path in runtime.entries(ledger):
             observed.add(path)
