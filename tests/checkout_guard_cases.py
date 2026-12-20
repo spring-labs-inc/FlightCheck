@@ -141,9 +141,11 @@ class CheckoutCases:
 
     @contextlib.contextmanager
     def fixture(self, guarded=True, *, runtime_cleanup=False):
-        from card_fixture import owned_fixture_directory
-        context = (owned_fixture_directory(prefix="checkout-guard-") if runtime_cleanup
-                   else tempfile.TemporaryDirectory(prefix="checkout-guard-"))
+        if runtime_cleanup:
+            from card_fixture import owned_fixture_directory
+            context = owned_fixture_directory(prefix="checkout-guard-")
+        else:
+            context = tempfile.TemporaryDirectory(prefix="checkout-guard-")
         with context as directory:
             self.area = Path(directory).resolve()
             self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,

@@ -4,6 +4,7 @@ The compatibility path exercises the old publisher/runner when the original
 product lacks automatic progress; assertions still concern observable behavior.
 """
 
+from contextlib import nullcontext
 import importlib.util
 import fcntl
 import inspect
@@ -16,7 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(PRODUCT / "status-card"))
@@ -444,12 +445,19 @@ class ProgressTests(unittest.TestCase):
             return predicate()
 
         runner = threading.Thread(target=run_monitor, name="source-monitor")
+        # This witness runs the monitor loop inside the test worker thread.
+        # A detached process registration belongs to actual monitor launches,
+        # which the native card startup and recovery fixtures exercise.
+        resource = Mock()
+        resource.stop_requested.return_value = False
+        registration = (patch("runtime_resources.Runtime", return_value=resource)
+                        if (PRODUCT / "status-card/runtime_resources.py").is_file() else nullcontext())
         with (self.directory / "listener.lock").open("a") as lifecycle_lock:
             fcntl.flock(lifecycle_lock, fcntl.LOCK_EX)
             release = threading.Timer(10, lambda: fcntl.flock(lifecycle_lock, fcntl.LOCK_UN))
             release.start()
             try:
-                with patch.object(Path, "read_text", observed_read), patch.object(sys, "argv", [
+                with registration, patch.object(Path, "read_text", observed_read), patch.object(sys, "argv", [
                         "progress.py", "monitor", "--directory", str(self.directory), "--token", config["token"]]), \
                         patch.object(maintainer, "current_card", return_value=None), \
                         patch.object(maintainer, "start_listener", side_effect=ValueError("Fixture listener unavailable")):

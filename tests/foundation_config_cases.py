@@ -36,9 +36,11 @@ class ConfigurationCases:
     @contextlib.contextmanager
     def config_fixture(self, legacy=False, *, distribution_pin=True, runtime_cleanup=False):
         self.assertTrue((PRODUCT / "workflow/scripts/project_config.py").is_file(), "Shared configuration model is required")
-        from card_fixture import owned_fixture_directory
-        context = (owned_fixture_directory(prefix="foundation-config-") if runtime_cleanup
-                   else tempfile.TemporaryDirectory(prefix="foundation-config-"))
+        if runtime_cleanup:
+            from card_fixture import owned_fixture_directory
+            context = owned_fixture_directory(prefix="foundation-config-")
+        else:
+            context = tempfile.TemporaryDirectory(prefix="foundation-config-")
         with context as tmp:
             area = Path(tmp).resolve()
             source, root = area / "source", area / "project"
