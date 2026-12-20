@@ -550,20 +550,37 @@ def runtime_inventory(control_checkout, registry, flight):
     def legacy(path, field, kind, port_field=None):
         try:
             observation = runtime.read_record(path)
-            pid = observation.get(field)
-            port = observation.get(port_field) if port_field else None
-            current = runtime.process_identity(pid) if type(pid) is int else None
-            if current is not None:
+            if not isinstance(observation, dict):
+                raise ValueError("Legacy runtime metadata must be an object")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            rows.append({"record": str(path), "state": "unresolved", "reason": str(error)})
+            return
+        pid = observation.get(field)
+        port = observation.get(port_field) if port_field else None
+        current = None
+        errors = []
+        try:
+            if type(pid) is int:
+                current = runtime.process_identity(pid)
+            if current is not None and (port is None or type(port) is int):
                 key = (str(path.parent.resolve()), kind, pid, port)
                 if registered_running.get(key) == current:
                     return
-            if current is not None or (port is not None and runtime.endpoint_open(port)):
-                rows.append({"record": str(path), "state": "unresolved", "pid": pid, "port": port,
-                             "reason": "Legacy runtime has no verified creation-time generation; reconcile exact owner and scope"})
-        except FileNotFoundError:
-            return
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            rows.append({"record": str(path), "state": "unresolved", "reason": str(error)})
+            errors.append(f"Process identity observation failed: {error}")
+        endpoint_present = False
+        try:
+            if port is not None:
+                endpoint_present = runtime.endpoint_open(port)
+        except (OSError, ValueError, TypeError) as error:
+            errors.append(f"Endpoint observation failed: {error}")
+        if current is not None or endpoint_present or errors:
+            reason = "Legacy runtime has no verified creation-time generation; reconcile exact owner and scope"
+            if errors:
+                reason += ". " + ". ".join(errors)
+            rows.append({"record": str(path), "state": "unresolved", "pid": pid, "port": port, "reason": reason})
 
     for owner in card_roots:
         legacy(owner / "endpoint.json", "pid", "listener", "port")

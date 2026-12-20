@@ -269,11 +269,12 @@ unresolved. A legacy observation is covered by a registered resource only when
 the actual running generation, owner, kind and endpoint agree. A terminal
 registration cannot hide a live replacement that reuses its PID. An occupied
 legacy listener or attributable forward port remains unresolved even when its
-PID metadata is incomplete. Local cleanup cannot claim a browser-machine SSH
-resource stopped without the actual local connection identity and verified
-outcome. A retained
-final route requires an explicit retention decision; the retained card snapshot
-and history require no live listener.
+PID metadata is incomplete or process observation fails. Failed observations
+remain unresolved, preserving the available endpoint identity. Local cleanup
+cannot claim a browser-machine SSH resource stopped without the actual local
+connection identity and verified outcome. A retained final route requires an
+explicit retention decision; the retained card snapshot and history require no
+live listener.
 
 An interrupted qualification's original plan remains outside scratch. Inspect
 it without action using `tools/qualify.py --runtime-preview REPORTS`. With the
