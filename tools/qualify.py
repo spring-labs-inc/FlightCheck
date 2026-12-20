@@ -41,7 +41,7 @@ STATE_DIRS = {
 }
 POLICY = {"scope": list(NATIVE_ARGS), "shards": 2, "plugins_auto_loaded": False,
           "serial_workers": True, "git": "independent-clones", "umask": "022",
-          "runtime_cleanup": "registered-v3"}
+          "runtime_cleanup": "registered-v4"}
 
 
 def ambient():
@@ -388,12 +388,27 @@ def brief_error(error):
     return " ".join(str(error).split())[:300]
 
 
+def local_scope_observations(scratch, *, stop=False):
+    return [runtime_resources.reconcile_local_scope(scratch / name, stop=stop) for name in ("c", "1", "2")]
+
+
+def local_scope_generation_proof(scope):
+    return [(ledger["ledger"], ledger["identity"], ledger["binding"], ledger["files"])
+            for ledger in scope["ledgers"]]
+
+
 def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-cleanup.json"):
     """Verify the original scope and complete ledger before any disposal."""
     plan = read_json(output / "runtime-plan.json")
     if plan.get("schema") != 2 or plan.get("attempt") != attempt or plan.get("scratch") != str(scratch):
         raise ValueError("Exact current qualification runtime plan is required")
     blockers, workers = plan_observation(plan, output, scratch)
+    if not scratch.exists():
+        original = output / "runtime-cleanup.json"
+        previous = read_json(original) if original.is_file() else {}
+        if report_name == "runtime-cleanup.json" or (not previous.get("clean") and any(
+                scope.get("ledgers") or scope.get("blockers") for scope in previous.get("local_scopes", []))):
+            blockers.append("Original local runtime scope is absent before verified disposal")
     ledger = output / "runtime-resources"
     scopes = []
     for name in ("c", "1", "2"):
@@ -406,6 +421,11 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             results = [{"state": "unresolved", "reason": str(error)}]
         scopes.append({"scope": str(scope), "resources": results})
+    local_scopes = local_scope_observations(scratch, stop=not blockers)
+    for local in local_scopes:
+        if not local["clean"]:
+            blockers.append("Local fixture runtime teardown unresolved: " + local["scope"])
+            blockers.extend(local["blockers"])
     clean = not blockers and all(row["state"] in ("stopped", "absent") for scope in scopes for row in scope["resources"])
     if clean:
         # All selected producers have been stopped. Recheck the original
@@ -421,11 +441,16 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
                     blockers.append("Runtime generation inventory changed before scratch disposal: " + name)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 blockers.append("Runtime settlement could not be verified: " + name + ": " + str(error))
+        for local, final in zip(local_scopes, local_scope_observations(scratch)):
+            local["final_observation"] = final
+            if not final["clean"] or local_scope_generation_proof(local) != local_scope_generation_proof(final):
+                blockers.append("Local fixture runtime inventory changed before scratch disposal: " + local["scope"])
+                blockers.extend(final["blockers"])
         fresh_blockers, _ = plan_observation(plan, output, scratch)
         blockers.extend(fresh_blockers)
         clean = not blockers
     report = {"schema": 1, "attempt": attempt, "scratch": str(scratch), "scopes": scopes,
-              "workers": workers, "blockers": blockers, "clean": clean,
+              "local_scopes": local_scopes, "workers": workers, "blockers": blockers, "clean": clean,
               "scratch_disposition": "pending" if clean else "retained"}
     report_path = output / report_name
     write_json(report_path, report)
@@ -482,8 +507,11 @@ def runtime_recovery(root, output, *, resume=False, expected_plan=None):
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             resources = [{"state": "unresolved", "reason": str(error)}]
         scopes.append({"scope": str(scratch / name), "resources": resources})
+    local_scopes = local_scope_observations(scratch)
+    for local in local_scopes:
+        blockers.extend(local["blockers"])
     return {"attempt": plan["attempt"], "scratch": str(scratch), "plan_sha256": sha256(plan_path),
-            "scopes": scopes, "workers": workers, "blockers": blockers,
+            "scopes": scopes, "local_scopes": local_scopes, "workers": workers, "blockers": blockers,
             "authority": "read-only preview; retry requires the exact approved original plan"}
 
 

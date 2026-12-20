@@ -198,7 +198,86 @@ def verify_shard(directory, index, assignment, plugins, inputs, spec_digest, att
     }
 
 
-def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False, settled=False):
+def verify_local_runtime_cleanup(report, scratch, seen, host):
+    """Verify the original local-ledger snapshots retained before scratch disposal."""
+    local = report.get("local_scopes")
+    require(isinstance(local, list) and len(local) == 3, "Local fixture runtime scope inventory is missing")
+    count = len(seen)
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    def generations(rows):
+        return sorted(json.dumps(row.get("resource") or row["intent"], sort_keys=True) for row in rows)
+
+    for name, scope in zip(("c", "1", "2"), local):
+        root = scratch / name
+        bound(scope, "local fixture runtime cleanup", scope=str(root), clean=True, blockers=[])
+        final = scope.get("final_observation", {})
+        bound(final, "final local fixture runtime cleanup", scope=str(root), clean=True, blockers=[])
+        ledgers, final_ledgers = scope.get("ledgers"), final.get("ledgers")
+        require(isinstance(ledgers, list) and isinstance(final_ledgers, list) and len(ledgers) == len(final_ledgers),
+                "Local fixture ledger settlement is incomplete")
+        paths = set()
+        for ledger, last in zip(ledgers, final_ledgers):
+            path = Path(ledger["ledger"])
+            owner = path.parent
+            require(path.is_absolute() and path.name == "runtime-resources" and owner.is_relative_to(root)
+                    and path not in paths, "Local runtime ledger is outside the exact original fixture")
+            paths.add(path)
+            require(set(ledger["identity"]) == {"device", "inode"}
+                    and all(type(value) is int for value in ledger["identity"].values()), "Local runtime ledger identity is missing")
+            for field in ("ledger", "identity", "binding", "files"):
+                require(last.get(field) == ledger.get(field), "Final local runtime ledger observation changed")
+            files = ledger.get("files")
+            require(isinstance(files, dict), "Original local runtime records are unavailable")
+            binding = ledger.get("binding")
+            expected = {filename: digest(value) for filename, value in files.items()
+                        if Path(filename).suffix in (".json", ".intent")}
+            if binding is not None:
+                require(binding.get("owner") == str(owner) and binding.get("ledger") == str(path)
+                        and binding.get("host") == host and binding.get("ledger_identity") == ledger["identity"]
+                        and set(binding.get("owner_identity", {})) == {"device", "inode"}, "Original local runtime binding differs")
+                require(binding.get("schema") in (1, 2) and (binding["schema"] != 2 or binding.get("generations") == expected),
+                        "Original local runtime generation binding is incomplete")
+            rows, last_rows = ledger.get("resources"), last.get("resources")
+            require(isinstance(rows, list) and isinstance(last_rows, list)
+                    and all(row.get("state") == "absent" and bool(row.get("reason")) for row in last_rows)
+                    and generations(rows) == generations(last_rows), "Final local runtime generation settlement is incomplete")
+            observed = set()
+            for row in rows:
+                require(row.get("state") in ("stopped", "absent") and bool(row.get("reason")), "Local runtime disposition remains unresolved")
+                record = row.get("resource") or row.get("intent")
+                require(isinstance(record, dict) and record.get("owner") == str(owner) and record.get("scope") == str(owner)
+                        and record.get("host") == host, "Local runtime generation owner differs")
+                identifier = record.get("id")
+                require(isinstance(identifier, str) and len(identifier) == 32 and all(char in "0123456789abcdef" for char in identifier)
+                        and identifier not in seen, "Unrecognized or duplicate local runtime resource generation")
+                seen.add(identifier)
+                if binding is not None:
+                    require(record.get("owner_identity") == binding["owner_identity"], "Local runtime generation owner identity differs")
+                if record.get("local_binding"):
+                    require(binding is not None and binding["schema"] == 2, "Original indexed local generation binding is missing")
+                if row.get("resource") is None:
+                    intent = identifier + ".intent"
+                    require(files.get(intent) == record and files.get(identifier + ".abandoned") ==
+                            {"intent_sha256": digest(record), "state": "not_registered_after_verified_launch_exit"},
+                            "Original local launch reservation has no verified exit")
+                    observed.add(intent)
+                else:
+                    filename = identifier + ".json"
+                    require(files.get(filename) == record and files.get(identifier + ".outcome") ==
+                            {"record_sha256": digest(record), "state": "verified_absent"}, "Local runtime generation has no verified absence receipt")
+                    observed.add(filename)
+                    if record.get("intent_sha256"):
+                        intent = identifier + ".intent"
+                        require(intent in files and digest(files[intent]) == record["intent_sha256"], "Original local runtime launch reservation changed")
+                        observed.add(intent)
+            require(observed == set(expected), "Local runtime disposition omitted or invented an original generation")
+    return len(seen) - count
+
+
+def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False, settled=False, local=False):
     """Verify the original registered-generation disposition for the shard roots."""
     report_path = directory / "runtime-cleanup.json"
     report = read_json(report_path)
@@ -287,7 +366,11 @@ def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False
                 return sorted(json.dumps(row.get("resource") or row["intent"], sort_keys=True) for row in rows)
             require(generations(final) == generations(scope["resources"]),
                     "Final runtime settlement omitted or changed an original generation")
-    return {"sha256": sha256(report_path), "plan_sha256": sha256(directory / "runtime-plan.json"), "resources": len(seen)}
+    local_count = verify_local_runtime_cleanup(report, scratch, seen, plan["host"]) if local else 0
+    result = {"sha256": sha256(report_path), "plan_sha256": sha256(directory / "runtime-plan.json"), "resources": len(seen)}
+    if local:
+        result["local_resources"] = local_count
+    return result
 
 
 def verify(directory):
@@ -343,8 +426,9 @@ def verify(directory):
             "Verified native outcomes do not match independent inventory")
     result = {"coverage": totals, "subtests": dict(subtest_totals), "shards": shards, "identities": len(expected)}
     runtime_policy = inputs["policy"].get("runtime_cleanup")
-    if runtime_policy in ("registered-v1", "registered-v2", "registered-v3"):
+    if runtime_policy in ("registered-v1", "registered-v2", "registered-v3", "registered-v4"):
         result["runtime_cleanup"] = verify_runtime_cleanup(directory, attempt, inputs["candidate"], [first_root, second_root],
-                                                           strict=runtime_policy in ("registered-v2", "registered-v3"),
-                                                           settled=runtime_policy == "registered-v3")
+                                                           strict=runtime_policy != "registered-v1",
+                                                           settled=runtime_policy in ("registered-v3", "registered-v4"),
+                                                           local=runtime_policy == "registered-v4")
     return result

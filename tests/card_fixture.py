@@ -54,69 +54,12 @@ def verify_runtime_fixture(root):
     if external:
         runtime.verify_external_ledger(external)
         results.extend(runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root))
-    # A nested compatibility fixture may intentionally clear the inherited
-    # qualification environment. Its own private registration still applies.
-    local_results = []
-    observed_ledgers = {}
-
-    def local_ledgers():
-        current = {}
-        bindings = {}
-        try:
-            for binding in root.rglob("runtime-resources.binding.json"):
-                ledger = runtime.verify_local_ledger(binding.parent)
-                bindings[ledger] = runtime.digest(runtime.read_record(binding))
-            for ledger in root.rglob("runtime-resources"):
-                if external and ledger == Path(external):
-                    continue
-                if ledger.is_symlink() or not ledger.is_dir() or ledger != ledger.resolve():
-                    raise ValueError(f"invalid local ledger {ledger}")
-                identity = runtime.owner_identity(ledger)
-                binding = bindings.get(ledger)
-                original = observed_ledgers.get(ledger)
-                if original and (original["identity"] != identity or (original["binding"] and original["binding"] != binding)):
-                    raise ValueError(f"replaced local ledger or binding {ledger}")
-                current[ledger] = {"identity": identity, "binding": binding}
-            if (observed_ledgers.keys() - current.keys()) or (bindings.keys() - current.keys()):
-                raise ValueError("local ledger disappeared")
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            raise AssertionError(f"Runtime teardown could not be verified; retained {root}: {error}") from error
-        observed_ledgers.update(current)
-        return current
-
-    def generations(ledgers):
-        # Registration and reservation identities, including abandoned launch
-        # outcomes, must match the exact set reconciled in the final pass.
-        try:
-            return {path: runtime.digest(runtime.read_record(path))
-                    for ledger in ledgers for pattern in ("*.json", "*.intent", "*.abandoned")
-                    for path in ledger.glob(pattern)}
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            raise AssertionError(f"Runtime teardown could not be verified; retained {root}: {error}") from error
-
-    settled = False
-    for _ in range(3):
-        ledgers = local_ledgers()
-        if not ledgers:
-            settled = not local_ledgers()
-            if settled:
-                break
-            continue
-        local_results = [row for ledger in sorted(ledgers)
-                         for row in runtime.reconcile_scope(ledger, scope=ledger.parent, stop=True)]
-        # Other fixture-owned producer ledgers can be stopped later in the
-        # first pass. Recheck the complete local inventory before removing it.
-        final_ledgers = local_ledgers()
-        original_generations = generations(final_ledgers)
-        final = [row for ledger in sorted(final_ledgers)
-                 for row in runtime.reconcile_scope(ledger, scope=ledger.parent, stop=True)]
-        local_results = final
-        current = local_ledgers()
-        settled = current == final_ledgers and generations(current) == original_generations
-        if settled and all(row["state"] == "absent" for row in final):
-            break
-    if not settled:
-        raise AssertionError(f"Runtime teardown could not be verified; retained {root}: local inventory did not settle")
+    # A nested compatibility fixture may clear the inherited registration
+    # environment. Use the same local settlement as the outer controller.
+    local = runtime.reconcile_local_scope(root, stop=True)
+    if not local["clean"]:
+        raise AssertionError(f"Runtime teardown could not be verified; retained {root}: {local}")
+    local_results = [row for ledger in local["ledgers"] for row in ledger["resources"]]
     if external:
         results = runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root)
     results.extend(local_results)

@@ -251,12 +251,17 @@ reservation, missing ledger, changed scratch, or live/unverified worker prevents
 verified teardown. A compatibility fixture's own local ledger must also remain
 an exact directory through its final scan. Local registration and launch reserve
 the original owner and ledger filesystem identities in a private binding outside
-the ledger before announcing readiness. A missing, replaced or linked original
-ledger prevents disposal, and any newly observed ledger, registration or launch
-reservation requires verified reconciliation before disposal. An unresolved
-teardown fails qualification and retains the
-scratch for recovery.
-Older qualification receipts retain their historical format.
+the ledger before announcing readiness. The binding also records each local
+registration or launch reservation digest before its original record is written.
+A missing, replaced or linked original ledger or a missing bound generation
+prevents disposal. Any newly observed ledger, registration or launch reservation
+requires verified reconciliation before disposal. The enclosing qualification
+and interrupted-recovery controllers apply the same local settlement before
+removing the original scratch and retain its original local binding, records
+and verified disposition alongside the external ledger report. Independent
+qualification verification checks that evidence. An unresolved teardown fails
+qualification and retains the scratch for recovery. Older qualification receipts
+retain their historical format.
 
 Use the normal lifecycle inventory from stable same-clone control:
 
