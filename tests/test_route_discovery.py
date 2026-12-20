@@ -33,8 +33,10 @@ def load(name):
 
 class RouteDiscoveryTests(unittest.TestCase):
     def project(self):
-        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name); checkout = root / "project"; checkout.mkdir()
+        from card_fixture import cleanup_runtime_fixture
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(cleanup_runtime_fixture, root)
+        checkout = root / "project"; checkout.mkdir()
         shutil.copytree(CARD, checkout / "status-card")
         env = {key: value for key, value in os.environ.items() if key not in
                ("CODEX_THREAD_ID", "CLAUDE_SESSION_ID", "FLIGHTCHECK_SESSION", "FLIGHTCHECK_REGISTRY", "FLIGHTCHECK_FLIGHT")}
@@ -42,11 +44,6 @@ class RouteDiscoveryTests(unittest.TestCase):
         for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                      "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture"]):
             subprocess.run(["git", *args], cwd=checkout, check=True, capture_output=True)
-        def cleanup():
-            for path in (root / "state").glob("*/tasks/*/endpoint.json"):
-                try: os.kill(json.loads(path.read_text())["pid"], signal.SIGTERM)
-                except ProcessLookupError: pass
-        self.addCleanup(cleanup)
         return root, checkout, env
 
     def prepared(self, fixture, task="first", session="controller", extra=(), expected=1):
@@ -194,13 +191,6 @@ class RouteDiscoveryTests(unittest.TestCase):
 
     def test_ssh_controller_resume_witness(self):
         fixture = self.project(); root, checkout, env = fixture
-        extra_states = []
-        def stop_extra_listeners():
-            for state in extra_states:
-                for path in state.glob("*/tasks/*/endpoint.json"):
-                    try: os.kill(json.loads(path.read_text())["pid"], signal.SIGTERM)
-                    except ProcessLookupError: pass
-        self.addCleanup(stop_extra_listeners)
         self.prepared(fixture)
         binary = root / "bin"; binary.mkdir(); script = binary / "ssh"
         script.write_text("#!" + sys.executable + "\n" + '''import json,os,socket,socketserver,subprocess,sys,threading
@@ -234,33 +224,8 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
         connector_env = dict(env, PATH=str(binary) + os.pathsep + env.get("PATH", ""), SSH_RECORDS=str(records),
                              FLIGHTCHECK_STATE_DIR=str(root / "browser-state"))
         def stop_owned():
-            for path in (root / "browser-state").glob("connections/*/connection.json"):
-                row = json.loads(path.read_text()); pid = row.get("supervisor_pid")
-                if pid:
-                    probe = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "args="], capture_output=True, text=True)
-                    if str(root / "browser-state") in probe.stdout:
-                        try: os.kill(pid, signal.SIGTERM)
-                        except ProcessLookupError: pass
-            if records.exists():
-                for line in records.read_text().splitlines():
-                    row = json.loads(line)
-                    if "-N" in row["args"]:
-                        probe = subprocess.run(["ps", "-ww", "-p", str(row["pid"]), "-o", "args="], capture_output=True, text=True)
-                        if str(script) in probe.stdout:
-                            try: os.kill(row["pid"], signal.SIGTERM)
-                            except ProcessLookupError: pass
-            # Wait for owned supervisors' rejection writes before temporary
-            # state cleanup; a SIGTERM or closed listener is not completion.
-            for lock_path in (root / "browser-state").glob("connections/*/monitor.lock"):
-                with lock_path.open("a") as lock:
-                    deadline = time.monotonic() + 5
-                    while True:
-                        try:
-                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            self.assertLess(time.monotonic(), deadline, "Owned monitor did not finish teardown")
-                            time.sleep(.05)
+            from card_fixture import verify_runtime_fixture
+            verify_runtime_fixture(root / "browser-state")
         self.addCleanup(stop_owned)
         def free_port():
             with socket.socket() as free:free.bind(("127.0.0.1", 0)); return free.getsockname()[1]
@@ -305,7 +270,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
         second_checkout = root / "second-worker"
         subprocess.run(["git", "worktree", "add", "--detach", str(second_checkout), "HEAD"], cwd=checkout, check=True, capture_output=True)
         (second_checkout / "second-candidate.txt").write_text("Separate flight source\n")
-        second_state = root / "second-state"; extra_states.append(second_state)
+        second_state = root / "second-state"
         second_fixture = (root, second_checkout, dict(env, FLIGHTCHECK_STATE_DIR=str(second_state)))
         self.prepared(second_fixture, task="second", session="controller2")
         second = connect("second", ports[2], project=second_checkout, state=second_state)
@@ -315,7 +280,7 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
         third_checkout = root / "third-worker"
         subprocess.run(["git", "worktree", "add", "--detach", str(third_checkout), "HEAD"], cwd=checkout, check=True, capture_output=True)
         (third_checkout / "third-candidate.txt").write_text("Third independent flight source\n")
-        third_state = root / "third-state"; extra_states.append(third_state)
+        third_state = root / "third-state"
         third_fixture = (root, third_checkout, dict(env, FLIGHTCHECK_STATE_DIR=str(third_state)))
         self.prepared(third_fixture, task="third", session="controller3")
         third = connect("third", ports[3], project=third_checkout, state=third_state)
