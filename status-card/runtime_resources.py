@@ -22,6 +22,7 @@ SCOPE = "FLIGHTCHECK_RUNTIME_SCOPE"
 LEDGER = "FLIGHTCHECK_RUNTIME_LEDGER"
 LEDGER_IDENTITY = "FLIGHTCHECK_RUNTIME_LEDGER_IDENTITY"
 GENERATION = "FLIGHTCHECK_RUNTIME_GENERATION"
+LOCAL_LEDGER_BINDING = "runtime-resources.binding.json"
 
 
 def private_directory(path):
@@ -108,6 +109,39 @@ def verify_external_ledger(ledger):
     return ledger
 
 
+def local_ledger_identity(owner, ledger):
+    metadata = ledger.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) & 0o077 or ledger != ledger.resolve()):
+        raise ValueError("Original local runtime ledger must be an exact private directory")
+    return {"schema": 1, "owner": str(owner), "owner_identity": owner_identity(owner),
+            "ledger": str(ledger), "ledger_identity": {"device": metadata.st_dev, "inode": metadata.st_ino},
+            "host": socket.gethostname()}
+
+
+def verify_local_ledger(owner):
+    """Observe the creation binding outside the ledger without recreating it."""
+    owner = Path(owner)
+    ledger = owner / "runtime-resources"
+    binding = read_record(owner / LOCAL_LEDGER_BINDING)
+    if binding != local_ledger_identity(owner, ledger):
+        raise ValueError("Original local runtime ledger identity changed")
+    return ledger
+
+
+def local_ledger(owner):
+    binding = owner / LOCAL_LEDGER_BINDING
+    try:
+        binding.lstat()
+    except FileNotFoundError:
+        ledger = private_directory(owner / "runtime-resources")
+        try:
+            write_record(binding, local_ledger_identity(owner, ledger), replace=False)
+        except FileExistsError:
+            pass  # Concurrent generations must use the same original binding.
+    return verify_local_ledger(owner)
+
+
 def location(owner):
     owner = Path(owner).resolve()
     scope_value, ledger_value = os.environ.get(SCOPE), os.environ.get(LEDGER)
@@ -123,7 +157,7 @@ def location(owner):
             raise ValueError("Disposable runtime evidence must survive scratch disposal")
     else:
         scope = owner
-        ledger = private_directory(owner / "runtime-resources")
+        ledger = local_ledger(owner)
     return owner, scope, ledger
 
 
