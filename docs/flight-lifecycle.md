@@ -250,7 +250,8 @@ disposal, and retains that final observation. An unmatched detached launch
 reservation, missing ledger, changed scratch, or live/unverified worker prevents
 verified teardown. A compatibility fixture's own local ledger must also remain
 an exact directory through its final scan. A missing, replaced or linked ledger
-prevents disposal. An unresolved teardown fails qualification and retains the
+prevents disposal, and a newly observed ledger requires verified reconciliation
+before disposal. An unresolved teardown fails qualification and retains the
 scratch for recovery.
 Older qualification receipts retain their historical format.
 

@@ -75,20 +75,25 @@ def verify_runtime_fixture(root):
         observed_ledgers.update(current)
         return sorted(current)
 
+    settled = False
     for _ in range(3):
         ledgers = local_ledgers()
         if not ledgers:
+            settled = True
             break
         local_results = [row for ledger in ledgers
                          for row in runtime.reconcile_scope(ledger, scope=ledger.parent, stop=True)]
         # Other fixture-owned producer ledgers can be stopped later in the
         # first pass. Recheck the complete local inventory before removing it.
-        final = [row for ledger in local_ledgers()
+        final_ledgers = local_ledgers()
+        final = [row for ledger in final_ledgers
                  for row in runtime.reconcile_scope(ledger, scope=ledger.parent, stop=True)]
-        local_ledgers()  # Recheck the exact observed directories before disposal.
         local_results = final
-        if all(row["state"] == "absent" for row in final):
+        settled = local_ledgers() == final_ledgers
+        if settled and all(row["state"] == "absent" for row in final):
             break
+    if not settled:
+        raise AssertionError(f"Runtime teardown could not be verified; retained {root}: local inventory did not settle")
     if external:
         results = runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root)
     results.extend(local_results)
