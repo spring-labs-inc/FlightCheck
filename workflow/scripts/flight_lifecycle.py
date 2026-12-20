@@ -551,13 +551,12 @@ def runtime_inventory(control_checkout, registry, flight):
         try:
             observation = runtime.read_record(path)
             pid = observation.get(field)
-            if type(pid) is not int:
-                return
-            current = runtime.process_identity(pid)
             port = observation.get(port_field) if port_field else None
-            key = (str(path.parent.resolve()), kind, pid, port)
-            if current is not None and registered_running.get(key) == current:
-                return
+            current = runtime.process_identity(pid) if type(pid) is int else None
+            if current is not None:
+                key = (str(path.parent.resolve()), kind, pid, port)
+                if registered_running.get(key) == current:
+                    return
             if current is not None or (port is not None and runtime.endpoint_open(port)):
                 rows.append({"record": str(path), "state": "unresolved", "pid": pid, "port": port,
                              "reason": "Legacy runtime has no verified creation-time generation; reconcile exact owner and scope"})
