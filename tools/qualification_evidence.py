@@ -238,8 +238,12 @@ def verify_local_runtime_cleanup(report, scratch, seen, host):
                 require(binding.get("owner") == str(owner) and binding.get("ledger") == str(path)
                         and binding.get("host") == host and binding.get("ledger_identity") == ledger["identity"]
                         and set(binding.get("owner_identity", {})) == {"device", "inode"}, "Original local runtime binding differs")
-                require(binding.get("schema") in (1, 2) and (binding["schema"] != 2 or binding.get("generations") == expected),
+                require(binding.get("schema") in (1, 2, 3) and (binding["schema"] == 1 or binding.get("generations") == expected),
                         "Original local runtime generation binding is incomplete")
+                if binding["schema"] == 3:
+                    ownership = {filename: {key: files[filename].get(key) for key in ("task", "kind", "checkout")}
+                                 for filename in expected}
+                    require(binding.get("ownership") == ownership, "Original local runtime generation ownership differs")
             rows, last_rows = ledger.get("resources"), last.get("resources")
             require(isinstance(rows, list) and isinstance(last_rows, list)
                     and all(row.get("state") == "absent" and bool(row.get("reason")) for row in last_rows)
@@ -257,7 +261,8 @@ def verify_local_runtime_cleanup(report, scratch, seen, host):
                 if binding is not None:
                     require(record.get("owner_identity") == binding["owner_identity"], "Local runtime generation owner identity differs")
                 if record.get("local_binding"):
-                    require(binding is not None and binding["schema"] == 2, "Original indexed local generation binding is missing")
+                    require(binding is not None and binding["schema"] in (2, 3)
+                            and (record["local_binding"] != "generation-index-v3" or binding["schema"] == 3), "Original indexed local generation binding is missing")
                 if row.get("resource") is None:
                     intent = identifier + ".intent"
                     require(files.get(intent) == record and files.get(identifier + ".abandoned") ==

@@ -120,9 +120,21 @@ def local_ledger_identity(owner, ledger):
             "host": socket.gethostname()}
 
 
-def ledger_generation_bindings(ledger):
-    return {path.name: digest(read_record(path))
+def ledger_generation_records(ledger):
+    return {path.name: read_record(path)
             for pattern in ("*.json", "*.intent") for path in ledger.glob(pattern)}
+
+
+def generation_ownership(record):
+    return {key: record.get(key) for key in ("task", "kind", "checkout")}
+
+
+def generation_bindings(records):
+    return {name: digest(record) for name, record in records.items()}
+
+
+def binding_ownership(records):
+    return {name: generation_ownership(record) for name, record in records.items()}
 
 
 def read_local_binding(owner):
@@ -133,11 +145,23 @@ def read_local_binding(owner):
     if binding.get("schema") == 1 and binding == {"schema": 1, **identity}:
         return binding  # Retain exact pre-index local binding compatibility.
     expected = binding.get("generations")
-    if (binding.get("schema") != 2 or not isinstance(expected, dict)
-            or binding != {"schema": 2, **identity, "generations": expected}
+    schema = binding.get("schema")
+    if (schema not in (2, 3) or not isinstance(expected, dict)
             or any(not isinstance(name, str) or Path(name).name != name
                    or Path(name).suffix not in (".json", ".intent") or not isinstance(value, str)
                    or len(value) != 64 for name, value in expected.items())):
+        raise ValueError("Original local runtime ledger identity or generation binding changed")
+    required = {"schema": schema, **identity, "generations": expected}
+    if schema == 3:
+        ownership = binding.get("ownership")
+        if (not isinstance(ownership, dict) or ownership.keys() != expected.keys()
+                or any(not isinstance(claim, dict) or set(claim) != {"task", "kind", "checkout"}
+                       or not isinstance(claim["task"], str) or not isinstance(claim["kind"], str)
+                       or (claim["checkout"] is not None and not isinstance(claim["checkout"], str))
+                       for claim in ownership.values())):
+            raise ValueError("Original local runtime generation ownership is incomplete")
+        required["ownership"] = ownership
+    if binding != required:
         raise ValueError("Original local runtime ledger identity or generation binding changed")
     return binding
 
@@ -147,7 +171,9 @@ def verify_local_ledger(owner):
     owner = Path(owner)
     ledger = owner / "runtime-resources"
     binding = read_local_binding(owner)
-    if binding.get("schema") == 2 and binding["generations"] != ledger_generation_bindings(ledger):
+    records = ledger_generation_records(ledger)
+    if (binding.get("schema") in (2, 3) and binding["generations"] != generation_bindings(records)
+            or binding.get("schema") == 3 and binding["ownership"] != binding_ownership(records)):
         raise ValueError("Original local runtime generation or reservation evidence is missing or changed")
     return ledger
 
@@ -158,9 +184,10 @@ def local_ledger(owner):
         binding.lstat()
     except FileNotFoundError:
         ledger = private_directory(owner / "runtime-resources")
+        records = ledger_generation_records(ledger)
         try:
-            write_record(binding, {"schema": 2, **local_ledger_identity(owner, ledger),
-                         "generations": ledger_generation_bindings(ledger)}, replace=False)
+            write_record(binding, {"schema": 3, **local_ledger_identity(owner, ledger),
+                         "generations": generation_bindings(records), "ownership": binding_ownership(records)}, replace=False)
         except FileExistsError:
             pass  # Concurrent generations must use the same original binding.
     read_local_binding(owner)
@@ -180,15 +207,14 @@ def write_generation_record(owner, ledger, path, record):
                 or stat.S_IMODE(metadata.st_mode) & 0o077):
             raise ValueError("Local runtime binding lock must be an exact private regular file")
         fcntl.flock(stream, fcntl.LOCK_EX)
+        verify_local_ledger(owner)
         binding = read_local_binding(owner)
-        present = ledger_generation_bindings(ledger)
-        if binding.get("schema") == 1:
-            binding = {**binding, "schema": 2, "generations": present}
-        if binding["generations"] != present:
-            raise ValueError("Original local runtime generation or reservation evidence is missing or changed")
-        if path.name in present:
+        records = ledger_generation_records(ledger)
+        if path.name in records:
             raise FileExistsError(str(path))
-        binding["generations"][path.name] = digest(record)
+        records[path.name] = record
+        binding = {**binding, "schema": 3, "generations": generation_bindings(records),
+                   "ownership": binding_ownership(records)}
         write_record(owner / LOCAL_LEDGER_BINDING, binding)
         write_record(path, record, replace=False)
 
@@ -230,7 +256,7 @@ class Launch:
                        "owner": str(owner), "scope": str(scope), "owner_identity": owner_identity(owner),
                        "host": socket.gethostname()}
         if ledger == owner / "runtime-resources":
-            self.intent["local_binding"] = "generation-index-v2"
+            self.intent["local_binding"] = "generation-index-v3"
         write_generation_record(owner, ledger, self.path, self.intent)
         self.environment = dict(os.environ, **{GENERATION: self.generation})
 
@@ -267,7 +293,7 @@ class Runtime:
                        "host": socket.gethostname(),
                        "port": port, "checkout": str(checkout) if checkout is not None else None}
         if ledger == owner / "runtime-resources":
-            self.record["local_binding"] = "generation-index-v2"
+            self.record["local_binding"] = "generation-index-v3"
         if child_process is not None:
             child = process_identity(child_process.pid)
             if child is None:
@@ -283,8 +309,8 @@ class Runtime:
         if reserved:
             intent = read_record(self.path.with_suffix(".intent"))
             expected = {key: self.record[key] for key in ("schema", "id", "kind", "task", "owner", "scope", "owner_identity", "host")}
-            if ledger == owner / "runtime-resources" and "local_binding" in intent:
-                expected["local_binding"] = self.record["local_binding"]
+            if ledger == owner / "runtime-resources" and intent.get("local_binding") in ("generation-index-v2", "generation-index-v3"):
+                expected["local_binding"] = intent["local_binding"]
             if intent != expected:
                 raise ValueError("Detached runtime does not match its original launch reservation")
             self.record["intent_sha256"] = digest(intent)
@@ -531,10 +557,12 @@ def reconcile_local_scope(root, *, stop=False):
             previous = observed_bindings.get(ledger)
             if previous is not None:
                 def creation(value):
-                    return {key: data for key, data in value.items() if key not in ("schema", "generations")}
+                    return {key: data for key, data in value.items() if key not in ("schema", "generations", "ownership")}
                 if (binding is None or creation(previous) != creation(binding)
                         or any(binding.get("generations", {}).get(key) != value
-                               for key, value in previous.get("generations", {}).items())):
+                               for key, value in previous.get("generations", {}).items())
+                        or any(binding.get("ownership", {}).get(key) != value
+                               for key, value in previous.get("ownership", {}).items())):
                     raise ValueError(f"Original local runtime binding changed: {ledger}")
             if binding is None and any(read_record(path).get("local_binding")
                                        for path in (*entries(ledger), *ledger.glob("*.intent"))):

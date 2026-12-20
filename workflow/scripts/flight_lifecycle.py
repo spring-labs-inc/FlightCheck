@@ -561,22 +561,26 @@ def runtime_inventory(control_checkout, registry, flight):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             return False
 
-    def selected_ledger(ledger):
+    def selected_ledger(ledger, binding):
         if ledger.parent in card_roots:
             return True
+        # A missing record cannot establish a foreign checkout through its
+        # mutable connection metadata. An independently bound same-card claim
+        # or an attributable connection therefore requires full ledger proof.
         try:
-            connection = runtime.read_record(ledger.parent / "connection.json")
-            if connection.get("task") != record["card"]:
-                return False
-            context = connection.get("confirmation", {}).get("context", {})
-            repository = context.get("repository")
-            return not isinstance(repository, str) or not Path(repository).is_absolute() or repository == record["repository"]["git_common_dir"]
+            claims = runtime.read_record(binding).get("ownership", {})
+            if any(claim.get("task") == record["card"] for claim in claims.values()):
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        try:
+            return runtime.read_record(ledger.parent / "connection.json").get("task") == record["card"]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return False  # Per-generation ownership checks still apply below.
 
     for ledger in sorted(ledgers):
         binding = ledger.parent / runtime.LOCAL_LEDGER_BINDING
-        if selected_ledger(ledger) and (binding.exists() or binding.is_symlink()):
+        if (binding.exists() or binding.is_symlink()) and selected_ledger(ledger, binding):
             try:
                 runtime.verify_local_ledger(ledger.parent)
             except (OSError, ValueError, KeyError, TypeError) as error:

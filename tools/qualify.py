@@ -477,8 +477,13 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
                 raise ValueError(report["blockers"][-1])
             shutil.rmtree(scratch)
             report["scratch_disposition"] = "removed"
-        else:
+        elif verified_prior_removal(plan, output):
             report["scratch_disposition"] = "already_absent"
+        else:
+            report.update(clean=False, scratch_disposition="retained")
+            report["blockers"].append("Original runtime scratch disappeared before verified disposal")
+            write_json(report_path, report)
+            raise ValueError(report["blockers"][-1])
         write_json(report_path, report)
     else:
         raise ValueError("Runtime teardown unresolved; scratch retained at " + str(scratch) + ": " + "; ".join(blockers))

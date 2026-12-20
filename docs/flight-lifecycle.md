@@ -251,8 +251,8 @@ reservation, missing ledger, changed scratch, or live/unverified worker prevents
 verified teardown. A compatibility fixture's own local ledger must also remain
 an exact directory through its final scan. Local registration and launch reserve
 the original owner and ledger filesystem identities in a private binding outside
-the ledger before announcing readiness. The binding also records each local
-registration or launch reservation digest before its original record is written.
+the ledger before announcing readiness. The binding also records each local registration or launch reservation digest
+and its task, kind and checkout before the original record is written.
 A missing, replaced or linked original ledger or a missing bound generation
 prevents disposal. Any newly observed ledger, registration or launch reservation
 requires verified reconciliation before disposal. The enclosing qualification
