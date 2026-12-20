@@ -62,8 +62,12 @@ def verify_runtime_fixture(root):
     local_results = [row for ledger in local["ledgers"] for row in ledger["resources"]]
     if external:
         results = runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root)
-        # Recheck the selected original generation set, not only index/file
-        # consistency. A late valid registration must receive its own outcome.
+        # The external pass can expose a late compatibility registration in the
+        # selected fixture. Reobserve both generation sets before disposal.
+        final_local = runtime.reconcile_local_scope(root)
+        if (not final_local["clean"] or runtime.local_scope_generation_proof(local)
+                != runtime.local_scope_generation_proof(final_local)):
+            raise AssertionError(f"Local runtime generation inventory changed before fixture disposal; retained {root}: {final_local}")
         runtime.verify_external_ledger(external, observed=results, owner_root=root)
     results.extend(local_results)
     unresolved = [row for row in results if row["state"] not in ("stopped", "absent")]

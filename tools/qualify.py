@@ -420,11 +420,6 @@ def local_scope_observations(scratch, *, stop=False):
     return [runtime_resources.reconcile_local_scope(scratch / name, stop=stop) for name in ("c", "1", "2")]
 
 
-def local_scope_generation_proof(scope):
-    return [(ledger["ledger"], ledger["identity"], ledger["binding"], ledger["files"])
-            for ledger in scope["ledgers"]]
-
-
 def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-cleanup.json"):
     """Verify the original scope and complete ledger before any disposal."""
     plan = read_json(output / "runtime-plan.json")
@@ -480,7 +475,7 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
                 blockers.append("Runtime settlement could not be verified: " + name + ": " + str(error))
         for local, final in zip(local_scopes, local_scope_observations(scratch)):
             local["final_observation"] = final
-            if not final["clean"] or local_scope_generation_proof(local) != local_scope_generation_proof(final):
+            if not final["clean"] or runtime_resources.local_scope_generation_proof(local) != runtime_resources.local_scope_generation_proof(final):
                 blockers.append("Local fixture runtime inventory changed before scratch disposal: " + local["scope"])
                 blockers.extend(final["blockers"])
         # Publication of the pending receipt is itself an interruption point.

@@ -619,6 +619,12 @@ def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
     return results
 
 
+def local_scope_generation_proof(scope):
+    """The original local ledger and generation evidence, independent of stop state."""
+    return [(ledger["ledger"], ledger["identity"], ledger["binding"], ledger["files"])
+            for ledger in scope["ledgers"]]
+
+
 def reconcile_local_scope(root, *, stop=False):
     """Settle compatibility ledgers inside an exact disposable fixture scope.
 
