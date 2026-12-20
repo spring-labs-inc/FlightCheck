@@ -383,9 +383,14 @@ An explicitly test-only, normally launched, Git-managed synthetic baseline may
 have an unregistered cleanup obligation without a PR delivery. Its original
 source must still be the exact launch pin, contained by the current protected
 default target. The baseline must have no linked issues, PRs, delivery authority,
-children or remote topic. The original private launch proposal, client observation
+or children. Any existing remote topic is observed and preserved outside the local
+cleanup grant. The original private launch proposal, client observation
 and verified receipt must bind the original Registry, Git launch and test-only
-purpose. A separate owner approval is required for its exact local artifacts.
+purpose using the explicit canonical test-only launch disposition and client purpose,
+or the verified original historical SSH Desktop baseline wording. The canonical
+disposition is `Isolated synthetic test baseline only; retain evidence, no cleanup authority`
+and the client purpose is `synthetic-test-only baseline`. A separate owner approval is
+required for its exact local artifacts.
 
 Use `lifecycle prepare-synthetic` from the recorded stable control with the same
 private input options as `prepare-owner`. Its approval scope includes `flight`,
@@ -403,8 +408,10 @@ receipt with `schema: 1`, `kind: "test_baseline"`, the exact `flight`,
 `private_preservation` receipts.
 
 The preparation freezes only the worktree and exact local topic lease. Leave
-the worker safely, have the owner recheck its original directory, source/ref
-and recorded leases before removing either approved artifact, and report the
+the worker safely, then repeat the same preparation with the frozen evidence and
+verify a current safely-left observation immediately before either owner action.
+The owner must check the original directory and ref lease, and use a Git
+compare-and-delete with the exact expected OID for the local branch. Report the
 actual result using `reconcile-owner`. `checkout release` requires the original
 synthetic owner decision reference, current verified artifact absence and
 preserved evidence. A synthetic disposition has no PR merge or accepted source

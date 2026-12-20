@@ -1674,7 +1674,7 @@ def _synthetic_source(root, registry, record, scope, policy):
     worker = record["checkout"]
     guard = record["checkout_guard"]
     history = guard["history"]
-    base = guard["base"]
+    base = guard.get("base", {})
     launch = guard.get("git_launch", {})
     original = history[0]
     closed = record["lifecycle"]["state"] == "closed"
@@ -1682,7 +1682,7 @@ def _synthetic_source(root, registry, record, scope, policy):
     if (record["lifecycle"]["state"] not in ("active", "closed") or record["children"] or record["issues"]
             or record["pull_requests"] or record.get("landing") or record["grants"]
             or worker["kind"] != "disposable-temporary" or worker["management"] != "manual" or not worker["branch"]
-            or worker["commit"] != base["commit"] or scope.get("source_base") != base["commit"]
+            or not base.get("commit") or worker["commit"] != base["commit"] or scope.get("source_base") != base["commit"]
             or launch.get("control_checkout") != str(root) or original.get("action") != "adopt"
             or original.get("checkout") != worker or original.get("children") != []
             or guard["generation"] != (2 if closed else 1) or len(history) != (2 if closed else 1)
@@ -1704,12 +1704,15 @@ def _synthetic_source(root, registry, record, scope, policy):
     client = checkout_guard._client(_evidence_object(record, pointers["client_observation"]), proposal["client"])
     receipt = _evidence_object(record, pointers["receipt"])
     disposition = proposal["lifecycle"].get("disposition")
-    # Historical launches predate a structured synthetic purpose. Require
-    # explicit test-only baseline wording in the actual bound launch scope,
-    # not a topic naming convention or a newly supplied owner assertion.
-    if (not isinstance(disposition, str) or "synthetic" not in disposition.lower().split()
-            or "baseline only" not in disposition.lower()
-            or "baseline" not in str(client.get("provenance", {}).get("purpose", "")).lower()
+    # Admit only explicit canonical test-only wording and the exact historical
+    # SSH Desktop baseline wording. Other prose cannot establish test-only use.
+    purposes = {
+        "Isolated synthetic test baseline only; retain evidence, no cleanup authority": "synthetic-test-only baseline",
+        "Isolated synthetic SSH Desktop baseline only; retain evidence, no cleanup authority":
+            "Actual separate remote SSH Desktop baseline; Git worktree placement under owner-scoped source policy",
+    }
+    if (not isinstance(disposition, str) or disposition not in purposes
+            or client.get("provenance", {}).get("purpose") != purposes[disposition]
             or scope.get("original_disposition") != disposition
             or not closed and record["lifecycle"] != proposal["lifecycle"]
             or proposal["lifecycle"]["state"] != "active" or proposal["issues"] or proposal["pull_requests"]
@@ -1745,10 +1748,13 @@ def _synthetic_source(root, registry, record, scope, policy):
     tip = _advertised(root, endpoint, "refs/heads/" + target, pin_endpoint=True)
     if not tip or _resolve(root, tip) != tip or not _ancestor(root, base["commit"], tip):
         raise LifecycleError("Actual protected target does not contain the unchanged original synthetic source")
-    if _advertised(root, endpoint, topic, pin_endpoint=True) is not None:
-        raise LifecycleError("Synthetic topic exists at the actual remote; no remote cleanup is authorized")
+    # The original owner decision covers local artifacts only. Observe any
+    # remote topic without treating its presence as local cleanup authority or
+    # a local closure blocker. An unavailable remote observation still blocks.
+    remote_topic = _advertised(root, endpoint, topic, pin_endpoint=True)
     return {"source_head": base["commit"], "target": target, "target_tip": tip, "endpoint": endpoint,
-            "remote_topic_absent": True, "verified": True}
+            "remote_topic_absent": remote_topic is None, "remote_topic_oid": remote_topic,
+            "remote_cleanup_authorized": False, "verified": True}
 
 
 def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, client_state=None,
@@ -2740,15 +2746,17 @@ def _prepare_owner_removal(checkout, registry, flight, decision, *, client_state
                            synthetic=False):
     registry, state, record = _read(registry, flight)
     root = _landing_control(checkout, record)
-    cleanup = record["cleanup"]
+    if synthetic and (record["lifecycle"]["state"] != "active" or record["issues"] or record["pull_requests"]):
+        raise LifecycleError("Synthetic owner preparation requires the active original test-only registration")
+    cleanup = record.get("cleanup", {})
     prior = cleanup.get("registration", {}).get("synthetic_manual" if synthetic else "post_merge_manual")
     landing = record.get("landing", {})
     delivery = landing.get("verified_delivery")
     prepared = landing.get("merged_preparation")
     worker = record["checkout"]
-    guard = record["checkout_guard"]
+    guard = record.get("checkout_guard", {})
     launch = guard.get("git_launch", {})
-    if (record["children"] or cleanup["protocol"] != PROTOCOL or worker["kind"] != "disposable-temporary"
+    if (record["children"] or cleanup.get("protocol") != PROTOCOL or worker["kind"] != "disposable-temporary"
             or worker["management"] != "manual" or not worker["branch"] or launch.get("control_checkout") != str(root)
             or not synthetic and (record["lifecycle"]["state"] != "merged" or not delivery or not prepared
                                   or not any(row["reference"] == prepared["reference"] and row["choice"] == "Land"
@@ -2772,7 +2780,10 @@ def _prepare_owner_removal(checkout, registry, flight, decision, *, client_state
                       "worktree": dict(worker, git_dir=admin), "topic": topic, "endpoint": endpoint,
                       "directories": directories, "ignored_files": approved_files}
     if synthetic:
-        expected_scope.update(purpose="synthetic-test-only", source_base=guard["base"]["commit"],
+        original_pin = guard.get("base", {}).get("commit")
+        if not original_pin:
+            raise LifecycleError("Synthetic owner preparation requires the original verified launch pin")
+        expected_scope.update(purpose="synthetic-test-only", source_base=original_pin,
                               target=_target_branch(record["delivery"].get("target")),
                               original_disposition=scope.get("original_disposition"), launch=scope.get("launch"))
     else:

@@ -14,7 +14,9 @@ from deferred_disposition_cases import DeferredDispositionCases
 
 class SyntheticCloseoutTests(DeferredDispositionCases, unittest.TestCase):
     @contextlib.contextmanager
-    def synthetic_world(self):
+    def synthetic_world(self, *,
+                        disposition="Isolated synthetic test baseline only; retain evidence, no cleanup authority",
+                        purpose="synthetic-test-only baseline", remote=False):
         with self.fixture():
             self.life = self.feature("flight_lifecycle")
             self.prepare_base()
@@ -29,11 +31,11 @@ class SyntheticCloseoutTests(DeferredDispositionCases, unittest.TestCase):
                                 "temporary_worktrees": True, "retained_artifacts": []})
             proposal = self.record(self.root)
             proposal.update(issues=[], pull_requests=[], grants={},
-                            lifecycle={"state": "active", "disposition": "Isolated synthetic test baseline only; retain evidence, no cleanup authority"},
+                            lifecycle={"state": "active", "disposition": disposition},
                             checkout={"path": str(self.source), "branch": self.topic, "commit": self.base,
                                       "kind": "disposable-temporary", "management": "manual"})
             client_observation = dict(self.observation, selection="manual",
-                                      purpose="Actual separate synthetic test baseline")
+                                      purpose=purpose)
             receipt = self.guard.launch(self.root, self.registry, proposal, base=self.base,
                                         client_observation=client_observation)
             self.original = self.registry.get("fixture")
@@ -50,6 +52,8 @@ class SyntheticCloseoutTests(DeferredDispositionCases, unittest.TestCase):
             }
             self.commit(self.root, "later-protected-main.txt")
             self.git(self.root, "push", "--quiet", "origin", "refs/heads/trunk:refs/heads/trunk")
+            if remote:
+                self.git(self.source, "push", "--quiet", "origin", "HEAD:" + self.ref)
             # Separate closed issue is explicitly present and must be preserved.
             sibling = self.record(self.root, flight="closed-main-issue")
             sibling["issues"] = [184]
@@ -111,38 +115,53 @@ class SyntheticCloseoutTests(DeferredDispositionCases, unittest.TestCase):
                 "native_archive_performed": False, "observation": observed, "recovery": self.proof["recovery"]}
 
     def test_supported_disposition_and_release(self):
-        with self.synthetic_world():
-            status = self.life.closure_status(self.root, self.registry, "fixture")
-            self.assertFalse(status["complete"])
-            self.assertIn("Concrete cleanup inventory/authorization is pending", status["blockers"])
-            self.assertIsNone(self.remote_tip())
-            before = len(self.git_calls.read_text().splitlines())
-            prepared = self.prepare_synthetic()
-            at_intent = self.registry.get("fixture")
-            self.assertNotIn("landing", at_intent)
-            self.assertEqual(at_intent["delivery"], self.original["delivery"])
-            self.assertEqual(at_intent["grants"], self.original["grants"])
-            self.assertEqual(at_intent["checkout_guard"], self.original["checkout_guard"])
-            self.assertTrue(self.source.is_dir())
-            self.assertEqual(self.local_tip(), self.head)
-            with self.assertRaises(ValueError):
-                self.guard.release(self.registry, "fixture", self.decision["reference"], control_checkout=self.root)
-            self.git(self.root, "worktree", "remove", str(self.source))
-            self.git(self.root, "update-ref", "-d", self.ref, self.head)
-            result = self.manual_result(prepared)
-            self.life.reconcile_owner(self.root, self.registry, "fixture", prepared["amendment"], result)
-            closed = self.guard.release(self.registry, "fixture", self.decision["reference"], control_checkout=self.root)["record"]
-            self.assertEqual(closed["lifecycle"]["state"], "closed")
-            self.assertNotIn("landing", closed)
-            self.assertEqual(closed["delivery"], self.original["delivery"])
-            self.assertEqual(self.registry.get("closed-main-issue"), self.sibling)
-            self.assertFalse(self.source.exists())
-            self.assertFalse(self.admin.exists())
-            self.assertIsNone(self.local_tip())
-            self.assertIsNone(self.remote_tip())
-            for line in self.git_calls.read_text().splitlines()[before:]:
-                self.assertNotIn("push", json.loads(line)["args"])
-            self.assertTrue(self.life.closure_status(self.root, self.registry, "fixture")["complete"])
+        for remote in (False, True):
+            with self.subTest(remote=remote), self.synthetic_world(remote=remote):
+                status = self.life.closure_status(self.root, self.registry, "fixture")
+                self.assertFalse(status["complete"])
+                self.assertIn("Concrete cleanup inventory/authorization is pending", status["blockers"])
+                remote_before = self.head if remote else None
+                self.assertEqual(self.remote_tip(), remote_before)
+                target_before = self.git(self.root, "rev-parse", "HEAD")
+                before = len(self.git_calls.read_text().splitlines())
+                prepared = self.prepare_synthetic()
+                at_intent = self.registry.get("fixture")
+                self.assertNotIn("landing", at_intent)
+                self.assertEqual(at_intent["delivery"], self.original["delivery"])
+                self.assertEqual(at_intent["grants"], self.original["grants"])
+                self.assertEqual(at_intent["checkout_guard"], self.original["checkout_guard"])
+                self.assertEqual([row["kind"] for row in at_intent["cleanup"]["inventory"]], ["worktree", "local_branch"])
+                self.assertTrue(self.source.is_dir())
+                self.assertEqual(self.local_tip(), self.head)
+                with self.assertRaises(ValueError):
+                    self.guard.release(self.registry, "fixture", self.decision["reference"], control_checkout=self.root)
+                # Revalidate the same frozen intent immediately before owner
+                # action; actual removal retains the compare-and-delete lease.
+                retry = self.prepare_synthetic()
+                self.assertEqual(retry["amendment"], prepared["amendment"])
+                self.assertTrue(retry["idempotent"])
+                self.git(self.root, "worktree", "remove", str(self.source))
+                self.git(self.root, "update-ref", "-d", self.ref, self.head)
+                result = self.manual_result(prepared)
+                self.life.reconcile_owner(self.root, self.registry, "fixture", prepared["amendment"], result)
+                closed = self.guard.release(self.registry, "fixture", self.decision["reference"], control_checkout=self.root)["record"]
+                self.assertEqual(closed["lifecycle"]["state"], "closed")
+                self.assertNotIn("landing", closed)
+                self.assertEqual(closed["delivery"], self.original["delivery"])
+                self.assertEqual(self.registry.get("closed-main-issue"), self.sibling)
+                self.assertFalse(self.source.exists())
+                self.assertFalse(self.admin.exists())
+                self.assertIsNone(self.local_tip())
+                self.assertEqual(self.remote_tip(), remote_before)
+                self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), target_before)
+                for line in self.git_calls.read_text().splitlines()[before:]:
+                    self.assertNotIn("push", json.loads(line)["args"])
+                closure = self.life.closure_status(self.root, self.registry, "fixture")
+                self.assertTrue(closure["complete"], closure)
+                self.assertEqual(closure["synthetic_source"].get("remote_topic_oid"), remote_before)
+                self.assertFalse(closure["synthetic_source"].get("remote_cleanup_authorized", False))
+                self.assertTrue(self.guard.release(self.registry, "fixture", self.decision["reference"],
+                                                   control_checkout=self.root)["idempotent"])
 
     def assert_unprepared(self):
         self.assertEqual(self.registry.get("fixture"), self.original)
@@ -174,6 +193,29 @@ class SyntheticCloseoutTests(DeferredDispositionCases, unittest.TestCase):
                     self.assertTrue(result["blockers"], result)
                     self.assert_unprepared()
 
+            # Address the closed main registration itself with the synthetic
+            # approval; a scope mismatch on the original caller is insufficient.
+            result = self.cli_lifecycle("prepare-synthetic", "--flight", "closed-main-issue",
+                "--decision", self.cli_input("wrong-main-decision.json", self.decision),
+                "--client-state", self.cli_input("wrong-main-left.json", self.client_state),
+                "--preservation", self.cli_input("wrong-main-assets.json", self.saved_assets),
+                "--result", self.cli_input("wrong-main-proof.json", self.proof), expected=2)
+            self.assertTrue(result["blockers"], result)
+            self.assert_unprepared()
+            self.assertEqual(self.local_tip(), self.head)
+            self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), self.sibling["checkout"]["commit"])
+
+            # A second real worktree checking out the same local topic makes
+            # ownership shared despite the original Registry association.
+            shared = self.area / "shared-unowned-worktree"
+            self.git(self.root, "worktree", "add", "--force", str(shared), self.topic)
+            result = self.prepare_synthetic(expected=2)
+            self.assertTrue(result["blockers"], result)
+            self.assert_unprepared()
+            self.assertTrue(shared.is_dir())
+            self.assertEqual(self.git(shared, "rev-parse", "HEAD"), self.head)
+            self.git(self.root, "worktree", "remove", str(shared))
+
             real = copy.deepcopy(self.original)
             real["issues"] = [184]
             self.registry.save(real, expected_revision=self.registry.read()["revision"])
@@ -185,8 +227,36 @@ class SyntheticCloseoutTests(DeferredDispositionCases, unittest.TestCase):
             self.registry.save(real, expected_revision=self.registry.read()["revision"])
             self.assert_unprepared()
 
+        # Independently registered conflicting launch wording (with the
+        # original decision digest, not a post-launch edited receipt).
+        for disposition, purpose in (
+            ("Implementation flight with synthetic fixtures; baseline only for comparison", "Actual separate synthetic test baseline"),
+            ("Isolated synthetic test baseline only; retain evidence, no cleanup authority", "Implementation flight; baseline only for comparison"),
+        ):
+            with self.subTest(disposition=disposition, purpose=purpose), self.synthetic_world(disposition=disposition, purpose=purpose):
+                result = self.prepare_synthetic(expected=2)
+                self.assertTrue(result["blockers"], result)
+                self.assert_unprepared()
+                self.assertEqual(self.local_tip(), self.head)
+
     def test_refuses_source_or_protected_target_changes(self):
         with self.synthetic_world():
+            missing = copy.deepcopy(self.original)
+            missing["checkout_guard"]["base"] = {}
+            self.registry.save(missing, expected_revision=self.registry.read()["revision"])
+            self.assertTrue(self.prepare_synthetic(expected=2)["blockers"])
+            self.assertEqual(self.registry.get("fixture"), missing)
+            self.assertTrue(self.source.is_dir())
+            self.registry.save(self.original, expected_revision=self.registry.read()["revision"])
+            self.git(self.source, "commit", "--allow-empty", "-qm", "Distinct OID, identical source tree")
+            empty = self.git(self.source, "rev-parse", "HEAD")
+            self.assertNotEqual(empty, self.head)
+            self.assertEqual(self.git(self.source, "rev-parse", empty + "^{tree}"),
+                             self.git(self.source, "rev-parse", self.head + "^{tree}"))
+            self.assertTrue(self.prepare_synthetic(expected=2)["blockers"])
+            self.assertEqual(self.local_tip(), empty)
+            self.assert_unprepared()
+            self.git(self.source, "reset", "--hard", self.head)
             path = self.source / "uncommitted.txt"
             path.write_text("unfinished local source")
             self.assertTrue(self.prepare_synthetic(expected=2)["blockers"])
@@ -214,44 +284,54 @@ class SyntheticCloseoutTests(DeferredDispositionCases, unittest.TestCase):
             self.provider_control.write_text(json.dumps(before))
 
     def test_owner_intent_requires_safe_leave_current_lease_and_actual_absence(self):
-        with self.synthetic_world():
+        with self.synthetic_world(remote=True):
+            before = len(self.git_calls.read_text().splitlines())
             cwd = Path.cwd()
-            os.chdir(self.source)
-            try:
-                with self.assertRaises(ValueError):
-                    self.life.prepare_synthetic(self.root, self.registry, "fixture", self.decision,
-                                                client_state=self.client_state, preservation=self.saved_assets,
-                                                evidence=self.proof)
-            finally:
-                os.chdir(cwd)
+
+            def occupied_preparation():
+                os.chdir(self.source)
+                try:
+                    with self.assertRaises(ValueError):
+                        self.life.prepare_synthetic(self.root, self.registry, "fixture", self.decision,
+                                                    client_state=self.client_state, preservation=self.saved_assets,
+                                                    evidence=self.proof)
+                finally:
+                    os.chdir(cwd)
+
+            occupied_preparation()
             self.assert_unprepared()
-            self.git(self.source, "push", "--quiet", "origin", "HEAD:" + self.ref)
-            self.assertTrue(self.prepare_synthetic(expected=2)["blockers"])
             self.assertEqual(self.remote_tip(), self.head)
-            self.assert_unprepared()
-            self.git(self.root, "push", "--quiet", "origin", ":" + self.ref)
             prepared = self.prepare_synthetic()
             result = self.manual_result(prepared)
+            at_intent = self.registry.get("fixture")
+            # Actual owner operation boundary: renewed occupancy after intent
+            # must prevent a fresh exact preparation before attempting removal.
+            occupied_preparation()
+            self.assertEqual(self.registry.get("fixture"), at_intent)
+            self.assertTrue(self.source.is_dir())
             self.assertFalse(self.life.closure_status(self.root, self.registry, "fixture")["complete"])
             with self.assertRaises(ValueError):
                 self.life.reconcile_owner(self.root, self.registry, "fixture", prepared["amendment"], result)
+            self.assertTrue(self.prepare_synthetic()["idempotent"])
             self.git(self.root, "worktree", "remove", str(self.source))
             with self.assertRaises(ValueError):
                 self.life.reconcile_owner(self.root, self.registry, "fixture", prepared["amendment"], result)
             advanced = self.git(self.root, "rev-parse", "HEAD")
             self.git(self.root, "update-ref", self.ref, advanced, self.head)
+            # Actual Git compare-and-delete at the frozen lease boundary fails.
+            self.run_git(self.root, "update-ref", "-d", self.ref, self.head, expected=1)
+            self.assertEqual(self.local_tip(), advanced)
             with self.assertRaises(ValueError):
                 self.life.reconcile_owner(self.root, self.registry, "fixture", prepared["amendment"], result)
-            self.assertEqual(self.local_tip(), advanced)
             self.assertNotEqual(self.registry.get("fixture")["lifecycle"]["state"], "closed")
             self.git(self.root, "update-ref", self.ref, self.head, advanced)
             self.git(self.root, "update-ref", "-d", self.ref, self.head)
             self.life.reconcile_owner(self.root, self.registry, "fixture", prepared["amendment"], result)
-            self.git(self.root, "push", "--quiet", "origin", self.head + ":" + self.ref)
-            with self.assertRaises(ValueError):
-                self.guard.release(self.registry, "fixture", self.decision["reference"], control_checkout=self.root)
             self.assertEqual(self.remote_tip(), self.head)
-            self.assertNotEqual(self.registry.get("fixture")["lifecycle"]["state"], "closed")
-            self.git(self.root, "push", "--quiet", "origin", ":" + self.ref)
             closed = self.guard.release(self.registry, "fixture", self.decision["reference"], control_checkout=self.root)["record"]
             self.assertEqual(closed["lifecycle"]["state"], "closed")
+            self.assertEqual(self.remote_tip(), self.head)
+            self.assertIsNone(self.local_tip())
+            self.assertFalse(self.source.exists())
+            for line in self.git_calls.read_text().splitlines()[before:]:
+                self.assertNotIn("push", json.loads(line)["args"])
