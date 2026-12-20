@@ -238,11 +238,15 @@ scope and durable runtime ledger for each collection or shard. Fixture cleanup
 requests the registered generation to exit and checks process and endpoint
 absence before removing its scratch. A private cooperative request addresses one
 generation rather than sending a signal to a saved PID. The qualification
-controller reaps its worker children, verifies all remaining registered resources
+controller records native worker launch and terminal identities, reaps its worker children, and verifies all remaining registered resources
 before disposing of the outer scratch, and retains `runtime-plan.json`,
 `runtime-cleanup.json` and the original generation records in its reports.
-Unverified runtime teardown fails qualification and retains the scratch for
-recovery. Older qualification receipts retain their historical format.
+Before any disposal the current runtime plan binds the outer scratch and each
+prepared shard to their filesystem identities, as well as all three mandatory
+private ledgers. An unmatched detached launch reservation, missing ledger,
+changed scratch, or live/unverified worker prevents verified teardown. An
+unresolved teardown fails qualification and retains the scratch for recovery.
+Older qualification receipts retain their historical format.
 
 Use the normal lifecycle inventory from stable same-clone control:
 
@@ -266,7 +270,9 @@ An interrupted qualification's original plan remains outside scratch. Inspect
 it without action using `tools/qualify.py --runtime-preview REPORTS`. With the
 exact authorized original plan digest, use `--resume-runtime-cleanup REPORTS
 --runtime-plan-sha256 DIGEST` from the same clone after its original controller
-has exited. Recovery writes separate receipts and never converts the original
+has exited. The preview identifies surviving native workers and incomplete
+ledger or directory ownership evidence. Recovery cannot stop or dispose of
+scratch under those conditions. Recovery writes separate receipts and never converts the original
 failed or interrupted qualification into a pass.
 
 For older detached fixture listeners, first collect an explicit request list
@@ -275,7 +281,9 @@ shard number and exact absent shard scratch root. Run
 `lifecycle historical-runtime-preview --inventory REQUESTS` with the normal
 controller, Registry and flight arguments. The preview requires a closed owner,
 original receipt and shard/manifest/native phase/log digest bindings, an exact
-listener command within the absent scratch, and a verified IPv4 loopback
+listener command within the absent scratch, original call-phase and committed
+fixture source establishing the task, process start within the original shard
+interval, the original Registry and temporary state paths, and a verified IPv4 loopback
 endpoint owned by that same process. Incomplete ownership, unavailable receipts,
 active/resumable owners and ambiguous endpoints remain unresolved. No process
 name, parent PID or age is alone sufficient. Keep the preview privately.
@@ -286,7 +294,9 @@ PLAN --decision DECISION --result RESULT` with the normal controller arguments.
 The decision contains `authority: "owner"`, the actual `reference`,
 `plan_sha256` (the canonical JSON digest shown by the preview), and the exact
 approved `resources` IDs. The original grant and receipt persist across retry;
-identity, endpoint and receipt evidence are revalidated before any signal. Linux
+identity, endpoint and receipt evidence are revalidated before any signal.
+Previously completed outcomes must bind the exact originally approved resource
+and recorded verification; inconsistent outcomes require reconciliation. Linux
 uses a PID-specific process handle when available. Other supported POSIX hosts
 recheck identity immediately before SIGTERM; their native PID signaling has a
 remaining observation-to-signal race, so use this historical path only for

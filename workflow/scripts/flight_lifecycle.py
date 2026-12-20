@@ -527,6 +527,12 @@ def runtime_inventory(control_checkout, registry, flight):
                 rows.append({"artifact": item, "state": result["state"], "reason": result["reason"]})
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 rows.append({"record": str(path), "state": "unresolved", "reason": str(error)})
+        for generation in runtime.launch_dispositions(ledger, ledger.parent, None):
+            intent = generation.get("intent")
+            if intent is not None and intent.get("task") == record["card"]:
+                rows.append(generation)
+            elif intent is None and ledger.parent in card_roots:
+                rows.append(generation)
     # Pre-registration cards and forwards still need disposition. A legacy PID
     # or endpoint is discovery evidence only, never an automatic kill grant.
     def legacy(path, field, port_field=None):
@@ -3018,6 +3024,18 @@ def _retro_gap(report, item, code, fact, action, *, acknowledgeable=False, outpu
     report["gaps"].append(gap)
 
 
+def _runtime_terminal_outcome(item, outcome):
+    if not outcome or item["kind"] != "runtime_process":
+        return None
+    result = outcome.get("runtime") or {}
+    resource = result.get("resource")
+    expected = {"stopped": "removed", "absent": "already_absent"}.get(result.get("state"))
+    if (expected is None or expected != outcome.get("state") or not result.get("reason")
+            or not isinstance(resource, dict) or _runtime_module().digest(resource) != item["runtime_sha256"]):
+        return None
+    return expected
+
+
 def _retro_operations(record, item, head, normal):
     events = _events(record, item["id"])
     intent = next((entry for entry in reversed(events) if entry.get("event") == "intent"), None)
@@ -3030,7 +3048,8 @@ def _retro_operations(record, item, head, normal):
                 and entry.get("operation_id") == intent.get("operation_id")]
     outcome = _effective_outcome(outcomes)
     removed = (bool(outcome) and outcome.get("state") == "removed" and intent.get("expected_oid") == head
-               and (outcome.get("event") == "native_ack" or outcome.get("exit_code") == 0)
+               and (outcome.get("event") == "native_ack" or outcome.get("exit_code") == 0
+                    or _runtime_terminal_outcome(item, outcome) == "removed")
                and outcome.get("expected_oid", head) == head)
     return intent, outcome, removed
 
@@ -3294,6 +3313,17 @@ def _retro_artifact(root, record, records, item, normal, protected, worktrees, e
             state = _retro_worktree(item, row, worktrees)
         elif kind == "native_operation":
             state = "unknown"
+        elif kind == "runtime_process":
+            observation = normal.get("runtime", {})
+            resource = observation.get("resource")
+            if isinstance(resource, dict) and _runtime_module().digest(resource) == item["runtime_sha256"]:
+                row["runtime"] = copy.deepcopy(observation)
+                terminal = _runtime_terminal_outcome(item, outcome)
+                if terminal:
+                    row["runtime_disposition_verified"] = terminal
+                state = {"absent": "currently_absent", "running": "present"}.get(observation.get("state"), "unknown")
+            else:
+                state = "unknown"
         elif kind == "external_output":
             state = ("currently_absent" if normal.get("state") == "already_absent"
                      else "present" if normal.get("state") == "eligible"
@@ -3378,7 +3408,7 @@ def _retro_artifact(root, record, records, item, normal, protected, worktrees, e
         if not intent and not removed:
             _retro_gap(report, item, "missing_intent", "No recorded removal intent binds this artifact to a prior operation",
                        "Locate the original intent or acknowledge the historical gap; retain the artifact reservation.", acknowledgeable=True)
-        if state == "currently_absent":
+        if state == "currently_absent" and row.get("runtime_disposition_verified") != "already_absent":
             fact = ("There is no recorded outcome for the original cleanup intent" if intent and not outcome else
                     "Current absence does not establish when, how, or by whom this artifact was removed")
             _retro_gap(report, item, "unverified_removal", fact,
@@ -3516,6 +3546,8 @@ def _retrospective_decision(report, decision):
         gaps = [gap for gap in report["gaps"] if gap["artifact_id"] == row["id"]]
         if row["state"] == "removed" and not gaps:
             row.update(disposition="cleanup_complete", operation_state="removed")
+        elif row["state"] == "currently_absent" and row.get("runtime_disposition_verified") == "already_absent" and not gaps:
+            row.update(disposition="cleanup_complete", operation_state="already_absent")
         elif row["disposition"] != "retained_accepted":
             row.update(disposition="retained_accepted", reason="; ".join(gap["fact"] for gap in gaps),
                        next_action=" ".join(gap["next_action"] for gap in gaps), responsible="Flight owner",

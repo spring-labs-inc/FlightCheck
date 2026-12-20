@@ -193,24 +193,31 @@ def start_monitor(directory):
         suffix = f"/status-card/progress.py monitor --directory {directory} --token {config['token']}"
         if len(fields) == 2 and fields[0] == str(os.geteuid()) and fields[1].endswith(suffix):
             return
-    from runtime_resources import GENERATION, await_registration
-    generation = uuid.uuid4().hex
-    environment = dict(os.environ, **{GENERATION: generation})
-    with (directory / "monitor.log").open("ab") as log:
-        child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "monitor",
-                                  "--directory", str(directory), "--token", config["token"]],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                                 env=environment)
+    from runtime_resources import Launch, await_registration
+    launch = Launch("monitor", config["task"], directory)
+    child = None
     try:
-        await_registration(child, directory, "monitor", generation)
-    except BaseException:
-        if child.poll() is None:
+        with (directory / "monitor.log").open("ab") as log:
+            child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "monitor",
+                                      "--directory", str(directory), "--token", config["token"]],
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                                     env=launch.environment)
+        await_registration(child, directory, "monitor", launch.generation)
+    except BaseException as error:
+        if child is not None and child.poll() is None:
             child.terminate()
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
+        if child is not None:
+            launch.abandoned(child)
+        else:
+            # A signal could interrupt the Popen transition. Keep an unmatched
+            # intent for conservative recovery unless launch certainly failed.
+            if isinstance(error, OSError):
+                launch.abandoned(None)
         raise
     config["pid"] = child.pid
     maintainer.write_json(directory / "monitor.json", config)

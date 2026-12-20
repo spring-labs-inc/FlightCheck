@@ -20,6 +20,7 @@ import uuid
 
 SCOPE = "FLIGHTCHECK_RUNTIME_SCOPE"
 LEDGER = "FLIGHTCHECK_RUNTIME_LEDGER"
+LEDGER_IDENTITY = "FLIGHTCHECK_RUNTIME_LEDGER_IDENTITY"
 GENERATION = "FLIGHTCHECK_RUNTIME_GENERATION"
 
 
@@ -96,44 +97,106 @@ def endpoint_open(port):
         raise OSError(result, "Loopback endpoint absence could not be established")
 
 
+def verify_external_ledger(ledger):
+    ledger = Path(ledger)
+    if not ledger.is_dir() or ledger.is_symlink():
+        raise ValueError("Required external runtime ledger is unavailable")
+    ledger = private_directory(ledger)
+    expected = os.environ.get(LEDGER_IDENTITY)
+    if expected and owner_identity(ledger) != json.loads(expected):
+        raise ValueError("Original external runtime ledger identity changed")
+    return ledger
+
+
+def location(owner):
+    owner = Path(owner).resolve()
+    scope_value, ledger_value = os.environ.get(SCOPE), os.environ.get(LEDGER)
+    if bool(scope_value) != bool(ledger_value):
+        raise ValueError("Runtime scope and evidence ledger must be supplied together")
+    if scope_value:
+        scope = Path(scope_value).resolve()
+        if owner != scope and scope not in owner.parents:
+            raise ValueError("Disposable runtime owner lies outside its assigned scope")
+        ledger = (verify_external_ledger(ledger_value) if os.environ.get(LEDGER_IDENTITY)
+                  else private_directory(Path(ledger_value)))
+        if scope == ledger or scope in ledger.parents:
+            raise ValueError("Disposable runtime evidence must survive scratch disposal")
+    else:
+        scope = owner
+        ledger = private_directory(owner / "runtime-resources")
+    return owner, scope, ledger
+
+
+def owner_identity(owner):
+    metadata = owner.stat()
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+        raise ValueError("Runtime owner must be a directory belonging to the current user")
+    return {"device": metadata.st_dev, "inode": metadata.st_ino}
+
+
+class Launch:
+    """Reserve ownership before starting a detached process."""
+
+    def __init__(self, kind, task, owner):
+        owner, scope, ledger = location(owner)
+        self.generation = uuid.uuid4().hex
+        self.path = ledger / (self.generation + ".intent")
+        self.intent = {"schema": 1, "id": self.generation, "kind": kind, "task": task,
+                       "owner": str(owner), "scope": str(scope), "owner_identity": owner_identity(owner),
+                       "host": socket.gethostname()}
+        write_record(self.path, self.intent, replace=False)
+        self.environment = dict(os.environ, **{GENERATION: self.generation})
+
+    def abandoned(self, process):
+        # Only the launcher with its original direct Popen handle can establish
+        # failed startup without a registered generation.
+        if process is not None and process.poll() is None:
+            raise ValueError("Cannot abandon a live runtime launch")
+        if not self.path.with_suffix(".json").exists():
+            if self.intent["kind"] == "forward" and process is not None:
+                # The owner may have been interrupted while starting its SSH
+                # child. Only registration can establish that child's identity.
+                return
+            write_record(self.path.with_suffix(".abandoned"), {"intent_sha256": digest(self.intent),
+                         "state": "not_registered_after_verified_launch_exit"})
+
+
 class Runtime:
     """A record written by the actual process before announcing readiness."""
 
     def __init__(self, kind, task, owner, *, port=None, checkout=None, child_process=None):
-        owner = Path(owner).resolve()
-        scope_value, ledger_value = os.environ.get(SCOPE), os.environ.get(LEDGER)
-        if bool(scope_value) != bool(ledger_value):
-            raise ValueError("Runtime scope and evidence ledger must be supplied together")
-        if scope_value:
-            scope = Path(scope_value).resolve()
-            if owner != scope and scope not in owner.parents:
-                raise ValueError("Disposable runtime owner lies outside its assigned scope")
-            ledger = private_directory(Path(ledger_value))
-            if scope == ledger or scope in ledger.parents:
-                raise ValueError("Disposable runtime evidence must survive scratch disposal")
-        else:
-            scope = owner
-            ledger = private_directory(owner / "runtime-resources")
+        owner, scope, ledger = location(owner)
         identity = process_identity(os.getpid())
         if identity is None or identity["uid"] != os.geteuid():
             raise ValueError("Cannot establish the runtime process identity")
-        generation = os.environ.pop(GENERATION, None) or uuid.uuid4().hex
+        reserved = os.environ.pop(GENERATION, None)
+        generation = reserved or uuid.uuid4().hex
         if len(generation) != 32 or any(char not in "0123456789abcdef" for char in generation):
             raise ValueError("Invalid runtime generation")
-        owner_stat = owner.stat()
-        if not stat.S_ISDIR(owner_stat.st_mode) or owner_stat.st_uid != os.geteuid():
-            raise ValueError("Runtime owner must be a directory belonging to the current user")
+        directory_identity = owner_identity(owner)
         self.record = {"schema": 1, "id": generation, "kind": kind, "task": task,
                        "owner": str(owner), "scope": str(scope), "process": identity,
-                       "owner_identity": {"device": owner_stat.st_dev, "inode": owner_stat.st_ino},
+                       "owner_identity": directory_identity,
                        "host": socket.gethostname(),
                        "port": port, "checkout": str(checkout) if checkout is not None else None}
         if child_process is not None:
             child = process_identity(child_process.pid)
-            if child is None or child["uid"] != os.geteuid():
+            if child is None:
+                code = child_process.poll()
+                if code is None:
+                    raise ValueError("Cannot establish the SSH child identity")
+                self.record["child_exit_code"] = code
+            elif child["uid"] != os.geteuid():
                 raise ValueError("Cannot establish the SSH child identity")
-            self.record["child_process"] = child
+            else:
+                self.record["child_process"] = child
         self.path = ledger / (self.record["id"] + ".json")
+        if reserved:
+            intent = read_record(self.path.with_suffix(".intent"))
+            expected = {key: self.record[key] for key in ("schema", "id", "kind", "task", "owner", "scope", "owner_identity", "host")}
+            if intent != expected:
+                raise ValueError("Detached runtime does not match its original launch reservation")
+            self.record["intent_sha256"] = digest(intent)
         write_record(self.path, self.record, replace=False)
 
     def stop_requested(self):
@@ -190,6 +253,8 @@ def observe(path, *, scope):
             or record.get("scope") != str(Path(scope).resolve())
             or record.get("host") != socket.gethostname()):
         raise ValueError("Runtime resource is outside its authorized scope")
+    if record.get("intent_sha256") and digest(read_record(path.with_suffix(".intent"))) != record["intent_sha256"]:
+        raise ValueError("Original runtime launch reservation changed")
     expected = record["process"]
     if expected["uid"] != os.geteuid():
         raise ValueError("Runtime resource belongs to another user")
@@ -256,6 +321,34 @@ def reconcile(path, *, scope, stop=False, timeout=5):
     return dict(result, state="unresolved", reason="Registered runtime did not exit after its stop request")
 
 
+def launch_dispositions(ledger, scope, owner_root):
+    """An unregistered detached launch is unresolved unless its direct owner proved exit."""
+    results = []
+    for path in Path(ledger).glob("*.intent"):
+        try:
+            intent = read_record(path)
+            if owner_root is not None and not Path(intent["owner"]).is_relative_to(Path(owner_root).resolve()):
+                continue
+            if intent["scope"] != str(Path(scope).resolve()) or path.stem != intent["id"]:
+                raise ValueError("Launch reservation lies outside the exact authorized scope")
+            record = path.with_suffix(".json")
+            if record.exists():
+                if read_record(record).get("intent_sha256") != digest(intent):
+                    raise ValueError("Runtime registration has no matching original launch reservation")
+                continue
+            try:
+                abandoned = read_record(path.with_suffix(".abandoned"))
+            except FileNotFoundError:
+                abandoned = None
+            if abandoned == {"intent_sha256": digest(intent), "state": "not_registered_after_verified_launch_exit"}:
+                results.append({"intent": intent, "state": "absent", "reason": "Direct owner verified startup exit without registration"})
+            else:
+                results.append({"intent": intent, "state": "unresolved", "reason": "Detached launch has no reconciled generation or verified startup exit"})
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
+    return results
+
+
 def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
     results = []
     seen = set()
@@ -276,7 +369,7 @@ def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
                 seen.add(path)
                 results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
         if not selected:
-            return results
+            return results + launch_dispositions(ledger, scope, owner_root)
         # Stop publishers/supervisors first to prevent replacement listeners.
         for _, _, path in sorted(selected):
             seen.add(path)
@@ -286,4 +379,4 @@ def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
                 results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
     if stop:
         results.append({"state": "unresolved", "reason": "Runtime registration did not settle during teardown"})
-    return results
+    return results + launch_dispositions(ledger, scope, owner_root)

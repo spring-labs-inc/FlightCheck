@@ -641,7 +641,7 @@ def release_forward(args, process):
 
 
 def start_forward(args, directory, local_port, remote_port):
-    from runtime_resources import GENERATION, await_registration
+    from runtime_resources import Launch, await_registration
     forward = f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}"
     command = ["ssh", "-N", "-T", "-S", "none", "-o", "ControlMaster=no",
                "-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no",
@@ -649,25 +649,31 @@ def start_forward(args, directory, local_port, remote_port):
                "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no",
                "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                "-L", forward, "--", args.ssh]
-    generation = uuid.uuid4().hex
-    environment = dict(os.environ, **{GENERATION: generation})
+    task = getattr(args, "task", None) or "project-settings"
+    launch = Launch("forward", task, directory)
     # The independent forward owner keeps the actual SSH child handle even
     # when its route supervisor ends or is interrupted.
     fd, request = tempfile.mkstemp(prefix="forward-", suffix=".json", dir=directory)
     with os.fdopen(fd, "w") as stream:
-        json.dump({"command": command, "port": local_port, "task": getattr(args, "task", None) or "project-settings",
+        json.dump({"command": command, "port": local_port, "task": task,
                    "checkout": args.checkout}, stream)
+    process = None
     try:
         with (directory / "ssh.log").open("ab") as log:
             process = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--own-forward", request],
-                                       env=environment, stdin=subprocess.DEVNULL, stdout=log,
+                                       env=launch.environment, stdin=subprocess.DEVNULL, stdout=log,
                                        stderr=log, start_new_session=True)
         try:
-            await_registration(process, directory, "forward", generation)
+            await_registration(process, directory, "forward", launch.generation)
         except BaseException:
             stop_child(process)
+            launch.abandoned(process)
             raise
         return process
+    except OSError:
+        if process is None:
+            launch.abandoned(None)
+        raise
     finally:
         Path(request).unlink(missing_ok=True)
 
@@ -1418,9 +1424,17 @@ def connect(args, *, resolved=False):
     fd, name = tempfile.mkstemp(prefix="supervisor-", suffix=".json", dir=directory)
     with os.fdopen(fd, "w") as stream:
         json.dump(vars(args), stream)
-    with (directory / "monitor.log").open("ab") as log:
-        child = subprocess.Popen([sys.executable, "-B", str(helpers / "connect.py"), "--supervise", name],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, start_new_session=True)
+    from runtime_resources import Launch
+    launch = Launch("supervisor", getattr(args, "task", None) or "project-settings", directory)
+    try:
+        with (directory / "monitor.log").open("ab") as log:
+            child = subprocess.Popen([sys.executable, "-B", str(helpers / "connect.py"), "--supervise", name],
+                                     env=launch.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=log, start_new_session=True)
+    except OSError:
+        launch.abandoned(None)
+        Path(name).unlink(missing_ok=True)
+        raise
     try:
         deadline = time.monotonic() + 60
         line = b""
@@ -1435,6 +1449,7 @@ def connect(args, *, resolved=False):
         return json.loads(line)
     except BaseException:
         stop_child(child)
+        launch.abandoned(child)
         raise
     finally:
         child.stdout.close()

@@ -198,14 +198,29 @@ def verify_shard(directory, index, assignment, plugins, inputs, spec_digest, att
     }
 
 
-def verify_runtime_cleanup(directory, attempt, candidate, roots):
+def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False):
     """Verify the original registered-generation disposition for the shard roots."""
     report_path = directory / "runtime-cleanup.json"
     report = read_json(report_path)
     bound(report, "runtime cleanup", attempt=attempt, clean=True, scratch_disposition="removed")
     scratch = Path(report["scratch"])
     plan = read_json(directory / "runtime-plan.json")
-    bound(plan, "runtime plan", attempt=attempt, candidate=candidate, scratch=str(scratch))
+    if strict:
+        require(plan.get("schema") == 2 and plan.get("attempt") == attempt
+                and plan.get("candidate") == candidate and plan.get("scratch") == str(scratch),
+                "Runtime plan identity differs from the verified qualification")
+        require(set(plan.get("ledgers", {})) == {"c", "1", "2"} and set(plan.get("scopes", {})) == {"c", "1", "2"}
+                and set(plan.get("workers", {})) == {"c", "1", "2"}, "Original runtime scope, ledger or worker plan incomplete")
+        require(report.get("blockers") == [] and len(report.get("workers", [])) == 3, "Runtime worker disposition incomplete")
+        for name, worker in plan["workers"].items():
+            require(worker.get("state") == "terminal" and worker.get("exit_code") == 0
+                    and any(row == {"scope": name, "state": "terminal", "record": worker} for row in report["workers"]),
+                    "Required native worker has no recorded terminal success")
+        for name, ledger in plan["ledgers"].items():
+            require(Path(ledger["path"]).parts[-2:] == ("runtime-resources", name)
+                    and set(ledger["identity"]) == {"device", "inode", "uid"}, "Original runtime ledger identity missing")
+    else:
+        bound(plan, "runtime plan", attempt=attempt, candidate=candidate, scratch=str(scratch))
     require(scratch.is_absolute() and roots == [scratch / "1", scratch / "2"],
             "Runtime cleanup does not match the verified shard roots")
     scopes = report.get("scopes")
@@ -220,9 +235,25 @@ def verify_runtime_cleanup(directory, attempt, candidate, roots):
         require(ledger.is_dir() and not ledger.is_symlink(), "Runtime resource ledger is unavailable")
         expected_files = {path.name for path in ledger.glob("*.json")}
         actual_files = set()
+        intents = set()
         for row in scope["resources"]:
             require(row.get("state") in ("stopped", "absent") and bool(row.get("reason")),
                     "Unresolved registered runtime resource")
+            if "intent" in row:
+                intent = row["intent"]
+                identifier = intent["id"]
+                require(strict and row["state"] == "absent" and intent.get("scope") == str(expected_scope)
+                        and isinstance(identifier, str) and len(identifier) == 32
+                        and all(char in "0123456789abcdef" for char in identifier) and identifier not in seen,
+                        "Invalid terminal unregistered runtime launch")
+                require(read_json(ledger / (identifier + ".intent")) == intent, "Original runtime launch intent changed")
+                intent_sha = hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()
+                require(read_json(ledger / (identifier + ".abandoned")) ==
+                        {"intent_sha256": intent_sha, "state": "not_registered_after_verified_launch_exit"},
+                        "Unregistered runtime launch lacks verified terminal startup outcome")
+                intents.add(identifier + ".intent")
+                seen.add(identifier)
+                continue
             record = row.get("resource")
             require(isinstance(record, dict) and record.get("scope") == str(expected_scope)
                     and Path(record["owner"]).is_relative_to(expected_scope), "Runtime resource owner differs")
@@ -234,11 +265,20 @@ def verify_runtime_cleanup(directory, attempt, candidate, roots):
             filename = identifier + ".json"
             actual_files.add(filename)
             require(read_json(ledger / filename) == record, "Original runtime record changed")
+            if record.get("intent_sha256"):
+                intent_path = ledger / (identifier + ".intent")
+                intent = read_json(intent_path)
+                require(hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest() == record["intent_sha256"],
+                        "Original runtime launch reservation changed")
+                intents.add(intent_path.name)
             outcome = read_json(ledger / (identifier + ".outcome"))
             record_digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
             require(outcome == {"record_sha256": record_digest, "state": "verified_absent"},
                     "Runtime generation has no verified absence receipt")
         require(actual_files == expected_files, "Runtime cleanup omitted or invented registered resources")
+        if strict:
+            require(intents == {path.name for path in ledger.glob("*.intent")},
+                    "Runtime cleanup omitted an original detached launch reservation")
     return {"sha256": sha256(report_path), "plan_sha256": sha256(directory / "runtime-plan.json"), "resources": len(seen)}
 
 
@@ -294,6 +334,8 @@ def verify(directory):
     require({node for nodes in totals.values() for node in nodes} == expected,
             "Verified native outcomes do not match independent inventory")
     result = {"coverage": totals, "subtests": dict(subtest_totals), "shards": shards, "identities": len(expected)}
-    if inputs["policy"].get("runtime_cleanup") == "registered-v1":
-        result["runtime_cleanup"] = verify_runtime_cleanup(directory, attempt, inputs["candidate"], [first_root, second_root])
+    runtime_policy = inputs["policy"].get("runtime_cleanup")
+    if runtime_policy in ("registered-v1", "registered-v2"):
+        result["runtime_cleanup"] = verify_runtime_cleanup(directory, attempt, inputs["candidate"], [first_root, second_root],
+                                                           strict=runtime_policy == "registered-v2")
     return result

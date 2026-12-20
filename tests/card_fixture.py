@@ -52,6 +52,7 @@ def verify_runtime_fixture(root):
     external = os.environ.get(runtime.LEDGER)
     results = []
     if external:
+        runtime.verify_external_ledger(external)
         results.extend(runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root))
     # A nested compatibility fixture may intentionally clear the inherited
     # qualification environment. Its own private registration still applies.
@@ -74,6 +75,8 @@ def verify_runtime_fixture(root):
     if external and local_results:
         results = runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root)
     results.extend(local_results)
+    if external:
+        runtime.verify_external_ledger(external)
     unresolved = [row for row in results if row["state"] not in ("stopped", "absent")]
     if unresolved:
         raise AssertionError(f"Runtime teardown could not be verified; retained {root}: {unresolved}")

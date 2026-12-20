@@ -41,7 +41,7 @@ STATE_DIRS = {
 }
 POLICY = {"scope": list(NATIVE_ARGS), "shards": 2, "plugins_auto_loaded": False,
           "serial_workers": True, "git": "independent-clones", "umask": "022",
-          "runtime_cleanup": "registered-v1"}
+          "runtime_cleanup": "registered-v2"}
 
 
 def ambient():
@@ -111,10 +111,119 @@ def isolated_clone(source, scratch, candidate):
     return worktree, env
 
 
+def directory_identity(path):
+    path = Path(path)
+    metadata = path.lstat()
+    if (path != path.resolve() or not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077):
+        raise ValueError("Runtime scratch/ledger is not the exact private directory: " + str(path))
+    return {"device": metadata.st_dev, "inode": metadata.st_ino, "uid": metadata.st_uid}
+
+
+class RuntimePlan:
+    """Retain original disposable directory and native worker lifetimes."""
+
+    def __init__(self, root, output, scratch, attempt, inputs, controller):
+        self.path = output / "runtime-plan.json"
+        self.data = {"schema": 2, "attempt": attempt, "candidate": inputs["candidate"],
+                     "scratch": str(scratch), "scratch_identity": directory_identity(scratch),
+                     "host": platform.node(), "uid": os.geteuid(), "checkout": str(root),
+                     "common_dir": git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                     "controller": controller, "ledgers": {}, "scopes": {}, "workers": {}}
+        self.save()
+        for name in ("c", "1", "2"):
+            ledger = runtime_resources.private_directory(output / "runtime-resources" / name)
+            self.data["ledgers"][name] = {"path": str(ledger), "identity": directory_identity(ledger)}
+            self.save()
+
+    def save(self):
+        write_json(self.path, self.data)
+
+    def prepared(self, scratch):
+        self.data["scopes"][scratch.name] = directory_identity(scratch)
+        self.save()
+
+    def starting(self, name):
+        self.data["workers"][name] = {"state": "starting"}
+        self.save()
+
+    def started(self, name, process):
+        identity = runtime_resources.process_identity(process.pid)
+        if identity is None:
+            code = process.poll()
+            if code is None:
+                raise ValueError("Native worker identity could not be established")
+            self.terminal(name, code)
+        else:
+            self.data["workers"][name] = {"state": "running", "process": identity}
+            self.save()
+
+    def terminal(self, name, code):
+        self.data["workers"][name].update(state="terminal", exit_code=code)
+        self.save()
+
+
+def plan_observation(plan, output, scratch):
+    """Return concrete blockers before any cooperative stop or scratch removal."""
+    blockers = []
+    workers = []
+    try:
+        scratch_identity = directory_identity(scratch)
+        if scratch_identity != plan["scratch_identity"]:
+            blockers.append("Original scratch directory identity changed")
+    except FileNotFoundError:
+        pass  # No physical removal can occur; ledger/worker proof still applies.
+    except (OSError, ValueError, KeyError) as error:
+        blockers.append("Original scratch identity unavailable: " + str(error))
+    for name in ("c", "1", "2"):
+        scope = scratch / name
+        ledger = output / "runtime-resources" / name
+        try:
+            saved = plan["ledgers"][name]
+            if saved != {"path": str(ledger), "identity": directory_identity(ledger)}:
+                blockers.append("Original runtime ledger identity changed: " + name)
+        except (OSError, ValueError, KeyError) as error:
+            blockers.append("Required runtime ledger unavailable: " + name + ": " + str(error))
+        try:
+            scope_identity = directory_identity(scope)
+            if plan["scopes"].get(name) != scope_identity:
+                blockers.append("Native shard scratch identity changed or was never recorded: " + name)
+        except FileNotFoundError:
+            if scratch.exists() and name in plan.get("scopes", {}):
+                blockers.append("Recorded native shard scratch is missing: " + name)
+        except (OSError, ValueError, KeyError) as error:
+            blockers.append("Native shard scratch identity unavailable: " + str(error))
+        worker = plan.get("workers", {}).get(name)
+        if worker is None:
+            continue
+        state = worker.get("state")
+        if state == "terminal" and type(worker.get("exit_code")) is int:
+            workers.append({"scope": name, "state": "terminal", "record": worker})
+            continue
+        if state == "running" and isinstance(worker.get("process"), dict):
+            original = worker["process"]
+            try:
+                current = runtime_resources.process_identity(original["pid"])
+                if current is None:
+                    workers.append({"scope": name, "state": "observed_absent", "record": worker})
+                    continue
+                if current == original:
+                    blockers.append("Native worker remains live: " + name)
+                else:
+                    blockers.append("Native worker process identity changed: " + name)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                blockers.append("Native worker identity unavailable: " + str(error))
+        else:
+            blockers.append("Native worker launch was not reconciled: " + name)
+        workers.append({"scope": name, "state": "unresolved", "record": worker})
+    return blockers, workers
+
+
 class Children:
     """Track process-group exits and forward controller interrupts."""
 
-    def __init__(self):
+    def __init__(self, plan=None):
+        self.plan = plan
         self.jobs = []
         self.interrupt = None
         self.interrupted_at = None
@@ -143,6 +252,9 @@ class Children:
         job = {"process": None, "exit_code": None, "began": time.monotonic(),
                "started_at": time.time(), "duration_seconds": None}
         self.jobs.append(job)
+        if self.plan:
+            job["scope"] = Path(cwd).parent.name
+            self.plan.starting(job["scope"])
         with log.open("xb") as stream:
             try:
                 if self.interrupt is not None:
@@ -151,12 +263,18 @@ class Children:
                     command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stream,
                     stderr=subprocess.STDOUT, start_new_session=True, umask=0o022,
                 )
+                if self.plan:
+                    self.plan.started(job["scope"], job["process"])
                 if self.interrupt is not None:
                     self.signal(job, signal.SIGINT)
             except OSError as error:
+                if job["process"] is not None:
+                    raise  # Keep the live Popen handle for Children.__exit__.
                 stream.write((str(error) + "\n").encode())
                 job["exit_code"] = 127
                 job["duration_seconds"] = time.monotonic() - job["began"]
+                if self.plan and job["process"] is None:
+                    self.plan.terminal(job["scope"], 127)
         return job
 
     def wait(self, jobs):
@@ -172,6 +290,8 @@ class Children:
                 else:
                     job["exit_code"] = code
                     job["duration_seconds"] = time.monotonic() - job["began"]
+                    if self.plan:
+                        self.plan.terminal(job["scope"], code)
             pending = survivors
             if pending:
                 time.sleep(0.05)
@@ -187,10 +307,13 @@ class Children:
                 signal.signal(sig, handler)
 
 
-def prepare_worker(root, scratch, log, request, shard=None):
+def prepare_worker(root, scratch, log, request, shard=None, plan=None):
     cwd, env = isolated_clone(root, scratch, request["inputs"]["candidate"])
     ledger = runtime_resources.private_directory(log.parent / "runtime-resources" / scratch.name)
-    env.update({runtime_resources.SCOPE: str(scratch.resolve()), runtime_resources.LEDGER: str(ledger)})
+    if plan:
+        plan.prepared(scratch)
+    env.update({runtime_resources.SCOPE: str(scratch.resolve()), runtime_resources.LEDGER: str(ledger),
+                runtime_resources.LEDGER_IDENTITY: json.dumps(runtime_resources.owner_identity(ledger))})
     target = scratch / "request.json"
     write_json(target, request)
     target.chmod(0o400)
@@ -209,7 +332,7 @@ def native_report(scratch):
 
 def collect(root, output, scratch, attempt, inputs, children):
     log = output / "collection.log"
-    job = children.start(*prepare_worker(root, scratch, log, {"attempt": attempt, "inputs": inputs}))
+    job = children.start(*prepare_worker(root, scratch, log, {"attempt": attempt, "inputs": inputs}, plan=children.plan))
     children.wait([job])
     data = native_report(scratch)
     spec = scratch / "spec.json"
@@ -266,27 +389,47 @@ def brief_error(error):
 
 
 def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-cleanup.json"):
-    """Retain a replayable disposal report outside the shard scratch root."""
+    """Verify the original scope and complete ledger before any disposal."""
+    plan = read_json(output / "runtime-plan.json")
+    if plan.get("schema") != 2 or plan.get("attempt") != attempt or plan.get("scratch") != str(scratch):
+        raise ValueError("Exact current qualification runtime plan is required")
+    blockers, workers = plan_observation(plan, output, scratch)
     ledger = output / "runtime-resources"
     scopes = []
     for name in ("c", "1", "2"):
         scope = scratch / name
-        results = runtime_resources.reconcile_scope(ledger / name, scope=scope, stop=True)
+        try:
+            expected = plan["ledgers"][name]
+            if expected != {"path": str(ledger / name), "identity": directory_identity(ledger / name)}:
+                raise ValueError("Original runtime ledger identity changed")
+            results = runtime_resources.reconcile_scope(ledger / name, scope=scope, stop=not blockers)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            results = [{"state": "unresolved", "reason": str(error)}]
         scopes.append({"scope": str(scope), "resources": results})
-    clean = all(row["state"] in ("stopped", "absent") for scope in scopes for row in scope["resources"])
+    clean = not blockers and all(row["state"] in ("stopped", "absent") for scope in scopes for row in scope["resources"])
+    if clean:
+        fresh_blockers, _ = plan_observation(plan, output, scratch)
+        blockers.extend(fresh_blockers)
+        clean = not blockers
     report = {"schema": 1, "attempt": attempt, "scratch": str(scratch), "scopes": scopes,
-              "clean": clean, "scratch_disposition": "pending" if clean else "retained"}
+              "workers": workers, "blockers": blockers, "clean": clean,
+              "scratch_disposition": "pending" if clean else "retained"}
     report_path = output / report_name
     write_json(report_path, report)
     if clean:
         if scratch.exists():
+            if directory_identity(scratch) != plan["scratch_identity"]:
+                report.update(clean=False, scratch_disposition="retained")
+                report["blockers"].append("Original scratch changed immediately before disposal")
+                write_json(report_path, report)
+                raise ValueError(report["blockers"][-1])
             shutil.rmtree(scratch)
             report["scratch_disposition"] = "removed"
         else:
             report["scratch_disposition"] = "already_absent"
         write_json(report_path, report)
     else:
-        raise ValueError("Registered runtime resources remain unresolved; scratch retained at " + str(scratch))
+        raise ValueError("Runtime teardown unresolved; scratch retained at " + str(scratch) + ": " + "; ".join(blockers))
     return report
 
 
@@ -295,7 +438,7 @@ def runtime_recovery(root, output, *, resume=False, expected_plan=None):
     plan_path = output / "runtime-plan.json"
     plan = read_json(plan_path)
     scratch = Path(plan["scratch"])
-    if (plan.get("schema") != 1 or not scratch.is_absolute() or scratch != scratch.resolve()
+    if (plan.get("schema") != 2 or not scratch.is_absolute() or scratch != scratch.resolve()
             or not scratch.name.startswith("fc-q-") or plan.get("host") != platform.node()
             or plan.get("uid") != os.geteuid()
             or plan.get("common_dir") != git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")):
@@ -315,9 +458,19 @@ def runtime_recovery(root, output, *, resume=False, expected_plan=None):
             raise ValueError("Retry must name the exact approved original runtime plan digest")
         # Keep the original recorder/aggregate and previous recovery attempts.
         return cleanup_runtime_root(output, scratch, plan["attempt"], report_name="runtime-recovery-" + uuid.uuid4().hex + ".json")
+    blockers, workers = plan_observation(plan, output, scratch)
+    scopes = []
+    for name in ("c", "1", "2"):
+        ledger = output / "runtime-resources" / name
+        try:
+            if plan["ledgers"][name] != {"path": str(ledger), "identity": directory_identity(ledger)}:
+                raise ValueError("Original runtime ledger identity changed")
+            resources = runtime_resources.reconcile_scope(ledger, scope=scratch / name)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            resources = [{"state": "unresolved", "reason": str(error)}]
+        scopes.append({"scope": str(scratch / name), "resources": resources})
     return {"attempt": plan["attempt"], "scratch": str(scratch), "plan_sha256": sha256(plan_path),
-            "scopes": [{"scope": str(scratch / name), "resources": runtime_resources.reconcile_scope(
-                output / "runtime-resources" / name, scope=scratch / name)} for name in ("c", "1", "2")],
+            "scopes": scopes, "workers": workers, "blockers": blockers,
             "authority": "read-only preview; retry requires the exact approved original plan"}
 
 
@@ -332,11 +485,8 @@ def qualify(root, output, collect_only=False):
     if controller is None:
         raise ValueError("Qualification controller identity unavailable")
     path = Path(tempfile.mkdtemp(prefix="fc-q-", dir=temp_parent))
-    write_json(output / "runtime-plan.json", {"schema": 1, "attempt": attempt, "candidate": inputs["candidate"],
-                                              "scratch": str(path), "host": platform.node(), "uid": os.geteuid(),
-                                              "checkout": str(root), "common_dir": git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"),
-                                              "controller": controller})
-    children = Children()
+    plan = RuntimePlan(root, output, path, attempt, inputs, controller)
+    children = Children(plan)
     failure = None
     try:
         with children:
@@ -347,7 +497,7 @@ def qualify(root, output, collect_only=False):
                 for number in (1, 2):
                     scratch = path / str(number)
                     plans.append((scratch, prepare_worker(root, scratch, output / f"shard-{number}.log",
-                                                          manifest, number)))
+                                                          manifest, number, plan=children.plan)))
                 jobs = [(scratch, children.start(*invocation)) for scratch, invocation in plans]
                 children.wait([job for _, job in jobs])
                 for number, (scratch, job) in enumerate(jobs, start=1):

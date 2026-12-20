@@ -876,17 +876,38 @@ def project_launch(engine, root, reference, registry=None):
                 tx.atomic(state / ("session-" + secrets.token_hex(8) + ".json"), binding_path.read_bytes())
             tx.atomic(binding_path, encoded(binding))
             endpoint_path.unlink(missing_ok=True)
-            with (state / "listener.log").open("ab") as log:
-                subprocess.Popen([sys.executable, "-B", str(engine.__file__), "settings", str(root),
-                                  "--authorize-local-settings", reference, "--serve-project-binding", str(binding_path)],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-            for _ in range(50):
-                if endpoint_path.exists():
-                    endpoint = json.loads(endpoint_path.read_bytes())
-                    if ready(binding, endpoint): break
-                time.sleep(.1)
-            else:
-                raise ValueError("Project Settings listener unavailable; inspect its private listener log")
+            base = Path(engine.__file__).resolve().parent
+            assets = base / "status-card" if base.name == ".flightcheck" else base.parent / "status-card"
+            sys.path.insert(0, str(assets))
+            from runtime_resources import Launch
+            launch = Launch("project-settings", "project-settings", state)
+            process = None
+            try:
+                with (state / "listener.log").open("ab") as log:
+                    process = subprocess.Popen([sys.executable, "-B", str(engine.__file__), "settings", str(root),
+                                      "--authorize-local-settings", reference, "--serve-project-binding", str(binding_path)],
+                                     env=launch.environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                     start_new_session=True)
+                for _ in range(50):
+                    if endpoint_path.exists():
+                        endpoint = json.loads(endpoint_path.read_bytes())
+                        if ready(binding, endpoint): break
+                    time.sleep(.1)
+                else:
+                    raise ValueError("Project Settings listener unavailable; inspect its private listener log")
+            except BaseException as error:
+                if process is not None:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                    launch.abandoned(process)
+                elif isinstance(error, OSError):
+                    launch.abandoned(None)
+                raise
         fragment = "&".join(key + "=" + value for key,value in {"cap": binding["token"], "project": service.project,
                            "task": binding["task"], "session": binding["session"]}.items())
         return {"status": "project_settings", "host_preview_url": "http://127.0.0.1:" + str(endpoint["port"]) + endpoint["route"] + "#" + fragment,

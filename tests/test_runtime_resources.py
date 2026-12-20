@@ -1,5 +1,6 @@
 """Native ownership and safe retry witnesses for card runtime generations."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -19,12 +20,14 @@ def processes(tmp_path):
     scope = tmp_path / "scratch"
     scope.mkdir()
     ledger = tmp_path / "records"
+    ledger.mkdir(mode=0o700)
     children = []
 
     def start(name):
         owner = scope / name
         owner.mkdir()
-        env = dict(os.environ, **{runtime.SCOPE: str(scope.resolve()), runtime.LEDGER: str(ledger.resolve())})
+        env = dict(os.environ, **{runtime.SCOPE: str(scope.resolve()), runtime.LEDGER: str(ledger.resolve()),
+                                 runtime.LEDGER_IDENTITY: json.dumps(runtime.owner_identity(ledger))})
         code = """
 import pathlib, socket, sys, time
 sys.path.insert(0, sys.argv[1])
