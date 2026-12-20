@@ -1,6 +1,7 @@
 """Record comprehensive FlightCheck qualification with two isolated pytest shards."""
 
 import argparse
+import contextlib
 import importlib.metadata
 import json
 import os
@@ -454,66 +455,78 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
               "scratch_disposition": "pending" if clean else "retained"}
     report_path = output / report_name
     write_json(report_path, report)
-    if clean:
-        # All selected producers have been stopped. Recheck the original
-        # retained ledgers before disposal, including their complete generation
-        # inventory, so a late registration cannot inherit another receipt.
-        for name, scope in zip(("c", "1", "2"), scopes):
+    # Only close admission after the preliminary disposition is clean. A
+    # pending launch remains recoverable and can register before a later retry.
+    with contextlib.ExitStack() as admission:
+        if clean and scratch.exists():
             try:
-                final = runtime_resources.reconcile_scope(ledger / name, scope=Path(scope["scope"]))
-                scope["final_observation"] = final
-                binding = runtime_resources.external_generation_index(ledger / name, scope["scope"], required=plan.get("runtime_policy") == "registered-v5")
-                if binding is not None:
-                    scope["final_binding"] = binding
-                if scope.get("binding") != binding:
-                    blockers.append("External runtime generation binding changed before scratch disposal: " + name)
-                if (any(row["state"] != "absent" for row in final)
-                        or sorted(runtime_resources.digest(row.get("resource") or row["intent"]) for row in final)
-                        != sorted(runtime_resources.digest(row.get("resource") or row["intent"]) for row in scope["resources"])):
-                    blockers.append("Runtime generation inventory changed before scratch disposal: " + name)
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-                blockers.append("Runtime settlement could not be verified: " + name + ": " + str(error))
-        for local, final in zip(local_scopes, local_scope_observations(scratch)):
-            local["final_observation"] = final
-            if not final["clean"] or runtime_resources.local_scope_generation_proof(local) != runtime_resources.local_scope_generation_proof(final):
-                blockers.append("Local fixture runtime inventory changed before scratch disposal: " + local["scope"])
-                blockers.extend(final["blockers"])
-        # Publication of the pending receipt is itself an interruption point.
-        # Reobserve every prepared original scope at the disposal boundary.
-        fresh_blockers, _ = plan_observation(plan, output, scratch)
-        blockers.extend(fresh_blockers)
-        if not blockers and plan.get("runtime_policy") == "registered-v5":
+                admission.enter_context(runtime_resources.runtime_admission(
+                    scratch, dispose=True, expected_identity=plan["scratch_identity"]))
+            except (OSError, ValueError, KeyError) as error:
+                blockers.append(str(error))
+                clean = False
+                report.update(clean=False, scratch_disposition="retained")
+                write_json(report_path, report)
+        if clean:
+            # All selected producers have been stopped. Recheck the original
+            # retained ledgers before disposal, including their complete generation
+            # inventory, so a late registration cannot inherit another receipt.
             for name, scope in zip(("c", "1", "2"), scopes):
                 try:
-                    verify_external_runtime_binding(output, plan, scope, name)
-                except (OSError, ValueError, KeyError, TypeError) as error:
-                    blockers.append("External runtime binding settlement could not be verified: " + name + ": " + str(error))
-        if not scratch.exists() and not verified_prior_removal(plan, output):
-            blockers.append("Original runtime scratch disappeared before verified disposal")
-        clean = not blockers
-        if not clean:
-            report.update(clean=False, scratch_disposition="retained")
-            write_json(report_path, report)
-    if clean:
-        if scratch.exists():
-            if directory_identity(scratch) != plan["scratch_identity"]:
+                    final = runtime_resources.reconcile_scope(ledger / name, scope=Path(scope["scope"]))
+                    scope["final_observation"] = final
+                    binding = runtime_resources.external_generation_index(ledger / name, scope["scope"], required=plan.get("runtime_policy") == "registered-v5")
+                    if binding is not None:
+                        scope["final_binding"] = binding
+                    if scope.get("binding") != binding:
+                        blockers.append("External runtime generation binding changed before scratch disposal: " + name)
+                    if (any(row["state"] != "absent" for row in final)
+                            or sorted(runtime_resources.digest(row.get("resource") or row["intent"]) for row in final)
+                            != sorted(runtime_resources.digest(row.get("resource") or row["intent"]) for row in scope["resources"])):
+                        blockers.append("Runtime generation inventory changed before scratch disposal: " + name)
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    blockers.append("Runtime settlement could not be verified: " + name + ": " + str(error))
+            for local, final in zip(local_scopes, local_scope_observations(scratch)):
+                local["final_observation"] = final
+                if not final["clean"] or runtime_resources.local_scope_generation_proof(local) != runtime_resources.local_scope_generation_proof(final):
+                    blockers.append("Local fixture runtime inventory changed before scratch disposal: " + local["scope"])
+                    blockers.extend(final["blockers"])
+            # Publication of the pending receipt is itself an interruption point.
+            # Reobserve every prepared original scope at the disposal boundary.
+            fresh_blockers, _ = plan_observation(plan, output, scratch)
+            blockers.extend(fresh_blockers)
+            if not blockers and plan.get("runtime_policy") == "registered-v5":
+                for name, scope in zip(("c", "1", "2"), scopes):
+                    try:
+                        verify_external_runtime_binding(output, plan, scope, name)
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        blockers.append("External runtime binding settlement could not be verified: " + name + ": " + str(error))
+            if not scratch.exists() and not verified_prior_removal(plan, output):
+                blockers.append("Original runtime scratch disappeared before verified disposal")
+            clean = not blockers
+            if not clean:
                 report.update(clean=False, scratch_disposition="retained")
-                report["blockers"].append("Original scratch changed immediately before disposal")
+                write_json(report_path, report)
+        if clean:
+            if scratch.exists():
+                if directory_identity(scratch) != plan["scratch_identity"]:
+                    report.update(clean=False, scratch_disposition="retained")
+                    report["blockers"].append("Original scratch changed immediately before disposal")
+                    write_json(report_path, report)
+                    raise ValueError(report["blockers"][-1])
+                shutil.rmtree(scratch)
+                report["scratch_disposition"] = "removed"
+            elif verified_prior_removal(plan, output):
+                report["scratch_disposition"] = "already_absent"
+            else:
+                report.update(clean=False, scratch_disposition="retained")
+                report["blockers"].append("Original runtime scratch disappeared before verified disposal")
                 write_json(report_path, report)
                 raise ValueError(report["blockers"][-1])
-            shutil.rmtree(scratch)
-            report["scratch_disposition"] = "removed"
-        elif verified_prior_removal(plan, output):
-            report["scratch_disposition"] = "already_absent"
-        else:
-            report.update(clean=False, scratch_disposition="retained")
-            report["blockers"].append("Original runtime scratch disappeared before verified disposal")
             write_json(report_path, report)
-            raise ValueError(report["blockers"][-1])
-        write_json(report_path, report)
-    else:
-        raise ValueError("Runtime teardown unresolved; scratch retained at " + str(scratch) + ": " + "; ".join(blockers))
-    return report
+        else:
+            raise ValueError("Runtime teardown unresolved; scratch retained at " + str(scratch) + ": " + "; ".join(blockers))
+        return report
 
 
 def runtime_recovery(root, output, *, resume=False, expected_plan=None):

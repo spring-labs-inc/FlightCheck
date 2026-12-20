@@ -299,6 +299,40 @@ def write_generation_record(owner, ledger, path, record):
         write_record(path, record, replace=False)
 
 
+@contextlib.contextmanager
+def runtime_admission(owner, *, dispose=False, expected_identity=None):
+    """Share owner ancestry during registration; close one exact scope for disposal.
+
+    Directory handles bind the actual inodes without creating lock files in
+    scratch. Nested scopes and registrations use the same ordered ancestry.
+    The exclusive scope handle remains open until the caller finishes removal.
+    """
+    owner = Path(owner).resolve(strict=True)
+    uid = os.geteuid()
+    with contextlib.ExitStack() as handles:
+        for path in (*reversed(owner.parents), owner):
+            before = path.lstat()
+            if before.st_uid != uid and path != owner:
+                continue
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            handles.callback(os.close, descriptor)
+            actual = os.fstat(descriptor)
+            identity = {"device": actual.st_dev, "inode": actual.st_ino}
+            if (actual.st_uid != uid or not stat.S_ISDIR(actual.st_mode)
+                    or identity != {"device": before.st_dev, "inode": before.st_ino}):
+                raise ValueError("Original runtime admission directory identity changed")
+            exclusive = dispose and path == owner
+            if exclusive and expected_identity is not None and any(
+                    identity[key] != expected_identity[key] for key in ("device", "inode")):
+                raise ValueError("Original runtime disposal admission scope identity changed")
+            try:
+                fcntl.flock(descriptor, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                reason = "Runtime disposal admission could not be closed" if dispose else "Runtime registration admission is closed"
+                raise ValueError(reason + ": " + str(path)) from error
+        yield owner
+
+
 def location(owner):
     owner = Path(owner).resolve()
     scope_value, ledger_value = os.environ.get(SCOPE), os.environ.get(LEDGER)
@@ -329,18 +363,19 @@ class Launch:
     """Reserve ownership before starting a detached process."""
 
     def __init__(self, kind, task, owner):
-        owner, scope, ledger = location(owner)
-        self.generation = uuid.uuid4().hex
-        self.path = ledger / (self.generation + ".intent")
-        self.intent = {"schema": 1, "id": self.generation, "kind": kind, "task": task,
-                       "owner": str(owner), "scope": str(scope), "owner_identity": owner_identity(owner),
-                       "host": socket.gethostname()}
-        if ledger == owner / "runtime-resources":
-            self.intent["local_binding"] = "generation-index-v3"
-        else:
-            self.intent["external_binding"] = "generation-index-v1"
-        write_generation_record(owner, ledger, self.path, self.intent)
-        self.environment = dict(os.environ, **{GENERATION: self.generation})
+        with runtime_admission(owner) as owner:
+            owner, scope, ledger = location(owner)
+            self.generation = uuid.uuid4().hex
+            self.path = ledger / (self.generation + ".intent")
+            self.intent = {"schema": 1, "id": self.generation, "kind": kind, "task": task,
+                           "owner": str(owner), "scope": str(scope), "owner_identity": owner_identity(owner),
+                           "host": socket.gethostname()}
+            if ledger == owner / "runtime-resources":
+                self.intent["local_binding"] = "generation-index-v3"
+            else:
+                self.intent["external_binding"] = "generation-index-v1"
+            write_generation_record(owner, ledger, self.path, self.intent)
+            self.environment = dict(os.environ, **{GENERATION: self.generation})
 
     def abandoned(self, process):
         # Only the launcher with its original direct Popen handle can establish
@@ -360,47 +395,48 @@ class Runtime:
     """A record written by the actual process before announcing readiness."""
 
     def __init__(self, kind, task, owner, *, port=None, checkout=None, child_process=None):
-        owner, scope, ledger = location(owner)
-        identity = process_identity(os.getpid())
-        if identity is None or identity["uid"] != os.geteuid():
-            raise ValueError("Cannot establish the runtime process identity")
-        reserved = os.environ.pop(GENERATION, None)
-        generation = reserved or uuid.uuid4().hex
-        if len(generation) != 32 or any(char not in "0123456789abcdef" for char in generation):
-            raise ValueError("Invalid runtime generation")
-        directory_identity = owner_identity(owner)
-        self.record = {"schema": 1, "id": generation, "kind": kind, "task": task,
-                       "owner": str(owner), "scope": str(scope), "process": identity,
-                       "owner_identity": directory_identity,
-                       "host": socket.gethostname(),
-                       "port": port, "checkout": str(checkout) if checkout is not None else None}
-        if ledger == owner / "runtime-resources":
-            self.record["local_binding"] = "generation-index-v3"
-        else:
-            self.record["external_binding"] = "generation-index-v1"
-        if child_process is not None:
-            child = process_identity(child_process.pid)
-            if child is None:
-                code = child_process.poll()
-                if code is None:
-                    raise ValueError("Cannot establish the SSH child identity")
-                self.record["child_exit_code"] = code
-            elif child["uid"] != os.geteuid():
-                raise ValueError("Cannot establish the SSH child identity")
+        with runtime_admission(owner) as owner:
+            owner, scope, ledger = location(owner)
+            identity = process_identity(os.getpid())
+            if identity is None or identity["uid"] != os.geteuid():
+                raise ValueError("Cannot establish the runtime process identity")
+            reserved = os.environ.pop(GENERATION, None)
+            generation = reserved or uuid.uuid4().hex
+            if len(generation) != 32 or any(char not in "0123456789abcdef" for char in generation):
+                raise ValueError("Invalid runtime generation")
+            directory_identity = owner_identity(owner)
+            self.record = {"schema": 1, "id": generation, "kind": kind, "task": task,
+                           "owner": str(owner), "scope": str(scope), "process": identity,
+                           "owner_identity": directory_identity,
+                           "host": socket.gethostname(),
+                           "port": port, "checkout": str(checkout) if checkout is not None else None}
+            if ledger == owner / "runtime-resources":
+                self.record["local_binding"] = "generation-index-v3"
             else:
-                self.record["child_process"] = child
-        self.path = ledger / (self.record["id"] + ".json")
-        if reserved:
-            intent = read_record(self.path.with_suffix(".intent"))
-            expected = {key: self.record[key] for key in ("schema", "id", "kind", "task", "owner", "scope", "owner_identity", "host")}
-            if ledger == owner / "runtime-resources" and intent.get("local_binding") in ("generation-index-v2", "generation-index-v3"):
-                expected["local_binding"] = intent["local_binding"]
-            if ledger != owner / "runtime-resources" and intent.get("external_binding") == "generation-index-v1":
-                expected["external_binding"] = intent["external_binding"]
-            if intent != expected:
-                raise ValueError("Detached runtime does not match its original launch reservation")
-            self.record["intent_sha256"] = digest(intent)
-        write_generation_record(owner, ledger, self.path, self.record)
+                self.record["external_binding"] = "generation-index-v1"
+            if child_process is not None:
+                child = process_identity(child_process.pid)
+                if child is None:
+                    code = child_process.poll()
+                    if code is None:
+                        raise ValueError("Cannot establish the SSH child identity")
+                    self.record["child_exit_code"] = code
+                elif child["uid"] != os.geteuid():
+                    raise ValueError("Cannot establish the SSH child identity")
+                else:
+                    self.record["child_process"] = child
+            self.path = ledger / (self.record["id"] + ".json")
+            if reserved:
+                intent = read_record(self.path.with_suffix(".intent"))
+                expected = {key: self.record[key] for key in ("schema", "id", "kind", "task", "owner", "scope", "owner_identity", "host")}
+                if ledger == owner / "runtime-resources" and intent.get("local_binding") in ("generation-index-v2", "generation-index-v3"):
+                    expected["local_binding"] = intent["local_binding"]
+                if ledger != owner / "runtime-resources" and intent.get("external_binding") == "generation-index-v1":
+                    expected["external_binding"] = intent["external_binding"]
+                if intent != expected:
+                    raise ValueError("Detached runtime does not match its original launch reservation")
+                self.record["intent_sha256"] = digest(intent)
+            write_generation_record(owner, ledger, self.path, self.record)
 
     def stop_requested(self):
         # A closed/missing fixture owner must not leave a live detached server.

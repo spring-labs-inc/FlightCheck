@@ -261,9 +261,15 @@ prevents disposal. Any newly observed ledger, registration or launch reservation
 requires verified reconciliation before disposal. The enclosing qualification
 and interrupted-recovery controllers apply the same local settlement before
 removing the original scratch and retain its original local binding, records
-and verified disposition alongside the external ledger report. Independent
-qualification verification checks both the external generation index and the
-local bindings against the retained records and terminal observations. An unresolved teardown fails
+and verified disposition alongside the external ledger report. Registration and
+launch reservation hold shared locks on their owner-directory ancestry through
+record publication. Disposable fixture and qualification cleanup hold an
+exclusive lock on the original selected directory from final settlement through
+removal. Late cooperative launchers cannot publish a new serving generation while
+that scope is closed; an unresolved or unavailable admission lock retains the
+scope for recovery. Independent qualification verification checks both the
+external generation index and the local bindings against the retained records
+and terminal observations. An unresolved teardown fails
 qualification and retains the scratch for recovery. Older qualification receipts
 retain their historical format.
 
