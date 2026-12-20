@@ -70,6 +70,28 @@ EVIDENCE review. The disposition carries no independent final verdict or approva
 Use it as the current delivery readiness result under the existing delivery grant.
 If EVIDENCE is enabled, continue the existing separate final review and verdict path.
 
+## Check admission and lifetimes
+
+At Plan, decide the lifetime of each new scripted acceptance check. Make the same decision for review-requested checks and new or changed witnesses during implementation or repair. Record the check or related group, intended lifetime and concise rationale in the existing Plan, evidence or review record. Name the applicable gate or case IDs and refer to their recorded command and applicability. Identify the behavior and risk, any sufficient existing witness, distinct coverage and sensitivity, expected future relevance, runtime, reliability and maintenance cost.
+
+| Lifetime | Admission decision |
+| --- | --- |
+| Durable regression | A distinct, repeatable witness for a supported behavior or material failure likely to recur. Prefer reusing, extending or parameterizing an existing native test. Admit the smallest sensitive permanent addition that closes a genuine coverage gap. |
+| Reusable targeted/integration | Maintain a check with explicit applicability and a supported invocation, for example an expensive, platform-specific or environment-sensitive integration check. Schedule it when the affected behavior, caller or project policy warrants it. |
+| Disposable flight validation | Execute and machine-evaluate a deterministic one-off repro, smoke, migration or environment check for the current flight. Retain its script and result privately. When it exposes a durable gap, promote only the smallest sensitive regression and retain the original validation separately. |
+
+Each permanent addition needs a distinct enduring contribution to coverage. An existing witness that already proves the behavior is sufficient. Reject duplicate permanent witnesses. For any new regression, identify the defect or boundary its assertion would catch and the applicable controls that establish sensitivity. This prospective policy preserves existing regression coverage, required CI, comprehensive qualification and frozen benchmark inventories. Retrospective consolidation or removal of existing tests requires separate reviewed scope, justification and proof that meaningful regressions stay covered.
+
+Lifetime and requiredness are independent. Use the existing acceptance criteria, gate definitions and reviewer obligations to establish required checks, even when their scripts are disposable. A failed, interrupted, unavailable or missing required check blocks acceptance until resolved through the existing workflow. A retained targeted or disposable result does not establish an always-run requirement for a future flight. Existing project-mandated and frozen checks continue to apply.
+
+### Record disposable proof
+
+Keep the executable script or exact immutable source reference and necessary fixtures in private storage outside the checkout. Record its expected outcome and exact invocation in the existing acceptance or gate record. The check must evaluate the expectation and return a meaningful exit status. Include the actual script/source and fixture content, product inputs, runtime and configuration in the gate's fingerprint. Retain the candidate and native identity, actual exit status or observed interruption, original logs, explicitly required artifacts and every attempt, including failed or unavailable attempts. Preserve enough private inputs and references to replay the check subject to the project's evidence retention policy.
+
+For a required disposable script, use the same [native recorder and handoff](#evidence-and-reuse) as for a maintained test. The native `request.command` can invoke a private script by absolute path outside the repository. For example, use `["/absolute/python", "-B", "/private/flight/check.py"]` and include `/private/flight/check.py` plus its dependencies in the `inputs` of the configuration used by `fingerprint.py gate --config /private/flight/inputs.json`. Declare any required reports or native coverage and their exact identities before freezing. Run the gate through the recorder, register governing work when applicable and collect its actual receipt. Apply the existing freshness, controls, repair and reuse rules. A review-requested check uses the existing review obligation route.
+
+Follow the flight's captured [review policy](#review-policy) for optional detailed reports, governing collection and independent reviews. Basic native outcomes, candidate binding and explicitly required proof remain retained under every setting. Enabled CODE and EVIDENCE roles inspect applicable admission decisions, actual distinct coverage and sensitivity, and whether required evidence stays enforced. Use the existing records and gates for admission.
+
 ## Select proportional checks
 
 During Plan, discover this project's native check commands, relevant callers and dependencies, and mandatory testing policy. Inspect the changed contract and its consumers; an edited path alone does not establish the affected scope. Record exact commands, scope and rationale in existing gate definitions, with their prerequisites and effective inputs. Apply this default when an owner asks for an ordinary change; the owner need not name a check tier.
