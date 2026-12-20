@@ -659,9 +659,9 @@ def start_forward(args, directory, local_port, remote_port):
                    "checkout": args.checkout}, stream)
     process = None
     log_path = directory / "ssh.log"
-    log_start = log_path.stat().st_size if log_path.exists() else 0
     try:
         with log_path.open("ab") as log:
+            log_start = log.tell()
             process = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--own-forward", request],
                                        env=launch.environment, stdin=subprocess.DEVNULL, stdout=log,
                                        stderr=log, start_new_session=True)
