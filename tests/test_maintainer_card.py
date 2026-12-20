@@ -6,7 +6,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from http.client import HTTPConnection
@@ -20,9 +19,8 @@ ROOT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().
 
 class MaintainerCardTests(unittest.TestCase):
     def setUp(self):
-        from card_fixture import cleanup_runtime_fixture
-        root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(cleanup_runtime_fixture, root)
+        from card_fixture import create_runtime_fixture
+        root = create_runtime_fixture(self)
         self.checkout = root / "maintainer checkout"
         self.checkout.mkdir()
         self.readme = self.checkout / "README.md"

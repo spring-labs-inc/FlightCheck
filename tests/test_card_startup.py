@@ -16,16 +16,14 @@ import time
 import unittest
 from unittest.mock import patch
 import shutil
-import tempfile
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1]))
 
 
 class StartupTests(unittest.TestCase):
     def setUp(self):
-        from card_fixture import cleanup_runtime_fixture
-        self.root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(cleanup_runtime_fixture, self.root)
+        from card_fixture import create_runtime_fixture
+        self.root = create_runtime_fixture(self)
         self.checkout = self.root / "checkout with spaces"
         self.checkout.mkdir()
         shutil.copytree(PRODUCT / "status-card", self.checkout / "status-card")

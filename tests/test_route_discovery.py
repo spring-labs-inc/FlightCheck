@@ -33,9 +33,8 @@ def load(name):
 
 class RouteDiscoveryTests(unittest.TestCase):
     def project(self):
-        from card_fixture import cleanup_runtime_fixture
-        root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(cleanup_runtime_fixture, root)
+        from card_fixture import create_runtime_fixture
+        root = create_runtime_fixture(self)
         checkout = root / "project"; checkout.mkdir()
         shutil.copytree(CARD, checkout / "status-card")
         env = {key: value for key, value in os.environ.items() if key not in

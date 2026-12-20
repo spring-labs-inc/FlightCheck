@@ -10,7 +10,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -23,9 +22,8 @@ from card_fixture import initialized_details
 
 class InstallationTests(unittest.TestCase):
     def setUp(self):
-        from card_fixture import cleanup_runtime_fixture
-        self.root = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(cleanup_runtime_fixture, self.root)
+        from card_fixture import create_runtime_fixture
+        self.root = create_runtime_fixture(self)
         self.source = self.root / "source"
         self.target = self.root / "project"
         self.source.mkdir()
