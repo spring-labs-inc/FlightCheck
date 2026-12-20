@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import time
 import re
@@ -82,11 +83,17 @@ def receipt(registry, owner, request):
     if run_path != run_path.resolve() or not run_path.is_relative_to(evidence):
         raise ValueError("Terminal recorder receipt is outside the exact owning flight evidence")
     run = read(run_path)
-    binding = run.get("checkout_context", {}).get("checkout_binding", {})
+    checkout_context = run.get("checkout_context", {})
+    binding = checkout_context.get("checkout_binding", {})
     if (binding != {"flight": owner["flight"], "registry": str(registry.directory)}
             or run.get("status") != "finished" or type(run.get("exit_code")) is not int
             or run.get("finished_at") is None):
         raise ValueError("Original recorder does not establish a terminal attempt for this flight")
+    host = checkout_context.get("checkout", {}).get("execution_host")
+    after_host = (run.get("checkout_context_after") or {}).get("checkout", {}).get("execution_host")
+    if (not isinstance(host, str) or not host.strip() or host != socket.gethostname()
+            or (after_host is not None and after_host != host)):
+        raise ValueError("Original historical execution host is unavailable or differs from the current observer")
     reports = Path(run["report_directory"])
     if reports != run_path.parent / "reports" or reports != reports.resolve():
         raise ValueError("Original reports directory is not bound to the terminal receipt")
@@ -246,7 +253,9 @@ def apply(registry, plan, decision, results_path, runtime):
             result = dict(state="unresolved" if runtime.endpoint_open(original["port"]) else "absent",
                           reason="Original process absent; current endpoint preserved and checked")
         elif observed != original:
-            result = dict(state="unresolved", reason="Historical identity, authority evidence or endpoint changed")
+            reason = (observed["reason"] if observed["state"] == "unresolved"
+                      else "Historical identity, authority evidence or endpoint changed")
+            result = dict(state="unresolved", reason=reason)
         elif not (callable(getattr(os, "pidfd_open", None)) and callable(getattr(signal, "pidfd_send_signal", None))):
             result = dict(state="unresolved", reason="Generation-bound historical signaling is unavailable; preserve current owner")
         else:

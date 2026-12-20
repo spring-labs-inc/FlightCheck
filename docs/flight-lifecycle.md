@@ -265,7 +265,10 @@ A valid grant and verified delivery remain required for normal `apply`. Stop
 publishers and connector supervisors before their associated listeners or
 forwards, verify disposal, and preserve the private records, snapshots and
 required evidence. A missing, replaced or out-of-grant runtime remains
-unresolved. Local cleanup cannot claim a browser-machine SSH resource stopped
+unresolved. A legacy observation is covered by a registered resource only when
+the actual running generation, owner, kind and endpoint agree. A terminal
+registration cannot hide a live replacement that reuses its PID. Local cleanup
+cannot claim a browser-machine SSH resource stopped
 without the actual local connection identity and verified outcome. A retained
 final route requires an explicit retention decision; the retained card snapshot
 and history require no live listener.
@@ -288,8 +291,10 @@ original receipt and shard/manifest/native phase/log digest bindings, an exact
 listener command within the absent scratch, original call-phase and committed
 fixture source establishing the task, process start within the original shard
 interval, the original Registry and temporary state paths, and a verified IPv4 loopback
-endpoint owned by that same process. Incomplete ownership, unavailable receipts,
-active/resumable owners and ambiguous endpoints remain unresolved. No process
+endpoint owned by that same process. The original recorder's execution host
+must be the current observer before process or endpoint presence or absence can
+be established. Incomplete ownership, unavailable receipts, active/resumable
+owners and ambiguous endpoints remain unresolved. No process
 name, parent PID or age is alone sufficient. Keep the preview privately.
 
 Historical cleanup is separately authorized by the owner for the exact eligible

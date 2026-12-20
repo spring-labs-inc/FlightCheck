@@ -517,7 +517,7 @@ def runtime_inventory(control_checkout, registry, flight):
         return {"flight": flight, "resources": [{"state": "unresolved", "reason": "Another unfinished flight shares the card identity"}],
                 "authority": "read-only inventory"}
     rows = []
-    registered_pids = set()
+    registered_running = {}
     for ledger in sorted(ledgers):
         observed = set()
         for path in runtime.entries(ledger):
@@ -530,7 +530,12 @@ def runtime_inventory(control_checkout, registry, flight):
                                   "runtime_sha256": runtime.digest(resource), "runtime_kind": resource["kind"]})
                 runtime, path, owner = _runtime_scope(registry, record, item)
                 result = runtime.reconcile(path, scope=owner)
-                registered_pids.add(resource["process"]["pid"])
+                if result["resource"] != resource:
+                    rows.append({"artifact": item, "state": "unresolved", "reason": "Runtime registration changed during inventory"})
+                    continue
+                if result["state"] == "running":
+                    key = (str(owner), resource["kind"], resource["process"]["pid"], resource.get("port"))
+                    registered_running[key] = resource["process"]
                 rows.append({"artifact": item, "state": result["state"], "reason": result["reason"]})
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 rows.append({"record": str(path), "state": "unresolved", "reason": str(error)})
@@ -542,14 +547,17 @@ def runtime_inventory(control_checkout, registry, flight):
                 rows.append(generation)
     # Pre-registration cards and forwards still need disposition. A legacy PID
     # or endpoint is discovery evidence only, never an automatic kill grant.
-    def legacy(path, field, port_field=None):
+    def legacy(path, field, kind, port_field=None):
         try:
             observation = runtime.read_record(path)
             pid = observation.get(field)
-            if type(pid) is not int or pid in registered_pids:
+            if type(pid) is not int:
                 return
             current = runtime.process_identity(pid)
             port = observation.get(port_field) if port_field else None
+            key = (str(path.parent.resolve()), kind, pid, port)
+            if current is not None and registered_running.get(key) == current:
+                return
             if current is not None or (port is not None and runtime.endpoint_open(port)):
                 rows.append({"record": str(path), "state": "unresolved", "pid": pid, "port": port,
                              "reason": "Legacy runtime has no verified creation-time generation; reconcile exact owner and scope"})
@@ -559,15 +567,15 @@ def runtime_inventory(control_checkout, registry, flight):
             rows.append({"record": str(path), "state": "unresolved", "reason": str(error)})
 
     for owner in card_roots:
-        legacy(owner / "endpoint.json", "pid", "port")
-        legacy(owner / "monitor.json", "pid")
+        legacy(owner / "endpoint.json", "pid", "listener", "port")
+        legacy(owner / "monitor.json", "pid", "monitor")
     for owner in connection_roots:
         try:
             connection = runtime.read_record(owner / "connection.json")
             if (connection.get("task") == record["card"] and connection.get("confirmation", {}).get("context", {}).get("repository")
                     == record["repository"]["git_common_dir"]):
-                legacy(owner / "connection.json", "supervisor_pid")
-                legacy(owner / "connection.json", "pid", "local_port")
+                legacy(owner / "connection.json", "supervisor_pid", "supervisor")
+                legacy(owner / "connection.json", "pid", "forward", "local_port")
         except (OSError, ValueError, KeyError, TypeError):
             continue  # Unattributable connector data cannot select another flight's runtime.
     return {"flight": flight, "resources": rows, "authority": "read-only inventory; exact owner grant required"}
