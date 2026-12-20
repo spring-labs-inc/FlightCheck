@@ -282,7 +282,35 @@ def verify_local_runtime_cleanup(report, scratch, seen, host):
     return len(seen) - count
 
 
-def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False, settled=False, local=False):
+def verify_external_runtime_binding(directory, plan, scope, name):
+    """Independently verify the retained external generation index and both observations."""
+    ledger = directory / "runtime-resources" / name
+    marker = ledger.with_name(ledger.name + ".binding.json")
+    binding = read_json(marker)
+    expected_ledger = plan["ledgers"][name]
+    require(scope.get("scope") == str(Path(plan["scratch"]) / name)
+            and scope.get("binding") == binding and scope.get("final_binding") == binding,
+            "External runtime index settlement is missing or changed")
+    generations = {path.name: hashlib.sha256(json.dumps(read_json(path), sort_keys=True).encode()).hexdigest()
+                   for pattern in ("*.json", "*.intent") for path in ledger.glob(pattern)}
+    require(binding == {"schema": 1, "ledger": expected_ledger["path"],
+                        "ledger_identity": {key: expected_ledger["identity"][key] for key in ("device", "inode")},
+                        "scope": scope["scope"], "host": plan["host"], "generations": generations},
+            "External runtime index omitted or changed an original generation")
+    observed = set()
+    for row in scope["resources"]:
+        if "intent" in row:
+            record = row["intent"]
+            observed.add(record["id"] + ".intent")
+        else:
+            record = row["resource"]
+            observed.add(record["id"] + ".json")
+            if record.get("intent_sha256"):
+                observed.add(record["id"] + ".intent")
+    require(observed == set(generations), "External runtime index disposition omitted or invented a generation")
+
+
+def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False, settled=False, local=False, external=False):
     """Verify the original registered-generation disposition for the shard roots."""
     report_path = directory / "runtime-cleanup.json"
     report = read_json(report_path)
@@ -363,6 +391,8 @@ def verify_runtime_cleanup(directory, attempt, candidate, roots, *, strict=False
         if strict:
             require(intents == {path.name for path in ledger.glob("*.intent")},
                     "Runtime cleanup omitted an original detached launch reservation")
+        if external:
+            verify_external_runtime_binding(directory, plan, scope, name)
         if settled:
             final = scope.get("final_observation")
             require(isinstance(final, list) and all(row.get("state") == "absent" and bool(row.get("reason"))
@@ -431,9 +461,10 @@ def verify(directory):
             "Verified native outcomes do not match independent inventory")
     result = {"coverage": totals, "subtests": dict(subtest_totals), "shards": shards, "identities": len(expected)}
     runtime_policy = inputs["policy"].get("runtime_cleanup")
-    if runtime_policy in ("registered-v1", "registered-v2", "registered-v3", "registered-v4"):
+    if runtime_policy in ("registered-v1", "registered-v2", "registered-v3", "registered-v4", "registered-v5"):
         result["runtime_cleanup"] = verify_runtime_cleanup(directory, attempt, inputs["candidate"], [first_root, second_root],
                                                            strict=runtime_policy != "registered-v1",
-                                                           settled=runtime_policy in ("registered-v3", "registered-v4"),
-                                                           local=runtime_policy == "registered-v4")
+                                                           settled=runtime_policy in ("registered-v3", "registered-v4", "registered-v5"),
+                                                           local=runtime_policy in ("registered-v4", "registered-v5"),
+                                                           external=runtime_policy == "registered-v5")
     return result

@@ -5,6 +5,7 @@ The child observes its own request and exits; the controller independently
 checks process and endpoint absence. Records survive interruption for replay.
 """
 
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ import uuid
 SCOPE = "FLIGHTCHECK_RUNTIME_SCOPE"
 LEDGER = "FLIGHTCHECK_RUNTIME_LEDGER"
 LEDGER_IDENTITY = "FLIGHTCHECK_RUNTIME_LEDGER_IDENTITY"
+EXTERNAL_BINDING_REQUIRED = "FLIGHTCHECK_RUNTIME_EXTERNAL_BINDING_REQUIRED"
 GENERATION = "FLIGHTCHECK_RUNTIME_GENERATION"
 LOCAL_LEDGER_BINDING = "runtime-resources.binding.json"
 
@@ -107,6 +109,8 @@ def verify_external_ledger(ledger):
     expected = os.environ.get(LEDGER_IDENTITY)
     if expected and owner_identity(ledger) != json.loads(expected):
         raise ValueError("Original external runtime ledger identity changed")
+    if os.environ.get(SCOPE):
+        external_generation_index(ledger, os.environ[SCOPE], required=external_binding_required(ledger))
     return ledger
 
 
@@ -194,19 +198,77 @@ def local_ledger(owner):
     return owner / "runtime-resources"
 
 
-def write_generation_record(owner, ledger, path, record):
-    """Bind each local intent and direct registration before exposing the record."""
-    if ledger != owner / "runtime-resources":
-        write_record(path, record, replace=False)
-        return
-    lock = owner / "runtime-resources.binding.lock"
-    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "r+") as stream:
+@contextlib.contextmanager
+def generation_lock(lock, *, write=False):
+    flags = (os.O_RDWR | os.O_CREAT) if write else os.O_RDONLY
+    descriptor = os.open(lock, flags | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "r+" if write else "r") as stream:
         metadata = os.fstat(stream.fileno())
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
                 or stat.S_IMODE(metadata.st_mode) & 0o077):
-            raise ValueError("Local runtime binding lock must be an exact private regular file")
-        fcntl.flock(stream, fcntl.LOCK_EX)
+            raise ValueError("Runtime generation binding lock must be an exact private regular file")
+        fcntl.flock(stream, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        yield
+
+
+def external_binding_required(ledger):
+    return os.environ.get(EXTERNAL_BINDING_REQUIRED) == str(Path(ledger))
+
+
+def external_binding_path(ledger):
+    ledger = Path(ledger)
+    return ledger.with_name(ledger.name + ".binding.json")
+
+
+def external_generation_index(ledger, scope, *, required=False, initialize=False, registration=None):
+    """Bind external registrations outside their ledger before readiness.
+
+    Native attempts initialize an empty index before any worker starts. Legacy
+    external ledgers without an index remain readable for historical recovery.
+    """
+    ledger = Path(ledger)
+    marker = external_binding_path(ledger)
+    write = initialize or registration is not None
+    if not write and not marker.exists() and not marker.is_symlink():
+        if required or any(record.get("external_binding") for record in ledger_generation_records(ledger).values()):
+            raise ValueError("Original external runtime generation binding is missing")
+        return None
+    if not ledger.is_dir() or ledger.is_symlink():
+        raise ValueError("Required external runtime ledger is unavailable")
+    private_directory(ledger)
+    lock = marker.with_suffix(".lock")
+    with generation_lock(lock, write=write):
+        records = ledger_generation_records(ledger)
+        binding = {"schema": 1, "ledger": str(ledger), "ledger_identity": owner_identity(ledger),
+                   "scope": str(Path(scope).resolve()), "host": socket.gethostname(),
+                   "generations": generation_bindings(records)}
+        try:
+            original = read_record(marker)
+        except FileNotFoundError:
+            if (required or not write or any(record.get("external_binding") for record in records.values())):
+                raise ValueError("Original external runtime generation binding is missing")
+            write_record(marker, binding, replace=False)
+        else:
+            if original != binding:
+                raise ValueError("Original external runtime generation or reservation evidence is missing or changed")
+        if registration is not None:
+            path, record = registration
+            if path.name in records:
+                raise FileExistsError(str(path))
+            binding["generations"][path.name] = digest(record)
+            write_record(marker, binding)
+            write_record(path, record, replace=False)
+        return binding
+
+
+def write_generation_record(owner, ledger, path, record):
+    """Bind each intent and direct registration before exposing the record."""
+    if ledger != owner / "runtime-resources":
+        external_generation_index(ledger, record["scope"], required=external_binding_required(ledger),
+                                  registration=(path, record))
+        return
+    lock = owner / "runtime-resources.binding.lock"
+    with generation_lock(lock, write=True):
         verify_local_ledger(owner)
         binding = read_local_binding(owner)
         records = ledger_generation_records(ledger)
@@ -257,6 +319,8 @@ class Launch:
                        "host": socket.gethostname()}
         if ledger == owner / "runtime-resources":
             self.intent["local_binding"] = "generation-index-v3"
+        else:
+            self.intent["external_binding"] = "generation-index-v1"
         write_generation_record(owner, ledger, self.path, self.intent)
         self.environment = dict(os.environ, **{GENERATION: self.generation})
 
@@ -294,6 +358,8 @@ class Runtime:
                        "port": port, "checkout": str(checkout) if checkout is not None else None}
         if ledger == owner / "runtime-resources":
             self.record["local_binding"] = "generation-index-v3"
+        else:
+            self.record["external_binding"] = "generation-index-v1"
         if child_process is not None:
             child = process_identity(child_process.pid)
             if child is None:
@@ -311,6 +377,8 @@ class Runtime:
             expected = {key: self.record[key] for key in ("schema", "id", "kind", "task", "owner", "scope", "owner_identity", "host")}
             if ledger == owner / "runtime-resources" and intent.get("local_binding") in ("generation-index-v2", "generation-index-v3"):
                 expected["local_binding"] = intent["local_binding"]
+            if ledger != owner / "runtime-resources" and intent.get("external_binding") == "generation-index-v1":
+                expected["external_binding"] = intent["external_binding"]
             if intent != expected:
                 raise ValueError("Detached runtime does not match its original launch reservation")
             self.record["intent_sha256"] = digest(intent)
@@ -488,6 +556,14 @@ def launch_dispositions(ledger, scope, owner_root, observed):
 def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
     results = []
     seen = set()
+    ledger = Path(ledger)
+    external = ledger != Path(scope).resolve() / "runtime-resources"
+    required = external_binding_required(ledger)
+    if external:
+        try:
+            external_generation_index(ledger, scope, required=required)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return [{"state": "unresolved", "reason": str(error)}]
     for attempt in range(4 if stop else 1):
         selected = []
         for path in entries(ledger):
@@ -505,7 +581,7 @@ def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
                 seen.add(path)
                 results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
         if not selected:
-            return results + launch_dispositions(ledger, scope, owner_root, seen)
+            break
         # Stop publishers/supervisors first to prevent replacement listeners.
         for _, _, path in sorted(selected):
             seen.add(path)
@@ -513,9 +589,16 @@ def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
                 results.append(reconcile(path, scope=scope, stop=stop, timeout=15))
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 results.append({"record": str(path), "state": "unresolved", "reason": str(error)})
-    if stop:
-        results.append({"state": "unresolved", "reason": "Runtime registration did not settle during teardown"})
-    return results + launch_dispositions(ledger, scope, owner_root, seen)
+    else:
+        if stop:
+            results.append({"state": "unresolved", "reason": "Runtime registration did not settle during teardown"})
+    results.extend(launch_dispositions(ledger, scope, owner_root, seen))
+    if external:
+        try:
+            external_generation_index(ledger, scope, required=required)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            results.append({"state": "unresolved", "reason": str(error)})
+    return results
 
 
 def reconcile_local_scope(root, *, stop=False):

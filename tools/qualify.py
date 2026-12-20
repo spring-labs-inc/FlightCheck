@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 
-from qualification_evidence import partition, read_json, sha256, verify, verify_local_runtime_cleanup, write_json
+from qualification_evidence import partition, read_json, sha256, verify, verify_external_runtime_binding, verify_local_runtime_cleanup, write_json
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "status-card"))
 import runtime_resources
@@ -41,7 +41,7 @@ STATE_DIRS = {
 }
 POLICY = {"scope": list(NATIVE_ARGS), "shards": 2, "plugins_auto_loaded": False,
           "serial_workers": True, "git": "independent-clones", "umask": "022",
-          "runtime_cleanup": "registered-v4"}
+          "runtime_cleanup": "registered-v5"}
 
 
 def ambient():
@@ -134,6 +134,7 @@ class RuntimePlan:
         self.save()
         for name in ("c", "1", "2"):
             ledger = runtime_resources.private_directory(output / "runtime-resources" / name)
+            runtime_resources.external_generation_index(ledger, scratch / name, initialize=True)
             self.data["ledgers"][name] = {"path": str(ledger), "identity": directory_identity(ledger)}
             self.save()
 
@@ -174,8 +175,13 @@ def verified_prior_removal(plan, output):
                     or report.get("scratch") != plan["scratch"] or report.get("clean") is not True
                     or report.get("blockers") != [] or report.get("scratch_disposition") != "removed"):
                 continue
-            if plan.get("runtime_policy") == "registered-v4" or "local_scopes" in report:
+            if plan.get("runtime_policy") in ("registered-v4", "registered-v5") or "local_scopes" in report:
                 verify_local_runtime_cleanup(report, Path(plan["scratch"]), set(), plan["host"])
+            if plan.get("runtime_policy") == "registered-v5":
+                if len(report.get("scopes", [])) != 3:
+                    continue
+                for name, scope in zip(("c", "1", "2"), report["scopes"]):
+                    verify_external_runtime_binding(output, plan, scope, name)
             return True
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -202,7 +208,8 @@ def plan_observation(plan, output, scratch):
             saved = plan["ledgers"][name]
             if saved != {"path": str(ledger), "identity": directory_identity(ledger)}:
                 blockers.append("Original runtime ledger identity changed: " + name)
-        except (OSError, ValueError, KeyError) as error:
+            runtime_resources.external_generation_index(ledger, scope, required=plan.get("runtime_policy") == "registered-v5")
+        except (OSError, ValueError, KeyError, TypeError) as error:
             blockers.append("Required runtime ledger unavailable: " + name + ": " + str(error))
         try:
             scope_identity = directory_identity(scope)
@@ -333,7 +340,8 @@ def prepare_worker(root, scratch, log, request, shard=None, plan=None):
     if plan:
         plan.prepared(scratch)
     env.update({runtime_resources.SCOPE: str(scratch.resolve()), runtime_resources.LEDGER: str(ledger),
-                runtime_resources.LEDGER_IDENTITY: json.dumps(runtime_resources.owner_identity(ledger))})
+                runtime_resources.LEDGER_IDENTITY: json.dumps(runtime_resources.owner_identity(ledger)),
+                runtime_resources.EXTERNAL_BINDING_REQUIRED: str(ledger)})
     target = scratch / "request.json"
     write_json(target, request)
     target.chmod(0o400)
@@ -431,10 +439,15 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
             expected = plan["ledgers"][name]
             if expected != {"path": str(ledger / name), "identity": directory_identity(ledger / name)}:
                 raise ValueError("Original runtime ledger identity changed")
+            binding = runtime_resources.external_generation_index(ledger / name, scope, required=plan.get("runtime_policy") == "registered-v5")
             results = runtime_resources.reconcile_scope(ledger / name, scope=scope, stop=not blockers)
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            binding = None
             results = [{"state": "unresolved", "reason": str(error)}]
-        scopes.append({"scope": str(scope), "resources": results})
+        row = {"scope": str(scope), "resources": results}
+        if binding is not None:
+            row["binding"] = binding
+        scopes.append(row)
     local_scopes = local_scope_observations(scratch, stop=not blockers)
     for local in local_scopes:
         if not local["clean"]:
@@ -454,6 +467,11 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
             try:
                 final = runtime_resources.reconcile_scope(ledger / name, scope=Path(scope["scope"]))
                 scope["final_observation"] = final
+                binding = runtime_resources.external_generation_index(ledger / name, scope["scope"], required=plan.get("runtime_policy") == "registered-v5")
+                if binding is not None:
+                    scope["final_binding"] = binding
+                if scope.get("binding") != binding:
+                    blockers.append("External runtime generation binding changed before scratch disposal: " + name)
                 if (any(row["state"] != "absent" for row in final)
                         or sorted(runtime_resources.digest(row.get("resource") or row["intent"]) for row in final)
                         != sorted(runtime_resources.digest(row.get("resource") or row["intent"]) for row in scope["resources"])):
@@ -469,6 +487,12 @@ def cleanup_runtime_root(output, scratch, attempt, *, report_name="runtime-clean
         # Reobserve every prepared original scope at the disposal boundary.
         fresh_blockers, _ = plan_observation(plan, output, scratch)
         blockers.extend(fresh_blockers)
+        if not blockers and plan.get("runtime_policy") == "registered-v5":
+            for name, scope in zip(("c", "1", "2"), scopes):
+                try:
+                    verify_external_runtime_binding(output, plan, scope, name)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    blockers.append("External runtime binding settlement could not be verified: " + name + ": " + str(error))
         if not scratch.exists() and not verified_prior_removal(plan, output):
             blockers.append("Original runtime scratch disappeared before verified disposal")
         clean = not blockers

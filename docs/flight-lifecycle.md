@@ -243,8 +243,11 @@ before disposing of the outer scratch, and retains `runtime-plan.json`,
 `runtime-cleanup.json` and the original generation records in its reports.
 Before any disposal the current runtime plan binds the outer scratch and each
 prepared shard to their filesystem identities, as well as all three mandatory
-private ledgers. A generation that registers during the inventory is unresolved
-until its exact disposition is observed. The controller rechecks the complete
+private ledgers. The controller initializes a private generation index alongside
+each external ledger before starting its worker. Each registration and launch
+reservation updates that index before announcing readiness, so loss of even one
+original record blocks cleanup. A generation that registers during the inventory
+is unresolved until its exact disposition is observed. The controller rechecks the complete
 original ledger inventory and terminal dispositions immediately before scratch
 disposal, and retains that final observation. An unmatched detached launch
 reservation, missing ledger, changed scratch, or live/unverified worker prevents
@@ -259,7 +262,8 @@ requires verified reconciliation before disposal. The enclosing qualification
 and interrupted-recovery controllers apply the same local settlement before
 removing the original scratch and retain its original local binding, records
 and verified disposition alongside the external ledger report. Independent
-qualification verification checks that evidence. An unresolved teardown fails
+qualification verification checks both the external generation index and the
+local bindings against the retained records and terminal observations. An unresolved teardown fails
 qualification and retains the scratch for recovery. Older qualification receipts
 retain their historical format.
 
