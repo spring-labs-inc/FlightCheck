@@ -516,6 +516,18 @@ def reconcile_local_scope(root, *, stop=False):
             if ledger in observed and observed[ledger] != identity:
                 raise ValueError(f"Original local runtime ledger changed: {ledger}")
             binding = bindings.get(ledger)
+            if binding is None:
+                # A local generation can register between the marker scan and
+                # this directory scan. Observe its actual sibling binding now.
+                marker = ledger.parent / LOCAL_LEDGER_BINDING
+                try:
+                    marker.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    verify_local_ledger(ledger.parent)
+                    binding = read_local_binding(ledger.parent)
+                    bindings[ledger] = binding
             previous = observed_bindings.get(ledger)
             if previous is not None:
                 def creation(value):
