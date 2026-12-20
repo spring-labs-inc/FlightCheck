@@ -101,7 +101,7 @@ def endpoint_open(port):
         raise OSError(result, "Loopback endpoint absence could not be established")
 
 
-def verify_external_ledger(ledger):
+def verify_external_ledger(ledger, *, observed=None, owner_root=None):
     ledger = Path(ledger)
     if not ledger.is_dir() or ledger.is_symlink():
         raise ValueError("Required external runtime ledger is unavailable")
@@ -110,7 +110,8 @@ def verify_external_ledger(ledger):
     if expected and owner_identity(ledger) != json.loads(expected):
         raise ValueError("Original external runtime ledger identity changed")
     if os.environ.get(SCOPE):
-        external_generation_index(ledger, os.environ[SCOPE], required=external_binding_required(ledger))
+        external_generation_index(ledger, os.environ[SCOPE], required=external_binding_required(ledger),
+                                  observed=observed, owner_root=owner_root)
     return ledger
 
 
@@ -220,7 +221,8 @@ def external_binding_path(ledger):
     return ledger.with_name(ledger.name + ".binding.json")
 
 
-def external_generation_index(ledger, scope, *, required=False, initialize=False, registration=None):
+def external_generation_index(ledger, scope, *, required=False, initialize=False, registration=None,
+                              observed=None, owner_root=None):
     """Bind external registrations outside their ledger before readiness.
 
     Native attempts initialize an empty index before any worker starts. Legacy
@@ -258,6 +260,22 @@ def external_generation_index(ledger, scope, *, required=False, initialize=False
             binding["generations"][path.name] = digest(record)
             write_record(marker, binding)
             write_record(path, record, replace=False)
+        if observed is not None:
+            selected = {name: value for name, value in binding["generations"].items()
+                        if owner_root is None or Path(records[name]["owner"]).is_relative_to(Path(owner_root).resolve())}
+            dispositions = {}
+            for row in observed:
+                intent = row.get("intent")
+                resource = row.get("resource")
+                if intent is not None:
+                    dispositions[intent["id"] + ".intent"] = digest(intent)
+                if resource is not None:
+                    identifier = resource["id"]
+                    dispositions[identifier + ".json"] = digest(resource)
+                    if resource.get("intent_sha256"):
+                        dispositions[identifier + ".intent"] = resource["intent_sha256"]
+            if selected != dispositions:
+                raise ValueError("External runtime generation inventory changed before verified settlement")
         return binding
 
 
@@ -595,7 +613,7 @@ def reconcile_scope(ledger, *, scope, stop=False, owner_root=None):
     results.extend(launch_dispositions(ledger, scope, owner_root, seen))
     if external:
         try:
-            external_generation_index(ledger, scope, required=required)
+            external_generation_index(ledger, scope, required=required, observed=results, owner_root=owner_root)
         except (OSError, ValueError, KeyError, TypeError) as error:
             results.append({"state": "unresolved", "reason": str(error)})
     return results

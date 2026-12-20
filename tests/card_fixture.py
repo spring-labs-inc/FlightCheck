@@ -62,9 +62,10 @@ def verify_runtime_fixture(root):
     local_results = [row for ledger in local["ledgers"] for row in ledger["resources"]]
     if external:
         results = runtime.reconcile_scope(external, scope=os.environ[runtime.SCOPE], stop=True, owner_root=root)
+        # Recheck the selected original generation set, not only index/file
+        # consistency. A late valid registration must receive its own outcome.
+        runtime.verify_external_ledger(external, observed=results, owner_root=root)
     results.extend(local_results)
-    if external:
-        runtime.verify_external_ledger(external)
     unresolved = [row for row in results if row["state"] not in ("stopped", "absent")]
     if unresolved:
         raise AssertionError(f"Runtime teardown could not be verified; retained {root}: {unresolved}")
