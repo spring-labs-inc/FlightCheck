@@ -38,9 +38,10 @@ def read_json(path):
 
 
 def private_root(path):
-    root = Path(path).absolute()
-    if any(part.is_symlink() for part in (root, *root.parents)):
-        raise ValueError("Metrics require an unlinked evidence directory")
+    # Match the shared evidence-directory contract for explicit paths (for
+    # example the standard /tmp alias on macOS). Internal metadata reads
+    # beneath the resolved directory still reject linked files.
+    root = Path(path).resolve(strict=True)
     info = root.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise ValueError("Metrics require an owner-only evidence directory")
@@ -537,10 +538,13 @@ def handoff_category(operation, policy):
 
 
 def option(argv, name):
-    try:
-        return argv[argv.index(name) + 1]
-    except (ValueError, IndexError):
-        return None
+    for index in range(len(argv) - 1, -1, -1):
+        argument = argv[index]
+        if argument.startswith(name + "="):
+            return argument.split("=", 1)[1]
+        if argument == name:
+            return argv[index + 1] if index + 1 < len(argv) else None
+    return None
 
 
 @contextmanager
@@ -548,11 +552,12 @@ def track_handoff(argv):
     """One inexpensive event per selected handoff; no impact on its exit status."""
     root = task_path = prior_candidate = None
     try:
-        if option(argv, "--task") and option(argv, "--evidence-dir"):
-            task_path = Path(option(argv, "--task"))
+        if option(argv, "--task"):
+            task_path = Path(option(argv, "--task")).resolve(strict=True)
             task = read_json(task_path)
             if task.get("checkout_binding"):
-                root = private_root(option(argv, "--evidence-dir"))
+                from capture_check import evidence_directory
+                root = evidence_directory(Path(option(argv, "--evidence-dir") or task_path.parent), Path.cwd())
                 prior_candidate = task.get("candidate")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
@@ -605,8 +610,12 @@ def main():
     parser.add_argument("--outcome", choices=("completed", "failed", "interrupted", "unavailable"), default="completed")
     args = parser.parse_args()
     try:
-        root = private_root(args.evidence_dir)
-        task = read_json(args.task)
+        if args.read_only:
+            root = private_root(args.evidence_dir)
+        else:
+            from capture_check import evidence_directory
+            root = evidence_directory(args.evidence_dir, Path.cwd())
+        task = read_json(args.task.resolve(strict=True))
         if args.action == "observe":
             if args.read_only or not args.role or not args.client or not args.category:
                 raise ValueError("Observation requires role, client and category in the private flight")
