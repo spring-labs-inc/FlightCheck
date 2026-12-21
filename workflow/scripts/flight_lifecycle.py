@@ -2054,13 +2054,16 @@ def _superseded_source(root, registry, record, decision, *, registering=False):
     bundle = _evidence_file(record, decision["bundle"])
     roots = [Path(item["path"]) for row in registry.read()["records"]
              for item in [row["checkout"], *row["children"]] if item["kind"] == "disposable-temporary"]
+    # Linked worktree administration lives outside the checkout but Git removes
+    # it with the worktree. Keep recovery material outside repository internals.
+    roots.append(Path(record["repository"]["git_common_dir"]))
     _private_file(bundle, roots)
     _git(root, "bundle", "verify", str(bundle))
     heads = {ref: oid for oid, ref in
              (line.split() for line in _out(root, "bundle", "list-heads", str(bundle)).splitlines())}
     if heads.get(topic) != head:
         raise LifecycleError("The recovery bundle must preserve the original exact topic and source head")
-    if registering:
+    if registering or _lexists(worker["path"]):
         import checkout_guard
         observed = checkout_guard.observe(worker["path"])
         anchor = record["checkout_guard"]["anchors"][worker["path"]]
@@ -2071,6 +2074,7 @@ def _superseded_source(root, registry, record, decision, *, registering=False):
                 or _ignored(worker["path"]) or not _ancestor(root, worker["commit"], head)
                 or not _ancestor(root, pin, head) or not _ancestor(root, pin, successor_head)):
             raise LifecycleError("The original clean Git checkout and dependent source lineage must match the authorized head")
+    if registering:
         # Recover into an empty repository so a thin bundle or missing parent
         # cannot rely on objects that disappear with the superseded ref.
         with tempfile.TemporaryDirectory(prefix="flightcheck-superseded-bundle-") as directory:

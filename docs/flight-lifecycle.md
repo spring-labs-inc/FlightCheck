@@ -125,14 +125,14 @@ completed cleanup, an owner can retire a paused original Git-managed flight.
 This is a separate disposition, not a merge of the original source. Record
 the original exact local head, the verified successor head, and an independently
 recoverable bundle of the original topic in private storage outside disposable
-checkouts. Keep all historical Registry, card and qualification records.
+checkouts and Git administrative storage. Keep all historical Registry, card and qualification records.
 
 The private decision has `schema: 1`, `authority: "owner"`, `reference`,
 `flight`, `repository`, `source_head`, `successor`, `successor_head`, `bundle`
 (`reference` and `sha256`), and `inventory`. Include the exact Git-managed
 original worktree, local topic, and applicable registered runtime artifacts.
-An undelivered remote topic must be absent. The original checkout must be
-clean and have no unknown ignored files. Use the recorded owner-safe-leave
+An undelivered remote topic must be absent. The original checkout must remain clean and have no unknown ignored files
+until verified removal. Use the recorded owner-safe-leave
 observation and the existing scope-bound runtime and Git disposition:
 
 ```sh

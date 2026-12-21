@@ -5,6 +5,7 @@ import copy
 import fcntl
 import json
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -598,6 +599,10 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
         with self.landing_world(dependent=True):
             original = self.registry.get("original")
             topic = "refs/heads/original-topic"
+            history = self.evidence("original-qualification.json", {"head": self.original_head, "accepted": True})
+            history_path = Path(history["reference"])
+            history_bytes = history_path.read_bytes()
+            admin = Path(self.git(self.original, "rev-parse", "--absolute-git-dir"))
             bundle = self.area / "original.bundle"
             self.git(self.root, "bundle", "create", str(bundle), topic)
             owner = self.registry.directory.parent / "tasks" / original["card"]
@@ -650,6 +655,21 @@ while not resource.stop_requested():
                         finish(bad)
                     self.assertEqual(self.registry.get("original"), original)
                     self.assertTrue(self.original.exists())
+                with self.assertRaisesRegex(ValueError, "runtime resources require exact cleanup"):
+                    finish(dict(decision, inventory=decision["inventory"][:-1]))
+                self.assertEqual(self.registry.get("original"), original)
+                self.assertIsNone(child.poll())
+                private_admin = admin / "private-recovery"
+                private_admin.mkdir(mode=0o700)
+                admin_bundle = private_admin / "original.bundle"
+                shutil.copyfile(bundle, admin_bundle)
+                with self.assertRaisesRegex(ValueError, "outside disposable worktrees"):
+                    finish(dict(decision, bundle=self.pointer(admin_bundle)))
+                self.assertTrue(admin_bundle.is_file())
+                self.assertEqual(self.registry.get("original"), original)
+                self.assertTrue(self.original.exists())
+                self.assertEqual(self.life._local_ref(self.root, topic), self.original_head)
+                self.assertIsNone(child.poll())
                 self.git(self.root, "push", "--quiet", "origin", topic + ":" + topic)
                 with self.assertRaisesRegex(ValueError, "remote topic must remain absent"):
                     finish()
@@ -669,6 +689,40 @@ while not resource.stop_requested():
                 self.assertEqual(self.registry.get("original")["cleanup"]["operations"], [])
                 self.assertIsNone(child.poll())
                 self.git(self.root, "push", "--quiet", "origin", ":" + topic)
+                ignored = self.original / ".env"
+                ignored.write_text("retained private fixture\n")
+                pending = finish()
+                self.assertEqual(pending["status"], "superseded cleanup pending", pending)
+                self.assertEqual(self.registry.get("original")["cleanup"]["operations"], [])
+                self.assertIsNone(child.poll())
+                self.assertTrue(ignored.is_file())
+                ignored.unlink()
+
+                persist = self.life._persist
+                worktree = next(row for row in registered["cleanup"]["inventory"] if row["kind"] == "worktree")
+
+                def interrupt_after_removal(*args, **kwargs):
+                    saved = persist(*args, **kwargs)
+                    event = args[3]
+                    if (event.get("event"), event.get("artifact_id"), event.get("state")) == (
+                            "outcome", worktree["id"], "removed"):
+                        raise RuntimeError("Fixture interruption after persisted Git removal")
+                    return saved
+
+                with patch.object(self.life, "_persist", side_effect=interrupt_after_removal):
+                    with self.assertRaisesRegex(RuntimeError, "after persisted Git removal"):
+                        finish()
+                interrupted = self.registry.get("original")
+                self.assertEqual(interrupted["lifecycle"]["state"], "paused")
+                self.assertFalse(self.original.exists())
+                self.assertFalse(admin.exists())
+                self.assertEqual(self.life._local_ref(self.root, topic), self.original_head)
+                child.wait(timeout=10)
+                operations = interrupted["cleanup"]["operations"]
+                self.assertIn("removed", [event["state"] for event in operations if event["event"] == "outcome"])
+                with self.assertRaisesRegex(ValueError, "original exact superseded cleanup decision"):
+                    finish(dict(decision, reference="Different authority after removal"))
+                self.assertEqual(self.registry.get("original"), interrupted)
                 result = finish()
                 self.assertEqual(result["status"], "superseded cleanup complete", result)
                 child.wait(timeout=10)
@@ -676,6 +730,19 @@ while not resource.stop_requested():
                 self.assertEqual(closed["lifecycle"], {"state": "closed", "disposition": "superseded cleanup complete"})
                 self.assertNotIn("landing", closed)
                 self.assertIsNone(closed["cleanup"]["frozen_delivery"])
+                self.assertEqual(closed["cleanup"]["operations"][:len(operations)], operations)
+                for key in original.keys() - {"lifecycle", "cleanup", "grants", "grant_reference", "checkout_guard"}:
+                    self.assertEqual(closed[key], original[key], key)
+                prior_guard = original["checkout_guard"]
+                final_guard = closed["checkout_guard"]
+                self.assertEqual(final_guard["history"][:-1], prior_guard["history"])
+                self.assertEqual(final_guard["history"][-1]["action"], "release")
+                self.assertEqual(final_guard["generation"], prior_guard["generation"] + 1)
+                self.assertEqual({key: value for key, value in final_guard.items() if key not in ("history", "generation")},
+                                 {key: value for key, value in prior_guard.items() if key not in ("history", "generation")})
+                self.assertEqual(closed["grants"]["delivery"], original["grants"]["delivery"])
+                self.assertEqual(closed["grants"]["cleanup"][:-1], original["grants"]["cleanup"])
+                self.assertEqual(history_path.read_bytes(), history_bytes)
                 self.assertFalse(self.original.exists())
                 self.assertIsNone(self.life._local_ref(self.root, topic))
                 self.assertTrue(resource_path.is_file())
