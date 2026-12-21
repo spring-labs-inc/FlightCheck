@@ -129,6 +129,24 @@ class TaskStatusTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.publish("--mode", "flight", "--candidate", "second", "--details", str(details))
 
+    def test_code_only_card_records_final_reviewer_and_never_check_only(self):
+        details = self.snapshot.with_name("details.json")
+        data = complete("first", "Final Verdict")
+        data["review_policy"] = {"code_review": True, "detailed_evidence": False, "evidence_review": False}
+        data["checks"][0]["state"] = "passed"
+        details.write_text(json.dumps(data))
+        args = ("--mode", "flight", "--candidate", "first", "--details", str(details))
+        self.publish(*args, "--verdict", "APPROVE_WITH_NITS", "--verdict-candidate", "first")
+        self.assertEqual(json.loads(self.snapshot.read_text())["verdict"], "APPROVE_WITH_NITS")
+        self.publish(*args, "--verdict", "CHECKS_PASSED", "--verdict-candidate", "first")
+        self.assertEqual(json.loads(self.snapshot.read_text())["verdict"], "Pending")
+        data["checks"][0]["state"] = "failed"
+        details.write_text(json.dumps(data))
+        self.publish(*args, "--verdict", "APPROVE", "--verdict-candidate", "first")
+        self.assertEqual(json.loads(self.snapshot.read_text())["verdict"], "Pending")
+        self.publish(*args, "--verdict", "REVISE", "--verdict-candidate", "first")
+        self.assertEqual(json.loads(self.snapshot.read_text())["verdict"], "REVISE")
+
     def test_default_listener_serves_only_the_synthetic_example(self):
         url = self.start()
         status, body = self.request(url + "status.json")

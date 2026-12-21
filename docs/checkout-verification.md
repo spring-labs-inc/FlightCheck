@@ -61,6 +61,32 @@ python3 -B setup/install.py checkout launch --checkout "$control" --registry "$r
   --record "$proposal" --base "$pinned_oid" --client-observation "$observation"
 ```
 
+New contributor launches obtain missing review preferences from the private clone
+Settings context. The initial defaults enable CODE and leave detailed evidence
+and EVIDENCE review disabled. Codex and Claude consume the same captured policy.
+An explicitly selected policy in the proposal overrides those preferences for
+that flight. Read the contributor defaults from either verified source checkout:
+
+```sh
+python3 -B setup/install.py checkout contributor-policy --checkout "$control"
+```
+
+The owner may save future-flight preferences in Settings or use
+`checkout set-contributor-policy` with `--expected-revision`, `--review-policy`
+(the path to a private JSON file containing the three booleans), and an explicit
+`--reference`. The clone's private preference is not an adopter installation.
+The launch operation captures it automatically when no policy is selected; an
+existing flight never recaptures preferences, including on exact launch retry.
+
+For a current registered active flight, `checkout review-policy` with the exact
+`--checkout`, `--registry`, and `--flight` returns its effective revision and
+any authorized pending change. The equivalent explicit owner confirmation in
+Settings or `checkout revise-review-policy` adds an exact expected revision,
+policy file, and decision reference. The original policy and previous revisions
+remain in private Registry history. Already-running recorder or admitted reviewer
+work keeps its original context. A confirmed change is applied at the next safe
+execution boundary and never grants delivery or cleanup authority.
+
 An exact retry verifies and returns the already-recorded worker. If Git creates
 the path and ref but adoption fails, preserve them and inspect the Registry.
 After verifying the exact worker and resolving the blocker, use the existing

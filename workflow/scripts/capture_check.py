@@ -117,11 +117,30 @@ def valid_configuration_dependencies(dependencies, context):
     return isinstance(dependencies, list) and all(isinstance(key, str) and key in allowed for key in dependencies)
 
 
+def effective_review_inputs(context, dependencies):
+    """Declared review settings bind to the flight's effective policy values."""
+    fields = {"code_review", "detailed_evidence", "evidence_review"}
+    declared = set(dependencies or ())
+    selected = (fields if "review_policy" in declared
+                else {name.removeprefix("review_policy.") for name in declared if name.startswith("review_policy.")})
+    if not selected:
+        return {}
+    policy = (context.get("review_policy") if isinstance(context, dict) and context.get("status") == "verified"
+              else None)
+    if (not isinstance(policy, dict) or set(policy) != fields or not selected <= fields
+            or any(type(policy[field]) is not bool for field in fields)
+            or policy["evidence_review"] and not policy["detailed_evidence"]):
+        return None
+    return {field: policy[field] for field in selected}
+
+
 def configuration_request(context, request, phase=None):
     """Validate affected frozen requests; never rewrite their command or phase."""
     dependencies = request.get("configuration_dependencies")
     if not valid_configuration_dependencies(dependencies, context):
         raise ValueError("Unknown configuration dependency path; reconcile the frozen request")
+    if effective_review_inputs(context, dependencies) is None:
+        raise ValueError("Review policy dependencies require a verified effective flight policy")
     selected = request.get("configuration_check")
     if selected is not None:
         if not isinstance(selected, dict):
@@ -151,6 +170,9 @@ def same_pass_checkout(before, after, dependencies=None):
     """
     if not valid_configuration_dependencies(dependencies, after):
         return False
+    prior_policy = effective_review_inputs(before, dependencies)
+    if prior_policy is None or prior_policy != effective_review_inputs(after, dependencies):
+        return False
     if same_checkout(before, after):
         return True
     if (dependencies is not None and before and after and before.get("status") == after.get("status") == "verified"
@@ -173,7 +195,8 @@ def same_pass_checkout(before, after, dependencies=None):
     current = before.get("configuration_revision")
     known = {"resources", "activation", "activation_reference", "nit_tracker", "policy_reference",
              "cleanup_policy", "checkout_policy", "protected_branches", "default_branch", "preview",
-             "evidence_dir", "reviewer_access", "review_client", "delivery", "checks", "python", "observed_python", "required_runtimes", "status_sync"}
+             "evidence_dir", "reviewer_access", "review_client", "delivery", "checks", "python", "observed_python",
+             "required_runtimes", "status_sync", "review_policy"}
     # Runtime/status/delivery inputs remain conservative even for declarations.
     risky = {"python", "observed_python", "required_runtimes", "status_sync", "delivery"}
     for decision in after.get("settings_adoptions", []):
@@ -196,7 +219,11 @@ def same_pass_checkout(before, after, dependencies=None):
         if "status_sync" in decision.get("required_revalidation", []) and any(dep.split(".")[0] == "status_sync" for dep in dependencies):
             return False
         declared = [tuple(dep.split(".")) for dep in dependencies]
-        if changed - known or changed & risky or any(path[:len(dep)] == dep or dep[:len(path)] == path for path in paths for dep in declared):
+        # The saved project preference is not the captured effective review
+        # policy. Its declared inputs were checked against the actual flight
+        # above, independently of configuration adoption history.
+        if changed - known or changed & risky or any(path[:len(dep)] == dep or dep[:len(path)] == path
+                for path in paths if path[0] != "review_policy" for dep in declared):
             return False
         current = decision.get("to_revision")
         if current == after.get("configuration_revision"):
@@ -208,6 +235,9 @@ def verify_checkout(worktree, task=None, before=None, phase="check"):
     context = guard_context(worktree, task=task, phase=phase)
     if before is not None and not same_checkout(before, context):
         raise ValueError("Checkout execution identity changed; reconcile before continuing")
+    if (before is not None and before.get("review_policy_revision") is not None
+            and before["review_policy_revision"] != context.get("review_policy_revision")):
+        raise ValueError("Effective review policy changed during verification; retry at the current execution boundary")
     return context
 
 
@@ -409,10 +439,10 @@ def replay(log):
             os.dup2(sink.fileno(), sys.stdout.fileno())
 
 
-def bind_governing_receipt(args, parent, receipt, request):
+def bind_governing_receipt(args, parent, receipt, request, checkout_context=None):
     if importlib.util.find_spec("governing_evidence") is not None:
         from governing_evidence import attach
-        attach(parent, args, receipt, request)
+        attach(parent, args, receipt, request, checkout_context)
     elif args.job:
         raise ValueError("Governing evidence support is unavailable to this recorder")
     return {"governing_job": args.job} if args.job else {}
@@ -424,7 +454,7 @@ def capture(args, command, worktree, parent, latest, request, before, checkout_c
     checkout_context = verify_checkout(worktree, checkout_task, checkout_context)
     run = Path(tempfile.mkdtemp(prefix="check-", dir=parent))
     log = run / "output.log"
-    binding = bind_governing_receipt(args, parent, run / "run.json", request)
+    binding = bind_governing_receipt(args, parent, run / "run.json", request, checkout_context)
     packet = {
         "run_id": run.name,
         "candidate": args.candidate,
@@ -630,7 +660,7 @@ def selected_capture(args, command, worktree, checkout_task, lease, parser):
         configuration_request(checkout_context, request)
         if importlib.util.find_spec("governing_evidence") is not None:
             from governing_evidence import recording_job
-            recording_job(parent, args, request)
+            recording_job(parent, args, request, checkout_context)
         elif args.job:
             raise ValueError("Governing evidence support is unavailable to this recorder")
     except ValueError as error:
@@ -653,7 +683,7 @@ def selected_capture(args, command, worktree, checkout_task, lease, parser):
                     parser.error(str(error))
                 reuse = Path(tempfile.mkdtemp(prefix="reuse-", dir=parent))
                 try:
-                    binding = bind_governing_receipt(args, parent, reuse / "reuse.json", request)
+                    binding = bind_governing_receipt(args, parent, reuse / "reuse.json", request, checkout_context)
                 except (OSError, ValueError) as error:
                     parser.error(str(error))
                 write_json(reuse / "reuse.json", {

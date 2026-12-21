@@ -254,6 +254,75 @@ def reservation_conflicts(record, *, path=None, ref=None, name=None, endpoint=No
     return result
 
 
+_POLICY_INTENT = {"from_revision", "revision", "before", "policy", "reference", "requested_at"}
+_POLICY_EVENT = _POLICY_INTENT | {"effective_at", "boundary"}
+
+
+def _validate_policy_history(record):
+    if not any(key in record for key in ("contributor_review_policy", "pending_review_policy", "review_policy_revisions")):
+        return
+    from project_config import normalize_review_policy, review_policy_state, review_revision_token
+    initial = record.get("contributor_review_policy")
+    if initial is not None:
+        if (not isinstance(initial, dict) or set(initial) != {"policy", "preference_revision"}
+                or record["repository"]["id"].lower() != "spring-labs-inc/flightcheck"
+                or not isinstance(initial["policy"], dict)
+                or not isinstance(initial["preference_revision"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", initial["preference_revision"])):
+            raise AssociationError("Invalid source contributor preference capture")
+        normalize_review_policy(initial["policy"])
+    history = record.get("review_policy_revisions", [])
+    if not isinstance(history, list):
+        raise AssociationError("Review policy history must be an append-only array")
+    for event in history:
+        if (not isinstance(event, dict) or set(event) != _POLICY_EVENT
+                or not all(isinstance(event[key], dict) for key in ("before", "policy"))):
+            raise AssociationError("Review policy revision must retain its complete decision and boundary")
+        for key in ("requested_at", "effective_at", "boundary"):
+            text(event[key], "review policy " + key)
+        normalize_review_policy(event["before"])
+        normalize_review_policy(event["policy"])
+    current = review_policy_state(record)
+    pending = record.get("pending_review_policy")
+    if "pending_review_policy" in record:
+        if (not isinstance(pending, dict) or set(pending) != _POLICY_INTENT
+                or not all(isinstance(pending[key], dict) for key in ("before", "policy"))):
+            raise AssociationError("Pending review policy must retain the exact owner intent")
+        text(pending["requested_at"], "pending review policy decision time")
+        if (pending["from_revision"] != current["revision"] or pending["before"] != current["policy"]
+                or normalize_review_policy(pending["policy"]) == current["policy"]
+                or pending["revision"] != review_revision_token(current["revision"], pending["policy"], pending["reference"])):
+            raise AssociationError("Pending review policy intent is stale or invalid")
+
+
+def _validate_policy_transition(old, new):
+    keys = {"contributor_review_policy", "pending_review_policy", "review_policy_revisions"}
+    if old is None:
+        if any(key in new for key in ("pending_review_policy", "review_policy_revisions", "review_evidence_root")):
+            raise AssociationError("A new flight cannot import an existing review-policy decision")
+        return
+    if "review_evidence_root" in old and new.get("review_evidence_root") != old["review_evidence_root"]:
+        raise AssociationError("Preserve the bound review admission evidence root")
+    if "review_evidence_root" not in old and "review_evidence_root" in new and old["lifecycle"]["state"] not in ("active", "review"):
+        raise AssociationError("Only active work can bind a review admission evidence root")
+    if new.get("contributor_review_policy") != old.get("contributor_review_policy"):
+        raise AssociationError("Preserve the flight's immutable contributor preference capture")
+    prior = old.get("review_policy_revisions", [])
+    history = new.get("review_policy_revisions", [])
+    before, after = old.get("pending_review_policy"), new.get("pending_review_policy")
+    if history == prior and after == before:
+        return
+    if old["lifecycle"]["state"] not in ("active", "review") or any(
+            old.get(key) != new.get(key) for key in old.keys() | new.keys() if key not in keys):
+        raise AssociationError("A review policy decision cannot change checkout, lifecycle or authority")
+    if before is None and after is not None and history == prior:
+        return  # append-only decision intent, validated against the original chain above
+    if (before is not None and after is None and len(history) == len(prior) + 1
+            and history[:-1] == prior and all(history[-1][key] == before[key] for key in _POLICY_INTENT)):
+        return  # the exact authorized intent completed at a safe boundary
+    raise AssociationError("Preserve the pending decision and append-only review-policy history")
+
+
 def validate_record(record):
     """Validate recorded facts, without claiming current checkout verification."""
     if not isinstance(record, dict) or record.get("schema") != 1:
@@ -300,6 +369,11 @@ def validate_record(record):
             raise AssociationError("Required cleanup inventory/history must remain structured")
         text(cleanup.get("state"), "cleanup.state")
         retained_artifacts(value)  # Reject malformed new obligations, not legacy archives.
+    if "review_evidence_root" in value:
+        value["review_evidence_root"] = absolute(value["review_evidence_root"], "review admission evidence root")
+        if any(Path(value["review_evidence_root"]).is_relative_to(Path(item["path"])) for item in [value["checkout"], *value["children"]]):
+            raise AssociationError("Review admission evidence root cannot be inside an execution checkout")
+    _validate_policy_history(value)
     encoded(value)  # Reject non-JSON or nonfinite input before persistence.
     return value
 
@@ -477,7 +551,7 @@ class Registry:
                     raise AssociationError("Checkout already owned by unfinished flight " + owners[path])
                 owners[path] = record["flight"]
 
-    def save(self, record, expected_revision=None):
+    def save(self, record, expected_revision=None, *, authorize=None):
         record = validate_record(record)
         for checkout in [record["checkout"], *record["children"]]:
             root = Path(checkout["path"])
@@ -493,6 +567,9 @@ class Registry:
                 raise AssociationError("Stale association revision; reread before updating")
             records = previous["records"]
             old = next((item for item in records if item["flight"] == record["flight"]), None)
+            if authorize is not None:
+                authorize()
+            _validate_policy_transition(old, record)
             if old and old["repository"] != record["repository"]:
                 raise AssociationError("A flight cannot silently change repository identity")
             if old and record.get("configuration_history", [])[:len(old.get("configuration_history", []))] != old.get("configuration_history", []):

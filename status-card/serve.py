@@ -135,7 +135,8 @@ class StatusHandler(BaseHTTPRequestHandler):
 
     def project_policy(self, origin):
         route_path = self.server.task_file.parent / "reply-route.json"
-        unavailable = {"browser_settings_enabled": False, "card_theme": None}
+        unavailable = {"browser_settings_enabled": False, "card_theme": None,
+                       "settings_unavailable_reason": "Settings connection unavailable. Reopen Settings from verified project control."}
         try:
             try:
                 route_mode = route_path.lstat().st_mode
@@ -151,7 +152,8 @@ class StatusHandler(BaseHTTPRequestHandler):
                         return unavailable
                     except FileNotFoundError:
                         continue
-                return {"browser_settings_enabled": False, "card_theme": "system"}
+                return {"browser_settings_enabled": False, "card_theme": "system",
+                        "settings_unavailable_reason": unavailable["settings_unavailable_reason"]}
             if not stat.S_ISREG(route_mode):
                 return unavailable
             route_info = json.loads(route_path.read_bytes())
@@ -166,13 +168,13 @@ class StatusHandler(BaseHTTPRequestHandler):
                 sys.path.insert(0, str(source))
             from flightcheck_cli.settings import policy_projection
             checkout = checkout.resolve()
-            policy = policy_projection(checkout, origin)
+            policy = policy_projection(checkout, origin, self.server.task_file)
             if "card_theme" in policy and policy.get("configuration_revision"):
                 # A committed preference remains readable even when browser
                 # editing or the Settings navigation connection is unavailable.
                 self.server.appearance_configured_checkout = checkout
                 return policy
-            if "project" in policy or "settings_unavailable_reason" in policy:
+            if "project" in policy:
                 self.server.appearance_configured_checkout = checkout
                 policy["card_theme"] = None
                 return policy
@@ -233,7 +235,15 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.reply(405, b"Read-only endpoint.\n", "text/plain; charset=utf-8")
 
     def settings_unavailable(self):
-        self.reply(403, b'{"status":"context_unavailable","error":"Project Settings is unavailable"}', "application/json; charset=utf-8")
+        if self.command in ("GET", "HEAD") and urlsplit(self.path).path == self.server.task_route + "settings/":
+            projection = self.project_policy("http://" + self.headers["Host"])
+            if projection["browser_settings_enabled"] is False and not projection.get("settings_unavailable_reason"):
+                text = "Browser Settings is disabled. Reopen Settings from verified project control after its owner re-enables browser access."
+            else:
+                text = "The trusted Settings context could not be verified. Return to Status and reopen Settings from verified project control."
+            self.reply(403, ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Settings unavailable</title></head><body><main><h1>Settings unavailable</h1><p>' + text + '</p><p><a href="../">Return to Status</a></p></main></body></html>').encode(), "text/html; charset=utf-8")
+            return
+        self.reply(403, b'{"status":"context_unavailable","error":"Settings connection unavailable. Reopen Settings from verified project control."}', "application/json; charset=utf-8")
 
     def read_only(self):
         if not self.allowed_request(): return

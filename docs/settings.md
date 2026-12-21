@@ -1,8 +1,11 @@
 # Project Settings reference
 
 Settings configures persistent FlightCheck behavior for this project, for current
-and future flights. It uses the same private `.flightcheck/project.json` as setup
-and `flightcheck config`; there is no separate Settings defaults store.
+and future flights. Configured projects use the same private
+`.flightcheck/project.json` as setup and `flightcheck config`. FlightCheck
+contributors have owner-controlled review preferences in the private maintainer
+state for their source clone. Contributor Settings exposes those preferences
+and the selected flight's review policy without installing adopter configuration.
 
 Edit the form and select **Save Changes** once. FlightCheck validates the draft,
 prepares the revision-checked common update and applies it behind that button.
@@ -16,7 +19,9 @@ saved changes at its next safe execution boundary. Incompatible checkout policy,
 frozen work or work on another host waits for reconciliation. Settings never moves
 a running worker, rewrites historical results or expands its permissions. Only
 affected checks and assumptions need revalidation; unaffected accepted evidence
-remains available under the existing incremental review rules. The review settings described below are captured on each flight and apply only to new flights.
+remains available under the existing incremental review rules. Review defaults
+are captured when a flight starts. The owner can explicitly revise the selected
+active flight's policy through Workflow Settings.
 
 ## Open, enable and renew editing
 
@@ -25,6 +30,15 @@ Open **[ SETTINGS ]** from Status, choose **Enable editing**, then **Confirm**.
 Use **Renew editing session** when prompted. The normal flow needs no terminal
 command, owner-reference record, manually constructed URL, token or flight ID.
 There is no approval inbox or request to another assistant.
+
+Settings navigation requires a verified serving context and enabled browser
+policy. An unavailable connection presents recovery guidance. Use the trusted
+project or maintainer connection to restore editing. An older direct URL also
+reports unavailability or recovery guidance. For a configured project whose
+browser policy is disabled, use the documented configuration-file administration
+procedure. For a contributor flight whose captured browser policy is disabled,
+the owner reconciles that configuration through verified maintainer control
+before reopening Settings.
 
 The existing trusted project connection supplies a private browser binding. The
 Settings service verifies the exact project and execution host, configuration
@@ -215,17 +229,42 @@ silently bind authority to the new revision or reset retries.
 
 ## Workflow
 
-The three review and evidence checkboxes share the canonical project setting
-`review_policy`. New adopters receive CODE review enabled, detailed evidence
-collection disabled, and EVIDENCE review disabled. Existing configured projects
-without this field retain the previous fully enabled policy. Active flights keep
-their captured requirements when the project defaults change. Required project
-checks, basic outcomes, workflow status and delivery gates are always retained.
+FlightCheck evidence is recorded proof that a particular candidate meets the
+agreed acceptance criteria. For example, a required test receipt records the
+actual command, result, candidate and original output log. A screenshot of an
+approved interaction or a report containing the results for an acceptance case
+can demonstrate behavior in more detail. An independent reviewer assesses
+whether the recorded results and witnesses support the claims.
+
+The three checkboxes share the canonical `review_policy`. New contributors and
+new adopters default to CODE review enabled, detailed evidence collection
+disabled, and EVIDENCE review disabled. Existing configured projects without the
+field and historical flights retain their previous policy. The owner may select
+different defaults or explicitly authorize a flight-specific override.
+
+Choose **Future flights** to view or change the defaults for new flights.
+Select the identified **Active flight** to view its effective policy. Change the
+same checkboxes and select **Apply to active flight**. Confirm the identified
+flight, current revision and proposed changes. The revision becomes effective
+at the next safe execution boundary. Running work keeps its original context;
+the page shows a pending revision until the boundary is reached.
+
+Required project checks, basic results, explicitly required proof, previously
+collected evidence, and outstanding findings survive every policy combination
+and active-flight revision. Enabling optional work schedules newly applicable
+review or collection and missing proof. Previously verified required checks
+can be reused when their actual bindings and inputs are still current. Reducing
+review rigor does not dismiss findings or create an approval. Delivery and
+cleanup still require their separately recorded authority.
+If a required check declares a dependency on an effective review setting whose
+value changes, its result needs renewal. A check with unchanged or unrelated
+declared dependencies can retain verified proof when its other bindings and
+inputs match.
 
 | Control | Purpose and default | Choices, scope and effect |
 | --- | --- | --- |
 | Use FlightCheck by default for coding work | Activation policy; default unchecked (`opt-in`). | Checked means `default-for-coding`; the authorized Save records the activation decision internally. Only managed activation instructions change; surrounding project instructions survive. |
-| Enable CODE review | Independent code review when the workflow calls for it; default checked. | `review_policy.code_review`. Turning it off skips the CODE reviewer and its review-only preparation; the other settings remain independent. |
+| Enable CODE review | Independent code assessment; default checked. | `review_policy.code_review`. Enables early CODE review for material risk and a final CODE verdict when EVIDENCE review is disabled. Turning it off skips CODE review preparation and invocation; EVIDENCE remains independent. |
 | Enable detailed evidence collection | Collect detailed acceptance evidence, controls and applicable review inputs; default unchecked. | `review_policy.detailed_evidence`. Turning it off clears and disables EVIDENCE review; re-enabling collection leaves EVIDENCE review unchecked until selected. Required checks, basic outcomes and explicitly required proof remain. |
 | Enable EVIDENCE review | Independent review of the code and collected evidence; default unchecked. | `review_policy.evidence_review`. Only available when detailed collection is enabled. Collection can remain enabled without EVIDENCE review. |
 | Check name | Human label for one required check. | Setup requires actual project checks; a newly added row starts blank and must be completed. Host-specific check declaration, not a command execution. |
@@ -244,6 +283,57 @@ example with the new adopter defaults represented as:
 
 An inconsistent combination (`evidence_review: true` with `detailed_evidence: false`)
 is rejected before persistence. See the [workflow routing contract](https://github.com/spring-labs-inc/FlightCheck/blob/main/workflow/docs/development-workflow.md#review-policy).
+
+The Recorded Verdict on Status comes from the applicable final assessment.
+
+| CODE review | EVIDENCE review | Final outcome |
+| --- | --- | --- |
+| Enabled | Enabled | Independent EVIDENCE reviewer verdict |
+| Disabled | Enabled | Independent EVIDENCE reviewer verdict |
+| Enabled | Disabled | Independent final CODE reviewer verdict |
+| Disabled | Disabled | CHECKS PASSED only when current required checks and obligations pass |
+
+Each reviewer can issue approval, approval with nits, approval with observations
+requiring the applicable owner decision, or REVISE. Pending or failed required
+work prevents a successful final outcome.
+
+### Lightweight efficiency measurements
+
+FlightCheck retains a private `flight-metrics.json` measurement summary and
+concise event records for selected flights, including when all optional evidence
+collection and review are disabled. Measurements use existing check receipt and
+review records, observed elapsed work intervals, and native client token counters
+when available. They capture review-policy revisions, check attempts and reuse,
+review outcomes, additional requests and distinct functional and process
+findings. Work intervals are summed by activity and unioned for observed wall
+time; concurrent work can overlap. Missing counters and uncertain attribution
+are explicit. FlightCheck does not infer billed cost.
+
+Native chat or client event transcripts can provide usage telemetry.
+They do not on their own demonstrate acceptance behavior, which requires the
+applicable recorded result or witness. The shared metrics helper automatically
+records handoff commands and can retain an observed client session's counters
+and timing from its native log. It uses the same private flight evidence
+location and can summarize retained historical records read-only.
+
+For maintainers, the shared helper is
+`workflow/scripts/flight_metrics.py` (`.flightcheck/scripts/flight_metrics.py`
+in an installed project). Its `summarize` operation takes the existing
+`--task` and `--evidence-dir`; add `--read-only` when comparing an earlier
+flight. The `observe` operation also takes the actual `--role`, `--client`,
+`--category` and, where available, the `--native-log`, `--session` and
+observed ISO start/end timestamps (`--started-at` and `--finished-at`).
+For work during the same observed repair cycle, use the same `--cycle` identity.
+Omitted counters or time attribution remain unknown. Cumulative native session
+counters are counted once across resumed observations.
+
+These measurements add no governing evidence gate. Required checks and
+reviewer-requested proof are distinguished from optional collection overhead.
+FlightCheck uses the measurements to compare ordinary contributor flights under
+the owner's selected policy. [#249](https://github.com/spring-labs-inc/FlightCheck/issues/249)
+uses the same measurements to evaluate improvements to the enabled detailed
+collection path. Optional collection optimization and changes to the default
+policy remain separate owner decisions.
 
 ## Checkout & Cleanup
 

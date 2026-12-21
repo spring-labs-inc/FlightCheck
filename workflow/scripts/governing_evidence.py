@@ -26,16 +26,29 @@ def request_digest(request):
     return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
 
 
+def retained(root):
+    """Retained jobs remain enforceable even after future collection is disabled."""
+    state = root / STATE
+    return state.exists() or state.is_symlink()
+
+
 def required(root, task=None):
     contract = root / CONTRACT
-    state = root / STATE
     captured = read(contract) if contract.exists() else {}
+    context = (task or {}).get("_checkout_context") or {}
     policy = captured.get("review_policy")
+    # The immutable initial policy still governs markerless installations.
+    # A verified, explicit revision can enable new optional work or stop its
+    # dispatch. Existing registered work remains in snapshot() and collection.
+    if contract.exists() and context.get("status") == "verified" and context.get("review_policy_revisions"):
+        from proof import effective_review_policy
+        effective = effective_review_policy(dict(task), root)
+        return effective["detailed_evidence"]
     if policy is not None and policy.get("detailed_evidence") is False:
-        if state.exists() or state.is_symlink() or captured.get("governing_evidence") is True:
+        if retained(root) or captured.get("governing_evidence") is True:
             raise ValueError("Review-disabled capture conflicts with retained governing evidence obligations")
         return False
-    return (state.exists() or state.is_symlink() or captured.get("governing_evidence") is True
+    return (retained(root) or captured.get("governing_evidence") is True
             or (task is not None and task.get("governing_evidence") is True))
 
 
@@ -87,11 +100,15 @@ def register(root, task, job_id, gate, name, owner):
     return job
 
 
-def recording_job(root, args, request):
+def recording_job(root, args, request, checkout_context=None):
+    task = {"_checkout_context": checkout_context} if checkout_context is not None else None
+    active = required(root, task)
     if args.job is None:
-        if required(root):
+        if active:
             raise ValueError("Register governing work before dispatch and pass its --job to capture_check")
         return None, None
+    if checkout_context and checkout_context.get("review_policy_revisions") and not active:
+        raise ValueError("Detailed collection is disabled at this execution boundary; reconcile the previously registered job without new optional dispatch")
     state = load(root)
     job = state["jobs"].get(args.job)
     if job is None:
@@ -105,10 +122,10 @@ def recording_job(root, args, request):
     return state, job
 
 
-def attach(root, args, receipt, request):
+def attach(root, args, receipt, request, checkout_context=None):
     """Reserve the exact recorder output before exposing a running attempt."""
     with transaction(root):
-        state, job = recording_job(root, args, request)
+        state, job = recording_job(root, args, request, checkout_context)
         if job is not None:
             job["receipt"] = str(receipt.relative_to(root))
             save(root, state)
@@ -179,7 +196,7 @@ def snapshot(root, task):
     """Observe each registered attempt; finishing and collecting are distinct."""
     from capture_check import digest
     tracked = required(root, task)
-    state = load(root) if tracked else {"jobs": {}, "confirmation": None}
+    state = load(root) if tracked or retained(root) else {"jobs": {}, "confirmation": None}
     rows, outstanding, latest = [], [], {}
     for job in sorted(state["jobs"].values(), key=lambda row: row["sequence"]):
         row = dict(job)
