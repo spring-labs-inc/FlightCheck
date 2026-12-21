@@ -271,7 +271,7 @@ def reconcile_local_ledger(owner, decision, *, task, checkouts, validate_current
             if (set(previous) != set(receipt) or previous.get("observations") != observations
                     or not isinstance(saved_reservations, list)
                     or sorted(saved_reservations, key=digest) != sorted(reservations, key=digest)):
-                raise ValueError("Recorded runtime absence evidence changed or is incomplete")
+                raise ValueError("The recorded runtime absence evidence changed or is incomplete")
 
         def reobserve_before_publication():
             if validate_current is not None:
