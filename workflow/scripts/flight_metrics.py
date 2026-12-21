@@ -32,7 +32,7 @@ CATEGORIES = ("implementation", "required_check", "requested_check", "optional_c
 
 
 def read_json(path):
-    if path.is_symlink():
+    if any(part.is_symlink() for part in (path, *path.parents)):
         raise ValueError("Metrics may not follow linked metadata")
     return json.loads(path.read_bytes())
 
@@ -48,18 +48,23 @@ def private_root(path):
 
 
 def append_event(root, event):
-    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW
+    flags = os.O_CREAT | os.O_APPEND | os.O_RDWR | os.O_NOFOLLOW
     descriptor = os.open(root / EVENTS, flags, 0o600)
-    with os.fdopen(descriptor, "a") as stream:
+    with os.fdopen(descriptor, "a+") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("Metrics event history must be private")
         fcntl.flock(stream, fcntl.LOCK_EX)
+        end = os.fstat(stream.fileno()).st_size
+        if end and os.pread(stream.fileno(), 1, end - 1) != b"\n":
+            # An interrupted append remains in the history. Keep the next
+            # complete event distinct without rewriting the partial bytes.
+            stream.write("\n")
         stream.write(json.dumps(event, sort_keys=True, allow_nan=False) + "\n")
         stream.flush()
 
 
-def events(root):
+def events(root, failures):
     path = root / EVENTS
     if not path.exists():
         return []
@@ -67,7 +72,17 @@ def events(root):
         raise ValueError("Metrics event history may not be a link")
     with path.open() as stream:
         fcntl.flock(stream, fcntl.LOCK_SH)
-        return [json.loads(line) for line in stream if line.strip()]
+        rows = []
+        for ordinal, line in enumerate(stream, 1):
+            if line.strip():
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        raise ValueError("Expected metrics event object")
+                    rows.append(row)
+                except ValueError:
+                    failures.append(f"{EVENTS}:{ordinal}")
+        return rows
 
 
 def timestamp(value):
@@ -268,12 +283,10 @@ def association(task):
 
 
 def policy_history(task, record):
-    from project_config import normalize_review_policy
-    initial = (record.get("configuration_history") or [record.get("configuration", {})])[0]
-    config = initial.get("values", {})
-    original = normalize_review_policy(config.get("review_policy", task.get("review_policy")))
+    from project_config import normalize_review_policy, original_review_policy, review_policy_state
+    original = original_review_policy(record) if record else normalize_review_policy(task.get("review_policy"))
     revisions = record.get("review_policy_revisions", [])
-    effective = revisions[-1]["policy"] if revisions else original
+    effective = review_policy_state(record)["policy"] if record else original
     return {"original": original, "effective": effective,
             "revisions": [{key: item.get(key) for key in
                            ("revision", "from_revision", "before", "policy", "effective_at", "boundary")}
@@ -361,10 +374,10 @@ def admissions(root, failures):
 
 
 def measurements(root, task):
-    retained = events(root)
+    failures = []
+    retained = events(root, failures)
     record = association(task)
     policy = policy_history(task, record)
-    failures = []
     attempts = check_attempts(root, task, failures)
     reviews, findings, requests = review_measurements(root, failures)
     dispatched = admissions(root, failures)

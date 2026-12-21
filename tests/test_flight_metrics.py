@@ -89,6 +89,25 @@ def test_forked_codex_worker_excludes_inherited_parent_metadata_and_tokens(tmp_p
     assert not observed["noncomparable"]
 
 
+def test_metrics_use_captured_contributor_preference_and_preserve_interrupted_append(tmp_path):
+    root = tmp_path / "private"
+    root.mkdir(mode=0o700)
+    fallback = {"code_review": True, "detailed_evidence": False, "evidence_review": False}
+    selected = {"code_review": False, "detailed_evidence": True, "evidence_review": True}
+    record = {"repository": {"id": "fixture", "git_common_dir": "/fixture/.git"},
+              "flight": "fixture", "configuration": {"revision": "r", "values": {"review_policy": fallback}},
+              "contributor_review_policy": {"policy": selected}}
+    assert metrics.policy_history({"review_policy": fallback}, record)["effective"] == selected
+    path = root / metrics.EVENTS
+    path.write_text('{"interrupted":')
+    path.chmod(0o600)
+    metrics.append_event(root, {"kind": "test"})
+    failures = []
+    assert metrics.events(root, failures) == [{"kind": "test"}]
+    assert failures == [metrics.EVENTS + ":1"]
+    assert path.read_text().startswith('{"interrupted":\n')
+
+
 @pytest.mark.parametrize("code,detail,evidence", [
     combination for combination in itertools.product((False, True), repeat=3)
     if combination[1] or not combination[2]
