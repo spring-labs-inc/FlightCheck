@@ -9,7 +9,7 @@ import math
 import socket
 import tempfile
 from contextlib import contextmanager
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 import importlib.util
 import json
 import os
@@ -700,7 +700,7 @@ class BrowserAuthority:
             yield value
             tx.atomic(self.path, encoded(value))
 
-    def register(self, identifier, origin, recovery_url, expires_at, *, local=False, entry_origin=None):
+    def register(self, identifier, origin, recovery_url, expires_at, *, local=False, entry_origin=None, forwarded_endpoint=None):
         self.settings.require_enabled()
         self.settings.write_access()
         browser_origin(origin)
@@ -720,8 +720,11 @@ class BrowserAuthority:
             previous = state["connections"].get(identifier)
             if previous and (previous["origin"] != origin or previous["expires_at"] < expires_at - 1):
                 raise ValueError("A Settings connection cannot silently change origin or extend its lease")
-            state["connections"][identifier] = {"origin": origin, "recovery_url": recovery_url,
+            record = {"origin": origin, "recovery_url": recovery_url,
                 "expires_at": expires_at, "local": bool(local), "entry_origins": list(dict.fromkeys([*((previous or {}).get("entry_origins", [])), *([entry_origin] if entry_origin else [])]))[-64:], "created_at": previous["created_at"] if previous else now}
+            if forwarded_endpoint is not None:
+                record["forwarded_endpoint"] = forwarded_endpoint
+            state["connections"][identifier] = record
         return {"status": "registered", "project": self.settings.project, "origin": origin, "expires_at": expires_at}
 
     def connection(self, origin):
@@ -1102,11 +1105,11 @@ def project_launch(engine, root, reference, registry=None):
             try:
                 connection.request("GET", endpoint["route"] + "api/context")
                 response = connection.getresponse(); data = json.loads(response.read())
-                if response.status != 200 or data.get("project") != service.project: return False
+                if response.status != 200 or not isinstance(data, dict) or data.get("project") != service.project: return False
                 if data.get("service_revision") != SERVICE_REVISION:
                     return "outdated"
                 return True
-            except (OSError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError, HTTPException):
                 return False
             finally:
                 connection.close()
@@ -1388,21 +1391,39 @@ def configuration_status(service):
 
 
 def project_settings_endpoint(service):
-    """Observe the live project listener, never derive a destination from a lease alone."""
+    """Observe the exact worker listener identity on its private advertised route."""
     directory = tx.directory(service.root, create=False) / "settings"
     raw = tx.private_file_bytes(directory / "endpoint.json")
     if raw is None:
         return None
     endpoint = json.loads(raw)
+    task = "project-" + service.project[:16]
     route, port = endpoint["route"], endpoint["port"]
-    if (endpoint.get("project") != service.project or route != "/project/project-" + service.project[:16] + "/settings/"
+    if (endpoint.get("project") != service.project or route != "/project/" + task + "/settings/"
             or type(port) is not int or not 0 < port < 65536):
         raise ValueError("Project Settings listener identity differs")
     connection = HTTPConnection("127.0.0.1", port, timeout=1)
     try:
         connection.request("GET", route + "api/context")
-        response = connection.getresponse(); observed = json.loads(response.read())
-        return route if response.status == 200 and observed.get("project") == service.project and observed.get("service_revision") == SERVICE_REVISION else None
+        response = connection.getresponse()
+        length = int(response.getheader("Content-Length") or 0)
+        if response.status != 200 or not 0 < length <= 1024 * 1024:
+            return None
+        body = response.read(length)
+        if len(body) != length:
+            return None
+        observed = json.loads(body)
+        if not isinstance(observed, dict):
+            return None
+        context = observed.get("context")
+        if (observed.get("project") != service.project or observed.get("service_revision") != SERVICE_REVISION
+                or not isinstance(context, dict) or context.get("project") != service.project
+                or context.get("task") != task or not isinstance(context.get("session"), str) or not context["session"]):
+            return None
+        return {"url": "http://127.0.0.1:" + str(port) + route, "project": service.project,
+                "task": task, "session": context["session"], "service_revision": SERVICE_REVISION}
+    except (OSError, ValueError, HTTPException):
+        return None
     finally:
         connection.close()
 
@@ -1444,23 +1465,32 @@ def policy_projection(root, origin=None, card_status=None):
                 if isinstance(bound, ContributorSettings):
                     # Local source Settings can be served by the verified exact task
                     # listener. Its browser registration is scoped to this origin.
-                    recovery = bound.authority.recovery(origin)
+                    _, connection = bound.authority.connection(origin)
                     task_route = "/task/" + task + "/settings/"
-                    if recovery["state"] == "ready" and recovery["url"] == origin + task_route + "api/reconnect":
+                    if (connection and connection.get("local") is True and connection["expires_at"] > time.time()
+                            and connection.get("recovery_url") == origin + task_route + "api/reconnect"):
                         result["browser_settings_url"] = origin + task_route
                         return result
                 with service.authority.locked() as state:
                     connections = [row for row in state["connections"].values() if origin in row.get("entry_origins", []) and row["expires_at"] > time.time()]
                 if connections:
-                    try:
-                        route = project_settings_endpoint(service)
-                    except (OSError, ValueError, KeyError, TypeError):
-                        route = None
-                    if route:
-                        connection = max(connections, key=lambda row: row["created_at"])
-                        result["browser_settings_url"] = connection["origin"] + route
-                        return result
-        except (OSError, ValueError, KeyError, TypeError):
+                    endpoint = project_settings_endpoint(service)
+                    if endpoint:
+                        parsed = urlsplit(endpoint["url"])
+                        worker_origin = parsed.scheme + "://" + parsed.netloc
+                        # A local lease can navigate only to the exact verified
+                        # listener. A distinct browser origin requires the
+                        # current worker identity attested by its trusted SSH
+                        # connector after probing the browser-side forward.
+                        verified = [row for row in connections if (
+                            row.get("local") is True and row.get("origin") == worker_origin
+                            and row.get("recovery_url") == endpoint["url"] + "api/reconnect"
+                        ) or (row.get("local") is False and row.get("forwarded_endpoint") == endpoint)]
+                        if verified:
+                            connection = max(verified, key=lambda row: row["created_at"])
+                            result["browser_settings_url"] = browser_origin(connection["origin"]) + parsed.path
+                            return result
+        except (OSError, ValueError, KeyError, TypeError, HTTPException):
             # A missing/corrupt editing context cannot erase a canonical theme
             # and revision already verified independently of that context.
             result.update(unavailable)
@@ -1548,7 +1578,7 @@ def prepare_card_settings(checkout, directory, execution, browser_url=None):
 
 
 def connector_action(engine, root, action, origin=None, recovery_url=None, identifier=None, expires_at=None,
-                     observe_only=False, identity_only=False, entry_origin=None):
+                     observe_only=False, identity_only=False, entry_origin=None, forwarded_endpoint=None):
     service = settings_service(engine, root, reference="Trusted project Settings connection")
     identity = {"host": socket.gethostname(), "repository": str(Path(service.repository).resolve())}
     if action == "clear":
@@ -1561,13 +1591,23 @@ def connector_action(engine, root, action, origin=None, recovery_url=None, ident
         if not observe_only:
             project_launch(engine, root, service.reference)
         endpoint = json.loads(tx.no_links(endpoint_file).read_bytes()) if endpoint_file.exists() else None
+        verified = project_settings_endpoint(service) if endpoint and not observe_only else None
+        if not observe_only and verified is None:
+            raise ValueError("The project Settings listener could not be verified")
         return {"status": "available", "project": service.project,
                 "host_url": "http://127.0.0.1:" + str(endpoint["port"]) + endpoint["route"] if endpoint else None,
-                "context": service.context, "connection_identity": identity, "service_revision": SERVICE_REVISION}
+                "context": service.context, "connection_identity": identity, "service_revision": SERVICE_REVISION,
+                "endpoint_identity": verified}
     if not origin:
         raise ValueError("The trusted connector must select its exact browser origin")
     if action == "register":
-        return service.authority.register(identifier, origin, recovery_url, expires_at, entry_origin=entry_origin)
+        verified = None
+        if forwarded_endpoint is not None:
+            verified = project_settings_endpoint(service)
+            if verified is None or forwarded_endpoint != verified:
+                raise ValueError("The verified worker Settings endpoint changed; reconnect the existing forward")
+        return service.authority.register(identifier, origin, recovery_url, expires_at,
+                                          entry_origin=entry_origin, forwarded_endpoint=verified)
     if action == "mint":
         if not endpoint_file.exists():
             raise ValueError("The project Settings service is unavailable")
@@ -1602,7 +1642,8 @@ def main(argv, engine):
         result = connector_action(engine, root, args.connector_action,
             origin=args.browser_origin or data.get("origin"), recovery_url=args.recovery_url or data.get("recovery_url"),
             identifier=args.connection_id or data.get("connection_id"), expires_at=args.lease_expires or data.get("lease_expires"),
-            observe_only=data.get("observe_only") is True, identity_only=data.get("identity_only") is True, entry_origin=data.get("entry_origin"))
+            observe_only=data.get("observe_only") is True, identity_only=data.get("identity_only") is True,
+            entry_origin=data.get("entry_origin"), forwarded_endpoint=data.get("forwarded_endpoint"))
         print(json.dumps(result))  # Internal authenticated SSH capture, never a public card/log.
         return 0
     if not args.authorize_local_settings:
