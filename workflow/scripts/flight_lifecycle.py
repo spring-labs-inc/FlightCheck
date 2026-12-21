@@ -1085,7 +1085,8 @@ def _retained_final_code_projection_proof(record, validation):
     validate_review_admission(admission, task, review, sha)
     if review.get("admission_id"):
         archived = inside(root, "review-admissions/" + review["admission_id"] + ".json")
-        if admission is None or json.loads(archived.read_text()) != admission:
+        if (admission is None or admission.get("state") != "completed"
+                or json.loads(archived.read_text()) != admission):
             raise LifecycleError("Original completed final CODE admission changed")
     report_name = "reviewer-code-final-access.json"
     report = json.loads(inside(root, report_name).read_text())
@@ -1160,7 +1161,10 @@ def reconcile_landing_projection(checkout, registry, flight, decision, validatio
             # An older record did not preserve whether the original delivery list
             # existed but was empty. Only the exact pre-grant identity can select
             # the correct projection. Other grants are never removed.
-            empty_choices = [["delivery"]] if len(grants) > 1 else [[], ["delivery"]]
+            # Land does not add cleanup grants, so any existing cleanup key also
+            # belonged to the pre-landing identity (including an empty list).
+            other_keys = ["cleanup"] if "cleanup" in record["grants"] else []
+            empty_choices = [["delivery", *other_keys]] if len(grants) > 1 else [other_keys, ["delivery", *other_keys]]
             matches = []
             for keep_empty in empty_choices:
                 projected = copy.deepcopy(record)
