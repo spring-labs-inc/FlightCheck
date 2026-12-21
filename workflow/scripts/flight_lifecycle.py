@@ -868,13 +868,43 @@ def _verify_landing_disposition(record, validation, worker, policy):
     raise LifecycleError("Check disposition changed; obtain the current verified disposition before landing")
 
 
+def _verify_landing_final_code(record, validation, worker, policy):
+    try:
+        binding = validation["final_code_binding"]
+        root = Path(record["configuration"]["values"]["evidence_dir"]).resolve(strict=True)
+        task = (root / binding["task"]).resolve(strict=True)
+        if root not in task.parents:
+            raise ValueError("Task path is outside configured evidence directory")
+        script = ("import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                  "from handoff import landing_final_code; "
+                  "print(json.dumps(landing_final_code(Path(sys.argv[2]), Path(sys.argv[3]))))")
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(Path(__file__).resolve().parent),
+                                 str(task), str(root)], cwd=worker["path"], capture_output=True, text=True, timeout=180)
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or "Current final CODE judgment could not be read")
+        packet = json.loads(result.stdout)
+        if (packet["candidate"] == validation["candidate"] and packet["review_policy"] == policy
+                and packet["role"] == "CODE" and packet["verdict"] == validation["verdict"]
+                and packet["observations_sha256"] == validation.get("observations_sha256")
+                and packet["ready_for_approval"] is True and packet["binding"] == binding
+                and packet["basis_sha256"] == binding["basis_sha256"]):
+            return
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        raise LifecycleError("Cannot verify the current final CODE verdict: " + str(error)) from error
+    raise LifecycleError("Final CODE verdict changed; obtain a current authorized reviewer judgment")
+
+
 def _landing_validation(registry, record, validation, current=None):
     if not isinstance(validation, dict):
         raise LifecycleError("Supply the current handoff verdict validation")
-    from project_config import captured_review_policy
+    from project_config import captured_review_policy, review_policy_state
     policy = captured_review_policy(record)
     verdict = validation.get("verdict")
-    if policy["evidence_review"]:
+    if policy["evidence_review"] or policy["code_review"]:
+        role = "EVIDENCE" if policy["evidence_review"] else "CODE"
+        if (role == "CODE" and (validation.get("role") != role or not validation.get("final_code_binding"))
+                or validation.get("role", role) != role):
+            raise LifecycleError("Landing requires the current authorized final reviewer judgment")
         if (verdict not in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")
                 or validation.get("ready_for_approval") is not True or validation.get("blockers") != []):
             raise LifecycleError("Landing requires the current verified verdict and any candidate-specific owner approval")
@@ -896,6 +926,10 @@ def _landing_validation(registry, record, validation, current=None):
             or worker.get("path") != record["checkout"]["path"] or worker.get("branch") != record["checkout"]["branch"]
             or worker.get("dirty") is not False or worker.get("untracked") != []):
         raise LifecycleError("Landing validation must bind this flight's clean execution checkout and configuration")
+    if record.get("review_policy_revisions") and (
+            context.get("review_policy_revision") != review_policy_state(record)["revision"]
+            or validation.get("review_policy") != policy):
+        raise LifecycleError("Landing requires validation bound to the current review policy revision")
     _text(validation.get("candidate"), "validated candidate")
     head = _oid(worker.get("commit"), "validated source head")
     if current is None:
@@ -906,6 +940,8 @@ def _landing_validation(registry, record, validation, current=None):
         raise LifecycleError("Flight worker changed since review; obtain a verdict for its current source")
     if policy["evidence_review"]:
         _verify_landing_collection(record, validation, worker)
+    elif policy["code_review"]:
+        _verify_landing_final_code(record, validation, worker, policy)
     else:
         _verify_landing_disposition(record, validation, worker, policy)
     return {"head": head, "candidate": validation["candidate"],

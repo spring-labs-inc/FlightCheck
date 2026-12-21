@@ -59,6 +59,7 @@ ADAPTER_COMPONENTS = (
     "workflow/scripts/project_config.py", "workflow/scripts/status_sync_config.py",
     "workflow/scripts/flight_associations.py", "workflow/scripts/checkout_guard.py", "workflow/scripts/launch_detection.py",
     "workflow/scripts/capture_check.py", "workflow/scripts/handoff.py", "workflow/scripts/proof.py",
+    "workflow/scripts/flight_metrics.py",
     "workflow/scripts/behavior.py", "workflow/scripts/recovery.py", "workflow/scripts/governing_evidence.py",
     "workflow/scripts/disposition.py", "workflow/scripts/configuration.py", "workflow/scripts/handoff_schema.py",
     "workflow/scripts/flight_lifecycle.py", "workflow/scripts/runtime_historical.py", "setup/install.py",

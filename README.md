@@ -44,9 +44,9 @@ FlightCheck is a development harness for AI coding agents, guiding changes throu
 | `APPROVE_WITH_NITS` | Track the nits, then begin authorized landing. |
 | `APPROVE_WITH_OBSERVATIONS` | Ask the owner to approve the specific observations before landing. |
 | `REVISE` | Return to the plan or implementation and renew affected checks and reviews. |
-| `CHECKS_PASSED` (disposition) | EVIDENCE review was disabled; current required checks and applicable CODE obligations passed. Begin authorized landing after verifying delivery prerequisites. |
+| `CHECKS_PASSED` (disposition) | Both independent reviews were disabled; current required checks and obligations passed. Begin authorized landing after verifying delivery prerequisites. |
 
-In the Status card’s Workflow Settings, new adopters default to **CODE review on**, **detailed evidence collection off** and **EVIDENCE review off**. EVIDENCE review requires detailed collection, and CODE is independent. These settings apply to new flights; existing projects and active flights keep their prior review requirements. All required checks and basic check outcomes remain in force.
+In the Status card’s Workflow Settings, new adopters and contributor flights default to **CODE review on**, **detailed evidence collection off** and **EVIDENCE review off**. EVIDENCE review requires detailed collection, and CODE is independent. Settings distinguish future defaults from an active flight. Active policy changes require scoped owner confirmation and take effect at a verified safe boundary. EVIDENCE is the final reviewer when enabled; otherwise enabled CODE performs the independent final assessment. All required checks and basic check outcomes remain in force.
 
 Handoffs carry check receipts and original output between stages. Fingerprints tie each result to the code, command, coverage, and environment that produced it. Before review or reuse, FlightCheck verifies those records and identifies missing, changed, or failed evidence. Repairs renew the affected checks and reviews while preserving earlier results for inspection.
 

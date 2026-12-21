@@ -63,12 +63,38 @@ review packet just to obtain CODE review. With EVIDENCE disabled, provide suffic
 the respective disabled review. Mark that stage skipped; do not launch a reviewer
 or assemble its packet when disabled.
 
-When EVIDENCE is disabled, run `handoff.py disposition --task "$task_json" --evidence-dir "$evidence_dir"` after the required checks and applicable CODE review. Retain the exact current disposition output for validation.
-A ready result reports `disposition: "CHECKS_PASSED"`; otherwise its blockers keep
-work pending. Continue collection when detailed evidence is enabled, even without
-EVIDENCE review. The disposition carries no independent final verdict or approval.
-Use it as the current delivery readiness result under the existing delivery grant.
-If EVIDENCE is enabled, continue the existing separate final review and verdict path.
+Final judgment follows the effective policy. When EVIDENCE is enabled, the
+independent final EVIDENCE reviewer assesses the complete candidate. When CODE
+is enabled and EVIDENCE is disabled, run `handoff.py final-code-review --task
+"$task_json" --evidence-dir "$evidence_dir"` after the required gates and recorded
+conditional early CODE decision. Prepare the manifest with `--prepare`, verify
+actual read-only access, and give the independent CODE reviewer all applicable
+acceptance criteria and completed checks. Capture a response with role CODE,
+phase final and the current decision basis. Submit either final role's complete
+native response with `handoff.py verdict`. Outstanding findings and owner
+approval for `APPROVE_WITH_OBSERVATIONS` apply to both roles.
+
+Register an actual reviewer dispatch with `handoff.py review-admit --target code`
+for early CODE or `--target final` for the applicable final role, using the same
+task and evidence arguments. Record the native response through `requests` or
+`verdict`. If it is interrupted, retain that outcome using `review-interrupt
+--interrupted "ACTUAL INTERRUPTION"`. A running registered reviewer keeps its
+original policy; a pending change becomes eligible at the next safe boundary.
+
+Only when both independent reviewers are disabled, run `handoff.py disposition`
+after all required gates and obligations. A ready result reports `CHECKS_PASSED`.
+Continue collection when detailed evidence is enabled. The disposition carries
+no independent final verdict. Retain the exact current verdict validation or
+check disposition for delivery under the existing grant.
+
+Normal handoff operations automatically retain private `flight-metrics.json`
+and measurement events independently of detailed evidence collection. When
+available, the controller can ingest existing native usage logs using
+`flight_metrics.py observe --task ... --evidence-dir ... --role ... --client ...
+--category ... --native-log ... --session ...`; `summarize --read-only` supports
+historical comparison. See the [Settings evidence reference](../../docs/settings.md#workflow)
+for measurement scope and limitations. This is optional telemetry from work
+already performed and adds no required gate or reviewer session.
 
 ## Check admission and lifetimes
 
@@ -162,9 +188,9 @@ Fresh captures use exactly nine stages: **Plan → UI Approval → Implement →
 1. **Plan:** record bounded scope, acceptance, checkout/base and delivery. Capture the [review policy](#review-policy) on each new flight. Set `governing_evidence: true` when detailed collection applies, and complete its applicable Plan challenge. Complete preflight before full implementation. For UI work, create a lightweight interactive prototype using representative synthetic data; minimal loading and interaction checks belong in Plan. Present it promptly, before substantial implementation, backend completion or review-packet preparation. Temporary backend stubs must be identified.
 2. **UI Approval → Implement → Cheap Tests:** obtain the owner's decision on that prototype before full implementation. Record explicit Not applicable with a reason for non-UI work; valid prior approval reuse and an explicit owner waiver scoped to the affected surface remain distinct. Preserve unaffected approval and accepted evidence; seek approval only for an affected material later UI departure. Then implement and run the applicable cheap checks, repair failures and refresh affected checks. Show rendered images only on request.
 3. When enabled, [decide whether to run early CODE review](#decide-on-early-code-review). If triggered, ask the reviewer to inspect the candidate and scripted acceptance after the cheap checks pass. Repair blocking findings and refresh affected cheap checks before any CODE re-review. Apply the [readiness and triage instructions](#before-expensive-qualification) before expensive qualification. Run the remaining required gates and retain any earlier receipts that cover the required command, scope, and current inputs. Bind any visual findings and freshness check to the report from that run. Execute deterministic checks within the project tool boundary and record live-only checks separately.
-4. When detailed collection applies, [collect and confirm governing evidence](#collect-governing-evidence-before-final-review). If EVIDENCE is enabled, validate the final packet with the shared handoff command. Ask one independent final reviewer to inspect the current diff and evidence. Give them a compact packet with the candidate, acceptance criteria, required gates and pass or reuse receipts, original outputs, applicable owner decisions and delivery limits, and any early findings and repairs. Capture and structurally validate the original final EVIDENCE response, then pass it directly to `handoff.py verdict` once. That call records the decision and obligations together and can retain an eligible unaffected checkpoint on REVISE. Only successful current verdict validation permits authorized landing when EVIDENCE is enabled. With EVIDENCE disabled, obtain the current `disposition` instead and require a ready `CHECKS_PASSED` result before authorized landing.
+4. When detailed collection applies, [collect and confirm governing evidence](#collect-governing-evidence-before-final-review). If EVIDENCE is enabled, validate the final packet with the shared handoff command. Ask one independent final reviewer to inspect the current diff and evidence. Give them a compact packet with the candidate, acceptance criteria, required gates and pass or reuse receipts, original outputs, applicable owner decisions and delivery limits, and any early findings and repairs. Capture and structurally validate the original final EVIDENCE response, then pass it directly to `handoff.py verdict` once. That call records the decision and obligations together and can retain an eligible unaffected checkpoint on REVISE. Only successful current verdict validation permits authorized landing when EVIDENCE is enabled. When EVIDENCE is disabled and CODE is enabled, obtain the independent final CODE assessment through `final-code-review` and `verdict`; when both reviewers are disabled, require a ready `CHECKS_PASSED` disposition before authorized landing.
 
-On resume, reconcile open work and registered evidence jobs with the current checkout, active processes and applicable provider state. Use the shared resume summary to route the task. When it reports `final_review`, validate the final packet and send it directly to the enabled independent final reviewer. With EVIDENCE disabled, obtain the current no-review disposition instead. If the candidate or evidence changes during preparation, or the final packet is blocked, return to the normal resume path. Keep failures and interrupted results. Repair in scope and run the cheapest affected check first. Reassess the need for early CODE review after material changes to scope, behavior, risk, or acceptance assertions. Renew final review when its candidate or evidence changes. Record elapsed time, reruns, and review returns. Continue authorized repairs with no default cycle count or timed continuation limit. A second REVISE alone does not require a pause. At an explicit owner checkpoint or cap, or before an action exceeds authorized scope or spending, preserve the current verdict, valid evidence and outstanding obligations and ask the owner whether to continue. A failed authoritative gate returns to applicable Plan or Implement recovery. Unresolved blockers hold landing.
+On resume, reconcile open work and registered evidence jobs with the current checkout, active processes and applicable provider state. Use the shared resume summary to route the task. When it reports `final_review`, validate the final packet and send it directly to the enabled independent final reviewer. When only CODE is enabled, validate the final CODE assessment or reuse of a complete current earlier CODE judgment. With both independent reviewers disabled, obtain the current check-only disposition. If the candidate or evidence changes during preparation, or the final packet is blocked, return to the normal resume path. Keep failures and interrupted results. Repair in scope and run the cheapest affected check first. Reassess the need for early CODE review after material changes to scope, behavior, risk, or acceptance assertions. Renew final review when its candidate or evidence changes. Record elapsed time, reruns, and review returns. Continue authorized repairs with no default cycle count or timed continuation limit. A second REVISE alone does not require a pause. At an explicit owner checkpoint or cap, or before an action exceeds authorized scope or spending, preserve the current verdict, valid evidence and outstanding obligations and ask the owner whether to continue. A failed authoritative gate returns to applicable Plan or Implement recovery. Unresolved blockers hold landing.
 
 ## Captured workflow and early UI routing
 
@@ -186,7 +212,7 @@ Use the project instructions and the relevant stage input. For a fresh implement
 
 Give the CODE reviewer the validated CODE packet, including the task scope and acceptance criteria, with original evidence available when needed. Give the final reviewer the validated final packet. Open the applicable guide section when a stage input leaves a decision or requirement unresolved. Load status-card instructions for interactive tasks with a configured card.
 
-See the [small first-flight guide](../../examples/existing-project/docs/first-flight.md) for supplied pytest reports/fingerprints, portable runtime tests, controller capture and safe candidate refresh. Complete setup and mutating hooks before freezing. Run applicable CODE review first, then authoritative checks, then the separate EVIDENCE review if enabled. Otherwise obtain the no-review disposition.
+See the [small first-flight guide](../../examples/existing-project/docs/first-flight.md) for supplied pytest reports/fingerprints, portable runtime tests, controller capture and safe candidate refresh. Complete setup and mutating hooks before freezing. Run applicable CODE review first, then authoritative checks, then the separate EVIDENCE review if enabled. Otherwise obtain the applicable terminal CODE verdict or, with both independent reviewers disabled, the no-review disposition.
 
 ## Evidence and reuse
 
@@ -410,14 +436,14 @@ Retain each review's actual role, candidate, coverage, findings, and disposition
 | `CONCERN` | `APPROVE_WITH_OBSERVATIONS` | Present the actual observations and get separate owner approval to land the current candidate. |
 | `BLOCKER` | `REVISE` | Return to scope or implementation and renew affected verification. |
 | Required review missing or incomplete | Pending | Wait for the missing evidence or review. |
-| EVIDENCE disabled and all required checks/applicable CODE obligations current | `CHECKS_PASSED` (disposition) | Begin authorized landing after verifying delivery prerequisites. No independent final approval is asserted. |
+| Both reviewers disabled and all required checks and obligations current | `CHECKS_PASSED` (disposition) | Begin authorized landing after verifying delivery prerequisites. No independent final approval is asserted. |
 
 Before any provider write, verify the actual head, target, branch protections, required CI, and current grant. If the provider requires no CI, record it as inapplicable. A required check with no result stays pending. After an ambiguous provider response, inspect the actual remote state before retrying. Record the verified result.
 
 Offer the explicit [Land and clean up](../../docs/flight-lifecycle.md)
 choice at Plan or when the owner grants landing authority. Use `lifecycle
 record-landing` to bind that one decision to separate delivery and cleanup
-grants. Use `prepare-landing` with the current validated verdict or no-EVIDENCE disposition before the
+grants. Use `prepare-landing` with the current validated verdict or check-only disposition before the
 ordinary provider merge. For flights using collection, `prepare-landing`
 revalidates the governing evidence and holds the governing evidence lock until
 it publishes the landing preparation. Continue with `finish-landing` from stable control

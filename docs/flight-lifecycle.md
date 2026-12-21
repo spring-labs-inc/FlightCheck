@@ -73,11 +73,12 @@ python3 -B setup/install.py lifecycle prepare-landing --checkout "$control" \
 ```
 
 Prepare from the current `handoff.py verdict` output for the clean, committed
-source in the recorded worker when EVIDENCE review is enabled. When that review
-is disabled by the flight's captured policy, use the current ready `handoff.py
-disposition` output instead (same `--validation` argument). `CHECKS_PASSED`
-records current required checks and applicable CODE obligations; it is not a
-review verdict. The helper revalidates the applicable outcome before preparation. When recording a decision at the landing gate,
+source in the recorded worker when either independent reviewer is enabled.
+When EVIDENCE review is enabled, its verdict is final. With CODE enabled and
+EVIDENCE disabled, the independent final CODE verdict is required. When both
+reviewers are disabled, use the current ready `handoff.py disposition` output
+(same `--validation` argument). `CHECKS_PASSED` records current required checks
+and obligations; it carries no independent reviewer judgment. The helper revalidates the applicable outcome before preparation. When recording a decision at the landing gate,
 also pass that validation to `record-landing`. That decision's grants bind
 the accepted candidate. The candidate-specific approval for
 `APPROVE_WITH_OBSERVATIONS` remains part of verdict validation. If the candidate

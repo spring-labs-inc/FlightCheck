@@ -221,12 +221,12 @@ def stage_order(version=LEGACY_WORKFLOW):
     return CURRENT_STAGE_NAMES if version == CURRENT_WORKFLOW else STAGE_NAMES
 
 
-def stages(value, version=LEGACY_WORKFLOW, policy=None):
+def stages(value, version=LEGACY_WORKFLOW, policy=None, historical=()):
     if not isinstance(value, dict) or value.keys() - set(STAGE_NAMES):
         raise ValueError("Expected FlightCheck workflow stage names")
     result = {name: choice(value.get(name, "pending"), STAGE_STATES) for name in stage_order(version)}
     for flag, stage in REVIEW_STAGES.items():
-        if policy is not None and not policy[flag]:
+        if policy is not None and not policy[flag] and not (stage in historical and result[stage] == "completed"):
             result[stage] = "skipped"
     if sum(state == "current" for state in result.values()) > 1:
         raise ValueError("Only one workflow stage can be current")
@@ -255,6 +255,11 @@ def normalize_details(data):
         result["workflow_version"] = data["workflow_version"]
     if "review_policy" in data:
         result["review_policy"] = review_policy(data["review_policy"])
+    if "review_policy_revision" in data:
+        token = data["review_policy_revision"]
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+            raise ValueError("Invalid effective review policy revision")
+        result["review_policy_revision"] = token
     if "check_plan" in data:
         plan = data["check_plan"]
         if not isinstance(plan, list) or any(not isinstance(name, str) for name in plan):
@@ -277,8 +282,13 @@ def normalize_details(data):
     for key in ("branch", "worktree"):
         if data.get(key) is not None:
             result[key] = short_text(data[key])
+    historical = data.get("historical_review_stages", [])
+    if not isinstance(historical, list) or not set(historical) <= set(REVIEW_STAGES.values()):
+        raise ValueError("Invalid historical review stage record")
+    if historical:
+        result["historical_review_stages"] = list(historical)
     if "stages" in data:
-        result["stages"] = stages(data["stages"], data.get("workflow_version", LEGACY_WORKFLOW), result.get("review_policy"))
+        result["stages"] = stages(data["stages"], data.get("workflow_version", LEGACY_WORKFLOW), result.get("review_policy"), historical)
         declared = data.get("stages_declared", list(data["stages"]))
         if not isinstance(declared, list) or any(name not in STAGE_NAMES for name in declared):
             raise ValueError("Expected declared FlightCheck stages")
@@ -302,31 +312,58 @@ def normalize_details(data):
     return result
 
 
-def update_details(previous, details, candidate):
+def update_details(previous, details, candidate, verified_policy_revision=None):
     """Apply explicit section updates and append only new, recorded events."""
     if not isinstance(details, dict) or details.keys() - {
         "branch", "worktree", "execution", "links", "checks", "ci", "events", "stages", "stage_updated_at", "tracked_flights",
         "check_plan", "checks_unavailable", "links_unavailable", "work_links_notice",
-        "workflow_version", "review_policy",
+        "workflow_version", "review_policy", "review_policy_revision",
     }:
         raise ValueError("Expected a details object with supported task status fields")
     version = previous.get("workflow_version", LEGACY_WORKFLOW) if previous else details.get("workflow_version", CURRENT_WORKFLOW)
     if previous and details.get("workflow_version", version) != version:
         raise ValueError("Captured workflow order cannot change during a flight")
-    if "review_policy" in previous and "review_policy" in details and details["review_policy"] != previous["review_policy"]:
-        raise ValueError("Captured review policy cannot change during card publication")
+    policy_changed = "review_policy" in previous and "review_policy" in details and details["review_policy"] != previous["review_policy"]
+    revised = (details.get("review_policy_revision") is not None
+               and details.get("review_policy_revision") != previous.get("review_policy_revision"))
+    if policy_changed or revised:
+        if verified_policy_revision is None or details.get("review_policy_revision") != verified_policy_revision:
+            raise ValueError("Changing card policy requires the verified flight policy revision")
     # Missing-version saved snapshots retain their exact legacy representation.
     selected = dict(details)
     if "review_policy" in previous:
         selected.setdefault("review_policy", previous["review_policy"])
     if not previous or "workflow_version" in previous:
         selected["workflow_version"] = version
+    historical = set(previous.get("historical_review_stages", []))
+    if revised:
+        for flag, stage in REVIEW_STAGES.items():
+            if not details.get("review_policy", previous.get("review_policy", {})).get(flag, True) and previous.get("stages", {}).get(stage) == "completed":
+                historical.add(stage)
+    if historical:
+        selected["historical_review_stages"] = sorted(historical)
     update = normalize_details(selected)
     result = normalize_details(previous)
     if "branch" in details or "worktree" in details:
         result.pop("branch", None)
         result.pop("worktree", None)
     result.update(update)
+    if revised and "stages" not in update and "stages" in result:
+        # Preserve completed stages as observed. An enabled previously skipped
+        # reviewer is pending again; subsequent publication routes the next stage.
+        updated_stages = dict(result["stages"])
+        for flag, stage in REVIEW_STAGES.items():
+            if not result["review_policy"][flag] and updated_stages[stage] != "completed":
+                updated_stages[stage] = "skipped"
+            elif result["review_policy"][flag] and not previous.get("review_policy", {}).get(flag, True) and updated_stages[stage] == "skipped":
+                updated_stages[stage] = "pending"
+        if updated_stages.get("Final Verdict") == "completed" and updated_stages.get("PR & Merge") != "completed":
+            for stage in stage_order(version):
+                if updated_stages[stage] == "current":
+                    updated_stages[stage] = "pending"
+            updated_stages["Final Verdict"] = "current"
+            updated_stages["PR & Merge"] = "pending"
+        result["stages"] = stages(updated_stages, version, result["review_policy"], historical)
     if update.get("check_plan") and "checks_unavailable" not in update:
         result.pop("checks_unavailable", None)
     now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")

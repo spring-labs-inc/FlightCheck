@@ -7,7 +7,7 @@ asks again. A missing prerequisite is an actionable state, never approval.
 from pathlib import Path
 
 from proof import (contract_status, ledger, obligations_status, retained_artifact,
-                   report_tests, test_names, effective_review_policy)
+                   report_tests, test_names, effective_review_policy, final_review_role)
 from behavior import status as behavior_status
 from disposition import pending as refutation
 
@@ -46,6 +46,7 @@ def _plan(task, root, checks, target):
             actions.append(item)
 
     state = ledger(root)
+    policy = effective_review_policy(task, root)
     obligations = obligations_status(task, root, checks, code=target == "code")
     result["obligations"] = obligations
     verified = {(r["kind"], r["id"]): r for r in obligations["obligations"]}
@@ -64,8 +65,14 @@ def _plan(task, root, checks, target):
                     obligation=key, kind=kind)
                 continue
             if row.get("refutation") and not row["verified"]:
-                add("review_disposition", "Have an independent reviewer acknowledge the qualified counterevidence",
-                    obligation=key, kind=kind, role=original["role"])
+                flag = "code_review" if original["role"] == "CODE" else "evidence_review"
+                role = original["role"] if policy[flag] else final_review_role(policy)
+                if role:
+                    add("review_disposition", "Have an enabled independent reviewer acknowledge the qualified counterevidence",
+                        obligation=key, kind=kind, role=role)
+                else:
+                    add("configure_proof", "Both reviewers are disabled; satisfy the outstanding obligation through its configured native check or authorized disposition",
+                        obligation=key, kind=kind)
                 continue
             proof = task.get(mapping, {}).get(key)
             if not isinstance(proof, dict):
@@ -123,8 +130,13 @@ def _plan(task, root, checks, target):
                 add("repair_evidence", row["reason"], obligation=row["id"], kind="challenge-case")
                 continue
             if row["origin"] == "challenge" and refutation(task, root, state, "challenge-case", row["id"]):
-                add("review_disposition", "Adjudicate the proposed challenge refutation",
-                    obligation=row["id"], kind="challenge-case")
+                role = final_review_role(policy)
+                if role:
+                    add("review_disposition", "Adjudicate the proposed challenge refutation",
+                        obligation=row["id"], kind="challenge-case", role=role)
+                else:
+                    add("configure_proof", "Both reviewers are disabled; retain and satisfy the existing acceptance obligation",
+                        obligation=row["id"], kind="challenge-case")
                 continue
             gate = row.get("gate")
             if gate not in by_gate:
@@ -198,7 +210,9 @@ def review_route(task, actions, policy=None):
         return {"next": "repair", "reason": "A current required check failed; repair before any review"}
     if policy is not None:
         if not policy["evidence_review"]:
-            return {"next": "disposition", "reason": "Independent EVIDENCE review is disabled for this flight"}
+            if policy["code_review"]:
+                return {"next": "final", "role": "CODE", "reason": "Independent final CODE assessment is required"}
+            return {"next": "disposition", "reason": "Both independent reviews are disabled for this flight"}
         if not policy["code_review"]:
             return {"next": "final", "session": (task.get("final_review") or {}).get("session"),
                     "reason": "Independent CODE review is disabled for this flight"}

@@ -125,6 +125,11 @@ def pending(task, root, state, kind, identity):
 
 def review_packet(task, root, checks, state):
     """A bounded claim review cannot be mistaken for final approval."""
+    from proof import effective_review_policy, final_review_role
+    policy = effective_review_policy(task, root)
+    if final_review_role(policy) is None:
+        return {"candidate": task["candidate"], "action": "blocked", "purpose": "disposition",
+                "proposals": [], "blockers": ["Both independent reviewers are disabled; preserve the outstanding obligations"]}
     cheap = {gate["id"] for gate in task["gates"] if gate.get("phase") == "cheap"}
     blockers = [check["id"] for check in checks
                 if check["id"] in cheap and check["status"] not in ("passed", "reused")]

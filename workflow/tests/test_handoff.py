@@ -46,6 +46,10 @@ class HandoffTests(unittest.TestCase):
                 "proofs": [{"kind": "check", "gate": "policy", "assertion": "The native policy command rejects violations"}]}],
             "delivery": "local only",
         }
+        if hasattr(self, "fixture_review_policy"):
+            self.task["review_policy"] = self.fixture_review_policy
+        if getattr(self, "fixture_cheap_gate", False):
+            self.gate["phase"] = "cheap"
         if getattr(self, "legacy_fixture", True):
             self.task["workflow_version"] = "legacy-v1"
         else:
@@ -74,12 +78,14 @@ class HandoffTests(unittest.TestCase):
             check=False, capture_output=True, text=True, timeout=10,
         )
 
-    def handoff(self, mode, expected_exit, review=None, amendment=None, error=None):
+    def handoff(self, mode, expected_exit, review=None, amendment=None, error=None, target=None, interrupted=None):
         self.manifest.write_text(json.dumps(self.task))
         result = subprocess.run(
             [sys.executable, "-B", str(SCRIPTS / "handoff.py"), mode, "--task", str(self.manifest),
              "--evidence-dir", str(self.evidence), *(["--review", str(review)] if review else []),
-             *(["--amend-contract", amendment] if amendment else [])],
+             *(["--amend-contract", amendment] if amendment else []),
+             *(["--target", target] if target else []),
+             *(["--interrupted", interrupted] if interrupted else [])],
             cwd=self.checkout, check=False, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, expected_exit, result.stderr)
@@ -871,6 +877,158 @@ class DefaultFlightTests(unittest.TestCase):
         self.assertEqual(contract.read_bytes(), frozen)
         self.assertEqual(historical.read_bytes(), historical_bytes)
 
+
+
+class FinalReviewRoutingTests(unittest.TestCase):
+    """Terminal role selection cannot be substituted by an earlier partial review."""
+
+    handoff = HandoffTests.handoff
+    record = HandoffTests.record
+    review_file = HandoffTests.review_file
+
+    def initialize(self, code=True, detailed=False, evidence=False, cheap=False):
+        self.legacy_fixture = False
+        self.fixture_review_policy = {"code_review": code, "detailed_evidence": detailed, "evidence_review": evidence}
+        self.fixture_cheap_gate = cheap
+        HandoffTests.setUp(self)
+        self.manifest = self.evidence / "task.json"
+        self.task["early_code_decision"] = {"candidate": "A", "required": False, "reason": "Bounded fixture"}
+        self.task["resume_state"] = {"phase": "awaiting_final_review", "pending_work": False,
+                                     "pending_decisions": False, "active_processes": False}
+
+    def probe(self, packet):
+        evidence = packet.get("code_evidence") or packet["incremental_evidence"]
+        self.task["reviewer_access"] = {"session": "fixture-independent-reviewer",
+            "boundary": {"read_only": True, "write_rejected": True}}
+        report = dict(self.task["reviewer_access"], manifest_sha256=evidence["access_manifest_sha256"],
+            files=[{**file, "readable": True} for file in evidence["access_manifest"]["files"]])
+        (self.evidence / evidence["access_report"]).write_text(json.dumps(report))
+
+    def test_final_code_after_low_risk_checks_without_evidence_review(self):
+        for detailed in (False, True):
+            with self.subTest(detailed=detailed):
+                self.initialize(detailed=detailed)
+                self.assertTrue(self.handoff("review", 0)["review_skipped"])
+                self.handoff("disposition", 2, error="An independent final reviewer is enabled")
+                self.assertFalse(self.handoff("final-code-review", 1)["ready_for_review"])
+                self.assertEqual(self.record(owner="controller").returncode, 0)
+                ready = self.handoff("final-code-review", 1)
+                self.probe(ready)
+                ready = self.handoff("final-code-review", 0)
+                self.assertEqual(ready["final_reviewer"], "CODE")
+                proof = ready.get("code_evidence") or ready["incremental_evidence"]
+                basis = proof["decision_basis_sha256"]
+                bogus = self.review_file(role="EVIDENCE", phase="final", decision_basis_sha256=basis)
+                self.assertFalse(self.handoff("verdict", 1, bogus)["ready_for_approval"])
+                partial = self.review_file(role="CODE", phase="code", decision_basis_sha256=basis)
+                self.assertFalse(self.handoff("verdict", 1, partial)["ready_for_approval"])
+                native = self.review_file(role="CODE", phase="final", decision_basis_sha256=basis)
+                result = self.handoff("verdict", 0, native)
+                self.assertTrue(result["ready_for_approval"])
+                self.assertEqual(result["role"], "CODE")
+                self.assertEqual(result["verdict"], "APPROVE")
+                binding = result["final_code_binding"]
+                self.assertEqual(binding["review_sha256"], hashlib.sha256(native.read_bytes()).hexdigest())
+                self.assertEqual(binding["basis_sha256"], basis)
+                self.task = json.loads(self.manifest.read_text())
+                self.assertEqual(self.task["final_code_validation"], result)
+                # The same read-only result reobserver is used by landing from
+                # stable control. A changed mandatory gate invalidates it.
+                command = [sys.executable, "-B", "-c", "import json,sys; from pathlib import Path; "
+                    "sys.path.insert(0,sys.argv[1]); from handoff import landing_final_code; "
+                    "print(json.dumps(landing_final_code(Path(sys.argv[2]),Path(sys.argv[3]))))",
+                    str(SCRIPTS), str(self.manifest), str(self.evidence)]
+                checked = subprocess.run(command, cwd=self.checkout, capture_output=True, text=True, check=True, timeout=10)
+                self.assertTrue(json.loads(checked.stdout)["ready_for_approval"])
+                self.inputs.write_text("changed native input")
+                stale = subprocess.run(command, cwd=self.checkout, capture_output=True, text=True, check=True, timeout=10)
+                self.assertFalse(json.loads(stale.stdout)["ready_for_approval"])
+
+    def test_complete_early_code_is_reusable_only_with_all_gates_current(self):
+        self.initialize(cheap=True)
+        self.task["early_code_decision"]["required"] = True
+        self.assertEqual(self.record(owner="controller").returncode, 0)
+        early = self.handoff("code-review", 1)
+        self.probe(early)
+        early = self.handoff("code-review", 0)
+        native = self.review_file(role="CODE", phase="code", decision_basis_sha256=early["code_evidence"]["decision_basis_sha256"])
+        self.handoff("requests", 0, native)
+        terminal = self.handoff("final-code-review", 0)
+        self.assertEqual(terminal["reusable_early_code"]["sha256"], hashlib.sha256(native.read_bytes()).hexdigest())
+        result = self.handoff("verdict", 0, native)
+        self.assertTrue(result["ready_for_approval"])
+        self.assertEqual(result["role"], "CODE")
+        self.inputs.write_text("changed input")
+        blocked = self.handoff("final-code-review", 1)
+        self.assertNotIn("reusable_early_code", blocked)
+
+    def test_actual_review_admission_requires_current_response_or_interruption(self):
+        self.initialize()
+        self.assertEqual(self.record(owner="controller").returncode, 0)
+        self.probe(self.handoff("final-code-review", 1))
+        ready = self.handoff("final-code-review", 0)
+        admission = self.handoff("review-admit", 0, target="final")
+        self.assertEqual(admission["state"], "running")
+        self.assertEqual(admission["role"], "CODE")
+        self.assertEqual((self.evidence / "review-admission.json").stat().st_mode & 0o077, 0)
+        self.handoff("review-admit", 2, target="final", error="prior dispatched review is still running")
+        stopped = self.handoff("review-interrupt", 0, interrupted="Fixture reviewer interrupted")
+        self.assertEqual(stopped["state"], "interrupted")
+        self.handoff("review-admit", 0, target="final")
+        native = self.review_file(role="CODE", phase="final", decision_basis_sha256=ready["code_evidence"]["decision_basis_sha256"])
+        result = self.handoff("verdict", 0, native)
+        self.assertTrue(result["ready_for_approval"])
+        terminal = json.loads((self.evidence / "review-admission.json").read_text())
+        self.assertEqual(terminal["state"], "completed")
+        self.assertEqual(terminal["native_review_sha256"], hashlib.sha256(native.read_bytes()).hexdigest())
+        self.assertEqual(len(list((self.evidence / "review-admissions").glob("*.json"))), 2)
+
+    def test_final_code_nits_observations_revise_and_stale_result(self):
+        for verdict, severity, expected in (("APPROVE_WITH_NITS", "NIT", 0),
+                ("APPROVE_WITH_OBSERVATIONS", "CONCERN", 1), ("REVISE", "BLOCKER", 1)):
+            with self.subTest(verdict=verdict):
+                self.initialize()
+                self.assertEqual(self.record(owner="controller").returncode, 0)
+                self.probe(self.handoff("final-code-review", 1))
+                packet = self.handoff("final-code-review", 0)
+                native = self.review_file(role="CODE", phase="final", verdict=verdict,
+                    findings=[{"id": "fixture-note", "kind": "process", "severity": severity,
+                               "reference": "fixture evidence", "impact": "Review observation"}],
+                    decision_basis_sha256=packet["code_evidence"]["decision_basis_sha256"])
+                result = self.handoff("verdict", expected, native)
+                self.assertEqual(result["verdict"], verdict)
+                if verdict == "APPROVE_WITH_OBSERVATIONS":
+                    self.assertIn("explicit owner approval of observations", result["blockers"])
+                    self.task["observation_approval"] = "owner-observation.json"
+                    (self.evidence / self.task["observation_approval"]).write_text(json.dumps({"candidate": "A", "authority": "owner",
+                        "accepted": True, "observations_sha256": result["observations_sha256"],
+                        "source": "Actual synthetic owner decision", "reason": "Accept shown observation"}))
+                    self.assertTrue(self.handoff("verdict", 0, native)["ready_for_approval"])
+                if verdict == "REVISE":
+                    self.assertIn("blocking finding", result["blockers"])
+                self.inputs.write_text("changed input")
+                self.assertFalse(self.handoff("verdict", 1, native)["ready_for_approval"])
+
+    def test_check_only_and_evidence_final_policy_combinations(self):
+        for code, detailed, evidence in ((False, False, False), (False, True, False), (False, True, True), (True, True, True)):
+            with self.subTest(code=code, detailed=detailed, evidence=evidence):
+                self.initialize(code, detailed, evidence)
+                self.assertEqual(self.record(owner="controller").returncode, 0)
+                self.handoff("final-code-review", 2, error="requires CODE enabled and EVIDENCE disabled")
+                if not evidence:
+                    ready = self.handoff("disposition", 0)
+                    self.assertEqual(ready["disposition"], "CHECKS_PASSED")
+                    self.handoff("verdict", 2, self.review_file(), error="Both independent reviewers are disabled")
+                else:
+                    self.handoff("disposition", 2, error="An independent final reviewer is enabled")
+                    packet = self.handoff("review", 1)
+                    self.probe(packet)
+                    packet = self.handoff("review", 0)
+                    self.assertEqual(packet["final_reviewer"], "EVIDENCE")
+                    result = self.handoff("verdict", 0, self.review_file(phase="final",
+                        decision_basis_sha256=packet["incremental_evidence"]["decision_basis_sha256"]))
+                    self.assertEqual(result["role"], "EVIDENCE")
+                    self.assertEqual(result["verdict"], "APPROVE")
 
 if __name__ == "__main__":
     unittest.main()

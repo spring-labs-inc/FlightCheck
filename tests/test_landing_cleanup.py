@@ -176,6 +176,27 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
     def record_landing(self, decision, **kwargs):
         return self.life.record_landing(self.root, self.registry, "fixture", decision, **kwargs)
 
+    def test_review_policy_revision_invalidates_same_boolean_policy_verdict(self):
+        with self.landing_world():
+            original = self.registry.get("fixture")
+            validation = self.validation()
+            model = self.feature("project_config")
+            state = model.review_policy_state(original)
+            record = copy.deepcopy(original)
+            record["review_policy_revisions"] = []
+            prior = state
+            for policy in (dict(state["policy"], code_review=False), state["policy"]):
+                reference = "Fixture owner explicitly revises review policy"
+                token = model.review_revision_token(prior["revision"], policy, reference)
+                record["review_policy_revisions"].append({"from_revision": prior["revision"],
+                    "revision": token, "before": prior["policy"], "policy": policy, "reference": reference})
+                prior = {"revision": token, "policy": policy}
+            self.assertEqual(model.captured_review_policy(record), state["policy"])
+            self.assertNotEqual(prior["revision"], state["revision"])
+            validation["review_policy"] = state["policy"]
+            with self.assertRaisesRegex(self.life.LifecycleError, "current review policy revision"):
+                self.life._landing_validation(self.registry, record, validation)
+
     def prepare(self, validation=None):
         return self.life.prepare_landing(self.root, self.registry, "fixture", pull_request=181,
                                          validation=validation or self.validation(), policy=self.policy)

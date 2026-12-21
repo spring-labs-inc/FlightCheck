@@ -6,6 +6,7 @@ observe native or owner actions. Provider operations are bounded and read-only.
 
 import argparse
 import copy
+from datetime import datetime, timezone
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -23,7 +24,9 @@ import launch_detection
 from flight_associations import (
     AssociationError, Registry, encoded, no_links, repository_identity, reservation_conflicts, validate_record,
 )
-from project_config import META, normalize, captured_review_policy, protected, dependency_paths
+from project_config import (META, normalize, captured_review_policy, original_review_policy, protected, dependency_paths,
+                            review_policy_state as record_policy_state, normalize_review_policy, review_revision_token,
+                            contributor_source, contributor_policy_state, set_contributor_policy)
 
 
 class CheckoutError(ValueError):
@@ -597,6 +600,10 @@ def _report(registry, revision, record, state, phase, policy):
             "checkout_binding": binding, "phase": phase, "repository": copy.deepcopy(record["repository"]),
             "checkout": copy.deepcopy(state), "role": identity["role"],
             "configuration_revision": record["configuration"]["revision"], "review_policy": captured_review_policy(record),
+            "original_review_policy": original_review_policy(record),
+            "review_policy_revision": record_policy_state(record)["revision"],
+            "review_policy_revisions": copy.deepcopy(record.get("review_policy_revisions", [])),
+            "pending_review_policy": copy.deepcopy(record.get("pending_review_policy")),
             "base": copy.deepcopy(guard["base"]),
             "policy": policy, "binding_digest": binding_digest,
             "head_binding": _digest({"binding_digest": binding_digest, "commit": state["commit"]}),
@@ -716,6 +723,189 @@ def consume_project_settings(checkout, registry, flight):
         return dict(observed, configuration_adoption="deferred: " + str(error))
 
 
+def _review_settings_blocker(record):
+    if record["lifecycle"]["state"] not in ("active", "review"):
+        return "Only verified active work can change its review policy"
+    if not record.get("checkout_guard") or any(item.get("execution_host") != socket.gethostname()
+                                               for item in [record["checkout"], *record["children"]]):
+        return "Work needs a verified checkout on this host"
+    cleanup = record.get("cleanup", {})
+    if cleanup.get("frozen_binding") or cleanup.get("frozen_delivery") or record.get("landing", {}).get("verified_delivery"):
+        return "An existing delivery or disposition lease is preserved"
+    from flight_associations import retained_artifacts
+    if any(row.get("kind") == "native_operation" for row in retained_artifacts(record)):
+        return "An unresolved native operation is preserved"
+    return None
+
+
+def review_policy_state(registry, flight):
+    """Project-scoped read projection, without taking an execution boundary."""
+    record = _registry(registry).get(flight)
+    if record is None:
+        raise CheckoutError("Flight review policy context is unavailable")
+    pending = record.get("pending_review_policy")
+    blocker = _review_settings_blocker(record)
+    return {**record_policy_state(record),
+            "pending": {key: pending[key] for key in ("revision", "policy")} if pending else None,
+            "editable": blocker is None and pending is None,
+            **({"reason": blocker} if blocker else {})}
+
+
+def _settings_lease(registry, flight):
+    registry._private(create=False)
+    path = no_links(registry.directory / ("settings-execution-" + _digest(flight)[:24] + ".lock"))
+    return os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+
+
+def bind_review_evidence_root(task, root):
+    """Retain the exact private flight proof root before actual reviewer dispatch."""
+    context = task.get("_checkout_context") or {}
+    if context.get("status") != "verified":
+        return
+    locator = no_links(Path(root).absolute()).resolve(strict=True)
+    info = locator.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise CheckoutError("Review admission requires its owner-only evidence directory")
+    binding = context["checkout_binding"]
+    registry = _registry(binding["registry"])
+    previous = registry.read()
+    record = next((row for row in previous["records"] if row["flight"] == binding["flight"]), None)
+    if (record is None or record["repository"] != context["repository"] or _review_settings_blocker(record)
+            or record["configuration"]["revision"] != context["configuration_revision"]
+            or record_policy_state(record)["revision"] != context["review_policy_revision"]):
+        raise CheckoutError("Flight changed before review admission; reread its current context")
+    if any(locator.is_relative_to(Path(item["path"])) for item in [record["checkout"], *record["children"]]):
+        raise CheckoutError("Keep review admissions outside the execution checkout")
+    original = record.get("review_evidence_root")
+    if original is not None:
+        if original != str(locator):
+            raise CheckoutError("Review admission must retain the flight's private evidence root")
+        return
+    record["review_evidence_root"] = str(locator)
+    registry.save(record, expected_revision=previous["revision"])
+
+
+def _review_admission_running(record):
+    """A native controller's durable dispatch survives client interruption."""
+    root = record.get("review_evidence_root", record["configuration"]["values"]["evidence_dir"])
+    path = no_links(Path(root) / "review-admission.json")
+    if not path.exists():
+        return False
+    info = path.stat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise CheckoutError("Review admission context is not a private regular file")
+    admission = json.loads(path.read_bytes())
+    if not isinstance(admission, dict) or admission.get("state") not in ("running", "completed", "interrupted", "failed", "unavailable"):
+        raise CheckoutError("Review admission context is unavailable; reconcile the recorded reviewer")
+    return admission["state"] == "running"
+
+
+def _consume_review_policy(checkout, registry, flight, boundary):
+    """Consume exactly one previously authorized intent under the exclusive lease."""
+    current = registry.get(flight)
+    if not current or not current.get("pending_review_policy") or _review_settings_blocker(current) or _review_admission_running(current):
+        return
+    observed = verify(checkout, registry, flight)
+    previous = registry.read()
+    record = next(row for row in previous["records"] if row["flight"] == flight)
+    pending = record.get("pending_review_policy")
+    if (observed["registry_revision"] != previous["revision"] or not pending or _review_settings_blocker(record)
+            or _review_admission_running(record)):
+        return
+    record.setdefault("review_policy_revisions", []).append(dict(pending,
+        effective_at=datetime.now(timezone.utc).isoformat(), boundary=boundary))
+    record.pop("pending_review_policy")
+    try:
+        registry.save(record, expected_revision=previous["revision"])
+    except AssociationError:
+        # A simultaneous controller update or another authorized operation won;
+        # retain the pending intent on the current durable record and retry at
+        # the subsequent boundary instead of silently replacing it.
+        if registry.read()["revision"] == previous["revision"]:
+            raise
+
+
+def activate_review_policy(checkout, task=None):
+    """Controller dispatch boundary; do nothing during an existing execution lease."""
+    context = guard_context(checkout, task=task)
+    if context.get("status") != "verified":
+        return context
+    binding = context["checkout_binding"]
+    registry = _registry(binding["registry"])
+    if not registry.get(binding["flight"]).get("pending_review_policy"):
+        return context
+    descriptor = _settings_lease(registry, binding["flight"])
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return context
+        _consume_review_policy(checkout, registry, binding["flight"], "controller-dispatch")
+    finally:
+        os.close(descriptor)
+    return guard_context(checkout, task=task)
+
+
+def request_review_policy(checkout, registry, flight, expected_revision, policy, reference, *, authorize=None):
+    """Record the owner's scoped decision, applying only at a verified boundary."""
+    if policy is None:
+        raise CheckoutError("Select all three review-policy settings")
+    selected = normalize_review_policy(policy)
+    _text(reference, "owner review-policy confirmation")
+    registry = _registry(registry)
+    verified = verify(checkout, registry, flight)
+    previous = registry.read()
+    record = next(row for row in previous["records"] if row["flight"] == flight)
+    if (verified["registry_revision"] != previous["revision"] or verified["role"] != "main"
+            or verified["repository"] != record["repository"]):
+        raise CheckoutError("Flight changed during review-policy authorization; reload its Settings")
+    blocker = _review_settings_blocker(record)
+    if blocker:
+        raise CheckoutError(blocker)
+    current = record_policy_state(record)
+    pending = record.get("pending_review_policy")
+    if current["revision"] != expected_revision or pending:
+        # Exact retries after an interrupted response can only observe the
+        # original request; different selections/references must reload.
+        history = record.get("review_policy_revisions", [])
+        prior = pending or (history[-1] if history else None)
+        if (not prior or (prior["from_revision"], prior["policy"], prior["reference"])
+                != (expected_revision, selected, reference)):
+            raise CheckoutError("Stale or conflicting review policy revision; reload before confirming")
+        if authorize is not None:
+            authorize()
+    elif selected == current["policy"]:
+        if authorize is not None:
+            authorize()
+        return review_policy_state(registry, flight)
+    else:
+        record["pending_review_policy"] = {"from_revision": expected_revision,
+            "revision": review_revision_token(expected_revision, selected, reference),
+            "before": current["policy"], "policy": selected, "reference": reference,
+            "requested_at": datetime.now(timezone.utc).isoformat()}
+        registry.save(record, expected_revision=previous["revision"], authorize=authorize)
+    # A running check/reviewer lease retains the original policy. Do not wait
+    # for its completion in the browser; the next normal boundary will adopt.
+    descriptor = _settings_lease(registry, flight)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return review_policy_state(registry, flight)
+        _consume_review_policy(checkout, registry, flight, "owner-confirmation")
+    finally:
+        os.close(descriptor)
+    return review_policy_state(registry, flight)
+
+
+@contextmanager
+def review_policy_execution(checkout, task=None):
+    """Controller wrapper for one running review, retaining its original policy."""
+    with settings_execution(checkout, task, adopt=False) as descriptor:
+        yield descriptor
+
+
 @contextmanager
 def settings_execution(checkout, task=None, *, adopt=False):
     """Small recorder lease: current children finish before settings adoption.
@@ -729,28 +919,22 @@ def settings_execution(checkout, task=None, *, adopt=False):
         yield None
         return
     binding = context["checkout_binding"]; registry = _registry(binding["registry"])
-    registry._private(create=False)
-    path = registry.directory / ("settings-execution-" + _digest(binding["flight"])[:24] + ".lock")
-    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    descriptor = _settings_lease(registry, binding["flight"])
     try:
-        if adopt:
+        def boundary(name):
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                pass
-            else:
+                return
+            _consume_review_policy(checkout, registry, binding["flight"], name)
+            if adopt:
                 consume_project_settings(checkout, registry, binding["flight"])
+        boundary("before-execution")
         fcntl.flock(descriptor, fcntl.LOCK_SH)
         try:
             yield descriptor
         finally:
-            if adopt:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    pass
-                else:
-                    consume_project_settings(checkout, registry, binding["flight"])
+            boundary("after-execution")
     finally:
         os.close(descriptor)
 
@@ -771,6 +955,16 @@ def _git_launch_lock(registry):
         os.close(descriptor)
 
 
+def _capture_contributor_policy(checkout, record):
+    values = record["configuration"]["values"]
+    if record.get("contributor_review_policy") is not None:
+        return  # already captured by the explicit source launch
+    metadata = values.get(META, {}).get("fields", {}).get("review_policy", {})
+    if ("review_policy" not in values or metadata.get("source") == "default" and not metadata.get("confirmed")) and contributor_source(checkout):
+        state = contributor_policy_state(checkout)
+        record["contributor_review_policy"] = {"policy": state["policy"], "preference_revision": state["revision"]}
+
+
 def launch(control_checkout, registry, record, *, base, client_observation, decision=None):
     """Create and adopt one explicitly authorized ordinary Git worktree."""
     proposed = record
@@ -780,7 +974,7 @@ def launch(control_checkout, registry, record, *, base, client_observation, deci
     branch = item["branch"]
     if (str(target) != item["path"] or item["kind"] != "disposable-temporary" or item["management"] != "manual"
             or not branch or record["children"] or record["lifecycle"]["state"] != "active"
-            or "checkout_guard" in record or "cleanup" in record):
+            or "checkout_guard" in record or "cleanup" in record or "contributor_review_policy" in record):
         raise CheckoutError("Git launch requires one exact new manual, disposable, active branch checkout")
 
     registry = _registry(registry)
@@ -829,6 +1023,7 @@ def launch(control_checkout, registry, record, *, base, client_observation, deci
                             session={"client": client["name"], "session": client["sessions"][0]})
             return dict(result, launch={"route": "git", "created": False, "control_checkout": str(root)})
 
+        _capture_contributor_policy(root, record)
         if os.path.lexists(target) or any(overlaps(row["path"]) for row in launch_detection._worktrees(root)):
             raise CheckoutError("Git launch destination exists or overlaps a worktree; preserve and reconcile the exact path")
         for owner in previous["records"]:
@@ -880,6 +1075,10 @@ def adopt(checkout, registry, record, *, base, client_observation, decision=None
             if existing[key] != record[key]:
                 raise CheckoutError("Current-flight verifier adoption must preserve existing association " + key)
         record = copy.deepcopy(existing)
+    if existing is None:
+        if launch_binding is None and "contributor_review_policy" in record:
+            raise CheckoutError("Source preference capture is made by checkout selection; use an explicit task policy for overrides")
+        _capture_contributor_policy(checkout, record)
     from flight_lifecycle import initialize
     record = initialize(record)
     state = observe(checkout)
@@ -985,6 +1184,8 @@ def verify(checkout, registry, flight=None, *, phase="implementation", session=N
             raise CheckoutError("Checkout recorded/administrative identity drifted; explicitly reconcile restore/move")
         if item["path"] == state["path"]:
             observed_policy = current_policy
+    if phase == "delivery" and record.get("pending_review_policy"):
+        raise CheckoutError("A confirmed review policy change is pending; reconcile its execution boundary before delivery")
     if phase == "delivery" and state["path"] != record["checkout"]["path"]:
         raise CheckoutError("Only the main flight checkout may deliver; preserve child ownership")
     fresh = observe(checkout)
@@ -1208,7 +1409,7 @@ def guard_context(checkout, task=None, phase="implementation", *, policy=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("launch", "adopt", "verify", "reconcile", "release"))
+    parser.add_argument("action", choices=("launch", "adopt", "verify", "reconcile", "release", "review-policy", "revise-review-policy", "contributor-policy", "set-contributor-policy"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path)
     parser.add_argument("--flight")
@@ -1218,6 +1419,8 @@ def main(argv=None):
     parser.add_argument("--client-observation", type=Path, help="Private actual native/manual observation JSON")
     parser.add_argument("--decision", type=Path, help="Private explicit owner decision JSON")
     parser.add_argument("--reference")
+    parser.add_argument("--expected-revision", help="Exact owner-reviewed policy revision")
+    parser.add_argument("--review-policy", type=Path, help="Private JSON file containing the three review-policy booleans")
     parser.add_argument("--previous-path", type=Path)
     parser.add_argument("--previous-observation", type=Path)
     parser.add_argument("--session")
@@ -1240,6 +1443,22 @@ def main(argv=None):
             result = reconcile(registry, args.flight, args.checkout, args.reference,
                                previous_path=args.previous_path, client_observation=read(args.client_observation),
                                session=args.session, previous_observation=read(args.previous_observation))
+        elif args.action == "review-policy":
+            if not args.flight:
+                raise CheckoutError("Specify the exact flight")
+            verify(args.checkout, registry, args.flight)
+            result = review_policy_state(registry, args.flight)
+        elif args.action == "revise-review-policy":
+            if not all((args.flight, args.reference, args.expected_revision, args.review_policy)):
+                raise CheckoutError("Review policy changes require exact flight, revision, owner reference and policy")
+            result = request_review_policy(args.checkout, registry, args.flight, args.expected_revision,
+                                           read(args.review_policy), args.reference)
+        elif args.action == "contributor-policy":
+            result = contributor_policy_state(args.checkout)
+        elif args.action == "set-contributor-policy":
+            if not all((args.reference, args.expected_revision, args.review_policy)):
+                raise CheckoutError("Contributor preferences require exact revision, owner reference and policy")
+            result = set_contributor_policy(args.checkout, args.expected_revision, read(args.review_policy), args.reference)
         else:
             result = release(registry, args.flight, args.reference, control_checkout=args.control_checkout,
                              client_state=read(args.client_state), preservation=read(args.preservation))

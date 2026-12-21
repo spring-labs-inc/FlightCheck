@@ -56,8 +56,9 @@ def schema(kind):
                                                 ["id", "criterion", "input", "expected", "reason"])),
                       "decision_basis_sha256": {"type": "string", "pattern": r"^[a-f0-9]{64}$"},
                       "case_assessments": array(assessment), "withdrawals": array(withdrawal),
+                      "resolved_process_findings": array(obj({"id": ID, "reason": TEXT})),
                       "phase": {"enum": [None, "code", "final", "disposition"]}}
-        result = obj(properties, [key for key in properties if key not in ("case_assessments", "withdrawals", "phase", "decision_basis_sha256")])
+        result = obj(properties, [key for key in properties if key not in ("case_assessments", "withdrawals", "resolved_process_findings", "phase", "decision_basis_sha256")])
     elif kind == "coverage":
         result = obj({name: {"type": "array", "items": TEXT, "uniqueItems": True}
                       for name in ("passed", "skipped", "expected_failures", "failed")})

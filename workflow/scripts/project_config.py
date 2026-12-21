@@ -4,12 +4,15 @@ The canonical flat-compatible document is private local project.json. Shared
 views are allowlisted projections, never another source of defaults.
 """
 import copy
+import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
+import tempfile
 from urllib.parse import urlsplit
 
 DISPOSITION_REASONS = {"retain_for_maintenance", "deferred_primary", "client_protection", "native_unavailable", "native_failed", "native_unknown",
@@ -120,11 +123,162 @@ def normalize_review_policy(value=None, *, fresh=False):
     return copy.deepcopy(value)
 
 
-def captured_review_policy(record):
-    """Use the configuration captured when the flight began, never later project preferences."""
-    # Reconfiguration appends previous snapshots to immutable Registry history.
+def original_review_policy(record):
+    """The immutable policy at selection, including older markerless flights."""
+    capture = record.get("contributor_review_policy")
+    if capture is not None:
+        return normalize_review_policy(capture["policy"])
     initial = (record.get("configuration_history") or [record["configuration"]])[0]
     return normalize_review_policy(initial["values"].get("review_policy"))
+
+
+def original_review_policy_revision(record):
+    initial = (record.get("configuration_history") or [record["configuration"]])[0]
+    return revision(encoded({"repository": record["repository"], "flight": record["flight"],
+                             "configuration_revision": initial["revision"],
+                             "policy": original_review_policy(record)}))
+
+
+def review_policy_state(record):
+    """Derive the effective policy only from a validated contiguous revision chain."""
+    policy = original_review_policy(record)
+    token = original_review_policy_revision(record)
+    for event in record.get("review_policy_revisions", []):
+        if event["from_revision"] != token or event["before"] != policy:
+            raise ValueError("Review policy history does not match the original capture")
+        selected = normalize_review_policy(event["policy"])
+        expected = review_revision_token(token, selected, event["reference"])
+        if event["revision"] != expected or selected == policy:
+            raise ValueError("Review policy history contains an invalid revision")
+        policy, token = selected, expected
+    return {"revision": token, "policy": policy}
+
+
+def review_revision_token(previous, policy, reference):
+    text(reference, "owner review policy confirmation")
+    return revision(encoded({"previous": previous, "policy": normalize_review_policy(policy),
+                             "reference": reference}))
+
+
+def captured_review_policy(record):
+    """Original capture plus explicit revisions; project-default edits never recapture."""
+    return review_policy_state(record)["policy"]
+
+
+def contributor_source(checkout):
+    """Recognize the maintained source repository, never an installed adopter."""
+    root = Path(checkout).resolve(strict=True)
+    if (root / CONFIG).exists() or (root / CONFIG).is_symlink():
+        return False
+    paths = {"AGENTS.md", "CONTRIBUTING.md", "pyproject.toml", "setup/install.py",
+             "src/flightcheck_cli/cli.py", "workflow/skills/flightcheck/SKILL.md"}
+    listed = subprocess.run(["git", "--no-optional-locks", "-C", str(root), "ls-files", "--stage", "--", *sorted(paths)],
+                            capture_output=True, text=True, timeout=10)
+    if listed.returncode:
+        return False
+    seen = set()
+    for line in listed.stdout.splitlines():
+        metadata, _, path = line.partition("\t")
+        if metadata.split()[0:1] in (["100644"], ["100755"]) and metadata.endswith(" 0"):
+            seen.add(path)
+    if seen != paths:
+        return False
+    try:
+        pyproject = root / "pyproject.toml"
+        if pyproject.is_symlink():
+            return False
+        with pyproject.open("r", encoding="utf-8") as stream:
+            manifest = stream.read(65537)
+        if len(manifest) > 65536:
+            return False
+        sections = re.split(r"(?m)^\s*\[([^\n]+)\][ \t]*(?:#.*)?$", manifest)
+        tables = dict(zip(sections[1::2], sections[2::2]))
+        if not (re.search(r"""(?m)^name\s*=\s*(['"])flightcheck\1\s*(?:#.*)?$""", tables.get("project", ""))
+                and re.search(r"""(?m)^flightcheck\s*=\s*(['"])flightcheck_cli\.cli:main\1\s*(?:#.*)?$""", tables.get("project.scripts", ""))):
+            return False
+        from checkout_guard import _remote_repository
+        return (command(root, ["git", "rev-parse", "--show-toplevel"]) == str(root)
+                and _remote_repository(root).lower() == "spring-labs-inc/flightcheck")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _contributor_preferences_path(checkout):
+    if not contributor_source(checkout):
+        raise ValueError("Contributor preferences require a verified FlightCheck source checkout")
+    from checkout_guard import default_registry
+    from flight_associations import no_links
+    registry = default_registry(checkout)
+    registry._private(create=False)
+    return no_links(registry.directory / "contributor-review-policy.json")
+
+
+def _private_preferences(path):
+    if path.exists():
+        info = path.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077 or path.is_symlink()):
+            raise ValueError("Contributor preferences must be an owner-only regular file")
+
+
+def contributor_policy_state(checkout):
+    """Read the maintainer preference in the private clone namespace, without creating it."""
+    path = _contributor_preferences_path(checkout)
+    if not path.exists():
+        initial = {"schema": 1, "policy": normalize_review_policy(fresh=True)}
+        return {"revision": revision(encoded(initial)), "policy": initial["policy"]}
+    _private_preferences(path)
+    raw = path.read_bytes()
+    value = json.loads(raw)
+    if value.get("schema") != 1 or set(value) != {"schema", "policy", "reference", "previous_revision"}:
+        raise ValueError("Invalid contributor review preferences; reconcile the saved record")
+    text(value["reference"], "owner contributor preference confirmation")
+    if (not isinstance(value["policy"], dict) or not isinstance(value["previous_revision"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value["previous_revision"])):
+        raise ValueError("Invalid contributor review preference revision")
+    return {"revision": revision(raw), "policy": normalize_review_policy(value["policy"])}
+
+
+def set_contributor_policy(checkout, expected_revision, policy, reference, *, authorize=None):
+    """Explicit future-flight preferences with the same clone's private revision CAS."""
+    chosen = normalize_review_policy(policy)
+    if policy is None:
+        raise ValueError("Contributor review preferences require the three explicit booleans")
+    text(reference, "owner contributor preference confirmation")
+    path = _contributor_preferences_path(checkout)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.parent.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise ValueError("Contributor preferences require a private clone state directory")
+    descriptor = os.open(path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        current = contributor_policy_state(checkout)
+        if current["revision"] != expected_revision:
+            raise ValueError("Stale contributor preference revision; reload before confirming")
+        if authorize is not None:
+            authorize()
+        if chosen == current["policy"]:
+            return current
+        raw = encoded({"schema": 1, "policy": chosen, "reference": reference,
+                       "previous_revision": current["revision"]})
+        fd, temporary = tempfile.mkstemp(prefix=".contributor-policy-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        return {"revision": revision(raw), "policy": chosen}
+    finally:
+        os.close(descriptor)
 
 
 def cleanup_policy(value):

@@ -409,10 +409,10 @@ def replay(log):
             os.dup2(sink.fileno(), sys.stdout.fileno())
 
 
-def bind_governing_receipt(args, parent, receipt, request):
+def bind_governing_receipt(args, parent, receipt, request, checkout_context=None):
     if importlib.util.find_spec("governing_evidence") is not None:
         from governing_evidence import attach
-        attach(parent, args, receipt, request)
+        attach(parent, args, receipt, request, checkout_context)
     elif args.job:
         raise ValueError("Governing evidence support is unavailable to this recorder")
     return {"governing_job": args.job} if args.job else {}
@@ -424,7 +424,7 @@ def capture(args, command, worktree, parent, latest, request, before, checkout_c
     checkout_context = verify_checkout(worktree, checkout_task, checkout_context)
     run = Path(tempfile.mkdtemp(prefix="check-", dir=parent))
     log = run / "output.log"
-    binding = bind_governing_receipt(args, parent, run / "run.json", request)
+    binding = bind_governing_receipt(args, parent, run / "run.json", request, checkout_context)
     packet = {
         "run_id": run.name,
         "candidate": args.candidate,
@@ -630,7 +630,7 @@ def selected_capture(args, command, worktree, checkout_task, lease, parser):
         configuration_request(checkout_context, request)
         if importlib.util.find_spec("governing_evidence") is not None:
             from governing_evidence import recording_job
-            recording_job(parent, args, request)
+            recording_job(parent, args, request, checkout_context)
         elif args.job:
             raise ValueError("Governing evidence support is unavailable to this recorder")
     except ValueError as error:
@@ -653,7 +653,7 @@ def selected_capture(args, command, worktree, checkout_task, lease, parser):
                     parser.error(str(error))
                 reuse = Path(tempfile.mkdtemp(prefix="reuse-", dir=parent))
                 try:
-                    binding = bind_governing_receipt(args, parent, reuse / "reuse.json", request)
+                    binding = bind_governing_receipt(args, parent, reuse / "reuse.json", request, checkout_context)
                 except (OSError, ValueError) as error:
                     parser.error(str(error))
                 write_json(reuse / "reuse.json", {
