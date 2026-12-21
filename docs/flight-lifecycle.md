@@ -389,7 +389,8 @@ and terminal disposition of each launch reservation, persists the original
 binding, exact decision and absence observations in an immutable private
 reconciliation receipt, then atomically renews the local binding. The selected
 association and clean exact candidate are reobserved under the runtime locks
-before publication. For a merged flight, the current provider delivery and
+before each publication, followed immediately by fresh verification of the
+registered runtime absence and launch dispositions. For a merged flight, the current provider delivery and
 protected target integration must also match its recorded verified merge. An
 exact retry verifies the complete original receipt against the current indexed
 absence observations. A missing, running, changed, or ambiguous generation blocks

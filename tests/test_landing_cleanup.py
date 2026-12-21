@@ -171,7 +171,8 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             external = (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY,
                         runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION)
             with patch.dict(os.environ, {key: value for key, value in os.environ.items() if key not in external}, clear=True):
-                runtime.Launch("monitor", record["card"], owner).abandoned(None)
+                launch = runtime.Launch("monitor", record["card"], owner)
+                launch.abandoned(None)
             path = owner / runtime.LOCAL_LEDGER_BINDING
             original = runtime.read_record(path)
             for key in ("owner_identity", "ledger_identity"):
@@ -199,8 +200,12 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision,
                                                                  policy=self.policy)["status"], "already_reconciled")
             self.assertEqual(self.registry.get("fixture"), record)
-            self.assertTrue(all(row["state"] == "absent" for row in
-                                self.life.runtime_inventory(self.root, self.registry, "fixture")["resources"]))
+            resources = self.life.runtime_inventory(self.root, self.registry, "fixture")["resources"]
+            self.assertEqual([row["state"] for row in resources], ["absent"])
+            self.assertEqual(resources[0]["intent"]["id"], launch.generation)
+            with self.assertRaisesRegex(ValueError, "paused or completed"):
+                self.verify(self.source, phase="implementation")
+            self.assertEqual(self.registry.get("fixture"), record)
 
     def test_owner_runtime_reconciliation_rejects_checkout_change_under_lock(self):
         with self.landing_world():

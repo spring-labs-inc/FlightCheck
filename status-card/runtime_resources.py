@@ -239,31 +239,35 @@ def reconcile_local_ledger(owner, decision, *, task, checkouts, validate_current
         records = ledger_generation_records(ledger)
         if original["generations"] != generation_bindings(records) or original["ownership"] != binding_ownership(records):
             raise ValueError("Original runtime generation evidence or ownership changed")
-        registered = set()
-        observations = []
-        for name, record in sorted(records.items()):
-            path = ledger / name
-            if (record.get("schema") != 1 or len(path.stem) != 32
-                    or any(c not in "0123456789abcdef" for c in path.stem)
-                    or path.stem != record.get("id") or record.get("host") != identity["host"]
-                    or record.get("task") != task or record.get("owner") != str(owner)
-                    or record.get("scope") != str(owner) or record.get("kind") not in ("monitor", "listener")
-                    or record.get("checkout") not in (None, *checkouts)
-                    or record.get("owner_identity", {}).get("inode") != identity["owner_identity"]["inode"]):
-                raise ValueError("Runtime generation does not belong to the selected card")
-            if path.suffix == ".json":
-                observed, state, reason = observe(path, scope=owner)
-                if observed != record or state != "absent" or process_identity(record["process"]["pid"]) is not None:
-                    raise ValueError("Registered runtime is not independently absent: " + name)
-                if record.get("child_process") and process_identity(record["child_process"]["pid"]) is not None:
-                    raise ValueError("Registered runtime child is not independently absent: " + name)
-                if record.get("port") is not None and endpoint_open(record["port"]):
-                    raise ValueError("Registered runtime endpoint is occupied: " + name)
-                registered.add(path)
-                observations.append({"id": record["id"], "state": state, "reason": reason})
-        reservations = launch_dispositions(ledger, owner, None, registered)
-        if any(row["state"] != "absent" for row in reservations):
-            raise ValueError("Original runtime launch reservation is unresolved")
+        def observe_absence():
+            registered = set()
+            observations = []
+            for name, record in sorted(records.items()):
+                path = ledger / name
+                if (record.get("schema") != 1 or len(path.stem) != 32
+                        or any(c not in "0123456789abcdef" for c in path.stem)
+                        or path.stem != record.get("id") or record.get("host") != identity["host"]
+                        or record.get("task") != task or record.get("owner") != str(owner)
+                        or record.get("scope") != str(owner) or record.get("kind") not in ("monitor", "listener")
+                        or record.get("checkout") not in (None, *checkouts)
+                        or record.get("owner_identity", {}).get("inode") != identity["owner_identity"]["inode"]):
+                    raise ValueError("Runtime generation does not belong to the selected card")
+                if path.suffix == ".json":
+                    observed, state, reason = observe(path, scope=owner)
+                    if observed != record or state != "absent" or process_identity(record["process"]["pid"]) is not None:
+                        raise ValueError("Registered runtime is not independently absent: " + name)
+                    if record.get("child_process") and process_identity(record["child_process"]["pid"]) is not None:
+                        raise ValueError("Registered runtime child is not independently absent: " + name)
+                    if record.get("port") is not None and endpoint_open(record["port"]):
+                        raise ValueError("Registered runtime endpoint is occupied: " + name)
+                    registered.add(path)
+                    observations.append({"id": record["id"], "state": state, "reason": reason})
+            reservations = launch_dispositions(ledger, owner, None, registered)
+            if any(row["state"] != "absent" for row in reservations):
+                raise ValueError("Original runtime launch reservation is unresolved")
+            return registered, observations, reservations
+
+        registered, observations, reservations = observe_absence()
         receipt = {"schema": 1, "decision": decision, "original_binding": original,
                    "renewed_binding": renewed, "observations": observations, "reservations": reservations}
         if previous is not None:
@@ -273,12 +277,20 @@ def reconcile_local_ledger(owner, decision, *, task, checkouts, validate_current
                     or sorted(saved_reservations, key=digest) != sorted(reservations, key=digest)):
                 raise ValueError("The recorded runtime absence evidence changed or is incomplete")
 
-        def reobserve_before_publication():
-            if validate_current is not None:
-                validate_current()
+        def verify_inventory():
             if (local_ledger_identity(owner, ledger) != identity or read_record(binding_path) != binding
                     or ledger_generation_records(ledger) != records):
                 raise ValueError("Runtime owner or generation inventory changed during reconciliation")
+
+        def reobserve_before_publication():
+            if validate_current is not None:
+                validate_current()
+            verify_inventory()
+            current_registered, current_observations, current_reservations = observe_absence()
+            if (current_registered != registered or current_observations != observations
+                    or sorted(current_reservations, key=digest) != sorted(reservations, key=digest)):
+                raise ValueError("Runtime absence evidence changed during reconciliation")
+            verify_inventory()
 
         reobserve_before_publication()
         if previous is None:

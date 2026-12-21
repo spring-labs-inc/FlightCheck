@@ -216,6 +216,51 @@ def test_runtime_ledger_reconciliation_refuses_changed_receipt(rebooted_local_ca
     assert history.read_bytes() == saved
 
 
+@pytest.mark.parametrize("occupy_during", [1, 2, None], ids=["first", "second", "unchanged"])
+def test_runtime_ledger_reconciliation_refreshes_absence_after_authority(rebooted_local_card, monkeypatch, occupy_during):
+    owner, checkout, decision, original = rebooted_local_card
+    ledger = owner / "runtime-resources"
+    binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+    record_path, = ledger.glob("*.json")
+    record = runtime.read_record(record_path)
+    record["port"] = 12345
+    runtime.write_record(record_path, record)
+    records = runtime.ledger_generation_records(ledger)
+    original["generations"] = runtime.generation_bindings(records)
+    original["ownership"] = runtime.binding_ownership(records)
+    runtime.write_record(binding_path, original)
+    decision["original_binding_sha256"] = runtime.digest(original)
+    runtime.write_record(record_path.with_suffix(".outcome"), {"record_sha256": runtime.digest(record), "state": "verified_absent"})
+    occupied = False
+    callbacks = 0
+    monkeypatch.setattr(runtime, "endpoint_open", lambda port: occupied)
+
+    def authority():
+        nonlocal occupied, callbacks
+        callbacks += 1
+        if callbacks == occupy_during:
+            occupied = True
+
+    if occupy_during is None:
+        result = runtime.reconcile_local_ledger(owner, decision, task="flight", checkouts={checkout}, validate_current=authority)
+        assert result["status"] == "reconciled"
+        assert callbacks == 2
+    else:
+        with pytest.raises(ValueError, match="endpoint is occupied"):
+            runtime.reconcile_local_ledger(owner, decision, task="flight", checkouts={checkout}, validate_current=authority)
+        assert runtime.read_record(binding_path) == original
+        history = list(owner.glob("runtime-resources.reconciliation-*.json"))
+        assert len(history) == (1 if occupy_during == 2 else 0)
+        saved = history[0].read_bytes() if history else None
+        occupied = False
+        assert runtime.reconcile_local_ledger(owner, decision, task="flight", checkouts={checkout},
+                                              validate_current=lambda: None)["status"] == "reconciled"
+        if saved is not None:
+            assert history[0].read_bytes() == saved
+    assert runtime.ledger_generation_records(ledger) == records
+    assert runtime.reconcile_local_ledger(owner, decision, task="flight", checkouts={checkout})["status"] == "already_reconciled"
+
+
 @pytest.mark.parametrize(("changed", "reason"), [
     ("generation", "generation evidence or ownership changed"),
     ("ownership", "generation evidence or ownership changed"),
