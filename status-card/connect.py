@@ -991,9 +991,9 @@ def settings_remote(args, action, **values):
     return value
 
 
-def settings_probe(url, project, timeout=1):
-    """Observe the exact forwarded project without editing or opening a browser."""
-    from http.client import HTTPConnection
+def settings_probe(url, project, timeout=1, *, endpoint=None):
+    """Observe the forwarded project and, when known, its exact worker session."""
+    from http.client import HTTPConnection, HTTPException
     from settings_opener import origin
     connection = None
     try:
@@ -1005,9 +1005,22 @@ def settings_probe(url, project, timeout=1):
         connection = HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
         connection.request("GET", parsed.path + "api/context", headers={"Origin": "http://" + parsed.netloc})
         reply = connection.getresponse()
-        data = json.loads(reply.read(1024 * 1024))
-        return reply.status == 200 and data.get("project") == project
-    except (OSError, ValueError, TypeError):
+        length = int(reply.getheader("Content-Length") or 0)
+        if reply.status != 200 or not 0 < length <= 1024 * 1024:
+            return False
+        body = reply.read(length)
+        if len(body) != length:
+            return False
+        data = json.loads(body)
+        if not isinstance(data, dict) or data.get("project") != project:
+            return False
+        if endpoint is None:
+            return True  # A legacy worker can still establish editing access.
+        context = data.get("context")
+        return (isinstance(context, dict) and parsed.path == urlsplit(endpoint["url"]).path
+                and context.get("project") == endpoint["project"] and context.get("task") == endpoint["task"]
+                and context.get("session") == endpoint["session"] and data.get("service_revision") == endpoint["service_revision"])
+    except (OSError, ValueError, TypeError, KeyError, HTTPException):
         return False
     finally:
         if connection is not None:
@@ -1086,6 +1099,13 @@ class SettingsConnection:
         if (not parsed.path.startswith("/project/") or not parsed.path.endswith("/settings/")
                 or parsed.query or parsed.fragment):
             raise ValueError("Project Settings endpoint is invalid")
+        endpoint = value.get("endpoint_identity")
+        if endpoint is not None and (not isinstance(endpoint, dict)
+                or set(endpoint) != {"url", "project", "task", "session", "service_revision"}
+                or not all(isinstance(field, str) and field for field in endpoint.values())
+                or endpoint["url"] != value["host_url"] or endpoint["project"] != value["project"]
+                or parsed.path != "/project/" + endpoint["task"] + "/settings/"):
+            raise ValueError("Verified worker Settings endpoint identity is invalid")
 
     def _observe(self):
         value = self._rpc("prepare", observe_only=True, identity_only=True, _timeout=5)
@@ -1104,11 +1124,13 @@ class SettingsConnection:
         remote = self._rpc("prepare")
         self._validate_remote(remote)
         parsed = urlsplit(remote["host_url"])
+        endpoint = remote.get("endpoint_identity")
         if parsed.path != self.record["settings_path"]:
             raise ValueError("Project Settings route changed")
         if (self.process is not None and self.process.poll() is None
                 and self.record.get("remote_port") == parsed.port
-                and settings_probe(self.record["settings_url"], self.project)):
+                and settings_probe(self.record["settings_url"], self.project, endpoint=endpoint)):
+            self.record["verified_worker_endpoint"] = endpoint
             return
         # Only the actual child handle created by this runtime may be stopped.
         stop_child(self.process)
@@ -1118,8 +1140,9 @@ class SettingsConnection:
         self.process = start_forward(self.args, self.directory, self.record["local_port"], parsed.port)
         deadline = min(time.monotonic() + 10, self._action_deadline or float("inf"))
         while time.monotonic() < deadline and self.process.poll() is None:
-            if settings_probe(self.record["settings_url"], self.project, timeout=min(1, max(.01, deadline-time.monotonic()))):
+            if settings_probe(self.record["settings_url"], self.project, timeout=min(1, max(.01, deadline-time.monotonic())), endpoint=endpoint):
                 self.record["remote_port"] = parsed.port
+                self.record["verified_worker_endpoint"] = endpoint
                 self._save()
                 return
             time.sleep(.05)
@@ -1139,6 +1162,8 @@ class SettingsConnection:
         if entry_origin is not None:
             from settings_opener import origin
             values["entry_origin"] = origin(entry_origin)
+        if self.record.get("verified_worker_endpoint") is not None:
+            values["forwarded_endpoint"] = self.record["verified_worker_endpoint"]
         result = self._rpc("register", **values)
         if result.get("status") != "registered" or result.get("project") != self.project:
             raise ValueError("Settings registration belongs to another project")
@@ -1169,12 +1194,16 @@ class SettingsConnection:
         except BlockingIOError:
             self.lock.close(); self.lock = None
             saved = maintainer.read_json(self.directory / "connection.json")
+            remote = urlsplit(self.initial["host_url"])
+            endpoint = self.initial.get("endpoint_identity")
             if (saved.get("project") != self.project or saved.get("identity") != self.identity
                     or saved.get("expires_at", 0) <= self.clock()
-                    or not settings_probe(saved.get("settings_url", ""), self.project)
+                    or saved.get("remote_port") != remote.port or saved.get("settings_path") != remote.path
+                    or not settings_probe(saved.get("settings_url", ""), self.project, endpoint=endpoint)
                     or not settings_opener_probe(saved.get("recovery_url", ""), saved.get("origin", ""))):
                 raise ValueError("Existing Settings connection is unavailable; leave its owner running")
             self.record = saved
+            self.record["verified_worker_endpoint"] = endpoint
             if getattr(self.args, "settings_entry_origin", None):
                 self._register()
             return self.public()

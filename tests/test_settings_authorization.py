@@ -7,6 +7,8 @@ import time
 import unittest
 from unittest.mock import patch
 import test_settings
+from checkout_guard_cases import CheckoutCases
+from test_settings_repairs import SettingsRepairTests
 
 class Fixture:
     config_fixture = test_settings.SettingsTests.config_fixture
@@ -205,3 +207,36 @@ class SettingsAuthorizationTests(Fixture, unittest.TestCase):
             with self.assertRaises(ValueError): service.preview({"changes":{"review_client":"x"},"expected_revision":"stale"})
             preview=service.preview({"changes":{"review_client":"cancelled"},"expected_revision":before["revision"]})
             self.assertEqual(service.read()["revision"],before["revision"])
+
+
+class SettingsPolicyRevisionHTTPTests(Fixture, CheckoutCases, unittest.TestCase):
+    installed_flight = SettingsRepairTests.installed_flight
+
+    def test_scoped_active_revision_requires_fresh_confirmed_editing_authority(self):
+        with self.installed_flight() as (service, engine):
+            with self.listener(service) as (server, origin):
+                before = self.registry.get('fixture')
+                _, editor = self.editor(service, origin)
+                credential = editor['capability'], editor['context']
+                status, snapshot = self.request(server, 'GET', 'api/read', credential=credential)
+                self.assertEqual(status, 200)
+                active, = snapshot['active_review_policies']
+                revised = {'code_review': True, 'detailed_evidence': True, 'evidence_review': False}
+                request = {'flight': 'fixture', 'expected_revision': active['revision'], 'policy': revised, 'confirmed': True}
+                self.assertEqual(self.request(server, 'POST', 'api/review-policy', request)[0], 403)
+                self.assertEqual(self.request(server, 'POST', 'api/review-policy', {**request, 'confirmed': False}, credential)[0], 409)
+                self.assertEqual(self.request(server, 'POST', 'api/review-policy', {**request, 'expected_revision': 'obsolete'}, credential)[0], 409)
+                self.assertEqual(self.registry.get('fixture'), before)
+                status, observed = self.request(server, 'POST', 'api/review-policy', request, credential)
+                self.assertEqual(status, 200, observed)
+                self.assertEqual(observed['policy'], revised)
+                self.assertNotEqual(observed['revision'], active['revision'])
+                self.assertEqual(self.request(server, 'POST', 'api/review-policy', request, credential)[0], 409)
+                after = self.registry.get('fixture')
+                self.assertEqual(after['configuration'], before['configuration'])
+                self.assertEqual(after['grants'], before['grants'])
+                self.assertEqual(len(after['review_policy_revisions']), 1)
+                status, snapshot_after = self.request(server, 'GET', 'api/read', credential=credential)
+                self.assertEqual(status, 200)
+                self.assertEqual(snapshot_after['values']['review_policy'], snapshot['values']['review_policy'])
+                self.assertEqual(snapshot_after['active_review_policies'][0]['policy'], revised)

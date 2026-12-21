@@ -25,9 +25,32 @@ class CardAppearanceRecoveryTests(Fixture, unittest.TestCase):
         finally:
             temporary.rename(path)
 
+    def verified_navigation(self, root, service, route, snapshot, identifier, status):
+        from flightcheck_cli import settings
+        worker_origin = urlsplit(route).scheme + "://" + urlsplit(route).netloc
+        service.authority.register(identifier, "http://127.0.0.1:49001",
+                                   "http://127.0.0.1:49001/fixed-opener", time.time() + 300,
+                                   entry_origin=worker_origin)
+        lease_only = status()
+        self.assertTrue(lease_only["browser_settings_enabled"])
+        self.assertNotIn("browser_settings_url", lease_only)
+        self.assertIn("settings_unavailable_reason", lease_only)
+        self.assertEqual(lease_only["card_appearance"]["colors"]["canvas"], "#eff1f5")
+        # Use the normal publisher integration, which starts a real project
+        # listener with a verified private endpoint and registers its origin.
+        prepared = settings.prepare_card_settings(root, snapshot.parent, "local", route)
+        self.assertEqual(prepared["status"], "available")
+        endpoint = json.loads((settings.tx.directory(root) / "settings/endpoint.json").read_bytes())
+        observed = status()
+        self.assertTrue(observed["browser_settings_enabled"])
+        self.assertEqual(observed["browser_settings_url"],
+                         "http://127.0.0.1:" + str(endpoint["port"]) + endpoint["route"])
+        self.assertNotIn("settings_unavailable_reason", observed)
+        return observed
+
     def test_http_retains_committed_theme_when_preference_is_unknown(self):
         self.write_palette("#112233", "#eeeeee")
-        with self.config_fixture() as (_, root, engine, _, _, _), self.listener() as (route, snapshot):
+        with self.config_fixture(runtime_cleanup=True) as (_, root, engine, _, _, _), self.listener() as (route, snapshot):
             service = self.service(engine, root)
             self.save(service, {"card_theme": "catppuccin-latte"})
             route_path = snapshot.with_name("reply-route.json")
@@ -81,12 +104,9 @@ class CardAppearanceRecoveryTests(Fixture, unittest.TestCase):
             # Confirm a valid route can see its legitimate existing Settings
             # connection before trying malformed and mismatched route metadata.
             authority = service.authority
-            worker_origin = urlsplit(route).scheme + "://" + urlsplit(route).netloc
-            authority.register("fixture-editing", "http://127.0.0.1:49001",
-                               "http://127.0.0.1:49001/fixed-opener", time.time() + 300,
-                               entry_origin=worker_origin)
-            self.assertTrue(status()["browser_settings_enabled"])
-            self.assertIn("browser_settings_url", status())
+            connected = self.verified_navigation(root, service, route, snapshot, "fixture-editing", status)
+            self.assertTrue(connected["browser_settings_enabled"])
+            self.assertIn("browser_settings_url", connected)
 
             # Existing wrong or unreadable routes are different from no route.
             original_route = route_path.read_bytes()
@@ -155,7 +175,7 @@ class CardAppearanceRecoveryTests(Fixture, unittest.TestCase):
 
     def test_http_stays_unknown_when_observed_project_config_directory_disappears(self):
         self.write_palette("#112233", "#eeeeee")
-        with self.config_fixture() as (_, root, engine, _, _, _), self.listener() as (route, snapshot):
+        with self.config_fixture(runtime_cleanup=True) as (_, root, engine, _, _, _), self.listener() as (route, snapshot):
             service = self.service(engine, root)
             self.save(service, {"card_theme": "catppuccin-latte"})
             route_path = snapshot.with_name("reply-route.json")
@@ -167,12 +187,7 @@ class CardAppearanceRecoveryTests(Fixture, unittest.TestCase):
             self.assertEqual(status()["card_appearance"]["colors"]["canvas"], "#112233",
                              "Never-bound standalone follows its system")
             route_path.write_text(json.dumps(bound))
-            authority = service.authority
-            worker_origin = urlsplit(route).scheme + "://" + urlsplit(route).netloc
-            authority.register("fixture-directory-outage", "http://127.0.0.1:49001",
-                               "http://127.0.0.1:49001/fixed-opener", time.time() + 300,
-                               entry_origin=worker_origin)
-            prior = status()
+            prior = self.verified_navigation(root, service, route, snapshot, "fixture-directory-outage", status)
             self.assertEqual(prior["card_appearance"]["colors"]["canvas"], "#eff1f5")
             self.assertTrue(prior["browser_settings_enabled"])
             self.assertIn("browser_settings_url", prior)

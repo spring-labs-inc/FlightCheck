@@ -37,6 +37,7 @@ class SettingsAuthorizationUIEventsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(json.loads(result.stdout)["passed"])
 
+    def test_active_policy_scopes_and_owner_confirmation(self): self.run_case("active-review-policy")
     def test_policy_default_has_one_enabled_checkbox(self): self.run_case("policy-default")
     def test_private_bootstrap_requires_confirmation(self): self.run_case("bootstrap")
     def test_renewal_preserves_original_form_and_policy_draft(self): self.run_case("renewal")

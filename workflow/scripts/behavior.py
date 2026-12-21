@@ -38,6 +38,11 @@ def case_spec(case, criteria, independent=False, field="case"):
 def acceptance_cases(task, root=None):
     from proof import effective_review_policy
     detailed = effective_review_policy(task, root)["detailed_evidence"]
+    if root is not None and (root / "acceptance-contract.json").exists():
+        from project_config import normalize_review_policy
+        # Enabling optional collection after Plan does not retroactively invent
+        # mandatory case definitions for an originally lightweight contract.
+        detailed = detailed and normalize_review_policy(read(root / "acceptance-contract.json").get("review_policy"))["detailed_evidence"]
     known = {item["id"] for item in task["acceptance"]}
     gates = {gate["id"]: gate for gate in task["gates"]}
     result, seen = [], set()

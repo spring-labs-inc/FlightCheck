@@ -65,7 +65,7 @@ def checkout_details(checkout, task=None, binding=None, current=None):
         sys.path.insert(0, str(helpers))
         from flight_associations import Registry
         from checkout_guard import default_registry, observe
-        from project_config import captured_review_policy
+        from project_config import captured_review_policy, review_policy_state
         registry = Registry(binding["registry"]) if binding else default_registry(checkout)
         records = registry.read()["records"]
         record = registry.get(binding["flight"]) if binding else next((row for row in records if row["card"] == task), None)
@@ -94,6 +94,8 @@ def checkout_details(checkout, task=None, binding=None, current=None):
                              "branch":actual["branch"], "commit":actual["commit"], "host":actual["execution_host"]}
             if "configuration" in record:
                 policy["review_policy"] = review_policy(captured_review_policy(record))
+                if record.get("review_policy_revisions"):
+                    policy["review_policy_revision"] = review_policy_state(record)["revision"]
         elif binding:
             raise ValueError("Selected flight identity is missing")
     except (OSError, ValueError, KeyError, TypeError, StopIteration, ImportError, subprocess.SubprocessError):
@@ -441,7 +443,10 @@ def show_card(checkout, state, args):
         details.pop("worktree", None)
         binding = details.pop("checkout_binding", None)
         identity = checkout_details(checkout, args.task, binding, current)
-        if "review_policy" in identity and "review_policy" in details and details["review_policy"] != identity["review_policy"]:
+        if "review_policy_revision" in details and details["review_policy_revision"] != identity.get("review_policy_revision"):
+            raise ValueError("Card review policy revision does not match the verified flight")
+        if ("review_policy" in identity and "review_policy" in details and details["review_policy"] != identity["review_policy"]
+                and not identity.get("review_policy_revision")):
             raise ValueError("Card review policy does not match the captured flight")
         details.update(identity)
         if retained is not None and (details["execution"]["state"] != "verified"
@@ -476,7 +481,8 @@ def show_card(checkout, state, args):
                 else:
                     if retained is not None and candidate(checkout) != current:
                         raise ValueError("Checkout changed during card preparation; prepare the current candidate")
-                    publish_locked(snapshot, data, details, record_verdict=bool(args.verdict))
+                    publish_locked(snapshot, data, details, record_verdict=bool(args.verdict),
+                                   verified_policy_revision=identity.get("review_policy_revision"))
                     break
         if attempt + 1 == attempts or time.monotonic() >= limits[0]:
             raise conflict

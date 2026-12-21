@@ -660,12 +660,13 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                                             for key in LINK_SOURCE_FIELDS)
     if prepared_candidate != current_candidate or not same_source:
         prepared = None
-    execution = policy = None
+    execution = policy = policy_revision = None
     if value is not None:
         try:
             identity = maintainer.checkout_details(checkout, observed["task"], value.get("checkout_binding"), current_candidate)
             execution = normalize_details({"execution": identity["execution"]})["execution"]
             policy = identity.get("review_policy")
+            policy_revision = identity.get("review_policy_revision")
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             pass
     # Checkout verification can be slow. The final lock protects only the
@@ -688,7 +689,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
         config_changed = any(config.get(key) != observed.get(key) for key in
                              ("task", "checkout", "details_source", "source_value", "recovery"))
         publication_changed = any(data.get(key) != previous.get(key) for key in
-                                  ("candidate", *LINK_SOURCE_FIELDS, "work_links_notice", "execution", "review_policy"))
+                                  ("candidate", *LINK_SOURCE_FIELDS, "work_links_notice", "execution", "review_policy", "review_policy_revision"))
         if config_changed or publication_changed:
             return True
         candidate_changed = current_candidate != data["candidate"]
@@ -710,8 +711,11 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
                 # association, never a conflicting monitored details draft.
                 if policy is not None:
                     details.pop("review_policy", None)
-                    if policy != data.get("review_policy"):
+                    details.pop("review_policy_revision", None)
+                    if policy != data.get("review_policy") or policy_revision != data.get("review_policy_revision"):
                         details["review_policy"] = policy
+                        if policy_revision is not None:
+                            details["review_policy_revision"] = policy_revision
                 if execution is not None and execution != data.get("execution"):
                     # Refresh selected-flight identity without replacing source-owned
                     # legacy branch/worktree metadata during provider work.
@@ -754,7 +758,7 @@ def monitor_step(directory, token, *, now=None, probe=True, runtime=None, recove
         heartbeat = now - seconds(fresh["publisher_heartbeat_at"]) >= HEARTBEAT_SECONDS - 2
         if details or heartbeat or (candidate_changed and not awaiting_work):
             publish_locked(directory / "status.json", data, details, now=now, heartbeat=heartbeat, renew_owner=False,
-                           action=fresh.get("action"))
+                           action=fresh.get("action"), verified_policy_revision=policy_revision)
             maintainer.write_json(directory / "monitor.json", config)
         if legacy_applied and isinstance(metadata, LinkPreparation):
             metadata.acknowledge(prepared)

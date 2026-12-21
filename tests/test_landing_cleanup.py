@@ -54,7 +54,7 @@ runpy.run_path(argv[0], run_name='__main__')
 
 class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
     @contextlib.contextmanager
-    def landing_world(self, *, retention=False, legacy_merge=False, native=False, dependent=False):
+    def landing_world(self, *, retention=False, legacy_merge=False, native=False, dependent=False, code_only=False):
         with self.fixture():
             self.life = self.feature("flight_lifecycle")
             self.prepare_base()
@@ -77,7 +77,8 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                 }
             # These landing and cleanup witnesses exercise the independently reviewed route.
             config = {"checkout_policy": self.checkout_policy, "cleanup_policy": cleanup,
-                      "review_policy": {"code_review": True, "detailed_evidence": True, "evidence_review": True}}
+                      "review_policy": {"code_review": True, "detailed_evidence": not code_only,
+                                        "evidence_review": not code_only}}
             self.configure(self.root, **config)
             pin = self.base
             dependency = None
@@ -175,6 +176,220 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
 
     def record_landing(self, decision, **kwargs):
         return self.life.record_landing(self.root, self.registry, "fixture", decision, **kwargs)
+
+    def final_code_validation(self, *, reuse_early=False):
+        """Actual recorder, read-only fixture probe and terminal CODE handoff in this flight."""
+        fixture = governing_witness.GoverningEvidenceTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.checkout = self.source
+        record = self.registry.get("fixture")
+        fixture.evidence = Path(record["configuration"]["values"]["evidence_dir"])
+        fixture.evidence.mkdir(mode=0o700, exist_ok=True)
+        fixture.task_path = fixture.evidence / "task.json"
+        (fixture.evidence / "candidate.diff").write_text(self.git(self.source, "diff", self.base, self.head))
+        fixture.env = dict(self.env, FLIGHTCHECK_REGISTRY=str(self.registry.directory), FLIGHTCHECK_FLIGHT="fixture")
+        fixture.gates.pop("b")
+        gate = fixture.gates["a"]
+        gate["owner"] = "controller"
+        gate["request"].update(command=["git", "rev-parse", "HEAD"],
+                               fingerprint_command=["git", "rev-parse", "HEAD"])
+        fixture.task.update(candidate=self.head, saved_candidate=self.head, governing_evidence=False,
+                            gates=[gate], acceptance=fixture.task["acceptance"][:1],
+                            review_policy={"code_review": True, "detailed_evidence": False, "evidence_review": False},
+                            early_code_decision={"candidate": self.head, "required": reuse_early,
+                                                 "reason": "Fixture requires complete CODE assessment."},
+                            checkout_binding={"registry": str(self.registry.directory), "flight": "fixture"})
+        fixture.handoff("preflight")
+        receipt = fixture.run_gate("a")
+        mode, target, phase = ("code-review", "code", "code") if reuse_early else ("final-code-review", "final", "final")
+        _, pending = fixture.handoff(mode, expected=1)
+        code = pending["code_evidence"]
+        paths = [row["path"] for row in code["access_manifest"]["files"]]
+        observed = subprocess.run([sys.executable, "-B", "-c", governing_witness.READ_ONLY_PROBE,
+                                   str(self.source), ""], input=json.dumps(paths), capture_output=True,
+                                  text=True, check=True, timeout=15)
+        reads = json.loads(observed.stdout)
+        self.assertEqual(reads, [dict(row, readable=True) for row in code["access_manifest"]["files"]])
+        access = {"manifest_sha256": code["access_manifest_sha256"], "session": "fixture-final-code",
+                  "boundary": governing_witness.BOUNDARY, "files": reads}
+        (fixture.evidence / code["access_report"]).write_text(json.dumps(access))
+        fixture.task["reviewer_access"] = {"session": access["session"], "boundary": access["boundary"]}
+        _, ready = fixture.handoff(mode)
+        if reuse_early:
+            self.assertNotEqual(ready["action"], "blocked")
+        else:
+            self.assertTrue(ready["ready_for_review"])
+        _, admitted = fixture.handoff("review-admit", "--target", target)
+        native = fixture.evidence / "final-code-native.json"
+        native.write_text(json.dumps({"candidate": self.head, "role": "CODE", "phase": phase,
+            "admission_id": admitted["admission_id"], "decision_basis_sha256": ready["code_evidence"]["decision_basis_sha256"],
+            "verdict": "APPROVE", "coverage": "Inspected the actual native gate.",
+            "challenge": "Considered stale checkout and changed gate input.",
+            "criteria": [{"id": "a", "sufficient": True, "reason": "Observed the native gate."}],
+            "case_assessments": [], "findings": [], "test_requests": [], "withdrawals": []}))
+        if reuse_early:
+            fixture.handoff("requests", "--review", str(native))
+            _, terminal = fixture.handoff("final-code-review")
+            self.assertTrue(terminal["reusable_early_code"])
+        _, validation = fixture.handoff("verdict", "--review", str(native))
+        self.assertTrue(validation["ready_for_approval"], validation)
+        return fixture, receipt, validation
+
+    def test_final_code_landing_grant_preserves_native_proof(self):
+        for cleanup in (False, True):
+            with self.subTest(cleanup=cleanup), self.landing_world(code_only=True):
+                fixture, receipt, validation = self.final_code_validation()
+                original = receipt.read_bytes()
+                decision = self.decision(cleanup=cleanup)
+                self.record_landing(decision, validation=validation)
+                _, ready = fixture.handoff("final-code-review", expected=None)
+                self.assertTrue(ready["ready_for_review"], ready["blockers"])
+                self.assertEqual(ready["checks"][0]["status"], "passed")
+                self.assertEqual(ready["code_evidence"]["decision_basis_sha256"],
+                                 validation["final_code_binding"]["basis_sha256"])
+                self.assertEqual(receipt.read_bytes(), original)
+                self.assertTrue(self.record_landing(decision, validation=validation)["idempotent"])
+                self.assertEqual(self.prepare(validation)["status"], "prepared")
+
+    def test_reconcile_legacy_final_code_land_grant_preserves_exact_pr(self):
+        with self.landing_world(code_only=True):
+            fixture, receipt, validation = self.final_code_validation()
+            original = receipt.read_bytes()
+            decision = self.decision(cleanup=False)
+            self.record_landing(decision, validation=validation)
+            state = self.registry.read()
+            legacy = self.registry.get("fixture")
+            # Reproduce the actual pre-fix record shape, without changing its genuine grant.
+            legacy["landing"].pop("evidence_grant_projection", None)
+            self.registry.save(legacy, expected_revision=state["revision"])
+            _, stale = fixture.handoff("final-code-review", expected=1)
+            self.assertEqual(stale["checks"][0]["reason"], "receipt checkout execution identity changed")
+            with self.assertRaisesRegex(ValueError, "Final CODE verdict changed"):
+                self.prepare(validation)
+            before = self.registry.get("fixture")
+
+            def reconcile(owner=decision, proof=validation, pr=181, policy=None):
+                return self.life.reconcile_landing_projection(self.root, self.registry, "fixture",
+                                                              owner, proof, pull_request=pr, policy=policy)
+
+            for owner, proof, pr in ((dict(decision, reference="Unrecorded owner decision"), validation, 181),
+                                     (decision, dict(validation, ready_for_approval=False), 181),
+                                     (decision, validation, 182)):
+                with self.assertRaises(ValueError):
+                    reconcile(owner, proof, pr)
+                self.assertEqual(self.registry.get("fixture"), before)
+            # The accepted native handoff observed the fixture's actual provider.
+            # A synthetic policy with different provenance must not restore its identity.
+            with self.assertRaisesRegex(ValueError, "No unique projection"):
+                reconcile(policy=self.policy)
+            self.assertEqual(self.registry.get("fixture"), before)
+            native = fixture.evidence / validation["final_code_binding"]["review"]
+            saved = native.read_bytes()
+            native.write_bytes(saved + b"\n")
+            try:
+                with self.assertRaises(ValueError):
+                    reconcile()
+                self.assertEqual(self.registry.get("fixture"), before)
+            finally:
+                native.write_bytes(saved)
+            self.assertEqual(reconcile()["status"], "reconciled")
+            after = self.registry.get("fixture")
+            self.assertEqual(after["landing"]["decisions"], before["landing"]["decisions"])
+            self.assertEqual(after["grants"], before["grants"])
+            self.assertEqual(after["pull_requests"], [181])
+            self.assertEqual(reconcile()["status"], "already_reconciled")
+            self.assertEqual(self.registry.get("fixture"), after)
+            _, ready = fixture.handoff("final-code-review")
+            self.assertEqual(ready["code_evidence"]["decision_basis_sha256"],
+                             validation["final_code_binding"]["basis_sha256"])
+            self.assertEqual(receipt.read_bytes(), original)
+            self.assertEqual(self.prepare(validation)["status"], "prepared")
+
+    def test_reconcile_legacy_final_code_rejects_incomplete_inventory(self):
+        with self.landing_world(code_only=True):
+            fixture, receipt, validation = self.final_code_validation()
+            decision = self.decision(cleanup=False)
+            self.record_landing(decision, validation=validation)
+            state = self.registry.read()
+            legacy = self.registry.get("fixture")
+            legacy["landing"].pop("evidence_grant_projection")
+            self.registry.save(legacy, expected_revision=state["revision"])
+            before = self.registry.get("fixture")
+            report_path = fixture.evidence / "reviewer-code-final-access.json"
+            output = receipt.parent / "output.log"
+            original_report, original_output = report_path.read_bytes(), output.read_bytes()
+            report = json.loads(original_report)
+            relative = str(output)
+            self.assertIn(relative, [row["path"] for row in report["files"]])
+            report["files"] = [row for row in report["files"] if row["path"] != relative]
+            manifest = {"candidate": validation["candidate"], "target": "final",
+                        "decision_basis_sha256": validation["final_code_binding"]["basis_sha256"],
+                        "files": [{"path": row["path"], "sha256": row["sha256"]} for row in report["files"]]}
+            report["manifest_sha256"] = self.feature("proof").content_hash(manifest)
+            report_path.write_text(json.dumps(report))
+            output.write_bytes(original_output + b"changed omitted output\n")
+            try:
+                with self.assertRaises(ValueError):
+                    self.life.reconcile_landing_projection(self.root, self.registry, "fixture", decision,
+                                                          validation, pull_request=181)
+                self.assertEqual(self.registry.get("fixture"), before)
+            finally:
+                report_path.write_bytes(original_report)
+                output.write_bytes(original_output)
+            self.assertEqual(self.life.reconcile_landing_projection(self.root, self.registry, "fixture", decision,
+                                                                   validation, pull_request=181)["status"], "reconciled")
+            self.assertEqual(self.prepare(validation)["status"], "prepared")
+
+    def test_reconcile_legacy_complete_early_code_reuse(self):
+        with self.landing_world(code_only=True):
+            fixture, receipt, validation = self.final_code_validation(reuse_early=True)
+            decision = self.decision(cleanup=False)
+            self.record_landing(decision, validation=validation)
+            state = self.registry.read()
+            legacy = self.registry.get("fixture")
+            legacy["landing"].pop("evidence_grant_projection")
+            self.registry.save(legacy, expected_revision=state["revision"])
+            before = self.registry.get("fixture")
+            def reconcile():
+                return self.life.reconcile_landing_projection(self.root, self.registry, "fixture", decision,
+                                                              validation, pull_request=181)
+            output = receipt.parent / "output.log"
+            original = output.read_bytes()
+            output.write_bytes(original + b"changed output\n")
+            try:
+                with self.assertRaises(ValueError):
+                    reconcile()
+                self.assertEqual(self.registry.get("fixture"), before)
+            finally:
+                output.write_bytes(original)
+            self.assertEqual(reconcile()["status"], "reconciled")
+            after = self.registry.get("fixture")
+            self.assertEqual(after["landing"]["decisions"], before["landing"]["decisions"])
+            self.assertEqual(after["grants"], before["grants"])
+            self.assertEqual(reconcile()["status"], "already_reconciled")
+            self.assertEqual(self.prepare(validation)["status"], "prepared")
+
+    def test_review_policy_revision_invalidates_same_boolean_policy_verdict(self):
+        with self.landing_world():
+            original = self.registry.get("fixture")
+            validation = self.validation()
+            model = self.feature("project_config")
+            state = model.review_policy_state(original)
+            record = copy.deepcopy(original)
+            record["review_policy_revisions"] = []
+            prior = state
+            for policy in (dict(state["policy"], code_review=False), state["policy"]):
+                reference = "Fixture owner explicitly revises review policy"
+                token = model.review_revision_token(prior["revision"], policy, reference)
+                record["review_policy_revisions"].append({"from_revision": prior["revision"],
+                    "revision": token, "before": prior["policy"], "policy": policy, "reference": reference})
+                prior = {"revision": token, "policy": policy}
+            self.assertEqual(model.captured_review_policy(record), state["policy"])
+            self.assertNotEqual(prior["revision"], state["revision"])
+            validation["review_policy"] = state["policy"]
+            with self.assertRaisesRegex(self.life.LifecycleError, "current review policy revision"):
+                self.life._landing_validation(self.registry, record, validation)
 
     def prepare(self, validation=None):
         return self.life.prepare_landing(self.root, self.registry, "fixture", pull_request=181,

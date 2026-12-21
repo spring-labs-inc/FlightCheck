@@ -11,7 +11,8 @@ async function run() {
  for (const bad of ['https://example.invalid/project/a/settings/','http://127.0.0.1:49189/project/a/settings/#cap=private','http://127.0.0.1:49189/task/a/settings/']) {
   h.queue.push({data:snapshot({browser_settings_enabled:true,browser_settings_url:bad})});await h.advance(5000);assert.equal(h.byId('settings-navigation').hidden,true);
  }
- h.queue.push({data:snapshot()});await h.advance(5000);assert.equal(h.byId('settings-link').href,'settings/');assert.equal(h.byId('settings-navigation').hidden,false);
+ h.queue.push({data:snapshot()});await h.advance(5000);assert.equal(h.byId('settings-link').hidden,true);assert.equal(h.byId('settings-navigation').hidden,true);
+ h.queue.push({data:snapshot({browser_settings_enabled:false,settings_unavailable_reason:'Reconnect trusted Settings.'})});await h.advance(5000);assert.equal(h.byId('settings-navigation').hidden,false);assert.equal(h.byId('settings-unavailable').textContent,'Reconnect trusted Settings.');
  h.queue.push({disconnect:true});await h.advance(5000);assert.equal(h.byId('settings-navigation').hidden,true);
  process.stdout.write(JSON.stringify({passed:true,contract:'settings-navigation-policy-persistent-origin'}));
 }

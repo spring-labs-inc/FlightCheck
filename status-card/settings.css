@@ -64,3 +64,8 @@
 .settings-card .settings-actions { align-items: center; }
 .settings-card form[inert] { opacity: .75; }
 @media (pointer: coarse) { .settings-card button, .settings-card input:not([type="checkbox"]), .settings-card select { min-height: 44px; } }
+
+.review-scope { display: flex; flex-wrap: wrap; gap: 12px; margin: 11px 0 8px; }
+.review-scope label { display: flex; align-items: center; gap: 5px; }
+.review-policy-diff { width: 100%; border-collapse: collapse; margin: 8px 0; text-align: left; }
+.review-policy-diff th, .review-policy-diff td { padding: 6px 4px; border-bottom: 1px solid var(--frame); }

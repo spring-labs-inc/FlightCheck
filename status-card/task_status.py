@@ -108,24 +108,30 @@ def evidence_identity(data):
     basis = {key: data.get(key) for key in fields}
     if "review_policy" in data and not all(data["review_policy"].values()):
         basis["review_policy"] = data["review_policy"]
+    if data.get("review_policy_revision"):
+        basis["review_policy_revision"] = data["review_policy_revision"]
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
 def disposition_matches_policy(data, verdict):
     policy = data.get("review_policy")
-    if policy is None or policy["evidence_review"]:
+    if policy is None:
         return verdict in REVIEW_VERDICTS
-    if verdict != CHECKS_PASSED:
+    independent = policy["evidence_review"] or policy["code_review"]
+    if independent and verdict not in REVIEW_VERDICTS:
+        return False
+    if independent and verdict == "REVISE":
+        return True
+    if not independent and verdict != CHECKS_PASSED:
         return False
     stages = data.get("stages", {})
-    if stages.get("Skeptical Evidence Review") != "skipped" or any(
+    if not independent and (stages.get("Skeptical Evidence Review") not in ("skipped", "completed") or any(
         stages.get(name) not in ("completed", "skipped")
         for name in STAGE_NAMES if name not in ("Final Verdict", "PR & Merge")
-    ):
+    )):
         return False
-    # A current success without final review still needs each planned check's
-    # actual current pass. Pending, failed, interrupted and stale observations
-    # cannot be hidden behind a success label.
+    # Any successful current outcome needs each planned check's actual pass.
+    # A current REVISE can express a real independent blocking judgment.
     rows = {row["name"]: row for row in data.get("checks", [])
             if row["candidate"] == data["candidate"] and not row["stale"]}
     return bool(data.get("check_plan")) and all(name in rows and rows[name]["state"] == "passed"
@@ -214,7 +220,7 @@ def chat_status(data, url, phase):
 
 
 def publish_locked(path, data, details, record_verdict=False, *, now=None, heartbeat=False,
-                   renew_owner=True, activities=None, lifecycle=None, action=None):
+                   renew_owner=True, activities=None, lifecycle=None, action=None, verified_policy_revision=None):
     """Publish while the caller holds the task's shared card.lock."""
     parent = path.parent
     if parent.stat().st_uid != os.geteuid() or parent.stat().st_mode & 0o077:
@@ -222,7 +228,7 @@ def publish_locked(path, data, details, record_verdict=False, *, now=None, heart
     previous = read_task(path) if path.exists() else {}
     if previous and previous["task"] != data["task"]:
         raise ValueError("A snapshot belongs to one task")
-    data.update(update_details(previous, details, data["candidate"]))
+    data.update(update_details(previous, details, data["candidate"], verified_policy_revision))
     if record_verdict:
         data["verdict_evidence"] = evidence_identity(data)
     if activities is None:

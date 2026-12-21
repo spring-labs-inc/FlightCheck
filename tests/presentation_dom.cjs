@@ -103,8 +103,9 @@ const run=async()=>{
   assert.equal(h.byId('stages').children.length,9);const skipped=h.byId('stages').children.find(x=>x.dataset.state==='skipped');assert.ok(skipped);assert.ok(all(skipped,'span').some(node=>node.className==='visually-hidden'&&node.textContent===' (skipped)'));assert.match(css,/text-overflow:\s*ellipsis/);assert.match(css,/white-space:\s*nowrap/);assert.match(css,/columns:\s*2/);
   const reviewPolicy={code_review:false,detailed_evidence:false,evidence_review:false};
   const disposition={...initial,review_policy:reviewPolicy,verdict:'CHECKS_PASSED',verdict_candidate:candidate,stages:Object.fromEntries(order.map(k=>[k,k.endsWith('Review')?'skipped':k==='Final Verdict'?'current':k==='PR & Merge'?'pending':'completed']))};
-  await update(disposition);assert.equal(h.byId('verdict-label').textContent,'Recorded disposition');assert.equal(h.byId('verdict').textContent,'Checks passed · EVIDENCE review skipped');assert.match(h.byId('review-policy').textContent,/Detailed evidence collection off/);
+  await update(disposition);assert.equal(h.byId('verdict-label').textContent,'Recorded Verdict');assert.equal(h.byId('verdict').textContent,'CHECKS PASSED');assert.equal(h.byId('review-policy'),null);
   await update({...disposition,verdict:'APPROVE'});assert.equal(h.byId('verdict').textContent,'Pending');
+  const codeOnly={...disposition,review_policy:{code_review:true,detailed_evidence:false,evidence_review:false},verdict:'APPROVE_WITH_NITS'};await update(codeOnly);assert.equal(h.byId('verdict').textContent,'APPROVE_WITH_NITS');await update({...codeOnly,verdict:'CHECKS_PASSED'});assert.equal(h.byId('verdict').textContent,'Pending');
  }else if(mode==='appearance'){
   const root=all(h.document,'html')[0], colors={};
   root.style.setProperty=(key,value)=>{colors[key]=value};root.style.removeProperty=key=>{delete colors[key]};h.document.documentElement=root;

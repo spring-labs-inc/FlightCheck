@@ -99,7 +99,7 @@ class InstallationTests(unittest.TestCase):
         self.assertNotIn(".flightcheck/.flightcheck/", setup_guide)
         state = json.loads((self.target / ".flightcheck/installation.json").read_text())
         self.assertEqual(state["source"]["revision"], self.git(self.source, "rev-parse", "HEAD"))
-        for name in ("capture_check", "handoff", "proof", "recovery", "behavior", "disposition"):
+        for name in ("capture_check", "handoff", "proof", "recovery", "behavior", "disposition", "flight_metrics"):
             self.assertEqual((self.target / (".flightcheck/scripts/" + name + ".py")).read_bytes(),
                              (self.source / ("workflow/scripts/" + name + ".py")).read_bytes())
         for name in ("serve.py", "task_status.py", "maintainer.py", "task_details.py", "task.js", "task.html", "card.css"):

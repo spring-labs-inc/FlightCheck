@@ -73,11 +73,12 @@ python3 -B setup/install.py lifecycle prepare-landing --checkout "$control" \
 ```
 
 Prepare from the current `handoff.py verdict` output for the clean, committed
-source in the recorded worker when EVIDENCE review is enabled. When that review
-is disabled by the flight's captured policy, use the current ready `handoff.py
-disposition` output instead (same `--validation` argument). `CHECKS_PASSED`
-records current required checks and applicable CODE obligations; it is not a
-review verdict. The helper revalidates the applicable outcome before preparation. When recording a decision at the landing gate,
+source in the recorded worker when either independent reviewer is enabled.
+When EVIDENCE review is enabled, its verdict is final. With CODE enabled and
+EVIDENCE disabled, the independent final CODE verdict is required. When both
+reviewers are disabled, use the current ready `handoff.py disposition` output
+(same `--validation` argument). `CHECKS_PASSED` records current required checks
+and obligations; it carries no independent reviewer judgment. The helper revalidates the applicable outcome before preparation. When recording a decision at the landing gate,
 also pass that validation to `record-landing`. That decision's grants bind
 the accepted candidate. The candidate-specific approval for
 `APPROVE_WITH_OBSERVATIONS` remains part of verdict validation. If the candidate
@@ -86,6 +87,31 @@ decision with the current validation and the original artifact scope, then
 prepare again. The Registry retains the old preparation. If the merge completes
 during that handoff, closeout uses the approved preparation matching the actual
 merged head. Once verified, that preparation and lease stay fixed.
+
+### Reconcile an already-recorded CODE-only Land decision
+
+An older final CODE landing record may have the exact owner delivery grant but
+lack its evidence-neutral grant projection. This changes checkout execution
+identity even though the approved source and qualification inputs did not change.
+For one active, unprepared CODE-only Land decision with detailed collection and
+EVIDENCE review disabled, use stable same-clone control and the original private
+owner decision and accepted full final CODE validation:
+
+```sh
+python3 -B setup/install.py lifecycle reconcile-landing-projection --checkout "$control" \
+  --registry "$registry" --flight "$flight" --pr "$pr" --decision "$original_decision" \
+  --validation "$original_validated_verdict"
+```
+
+The helper verifies the exact recorded grant and open PR, original native judgment,
+the exact original clean checkout, and the original pre-grant execution identity.
+It reobserves the complete final CODE decision basis through the normal verifier,
+including required receipt bytes and reviewer access, before publishing the
+matching evidence-grant projection. This also supports a verified complete early
+CODE judgment reused by the final handoff. The owner's decision and grants stay
+intact, and an exact retry is idempotent. Reconcile while the original candidate
+is still current. Qualify subsequent source changes and record their authorized
+landing decision before preparing the same PR. Cleanup requires its own authority.
 
 Verify required CI and protections, then merge with the prepared head as the
 exact subject. For GitHub CLI use `gh pr merge "$pr" --match-head-commit "$head"`

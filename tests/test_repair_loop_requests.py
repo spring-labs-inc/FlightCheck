@@ -181,12 +181,20 @@ finally:
         observed['output'] = result.stdout + result.stderr
         return observed
 
+    def assert_retained_process_review(self, review):
+        raw = review.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        self.assertEqual((self.evidence / 'reviews' / (sha + '.json')).read_bytes(), raw)
+        finding = json.loads(raw)['findings'][0]
+        process = json.loads((self.evidence / 'process-findings.json').read_text())[finding['id']]
+        self.assertEqual(process['review_sha256'], sha)
+        self.assertEqual(process['spec'], finding)
+
     def test_access_copy_guard_before_retention(self):
-        retained, raw, review = self.copy_fixture()
-        initial = copy.deepcopy(self.task)
         for existing in (False, True):
             with self.subTest(existing=existing):
-                self.task = copy.deepcopy(initial)
+                self.setUp()
+                retained, raw, review = self.copy_fixture()
                 if existing:
                     retained.write_bytes(raw)
                 observed = self.injected_copy_verdict(review, retained, 'guard')
@@ -194,32 +202,39 @@ finally:
                 self.assertEqual(observed['attempts'], [], 'The guard must run before even staging the copy')
                 self.assertNotIn('review_checkpoint', self.task)
                 self.assertEqual(retained.read_bytes() if retained.exists() else None, raw if existing else None)
+                self.assert_retained_process_review(review)
 
     def test_access_copy_atomic_interruption(self):
-        retained, raw, review = self.copy_fixture()
-        initial = copy.deepcopy(self.task)
         for mode in ('interrupt', 'write-failure', 'metadata-failure', 'publish-failure'):
             with self.subTest(mode=mode):
-                self.task = copy.deepcopy(initial)
+                # A valid REVISE records its process finding even if the
+                # checkpoint copy fails. Each trial needs its own current
+                # review basis and independent retained evidence.
+                self.setUp()
+                retained, raw, review = self.copy_fixture()
                 observed = self.injected_copy_verdict(review, retained, mode)
                 self.assertTrue(observed['injected'], observed)
                 self.assertTrue(observed['during'] and all(observed['during']), observed)
                 self.assertFalse(retained.exists(), 'An interrupted first publication must not leave a retained orphan')
                 self.assertEqual(list(retained.parent.glob('.access-*.tmp')), [])
                 self.assertNotIn('review_checkpoint', self.task)
-        # An uninterrupted control starts from its equivalent initial state;
-        # failed trials may legitimately retire earlier reuse.
-        self.task = copy.deepcopy(initial)
+                self.assert_retained_process_review(review)
+        # An uninterrupted control starts from an equivalent initial state.
+        self.setUp()
+        retained, raw, review = self.copy_fixture()
         self.handoff('verdict', 1, review)
         self.assertEqual(retained.read_bytes(), raw)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), self.task['review_checkpoint']['access']['sha256'])
         for mode in ('interrupt', 'write-failure', 'publish-failure'):
             with self.subTest(preexisting=mode):
-                self.task = copy.deepcopy(initial)
+                self.setUp()
+                retained, raw, review = self.copy_fixture()
+                retained.write_bytes(raw)
                 observed = self.injected_copy_verdict(review, retained, mode)
                 self.assertEqual(observed['attempts'], [], 'A complete identical copy needs no rewrite')
                 self.assertEqual(retained.read_bytes(), raw)
                 self.assertEqual(self.task['review_checkpoint']['access']['sha256'], hashlib.sha256(raw).hexdigest())
+                self.assert_retained_process_review(review)
 
     def test_access_copy_existing_bytes_preserved(self):
         retained, raw, review = self.copy_fixture()

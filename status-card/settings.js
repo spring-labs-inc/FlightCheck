@@ -74,9 +74,11 @@ function saveOwner(data) {
   if (!usableOwner(value)) throw new SettingsError("The trusted browser context does not match this project.", 403, "wrong_context");
   owner = value; try {localStorage.setItem(ownerKey(), JSON.stringify(value));} catch (_) {}
 }
+let activePolicyScope = false;
+let activePolicyBusy = false;
 function formState() {
-  const blocked = authLocked || saving || Boolean(checkingSave) || Boolean(pendingApply);
-  byId("save").disabled = blocked || Boolean(disableUpdate); byId("settings").inert = blocked;
+  const blocked = authLocked || saving || Boolean(checkingSave) || Boolean(pendingApply) || activePolicyBusy;
+  byId("save").disabled = blocked || Boolean(disableUpdate) || activePolicyScope; byId("settings").inert = blocked;
   byId("groups").inert = Boolean(disableUpdate); byId("advanced").inert = Boolean(disableUpdate);
   byId("save-reconciliation").hidden = !pendingApply;
   for (const id of ["enable-editing", "reconnect-editing", "check-connection", "confirm-editing"]) byId(id).disabled = authBusy;
@@ -100,7 +102,7 @@ function showAccess(mode, detail) {
   byId("enable-editing").hidden = true; byId("reconnect-editing").hidden = true; byId("check-connection").hidden = true;
   byId("enable-editing").disabled = authBusy; byId("reconnect-editing").disabled = authBusy; byId("check-connection").disabled = authBusy;
   let heading = "Editing is locked", text = "Confirm editing for " + projectLabel() + ".";
-  if (mode === "editing") {heading = "Editing enabled"; text = "Changes apply only when you select Save Changes.";}
+  if (mode === "editing") {heading = "Editing enabled"; text = "Changes apply only after you save or confirm them.";}
   else if (mode === "browser_settings_disabled") {heading = "Browser Settings is disabled"; text = "Settings is unavailable for everyone. Re-enable browser_settings_enabled in .flightcheck/project.json through the documented validated configuration-file procedure."; byId("settings").hidden = true; byId("recovery").hidden = true;}
   else if (mode === "browser_storage_unavailable") {heading = "Browser context storage unavailable"; text = "This browser cannot retain the trusted project context. Your draft is kept; editing cannot be reconnected in this profile.";}
   else if (mode === "wrong_project") {heading = "This connection belongs to another project"; text = "Your draft is kept. Return to Status and open Settings for the intended project.";}
@@ -231,26 +233,132 @@ function simple(parent, key, label, type = "text", choices) {
 }
 function checkbox(parent, key, label, value, inlineHelp = false) {return field(parent, key, label, value, "checkbox", undefined, inlineHelp);}
 function help(control, text) {byId("hint-" + control.dataset.key).textContent = text;}
-function renderReviewPolicy(workflow, policy) {
-  // An older, still-pinned Settings adapter must be upgraded before editing this policy.
+function renderReviewPolicy(workflow, policy, activePolicies = [], contributor = false) {
+  // An older, pinned adapter may expose defaults alone.
   if (!policy) return;
-  workflow.append(node("p", "Required project checks, basic test outcomes and workflow status are always retained. These settings apply to new flights. Active flights keep their captured requirements."));
-  const code = checkbox(workflow, "review-code_review", "Enable CODE review", policy.code_review, true);
-  help(code, "Run an independent code review when the workflow calls for it.");
-  const details = checkbox(workflow, "review-detailed_evidence", "Enable detailed evidence collection", policy.detailed_evidence, true);
-  help(details, "Collect detailed test and acceptance evidence for inspection.");
-  const evidence = checkbox(workflow, "review-evidence_review", "Enable EVIDENCE review", policy.evidence_review, true);
-  help(evidence, "Run an independent review of the code and collected evidence.");
-  function dependency() {
-    if (!details.checked) evidence.checked = false;
-    evidence.disabled = !details.checked;
+  const eligible = activePolicies.filter(row => row && typeof row.flight === "string" && typeof row.revision === "string" && row.policy);
+  const scopeGroup = node("div"); scopeGroup.className = "review-scope";
+  scopeGroup.setAttribute("role", "group"); scopeGroup.setAttribute("aria-label", "Review settings for");
+  const scopes = [], drafts = new Map();
+  const currentFlightName = flight => flight.replace(/^issue-(\d+)$/, "#$1");
+  function option(value, label) {
+    const wrapper = node("label"); const input = node("input"); input.type = "radio";
+    input.name = "review-policy-scope"; input.value = value; input.id = "review-scope-" + scopes.length;
+    wrapper.append(input, node("span", label)); scopeGroup.append(wrapper); scopes.push(input);
   }
-  details.addEventListener("change", dependency); dependency();
+  option("future", "Future flights");
+  for (const row of eligible) option(row.flight, "Active flight " + currentFlightName(row.flight));
+  if (eligible.length) workflow.append(scopeGroup);
+  const scopeDescription = node("p"); scopeDescription.className = "settings-hint"; workflow.append(scopeDescription);
+  const code = checkbox(workflow, "review-code_review", "Enable CODE review", policy.code_review, true);
+  help(code, "Independent code review when applicable.");
+  const details = checkbox(workflow, "review-detailed_evidence", "Enable detailed evidence collection", policy.detailed_evidence, true);
+  help(details, "Collect detailed acceptance witnesses and review inputs.");
+  const evidence = checkbox(workflow, "review-evidence_review", "Enable EVIDENCE review", policy.evidence_review, true);
+  help(evidence, "Independent review of code and evidence. Requires detailed collection.");
+  const protection = node("p", "Required checks, basic results and explicitly required proof are always retained. ");
+  const about = node("a", "About evidence and review settings"); about.href = "https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/settings.md#workflow";
+  about.target = "_blank"; about.rel = "noopener noreferrer"; protection.append(about); workflow.append(protection);
+  const actions = node("div"); actions.className = "settings-actions";
+  const apply = node("button", "Apply to active flight"); apply.type = "button"; apply.id = "apply-active-review-policy"; apply.className = "primary";
+  const cancel = node("button", "Cancel changes"); cancel.type = "button"; cancel.id = "cancel-active-review-policy";
+  actions.append(apply, cancel); workflow.append(actions);
+  const confirmation = node("section"); confirmation.className = "editing-access"; confirmation.id = "active-policy-confirmation";
+  const title = node("h3"); confirmation.append(title);
+  const identity = node("p"); identity.className = "settings-hint"; confirmation.append(identity);
+  const diff = node("table"); diff.className = "review-policy-diff"; confirmation.append(diff);
+  confirmation.append(node("p", "Changes apply at the next safe execution boundary. Running checks or reviews retain their original context and results. Existing evidence, required checks, and unresolved findings are retained."));
+  const confirmActions = node("div"); confirmActions.className = "settings-actions";
+  const confirm = node("button", "Confirm change"); confirm.type = "button"; confirm.id = "confirm-active-review-policy"; confirm.className = "primary";
+  const cancelConfirm = node("button", "Cancel"); cancelConfirm.type = "button"; cancelConfirm.id = "cancel-active-policy-confirmation";
+  confirmActions.append(confirm, cancelConfirm); confirmation.append(confirmActions); workflow.append(confirmation);
+  const feedback = node("p"); feedback.id = "active-policy-feedback"; feedback.setAttribute("role", "status"); workflow.append(feedback);
+  const check = node("button", "Check change status"); check.id = "check-active-policy-status"; check.type = "button"; check.hidden = true; workflow.append(check);
+  const pending = node("section"); pending.className = "editing-access"; pending.id = "active-policy-pending";
+  const pendingTitle = node("h3"), pendingSummary = node("p"); pending.append(pendingTitle, pendingSummary, node("p", "Waiting for the current execution boundary. The checkboxes show the effective policy.")); workflow.append(pending);
+  const names = {code_review: "CODE review", detailed_evidence: "Detailed evidence collection", evidence_review: "EVIDENCE review"};
+  let scope = "future", proposed, submitting = false, uncertain;
+  const record = () => eligible.find(row => row.flight === scope);
+  const values = () => ({code_review: code.checked, detailed_evidence: details.checked, evidence_review: details.checked && evidence.checked});
+  const initial = () => scope === "future" ? policy : record().policy;
+  const changed = () => !equal(values(), initial());
+  const display = value => value ? "On" : "Off";
+  const effectiveRevision = row => String(row.revision).slice(0, 12);
+  function updateControls() {
+    const row = record(), locked = submitting || Boolean(proposed) || Boolean(uncertain) || Boolean(row && (row.pending || row.editable === false));
+    if (!details.checked) evidence.checked = false;
+    code.disabled = details.disabled = locked;
+    evidence.disabled = locked || !details.checked;
+    for (const input of scopes) {input.checked = input.value === scope; input.disabled = submitting || Boolean(proposed) || Boolean(uncertain);}
+    actions.hidden = !row; apply.disabled = cancel.disabled = !row || locked || !changed();
+    confirmation.hidden = !proposed;
+    pending.hidden = !row?.pending;
+    check.hidden = !row?.pending && !uncertain;
+    check.disabled = submitting;
+    if (row?.pending) {
+      pendingTitle.textContent = "Policy revision " + String(row.pending.revision).slice(0,12) + " pending";
+      pendingSummary.textContent = Object.keys(names).map(key => names[key] + " " + display(row.pending.policy[key]).toLowerCase()).join(" · ");
+    }
+    scopeDescription.textContent = row ? projectLabel() + " · " + row.flight + " · Effective policy revision " + effectiveRevision(row) + (row.reason && !row.pending ? " · " + row.reason : "") : "Defaults for new " + (contributor ? "contributor" : "project") + " flights.";
+    // Require an explicit return to the project-default scope before a
+    // project Save, including when that form has unrelated unsaved fields.
+    activePolicyScope = Boolean(row); activePolicyBusy = submitting;
+    byId("save").hidden = Boolean(row);
+    byId("reload").hidden = Boolean(row);
+    formState();
+  }
+  function load() {
+    const row = record(); const value = row?.pending ? row.policy : drafts.get(scope) || initial();
+    code.checked = value.code_review; details.checked = value.detailed_evidence; evidence.checked = value.evidence_review;
+    updateControls();
+  }
+  for (const control of scopes) control.addEventListener("change", () => {
+    if (submitting || proposed || uncertain) return;
+    drafts.set(scope, values()); scope = control.value; feedback.textContent = ""; load();
+  });
+  for (const control of [code, details, evidence]) control.addEventListener("change", updateControls);
+  cancel.addEventListener("click", () => {drafts.delete(scope); feedback.textContent = ""; load();});
+  apply.addEventListener("click", () => {
+    if (!record() || !changed() || record().pending || record().editable === false || submitting || uncertain) return;
+    proposed = {flight: scope, expected_revision: record().revision, policy: values(), confirmed: true};
+    title.textContent = "Apply review settings to active flight " + currentFlightName(scope) + "?";
+    identity.textContent = projectLabel() + " · " + scope + " · Current policy revision " + effectiveRevision(record());
+    diff.replaceChildren();
+    const header = node("tr"); for (const text of ["Review setting", "Current", "Proposed"]) header.append(node("th", text)); diff.append(header);
+    for (const key of Object.keys(names)) {const row = node("tr"); for (const text of [names[key], display(record().policy[key]), display(proposed.policy[key])]) row.append(node("td", text)); diff.append(row);}
+    updateControls(); confirm.focus();
+  });
+  cancelConfirm.addEventListener("click", () => {if (submitting) return; proposed = undefined; updateControls(); apply.focus();});
+  function acceptState(state) {
+    const row = record(); if (!row || !state?.policy || typeof state.revision !== "string") throw new Error("Invalid policy state response");
+    Object.assign(row, state); drafts.delete(scope); proposed = undefined; uncertain = undefined;
+    feedback.textContent = row.pending ? "Change confirmed. Waiting for the safe execution boundary." : "Current review policy is now shown.";
+    load();
+  }
+  confirm.addEventListener("click", async () => {
+    if (!proposed || submitting || authLocked || saving || pendingApply) return;
+    submitting = true; confirm.disabled = cancelConfirm.disabled = true; updateControls();
+    try {acceptState(await api("review-policy", proposed));}
+    catch (error) {uncertain = proposed; proposed = undefined; feedback.textContent = error.message + " Check change status before making another request.";}
+    finally {submitting = false; confirm.disabled = cancelConfirm.disabled = false; updateControls();}
+  });
+  check.addEventListener("click", async () => {
+    if (submitting || authLocked) return;
+    submitting = true; updateControls();
+    try {
+      const fresh = await api("read"); const state = fresh.active_review_policies?.find(row => row.flight === scope);
+      if (!state) {feedback.textContent = "The flight is no longer available for policy changes. Reopen Settings from Status."; return;}
+      acceptState(state);
+    } catch (error) {feedback.textContent = error.message;}
+    finally {submitting = false; updateControls();}
+  });
+  load();
   readers.push(result => {
-    const value = {code_review: code.checked, detailed_evidence: details.checked, evidence_review: details.checked && evidence.checked};
-    if (Object.keys(value).some(key => value[key] !== policy[key])) result.review_policy = value;
+    const value = scope === "future" ? values() : drafts.get("future") || policy;
+    if (!equal(value, policy)) result.review_policy = value;
   });
 }
+
 function quote(argument) {return /^[A-Za-z0-9_./:=@%-]+$/.test(argument) ? argument : "'" + argument.replace(/'/g, "'\\''") + "'";}
 function commandText(command) {return command.map(quote).join(" ");}
 function commandArgs(text) {
@@ -512,13 +620,19 @@ function renderSync(parent, advanced) {
   });
 }
 function render(data) {
-  current = data; readers = []; labels = {}; friendlyStatuses = {};
+  current = data; readers = []; labels = {}; friendlyStatuses = {}; activePolicyScope = false; activePolicyBusy = false;
+  byId("save").hidden = false; byId("reload").hidden = false;
   authLocked = false;
   byId("recovery").hidden = data.status !== "recovery_required";
   if (data.status !== "configuration") {message(data.reason, data.status === "recovery_required"); byId("locked").hidden = data.status === "recovery_required"; byId("settings").hidden = true; return;}
-  if (data.authorization_scope !== "project") {byId("settings").hidden = true; byId("locked").hidden = false; message("Authorize project Settings to apply changes to current and future work."); return;}
+  if (!["project", "contributor"].includes(data.authorization_scope)) {byId("settings").hidden = true; byId("locked").hidden = false; message("Authorize project Settings to apply changes to current and future work."); return;}
   byId("locked").hidden = true; byId("settings").hidden = false; byId("groups").hidden = false; byId("groups").replaceChildren(); byId("advanced-fields").replaceChildren();
   const advanced = byId("advanced-fields");
+  byId("advanced").hidden = data.authorization_scope === "contributor";
+  if (data.authorization_scope === "contributor") {
+    renderReviewPolicy(section("Workflow"), data.values.review_policy, data.active_review_policies || [], true);
+    rememberContext(); showAccess("editing"); message("FlightCheck · Contributor settings"); return;
+  }
   const project = section("Project");
   const browserSettings = checkbox(project, "browser_settings_enabled", "Enable browser Settings", data.values.browser_settings_enabled !== false);
   help(browserSettings, "Turning this off disables Settings for everyone. Re-enable it in .flightcheck/project.json through the documented validated configuration-file procedure.");
@@ -535,7 +649,7 @@ function render(data) {
     help(theme, "System default follows a supported palette on the machine running FlightCheck. Default uses FlightCheck’s built-in dark appearance. Named themes stay selected across system changes.");
   }
   renderSync(section("Project board"), advanced);
-  const workflow = section("Workflow"); renderReviewPolicy(workflow, data.values.review_policy);
+  const workflow = section("Workflow"); renderReviewPolicy(workflow, data.values.review_policy, data.active_review_policies || []);
   const activation = checkbox(workflow, "activation", "Use FlightCheck by default for coding work", data.values.activation === "default-for-coding"); help(activation, "Leave off to opt in for each task.");
   readers.push(result => {const value = activation.checked ? "default-for-coding" : "opt-in"; if (value !== data.values.activation) result.activation = value;});
   renderChecks(workflow); simple(workflow, "preview", "UI preview instructions", "textarea");
@@ -591,7 +705,7 @@ async function saveChanges(update) {
   } finally {saving = false; formState();}
 }
 byId("settings").addEventListener("submit", async event => {
-  event.preventDefault(); if (saving || checkingSave || authLocked || pendingApply || disableUpdate) return;
+  event.preventDefault(); if (saving || checkingSave || authLocked || pendingApply || disableUpdate || activePolicyScope || activePolicyBusy) return;
   try {
     const update = changes();
     if (update.browser_settings_enabled === false) {disableUpdate = update; byId("disable-settings-confirmation").hidden = false; formState(); byId("confirm-disable-settings").focus(); return;}
