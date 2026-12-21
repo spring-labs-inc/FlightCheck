@@ -44,7 +44,7 @@ def effective_review_policy(task, root=None):
     else:
         original = normalize_review_policy(task.get("review_policy"))
     if "review_policy" in task and normalize_review_policy(task["review_policy"]) != original:
-        raise ValueError("Retain the immutable original review policy in the task; revise through owner approval")
+        raise ValueError("The captured original review policy cannot change during a flight; revise through owner approval")
     if context.get("status") == "verified":
         return normalize_review_policy(context.get("review_policy"))
     return original
