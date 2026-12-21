@@ -185,41 +185,109 @@ def test_idle_runtime_ledger_reconciliation_preserves_generations_and_retries(re
     assert runtime.ledger_generation_records(ledger) == records
 
 
-@pytest.mark.parametrize("changed", ["generation", "ownership", "inode", "observation", "live", "endpoint", "reservation"])
-def test_runtime_ledger_reconciliation_rejects_unverified_identity(rebooted_local_card, monkeypatch, changed):
+@pytest.mark.parametrize("altered", ["observations", "reservations", "state", "identifier"])
+def test_runtime_ledger_reconciliation_refuses_changed_receipt(rebooted_local_card, monkeypatch, altered):
+    owner, checkout, decision, original = rebooted_local_card
+    binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+    write_record = runtime.write_record
+
+    def interrupt(path, value, **kwargs):
+        if path == binding_path:
+            raise OSError("fixture interruption before binding replacement")
+        return write_record(path, value, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(runtime, "write_record", interrupt)
+        with pytest.raises(OSError, match="fixture interruption"):
+            runtime.reconcile_local_ledger(owner, decision, task="flight", checkouts={checkout})
+    history, = owner.glob("runtime-resources.reconciliation-*.json")
+    receipt = runtime.read_record(history)
+    if altered in ("observations", "reservations"):
+        del receipt[altered]
+    elif altered == "state":
+        receipt["observations"][0]["state"] = "running"
+    else:
+        receipt["observations"][0]["id"] = "f" * 32
+    runtime.write_record(history, receipt)
+    saved = history.read_bytes()
+    with pytest.raises(ValueError, match="recorded runtime absence evidence"):
+        runtime.reconcile_local_ledger(owner, decision, task="flight", checkouts={checkout})
+    assert runtime.read_record(binding_path) == original
+    assert history.read_bytes() == saved
+
+
+@pytest.mark.parametrize(("changed", "reason"), [
+    ("generation", "generation evidence or ownership changed"),
+    ("ownership", "generation evidence or ownership changed"),
+    ("owner-inode", "unchanged directory inodes"),
+    ("ledger-inode", "unchanged directory inodes"),
+    ("single-device", "same filesystem"),
+    ("observation", "identity changed since the owner decision"),
+    ("foreign-task", "does not belong to the selected card"),
+    ("foreign-host", "does not belong to the selected card"),
+    ("foreign-scope", "does not belong to the selected card"),
+    ("foreign-checkout", "does not belong to the selected card"),
+    ("live", "not independently absent"),
+    ("endpoint", "endpoint is occupied"),
+    ("child", "child is not independently absent"),
+    ("reservation", "launch reservation is unresolved"),
+], ids=["generation", "ownership", "owner-inode", "ledger-inode", "single-device", "observation",
+        "foreign-task", "foreign-host", "foreign-scope", "foreign-checkout", "live", "endpoint", "child", "reservation"])
+def test_runtime_ledger_reconciliation_rejects_unverified_identity(rebooted_local_card, monkeypatch, changed, reason):
     owner, checkout, decision, original = rebooted_local_card
     ledger = owner / "runtime-resources"
     binding_path = owner / runtime.LOCAL_LEDGER_BINDING
     record_path, = ledger.glob("*.json")
     record = runtime.read_record(record_path)
+
+    def reindex():
+        records = runtime.ledger_generation_records(ledger)
+        original["generations"] = runtime.generation_bindings(records)
+        original["ownership"] = runtime.binding_ownership(records)
+        runtime.write_record(binding_path, original)
+        decision["original_binding_sha256"] = runtime.digest(original)
+        assert original["generations"] == runtime.generation_bindings(runtime.ledger_generation_records(ledger))
+        assert original["ownership"] == runtime.binding_ownership(runtime.ledger_generation_records(ledger))
+
     if changed == "generation":
         runtime.write_record(record_path, dict(record, task="changed"))
     elif changed == "ownership":
         original["ownership"][record_path.name]["task"] = "other"
         runtime.write_record(binding_path, original)
         decision["original_binding_sha256"] = runtime.digest(original)
-    elif changed == "inode":
-        original["owner_identity"]["inode"] += 1
+    elif changed in ("owner-inode", "ledger-inode", "single-device"):
+        key = "ledger_identity" if changed.startswith("ledger") or changed == "single-device" else "owner_identity"
+        original[key]["device" if changed == "single-device" else "inode"] += 1
         runtime.write_record(binding_path, original)
         decision["original_binding_sha256"] = runtime.digest(original)
     elif changed == "observation":
         decision["observed_identity"]["host"] = "different-host"
+    elif changed.startswith("foreign-"):
+        key = changed.removeprefix("foreign-")
+        record[key] = "foreign-value"
+        runtime.write_record(record_path, record)
+        reindex()
     elif changed == "live":
         monkeypatch.setattr(runtime, "process_identity", lambda pid: record["process"])
     elif changed == "endpoint":
-        # Model an otherwise registered listener whose endpoint has a replacement.
         record["port"] = 12345
         runtime.write_record(record_path, record)
-        records = runtime.ledger_generation_records(ledger)
-        original["generations"] = runtime.generation_bindings(records)
-        runtime.write_record(binding_path, original)
-        decision["original_binding_sha256"] = runtime.digest(original)
+        reindex()
+        runtime.write_record(record_path.with_suffix(".outcome"), {"record_sha256": runtime.digest(record), "state": "verified_absent"})
         monkeypatch.setattr(runtime, "endpoint_open", lambda port: True)
+    elif changed == "child":
+        child = runtime.process_identity(os.getpid())
+        assert child and child["pid"] != record["process"]["pid"]
+        record["child_process"] = child
+        runtime.write_record(record_path, record)
+        reindex()
+        runtime.write_record(record_path.with_suffix(".outcome"), {"record_sha256": runtime.digest(record), "state": "verified_absent"})
     elif changed == "reservation":
         marker, = ledger.glob("*.abandoned")
         marker.unlink()
+        reindex()  # Reservation remains a complete, matching original generation.
     before = runtime.read_record(binding_path)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=reason):
         runtime.reconcile_local_ledger(owner, decision, task="flight", checkouts={checkout})
     assert runtime.read_record(binding_path) == before
     assert not list(owner.glob("runtime-resources.reconciliation-*.json"))

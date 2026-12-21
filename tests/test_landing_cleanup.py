@@ -161,6 +161,59 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision,
                                                                  policy=self.policy)["status"], "already_reconciled")
 
+    def test_owner_runtime_reconciliation_rejects_checkout_change_under_lock(self):
+        with self.landing_world():
+            record = self.registry.get("fixture")
+            owner = self.registry.directory.parent / "tasks" / record["card"]
+            owner.mkdir(mode=0o700, parents=True)
+            runtime = self.life._runtime_module()
+            external = (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY,
+                        runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION)
+            with patch.dict(os.environ, {key: value for key, value in os.environ.items() if key not in external}, clear=True):
+                runtime.Launch("monitor", record["card"], owner).abandoned(None)
+            path = owner / runtime.LOCAL_LEDGER_BINDING
+            original = runtime.read_record(path)
+            for key in ("owner_identity", "ledger_identity"):
+                original[key]["device"] += 1
+            runtime.write_record(path, original)
+            decision = {"schema": 1, "authority": "owner", "flight": "fixture", "repository": record["repository"],
+                        "reference": "Fixture owner explicitly reconciles this rebooted ledger", "candidate": self.head,
+                        "owner": str(owner), "original_binding_sha256": runtime.digest(original),
+                        "observed_identity": runtime.local_ledger_identity(owner, owner / "runtime-resources")}
+            before = self.registry.get("fixture")
+            original_admission = runtime.runtime_admission
+            untracked = self.source / "changed-during-ledger-lock.txt"
+
+            @contextlib.contextmanager
+            def changed_checkout(*args, **kwargs):
+                with original_admission(*args, **kwargs) as actual:
+                    untracked.write_text("Unfinished work introduced after the initial verification")
+                    try:
+                        yield actual
+                    finally:
+                        untracked.unlink()
+
+            with patch.object(self.life, "_runtime_module", return_value=runtime):
+                with patch.object(runtime, "runtime_admission", changed_checkout):
+                    with self.assertRaisesRegex(ValueError, "candidate or association changed"):
+                        self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision, policy=self.policy)
+                self.assertEqual(runtime.read_record(path), original)
+                self.assertFalse(list(owner.glob("runtime-resources.reconciliation-*.json")))
+                self.assertEqual(self.registry.get("fixture"), before)
+                with self.life._landing_execution(self.registry, "fixture"):
+                    with self.assertRaisesRegex(ValueError, "Another landing continuation"):
+                        self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision, policy=self.policy)
+                self.assertEqual(runtime.read_record(path), original)
+                self.assertEqual(self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision,
+                                                                     policy=self.policy)["status"], "reconciled")
+                self.assertEqual(self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision,
+                                                                     policy=self.policy)["status"], "already_reconciled")
+                self.assertEqual(len(list(owner.glob("runtime-resources.reconciliation-*.json"))), 1)
+                with self.assertRaisesRegex(ValueError, "different recorded decision"):
+                    self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture",
+                                                       dict(decision, reference="Conflicting owner decision"), policy=self.policy)
+                self.assertEqual(self.registry.get("fixture"), before)
+
     def provider_pr(self, *, merged, head=None):
         state = json.loads(self.provider_control.read_text())
         state["pull"] = {
