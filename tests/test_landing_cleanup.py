@@ -5,6 +5,7 @@ import copy
 import fcntl
 import json
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -53,7 +54,7 @@ runpy.run_path(argv[0], run_name='__main__')
 
 class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
     @contextlib.contextmanager
-    def landing_world(self, *, retention=False, legacy_merge=False, native=False):
+    def landing_world(self, *, retention=False, legacy_merge=False, native=False, dependent=False):
         with self.fixture():
             self.life = self.feature("flight_lifecycle")
             self.prepare_base()
@@ -78,8 +79,26 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             config = {"checkout_policy": self.checkout_policy, "cleanup_policy": cleanup,
                       "review_policy": {"code_review": True, "detailed_evidence": True, "evidence_review": True}}
             self.configure(self.root, **config)
+            pin = self.base
+            dependency = None
+            if dependent:
+                self.original = self.area / "original-topic"
+                original = self.record(self.root, flight="original")
+                original["checkout"] = {"path": str(self.original), "branch": "original-topic", "commit": self.base,
+                                        "kind": "disposable-temporary", "management": "manual"}
+                original["pull_requests"] = []
+                self.guard.launch(self.root, self.registry, original, base=self.base,
+                                  client_observation=dict(self.observation, selection="manual"))
+                pin = self.commit(self.original, "inherited-predecessor.txt")
+                self.original_head = self.commit(self.original, "superseded-only.txt")
+                previous = self.registry.read()
+                original = self.registry.get("original")
+                original["lifecycle"]["state"] = "paused"
+                self.registry.save(original, expected_revision=previous["revision"])
+                dependency = {"reference": "Fixture owner explicitly selects the dependent successor",
+                              "dependent_flight": True, "depends_on": "original"}
             record = self.record(self.root)
-            record["checkout"] = {"path": str(self.source), "branch": self.topic, "commit": self.base,
+            record["checkout"] = {"path": str(self.source), "branch": self.topic, "commit": pin,
                                   "kind": "disposable-temporary", "management": "native" if native else "manual"}
             record["pull_requests"] = [181]
             if legacy_merge:
@@ -90,8 +109,8 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                 self.configure(self.source, **config)
                 self.adopt(self.source, record)
             else:
-                self.guard.launch(self.root, self.registry, record, base=self.base,
-                                  client_observation=dict(self.observation, selection="manual"))
+                self.guard.launch(self.root, self.registry, record, base=pin,
+                                  client_observation=dict(self.observation, selection="manual"), decision=dependency)
                 self.configure(self.source, **config)
             self.admin = Path(self.git(self.source, "rev-parse", "--absolute-git-dir"))
             self.saved_assets = self.preservation()
@@ -550,6 +569,190 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assert_worker_present()
             self.assertEqual(self.remote_tip(), self.head)
             self.assertEqual(self.delete_requests(), [])
+
+    def test_dependent_pin_integration(self):
+        with self.landing_world(dependent=True):
+            self.record_landing(self.decision())
+            self.prepare()
+            self.integrate(publish_target=False)
+
+            def integration():
+                delivery = self.life._discover_delivery(self.root, self.registry.get("fixture"), self.head)
+                return self.life.integration_status(self.root, self.head, "refs/heads/trunk", delivery=delivery)
+
+            proof = integration()
+            self.assertTrue(proof["verified"], proof)
+            self.assertEqual(proof["reviewed_source_base"], self.base)
+            self.assertIn("inherited-predecessor.txt", {row["path"] for row in proof["changed_paths"]})
+            (self.root / "inherited-predecessor.txt").write_text("Inherited source was lost\n")
+            self.git(self.root, "add", "inherited-predecessor.txt")
+            self.git(self.root, "commit", "--amend", "--no-edit")
+            self.merge = self.git(self.root, "rev-parse", "HEAD")
+            self.provider_pr(merged=True)
+            rejected = integration()
+            self.assertFalse(rejected["verified"], rejected)
+            self.assertIn("inherited-predecessor.txt", "\n".join(rejected["blockers"]))
+
+    def test_superseded_flight_closeout(self):
+        import select
+
+        with self.landing_world(dependent=True):
+            original = self.registry.get("original")
+            topic = "refs/heads/original-topic"
+            history = self.evidence("original-qualification.json", {"head": self.original_head, "accepted": True})
+            history_path = Path(history["reference"])
+            history_bytes = history_path.read_bytes()
+            admin = Path(self.git(self.original, "rev-parse", "--absolute-git-dir"))
+            bundle = self.area / "original.bundle"
+            self.git(self.root, "bundle", "create", str(bundle), topic)
+            owner = self.registry.directory.parent / "tasks" / original["card"]
+            owner.mkdir(parents=True, mode=0o700)
+            runtime = self.life._runtime_module()
+            local_env = dict(self.env)
+            for key in (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY,
+                        runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION):
+                local_env.pop(key, None)
+            child_code = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from runtime_resources import Runtime
+resource = Runtime('monitor', sys.argv[2], Path(sys.argv[3]), checkout=sys.argv[4])
+print(resource.path, flush=True)
+while not resource.stop_requested():
+    time.sleep(.02)
+"""
+            child = subprocess.Popen([sys.executable, "-B", "-c", child_code, str(PRODUCT / "status-card"),
+                                      original["card"], str(owner), str(self.original)], env=local_env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 10)[0], "Runtime did not register")
+                resource_path = Path(child.stdout.readline().strip())
+                resource, = self.life.runtime_inventory(self.root, self.registry, "original")["resources"]
+                self.assertEqual(resource["state"], "running")
+                decision = {"schema": 1, "authority": "owner", "reference": "Fixture exact supersession",
+                            "flight": "original", "repository": original["repository"],
+                            "source_head": self.original_head, "successor": "fixture", "successor_head": self.head,
+                            "bundle": self.pointer(bundle), "inventory": [
+                                {"kind": "worktree", "identity": str(self.original), "git_managed": True},
+                                {"kind": "local_branch", "identity": topic}, resource["artifact"]]}
+
+                def finish(value=decision):
+                    return self.life.finish_superseded(self.root, self.registry, "original", value,
+                                                       client_state=self.client_state, policy=self.policy)
+
+                with self.assertRaisesRegex(ValueError, "verified closed successor"):
+                    finish()
+                self.assertEqual(self.registry.get("original"), original)
+                self.record_landing(self.decision())
+                self.prepare()
+                self.integrate()
+                self.assertTrue(self.finish()["complete"])
+                for bad in (dict(decision, source_head=self.head),
+                            dict(decision, bundle=dict(decision["bundle"], sha256="f" * 64)),
+                            dict(decision, inventory=[*decision["inventory"], {"kind": "local_branch", "identity": "refs/heads/other"}])):
+                    with self.assertRaises(ValueError):
+                        finish(bad)
+                    self.assertEqual(self.registry.get("original"), original)
+                    self.assertTrue(self.original.exists())
+                with self.assertRaisesRegex(ValueError, "runtime resources require exact cleanup"):
+                    finish(dict(decision, inventory=decision["inventory"][:-1]))
+                self.assertEqual(self.registry.get("original"), original)
+                self.assertIsNone(child.poll())
+                private_admin = admin / "private-recovery"
+                private_admin.mkdir(mode=0o700)
+                admin_bundle = private_admin / "original.bundle"
+                shutil.copyfile(bundle, admin_bundle)
+                with self.assertRaisesRegex(ValueError, "outside disposable worktrees"):
+                    finish(dict(decision, bundle=self.pointer(admin_bundle)))
+                self.assertTrue(admin_bundle.is_file())
+                self.assertEqual(self.registry.get("original"), original)
+                self.assertTrue(self.original.exists())
+                self.assertEqual(self.life._local_ref(self.root, topic), self.original_head)
+                self.assertIsNone(child.poll())
+                self.git(self.root, "push", "--quiet", "origin", topic + ":" + topic)
+                with self.assertRaisesRegex(ValueError, "remote topic must remain absent"):
+                    finish()
+                self.git(self.root, "push", "--quiet", "origin", ":" + topic)
+                with patch.object(self.life, "apply", return_value={"disposition_complete": False,
+                                                                   "blockers": ["Fixture interruption before apply"]}):
+                    self.assertEqual(finish()["status"], "superseded cleanup pending")
+                registered = self.registry.get("original")
+                self.assertEqual(registered["lifecycle"]["state"], "paused")
+                self.assertEqual(registered["cleanup"]["operations"], [])
+                with self.assertRaisesRegex(ValueError, "original exact superseded cleanup decision"):
+                    finish(dict(decision, reference="Different authority"))
+                self.git(self.root, "push", "--quiet", "origin", topic + ":" + topic)
+                pending = finish()
+                self.assertEqual(pending["status"], "superseded cleanup pending")
+                self.assertIn("remote topic must remain absent", "\n".join(pending["blockers"]))
+                self.assertEqual(self.registry.get("original")["cleanup"]["operations"], [])
+                self.assertIsNone(child.poll())
+                self.git(self.root, "push", "--quiet", "origin", ":" + topic)
+                ignored = self.original / ".env"
+                ignored.write_text("retained private fixture\n")
+                pending = finish()
+                self.assertEqual(pending["status"], "superseded cleanup pending", pending)
+                self.assertEqual(self.registry.get("original")["cleanup"]["operations"], [])
+                self.assertIsNone(child.poll())
+                self.assertTrue(ignored.is_file())
+                ignored.unlink()
+
+                persist = self.life._persist
+                worktree = next(row for row in registered["cleanup"]["inventory"] if row["kind"] == "worktree")
+
+                def interrupt_after_removal(*args, **kwargs):
+                    saved = persist(*args, **kwargs)
+                    event = args[3]
+                    if (event.get("event"), event.get("artifact_id"), event.get("state")) == (
+                            "outcome", worktree["id"], "removed"):
+                        raise RuntimeError("Fixture interruption after persisted Git removal")
+                    return saved
+
+                with patch.object(self.life, "_persist", side_effect=interrupt_after_removal):
+                    with self.assertRaisesRegex(RuntimeError, "after persisted Git removal"):
+                        finish()
+                interrupted = self.registry.get("original")
+                self.assertEqual(interrupted["lifecycle"]["state"], "paused")
+                self.assertFalse(self.original.exists())
+                self.assertFalse(admin.exists())
+                self.assertEqual(self.life._local_ref(self.root, topic), self.original_head)
+                child.wait(timeout=10)
+                operations = interrupted["cleanup"]["operations"]
+                self.assertIn("removed", [event["state"] for event in operations if event["event"] == "outcome"])
+                with self.assertRaisesRegex(ValueError, "original exact superseded cleanup decision"):
+                    finish(dict(decision, reference="Different authority after removal"))
+                self.assertEqual(self.registry.get("original"), interrupted)
+                result = finish()
+                self.assertEqual(result["status"], "superseded cleanup complete", result)
+                child.wait(timeout=10)
+                closed = self.registry.get("original")
+                self.assertEqual(closed["lifecycle"], {"state": "closed", "disposition": "superseded cleanup complete"})
+                self.assertNotIn("landing", closed)
+                self.assertIsNone(closed["cleanup"]["frozen_delivery"])
+                self.assertEqual(closed["cleanup"]["operations"][:len(operations)], operations)
+                for key in original.keys() - {"lifecycle", "cleanup", "grants", "grant_reference", "checkout_guard"}:
+                    self.assertEqual(closed[key], original[key], key)
+                prior_guard = original["checkout_guard"]
+                final_guard = closed["checkout_guard"]
+                self.assertEqual(final_guard["history"][:-1], prior_guard["history"])
+                self.assertEqual(final_guard["history"][-1]["action"], "release")
+                self.assertEqual(final_guard["generation"], prior_guard["generation"] + 1)
+                self.assertEqual({key: value for key, value in final_guard.items() if key not in ("history", "generation")},
+                                 {key: value for key, value in prior_guard.items() if key not in ("history", "generation")})
+                self.assertEqual(closed["grants"]["delivery"], original["grants"]["delivery"])
+                self.assertEqual(closed["grants"]["cleanup"][:-1], original["grants"]["cleanup"])
+                self.assertEqual(history_path.read_bytes(), history_bytes)
+                self.assertFalse(self.original.exists())
+                self.assertIsNone(self.life._local_ref(self.root, topic))
+                self.assertTrue(resource_path.is_file())
+                self.assertTrue(bundle.is_file())
+                self.assertEqual(finish()["status"], "superseded cleanup complete")
+                self.assertEqual(self.registry.get("original")["cleanup"]["operations"], closed["cleanup"]["operations"])
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                child.communicate(timeout=10)
 
     def test_integration(self):
         with self.subTest("Remote target and exact lease"), self.landing_world():

@@ -21,6 +21,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tarfile
 
@@ -680,10 +681,11 @@ def register_cleanup(checkout, registry, flight, *, inventory, reference):
 
 
 def _register_cleanup(root, registry, state, record, inventory, reference, *, after_merge=False, manual_grant=None,
-                      synthetic=False):
+                      synthetic=False, superseded=False):
     flight = record["flight"]
     lifecycle = record["lifecycle"]["state"]
-    if lifecycle not in ("active", "review") and not (after_merge and lifecycle == "merged"):
+    if (lifecycle not in ("active", "review") and not (after_merge and lifecycle == "merged")
+            and not (superseded and lifecycle == "paused")):
         raise LifecycleError("Only this active flight may register its cleanup contract")
     _text(reference, "owner disposition reference")
     if not isinstance(inventory, list) or not inventory:
@@ -1357,12 +1359,15 @@ def integration_status(checkout, source_tip, target_ref, *, delivery=None, remot
         # integration and the exact reviewed head. The original flight pin can
         # predate upstream changes already included in the reviewed branch.
         # Only an exact ordered two-parent merge proves that narrower delta.
+        # A dependent flight may have launched from an unmerged descendant of
+        # the provider merge base; verify inherited changes from that base too.
         parents = _out(root, "rev-list", "--parents", "-n", "1", value["merge_commit"]).split()[1:]
         reviewed_base = value["source_base"]
         if len(parents) == 2 and parents[1] == source_tip:
             bases = _out(root, "merge-base", "--all", parents[0], source_tip).splitlines()
-            if len(bases) != 1 or not _ancestor(root, value["source_base"], bases[0]):
-                raise LifecycleError("Exact provider merge lacks a unique merge base descending from the original source pin")
+            if len(bases) != 1 or not (_ancestor(root, value["source_base"], bases[0])
+                                       or _ancestor(root, bases[0], value["source_base"])):
+                raise LifecycleError("Exact provider merge lacks a unique merge base comparable to the original source pin")
             if bases[0] != source_tip:
                 reviewed_base = bases[0]
         elif len(parents) > 2 and source_tip in parents:
@@ -2004,6 +2009,122 @@ def _synthetic_source(root, registry, record, scope, policy):
             "remote_cleanup_authorized": False, "verified": True}
 
 
+def _superseded_source(root, registry, record, decision, *, registering=False):
+    """Verify an explicitly retired source independently of a merged PR for it."""
+    worker = record["checkout"]
+    if (not isinstance(decision, dict) or set(decision) != {
+            "schema", "authority", "reference", "flight", "repository", "source_head",
+            "successor", "successor_head", "bundle", "inventory"}
+            or decision["schema"] != 1 or decision["authority"] != "owner"
+            or decision["flight"] != record["flight"] or decision["repository"] != record["repository"]
+            or record["lifecycle"]["state"] not in ("paused", "closed")
+            or record["children"] or record["pull_requests"] or record.get("landing")
+            or record["grants"].get("delivery") or worker["management"] != "manual"
+            or worker["kind"] != "disposable-temporary" or not worker["branch"]):
+        raise LifecycleError("Superseded closeout requires an explicitly authorized paused, undelivered Git flight")
+    _text(decision["reference"], "owner supersession reference")
+    head = _oid(decision["source_head"])
+    successor_head = _oid(decision["successor_head"])
+    successor = registry.get(decision["successor"])
+    if (not successor or successor["flight"] == record["flight"]
+            or successor["repository"] != record["repository"]
+            or not set(record["issues"]) & set(successor["issues"])
+            or successor["lifecycle"]["state"] != "closed"
+            or successor.get("landing", {}).get("verified_delivery", {}).get("head") != successor_head):
+        raise LifecycleError("Superseded closeout requires the exact verified closed successor in this repository")
+    history = successor.get("checkout_guard", {}).get("history", [])
+    dependency = history[0].get("decision", {}) if history else {}
+    if dependency.get("dependent_flight") is not True or dependency.get("depends_on") != record["flight"]:
+        raise LifecycleError("The successor's recorded launch does not identify this original flight")
+    closed = closure_status(root, registry, successor["flight"])
+    if not closed.get("disposition_complete") or not closed.get("cleanup_complete"):
+        raise LifecycleError("The dependent successor must have verified integration and cleanup")
+    topic = _ref("refs/heads/" + worker["branch"])
+    inventory = decision["inventory"]
+    if (not isinstance(inventory, list) or any(_artifact(item) != item for item in inventory)
+            or any(item.get("retain") or item["owned_ignored_prefixes"]
+                   or item["kind"] not in ("worktree", "local_branch", "runtime_process") for item in inventory)
+            or {(item["kind"], item["identity"]) for item in inventory if item["kind"] != "runtime_process"}
+               != {("worktree", worker["path"]), ("local_branch", topic)}
+            or not all(item.get("git_managed") is True for item in inventory if item["kind"] == "worktree")):
+        raise LifecycleError("Superseded cleanup must name only the exact Git worker, local topic and scoped runtime")
+    endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+    if _advertised(root, endpoint, topic, pin_endpoint=True) is not None:
+        raise LifecycleError("An undelivered superseded remote topic must remain absent")
+    bundle = _evidence_file(record, decision["bundle"])
+    roots = [Path(item["path"]) for row in registry.read()["records"]
+             for item in [row["checkout"], *row["children"]] if item["kind"] == "disposable-temporary"]
+    # Linked worktree administration lives outside the checkout but Git removes
+    # it with the worktree. Keep recovery material outside repository internals.
+    roots.append(Path(record["repository"]["git_common_dir"]))
+    _private_file(bundle, roots)
+    _git(root, "bundle", "verify", str(bundle))
+    heads = {ref: oid for oid, ref in
+             (line.split() for line in _out(root, "bundle", "list-heads", str(bundle)).splitlines())}
+    if heads.get(topic) != head:
+        raise LifecycleError("The recovery bundle must preserve the original exact topic and source head")
+    if registering or _lexists(worker["path"]):
+        import checkout_guard
+        observed = checkout_guard.observe(worker["path"])
+        anchor = record["checkout_guard"]["anchors"][worker["path"]]
+        pin = successor["checkout_guard"]["base"]["commit"]
+        if (observed["commit"] != head or observed["branch"] != worker["branch"]
+                or observed["git_dir"] != anchor["git_dir"] or observed["git_common_dir"] != record["repository"]["git_common_dir"]
+                or observed["execution_host"] != anchor["execution_host"] or observed["dirty"] or observed["untracked"]
+                or _ignored(worker["path"]) or not _ancestor(root, worker["commit"], head)
+                or not _ancestor(root, pin, head) or not _ancestor(root, pin, successor_head)):
+            raise LifecycleError("The original clean Git checkout and dependent source lineage must match the authorized head")
+    if registering:
+        # Recover into an empty repository so a thin bundle or missing parent
+        # cannot rely on objects that disappear with the superseded ref.
+        with tempfile.TemporaryDirectory(prefix="flightcheck-superseded-bundle-") as directory:
+            _git(root, "init", "--bare", "--template=", directory)
+            _git(directory, "bundle", "unbundle", str(bundle), timeout=60)
+            _git(directory, "fsck", "--full", "--no-reflogs", head, timeout=60)
+        if _file_hash(bundle) != decision["bundle"]["sha256"]:
+            raise LifecycleError("The recovery bundle changed during independent verification")
+    return {"source_head": head, "successor": successor["flight"], "successor_head": successor_head,
+            "bundle": copy.deepcopy(decision["bundle"]), "remote_topic_absent": True, "verified": True}
+
+
+def finish_superseded(checkout, registry, flight, decision, *, client_state, policy=None):
+    """Record and resume owner-authorized disposition without fabricating delivery."""
+    from checkout_guard import release
+    registry = _registry(registry)
+    with _landing_execution(registry, flight):
+        _, state, record = _read(registry, flight)
+        root = _landing_control(checkout, record)
+        if (not isinstance(client_state, dict) or client_state.get("client") != record["client"]["name"]
+                or client_state.get("safely_left") is not True):
+            raise LifecycleError("Superseded cleanup requires the owning client's safe-leave observation")
+        if not isinstance(decision, dict) or not isinstance(decision.get("inventory"), list):
+            raise LifecycleError("Supply the exact owner supersession decision and cleanup inventory")
+        decision = dict(decision, inventory=[_artifact(item) for item in decision["inventory"]])
+        cleanup = record["cleanup"]
+        prior = cleanup.get("registration", {}).get("superseded")
+        if prior is None:
+            if cleanup.get("inventory") or record["grants"].get("cleanup") or record["lifecycle"]["state"] != "paused":
+                raise LifecycleError("Superseded closeout cannot replace a registered disposition or active flight")
+            _superseded_source(root, registry, record, decision, registering=True)
+            reference = decision["reference"]
+            record["grant_reference"] = reference
+            record["grants"].setdefault("cleanup", []).append({"authority": "owner", "reference": reference,
+                "inventory": decision["inventory"], "superseded_sha256": _hash(decision)})
+            record, _ = _register_cleanup(root, registry, state, record, decision["inventory"], reference,
+                                          superseded=True)
+            record["cleanup"]["registration"]["superseded"] = decision
+            registry.save(record, expected_revision=state["revision"])
+        elif prior != decision:
+            raise LifecycleError("Resume the original exact superseded cleanup decision")
+        options = {"policy": policy, "client_state": client_state}
+        planned = plan(root, registry, flight, **options)
+        result = planned if planned.get("disposition_complete") else apply(root, registry, flight, planned, **options)
+        if not result.get("disposition_complete"):
+            return dict(result, status="superseded cleanup pending", complete=False)
+        closed = release(registry, flight, decision["reference"], control_checkout=root, **options)
+        return dict(closed["record"]["cleanup"]["closure"], status="superseded cleanup complete", complete=True)
+
+
 def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, client_state=None,
                 preservation=None, after_apply=False, preparing_owner=None):
     if preparing_owner is None:
@@ -2028,7 +2149,19 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
     post_merge_retention = cleanup.get("registration", {}).get("post_merge_retention")
     post_merge_manual = cleanup.get("registration", {}).get("post_merge_manual")
     synthetic = cleanup.get("registration", {}).get("synthetic_manual")
+    superseded = cleanup.get("registration", {}).get("superseded")
     owner_manual = post_merge_manual or synthetic
+    if superseded and (owner_manual or post_merge_retention or not grant
+                       or grant.get("superseded_sha256") != _hash(superseded)
+                       or cleanup["reference"] != superseded.get("reference")):
+        report["blockers"].append("Superseded cleanup authority differs from the frozen decision")
+        return report
+    if superseded and record["lifecycle"]["state"] != "closed" and (
+            not isinstance(client_state, dict) or client_state.get("client") != record["client"]["name"]
+            or client_state.get("safely_left") is not True
+            or Path.cwd().resolve().is_relative_to(Path(record["checkout"]["path"]))):
+        report["blockers"].append("Superseded cleanup requires a current safely-left owning client")
+        return report
     if owner_manual:
         report["owner_manual_only"] = True
     if post_merge_retention or post_merge_manual:
@@ -2065,10 +2198,15 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
             if owned is None or any(owned.get(key) != item.get(field) for key, field in
                                     (("branch", "branch"), ("management", "management"), ("kind", "classification"))):
                 report["blockers"].append("Registered worktree ownership changed; reconcile the flight association before cleanup")
-    source_tip = (synthetic["scope"]["source_base"] if synthetic else
+    source_tip = (superseded["source_head"] if superseded else synthetic["scope"]["source_base"] if synthetic else
                   accepted["head"] if accepted else _record_head(root, record))
     try:
-        if synthetic:
+        if superseded:
+            if delivery is not None:
+                raise LifecycleError("An undelivered superseded flight cannot substitute PR delivery")
+            report["superseded_source"] = _superseded_source(root, registry, record, superseded)
+            actual_delivery = None
+        elif synthetic:
             if delivery is not None:
                 raise LifecycleError("Synthetic closure cannot substitute a PR delivery")
             report["synthetic_source"] = _synthetic_source(root, registry, record, synthetic["scope"], current_policy)
@@ -2466,6 +2604,8 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
     binding = {"flight": flight, "repository": record["repository"], "inventory": cleanup["inventory"],
                "grant_sha256": cleanup["grant_sha256"], "configuration": record["configuration"]["revision"],
                "source_head": head, "delivery": bound_delivery}
+    if superseded:
+        binding["superseded_sha256"] = _hash(superseded)
     if retention is not None and cleanup.get("registration", {}).get("retention_policy") is not None:
         binding["retention_policy_sha256"] = _hash(cleanup["registration"]["retention_policy"])
         report["retention_policy"] = copy.deepcopy(retention)
@@ -4178,7 +4318,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner",
                                           "prepare-owner", "prepare-synthetic", "reconcile-owner", "retrospective", "status", "record-landing",
-                                          "prepare-landing", "finish-landing", "runtime-inventory",
+                                          "prepare-landing", "finish-landing", "finish-superseded", "runtime-inventory",
                                           "historical-runtime-preview", "historical-runtime-apply"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path, required=True)
@@ -4231,6 +4371,16 @@ def main(argv=None):
                 result = finish_landing(args.checkout, args.registry, args.flight,
                                         client_state=read(args.client_state), preservation=read(args.preservation),
                                         decision=read(args.decision))
+            elif args.action == "finish-superseded":
+                if not args.decision or not args.client_state:
+                    raise LifecycleError("Superseded cleanup needs the exact private owner decision and safe-leave observation")
+                _, _, flight_record = _read(args.registry, args.flight)
+                disposable = [Path(row["path"]) for row in [flight_record["checkout"], *flight_record["children"]]
+                              if row["kind"] == "disposable-temporary"]
+                for submission in (args.decision, args.client_state):
+                    _private_file(submission, disposable)
+                result = finish_superseded(args.checkout, args.registry, args.flight, read(args.decision),
+                                           client_state=read(args.client_state))
             elif args.action in ("historical-runtime-preview", "historical-runtime-apply"):
                 import runtime_historical
                 registry, _, controller = _read(args.registry, args.flight)

@@ -1092,6 +1092,9 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
     synthetic = record.get("cleanup", {}).get("registration", {}).get("synthetic_manual")
     if synthetic and reference != synthetic["reference"]:
         raise CheckoutError("Release must use the recorded synthetic owner decision reference")
+    superseded = record.get("cleanup", {}).get("registration", {}).get("superseded")
+    if superseded and reference != superseded["reference"]:
+        raise CheckoutError("Release must use the recorded superseded owner decision reference")
     retention = record.get("cleanup", {}).get("registration", {}).get("post_merge_retention")
     if retention and reference != retention["reference"]:
         raise CheckoutError("Release must use the recorded post-merge retention reference")
@@ -1146,6 +1149,8 @@ def release(registry, flight, reference, *, policy=None, control_checkout=None,
         record["lifecycle"]["disposition"] = "cleanup complete"
     elif synthetic and record.get("cleanup", {}).get("state") == "complete":
         record["lifecycle"]["disposition"] = "synthetic baseline cleanup complete"
+    elif superseded and record.get("cleanup", {}).get("state") == "complete":
+        record["lifecycle"]["disposition"] = "superseded cleanup complete"
     saved = registry.save(record, expected_revision=previous["revision"])
     return {"schema": 1, "status": "released", "flight": flight, "registry": str(registry.directory),
             "registry_revision": saved["revision"], "record": saved["record"],
