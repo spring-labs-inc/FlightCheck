@@ -261,9 +261,9 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                 self.prepare(validation)
             before = self.registry.get("fixture")
 
-            def reconcile(owner=decision, proof=validation, pr=181):
+            def reconcile(owner=decision, proof=validation, pr=181, policy=None):
                 return self.life.reconcile_landing_projection(self.root, self.registry, "fixture",
-                                                              owner, proof, pull_request=pr, policy=self.policy)
+                                                              owner, proof, pull_request=pr, policy=policy)
 
             for owner, proof, pr in ((dict(decision, reference="Unrecorded owner decision"), validation, 181),
                                      (decision, dict(validation, ready_for_approval=False), 181),
@@ -271,6 +271,11 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
                 with self.assertRaises(ValueError):
                     reconcile(owner, proof, pr)
                 self.assertEqual(self.registry.get("fixture"), before)
+            # The accepted native handoff observed the fixture's actual provider.
+            # A synthetic policy with different provenance must not restore its identity.
+            with self.assertRaisesRegex(ValueError, "No unique projection"):
+                reconcile(policy=self.policy)
+            self.assertEqual(self.registry.get("fixture"), before)
             native = fixture.evidence / validation["final_code_binding"]["review"]
             saved = native.read_bytes()
             native.write_bytes(saved + b"\n")
