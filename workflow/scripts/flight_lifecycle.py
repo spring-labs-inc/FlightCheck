@@ -500,10 +500,10 @@ def _runtime_scope(registry, record, item):
 
 
 def reconcile_runtime_ledger(control_checkout, registry, flight, decision, *, policy=None):
-    """Apply a narrowly scoped owner reconciliation to an active flight's card."""
+    """Apply a narrowly scoped owner reconciliation to an active or verified merged flight's card."""
     import checkout_guard
     registry, state, record = _read(registry, flight)
-    _landing_control(control_checkout, record)
+    root = _landing_control(control_checkout, record)
     required = {"schema", "authority", "reference", "flight", "repository", "candidate", "owner",
                 "original_binding_sha256", "observed_identity"}
     if (not isinstance(decision, dict) or set(decision) != required or decision["schema"] != 1
@@ -514,14 +514,41 @@ def reconcile_runtime_ledger(control_checkout, registry, flight, decision, *, po
     owner = Path(_text(decision["owner"], "card owner path"))
     if owner not in _runtime_card_roots(registry, record):
         raise LifecycleError("Runtime ledger owner does not match the selected flight card")
-    with _landing_execution(registry, flight):
-        context = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase="review", policy=policy)
+    candidate = _oid(decision["candidate"], "owner-approved source candidate")
+
+    def validate_current():
+        phase = "review"
+        if record["lifecycle"]["state"] == "merged":
+            landing = record.get("landing") or {}
+            delivery = landing.get("verified_delivery") or {}
+            prepared = landing.get("merged_preparation") or {}
+            if (delivery.get("head") != candidate or prepared.get("head") != candidate
+                    or prepared.get("pull_request") != delivery.get("pull_request")
+                    or prepared.get("target") != delivery.get("target")):
+                raise LifecycleError("Post-merge reconciliation requires the exact verified merged candidate")
+            provider = _landing_pr(root, record, prepared["pull_request"], prepared["target"])
+            if _normalize_delivery(provider, prepared["source_base"]) != delivery:
+                raise LifecycleError("Actual provider no longer confirms the verified delivery")
+            endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+            if endpoint != prepared["endpoint"]:
+                raise LifecycleError("Actual target endpoint changed since verified delivery")
+            tip = _advertised(root, endpoint, "refs/heads/" + prepared["target"])
+            integration = integration_status(root, candidate, prepared["target"], delivery=delivery,
+                                             remote_observation={"available": True, "target_tip": tip})
+            if not integration["verified"]:
+                raise LifecycleError("Current merged candidate integration is unverified")
+            phase = "runtime-reconciliation"
+        context = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase=phase, policy=policy)
         actual = context["checkout"]
-        if (actual["commit"] != _oid(decision["candidate"], "owner-approved source candidate")
-                or actual["dirty"] or actual["untracked"] or context["registry_revision"] != state["revision"]):
+        if (actual["commit"] != candidate or actual["dirty"] or actual["untracked"]
+                or context["registry_revision"] != state["revision"]):
             raise LifecycleError("Current registered flight candidate or association changed")
+
+    with _landing_execution(registry, flight):
+        validate_current()
         checkouts = {row["path"] for row in (record["checkout"], *record["children"])}
-        return _runtime_module().reconcile_local_ledger(owner, decision, task=record["card"], checkouts=checkouts)
+        return _runtime_module().reconcile_local_ledger(owner, decision, task=record["card"], checkouts=checkouts,
+                                                        validate_current=validate_current)
 
 
 def runtime_inventory(control_checkout, registry, flight):

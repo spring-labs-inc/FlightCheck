@@ -366,10 +366,10 @@ live listener.
 
 ### Reconcile an idle local card ledger after a reboot
 
-For a registered active flight whose original indexed card ledger survives a
-filesystem device-number change, an explicit owner decision can reconcile the
-same private directory identity. Use stable same-clone control and the exact
-currently verified source candidate:
+For a registered active flight or a verified merged flight awaiting cleanup
+whose original indexed card ledger survives a filesystem device-number change,
+an explicit owner decision can reconcile the same private directory identity.
+Use stable same-clone control and the exact currently verified source candidate:
 
 ```sh
 python3 -B setup/install.py lifecycle reconcile-runtime-ledger --checkout CONTROL \
@@ -387,8 +387,12 @@ indexed generation digests and ownership claims must match. The helper closes
 runtime admission, verifies absence of each registered generation and endpoint
 and terminal disposition of each launch reservation, persists the original
 binding, exact decision and absence observations in an immutable private
-reconciliation receipt, then atomically renews the local binding. An exact retry
-uses that receipt. A missing, running, changed, or ambiguous generation blocks
+reconciliation receipt, then atomically renews the local binding. The selected
+association and clean exact candidate are reobserved under the runtime locks
+before publication. For a merged flight, the current provider delivery and
+protected target integration must also match its recorded verified merge. An
+exact retry verifies the complete original receipt against the current indexed
+absence observations. A missing, running, changed, or ambiguous generation blocks
 reconciliation. The helper does not signal processes, delete artifacts, change
 flight scope, or grant landing or cleanup. Run the usual runtime inventory and
 landing continuation afterward with current required proof and owner grants.

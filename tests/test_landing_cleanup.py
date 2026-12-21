@@ -162,6 +162,46 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision,
                                                                  policy=self.policy)["status"], "already_reconciled")
 
+    def test_owner_runtime_reconciliation_after_verified_land(self):
+        with self.landing_world():
+            record = self.merged_for_retention()
+            owner = self.registry.directory.parent / "tasks" / record["card"]
+            owner.mkdir(mode=0o700, parents=True)
+            runtime = self.life._runtime_module()
+            external = (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY,
+                        runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION)
+            with patch.dict(os.environ, {key: value for key, value in os.environ.items() if key not in external}, clear=True):
+                runtime.Launch("monitor", record["card"], owner).abandoned(None)
+            path = owner / runtime.LOCAL_LEDGER_BINDING
+            original = runtime.read_record(path)
+            for key in ("owner_identity", "ledger_identity"):
+                original[key]["device"] += 1
+            runtime.write_record(path, original)
+            decision = {"schema": 1, "authority": "owner", "flight": "fixture", "repository": record["repository"],
+                        "reference": "Fixture owner reconciles the merged flight's idle ledger", "candidate": self.head,
+                        "owner": str(owner), "original_binding_sha256": runtime.digest(original),
+                        "observed_identity": runtime.local_ledger_identity(owner, owner / "runtime-resources")}
+            self.assertEqual(record["lifecycle"]["state"], "merged")
+            with self.assertRaises(ValueError):
+                self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", dict(decision, candidate=self.base),
+                                                   policy=self.policy)
+            self.provider_pr(merged=True, head=self.base)
+            try:
+                with self.assertRaises(ValueError):
+                    self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision, policy=self.policy)
+            finally:
+                self.provider_pr(merged=True)
+            self.assertEqual(runtime.read_record(path), original)
+            self.assertFalse(list(owner.glob("runtime-resources.reconciliation-*.json")))
+            self.assertEqual(self.registry.get("fixture"), record)
+            self.assertEqual(self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision,
+                                                                 policy=self.policy)["status"], "reconciled")
+            self.assertEqual(self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision,
+                                                                 policy=self.policy)["status"], "already_reconciled")
+            self.assertEqual(self.registry.get("fixture"), record)
+            self.assertTrue(all(row["state"] == "absent" for row in
+                                self.life.runtime_inventory(self.root, self.registry, "fixture")["resources"]))
+
     def test_owner_runtime_reconciliation_rejects_checkout_change_under_lock(self):
         with self.landing_world():
             record = self.registry.get("fixture")
