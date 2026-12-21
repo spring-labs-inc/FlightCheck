@@ -71,7 +71,8 @@ conditional early CODE decision. Prepare the manifest with `--prepare`, verify
 actual read-only access, and give the independent CODE reviewer all applicable
 acceptance criteria and completed checks. Capture a response with role CODE,
 phase final and the current decision basis. Submit either final role's complete
-native response with `handoff.py verdict`. Outstanding findings and owner
+native response directly to `handoff.py verdict` once, without a preliminary
+`requests` call. Outstanding findings and owner
 approval for `APPROVE_WITH_OBSERVATIONS` apply to both roles. New process
 blockers and restatements bind their exact retained native provenance into the
 review basis, so an earlier approval cannot resolve a later finding. A fresh
@@ -542,7 +543,7 @@ A read-only reviewer challenges the proposed evidence against boundaries, invali
 python3 scripts/handoff.py requests --task "$task_json" --evidence-dir "$evidence_dir" --review "$native_review"
 ```
 
-Use `requests` for applicable non-final responses, such as early CODE. It records the actual native output and appends obligations to a private ledger. Send the original validated final EVIDENCE response directly to `verdict` without a preliminary `requests` call. Omitting an earlier obligation from a later review cannot clear it. The controller adds a required gate with verified coverage and `request_checks[request_id]` containing `gate`, `assertion`, and exact `tests`. Execute it through the recorder **after** the request, owned by `controller`. Relabeling an old pass, worker self-certification, or removing the request cannot unblock approval. Return original output to the reviewer; repair in scope and obtain a fresh review of the current candidate. This adds evidence within existing stages, not new workflow stages.
+Use `requests` for applicable non-final responses, such as early CODE. It records the actual native output and appends obligations to a private ledger. Send the original validated final CODE or EVIDENCE response directly to `verdict` without a preliminary `requests` call. Omitting an earlier obligation from a later review cannot clear it. The controller adds a required gate with verified coverage and `request_checks[request_id]` containing `gate`, `assertion`, and exact `tests`. Execute it through the recorder **after** the request, owned by `controller`. Relabeling an old pass, worker self-certification, or removing the request cannot unblock approval. Return original output to the reviewer; repair in scope and obtain a fresh review of the current candidate. This adds evidence within existing stages, not new workflow stages.
 
 A confirmed functional finding also requires `regressions[finding_id]` with a failing `before` receipt relative to the evidence root, current `after_gate`, a four-outcome coverage `report`, a retained test/fixture manifest `spec`, and identical `tests` identities. The controller reproduces the failure against the finding's original source candidate in a disposable snapshot, then runs the identical test and fixtures against the repair. Retain both artifacts (including failed-run artifacts) with `--isolated-reports`; their spec digests must match, before must fail those tests with nonzero status, and after must pass them under a current controller receipt. Bind the fingerprint to both product and test inputs. When adding tests to the historical snapshot, record product identity and the separate test overlay; never mislabel the instrumented source as the original product. Retain every governing attempt. Process findings and nits do not automatically require a behavioral regression.
 

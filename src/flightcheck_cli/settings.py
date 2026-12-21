@@ -1438,27 +1438,34 @@ def policy_projection(root, origin=None, card_status=None):
             if result["configuration_revision"] is None:
                 result.update(unavailable)
             return result  # An explicit disabled browser policy hides navigation.
-        if origin and (bound is not None or not isinstance(service, ContributorSettings)):
-            browser_origin(origin)
-            if isinstance(bound, ContributorSettings):
-                # Local source Settings can be served by the verified exact task
-                # listener. Its browser registration is scoped to this origin.
-                recovery = bound.authority.recovery(origin)
-                task_route = "/task/" + task + "/settings/"
-                if recovery["state"] == "ready" and recovery["url"] == origin + task_route + "api/reconnect":
-                    result["browser_settings_url"] = origin + task_route
-                    return result
-            with service.authority.locked() as state:
-                connections = [row for row in state["connections"].values() if origin in row.get("entry_origins", []) and row["expires_at"] > time.time()]
-            if connections:
-                try:
-                    route = project_settings_endpoint(service)
-                except (OSError, ValueError, KeyError, TypeError):
-                    route = None
-                if route:
-                    connection = max(connections, key=lambda row: row["created_at"])
-                    result["browser_settings_url"] = connection["origin"] + route
-                    return result
+        try:
+            if origin and (bound is not None or not isinstance(service, ContributorSettings)):
+                browser_origin(origin)
+                if isinstance(bound, ContributorSettings):
+                    # Local source Settings can be served by the verified exact task
+                    # listener. Its browser registration is scoped to this origin.
+                    recovery = bound.authority.recovery(origin)
+                    task_route = "/task/" + task + "/settings/"
+                    if recovery["state"] == "ready" and recovery["url"] == origin + task_route + "api/reconnect":
+                        result["browser_settings_url"] = origin + task_route
+                        return result
+                with service.authority.locked() as state:
+                    connections = [row for row in state["connections"].values() if origin in row.get("entry_origins", []) and row["expires_at"] > time.time()]
+                if connections:
+                    try:
+                        route = project_settings_endpoint(service)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        route = None
+                    if route:
+                        connection = max(connections, key=lambda row: row["created_at"])
+                        result["browser_settings_url"] = connection["origin"] + route
+                        return result
+        except (OSError, ValueError, KeyError, TypeError):
+            # A missing/corrupt editing context cannot erase a canonical theme
+            # and revision already verified independently of that context.
+            result.update(unavailable)
+            result.pop("browser_settings_url", None)
+            return result
         result["settings_unavailable_reason"] = unavailable["settings_unavailable_reason"]
         return result
     except (OSError, ValueError, KeyError, TypeError):
