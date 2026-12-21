@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -112,3 +113,114 @@ def test_identity_and_endpoint_reuse_preserves_neighbor(processes, monkeypatch):
     assert runtime.reconcile(replacement_path, scope=scope)["state"] == "running"
     assert neighbor.poll() is None and replacement.poll() is None
     assert runtime.endpoint_open(own["port"])
+
+
+@pytest.fixture
+def rebooted_local_card(tmp_path, monkeypatch):
+    for key in (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY, runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION):
+        monkeypatch.delenv(key, raising=False)
+    owner = tmp_path / "card"
+    owner.mkdir(mode=0o700)
+    code = """
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from runtime_resources import Runtime
+Runtime('monitor', 'flight', pathlib.Path(sys.argv[2]), checkout=sys.argv[3])
+"""
+    checkout = str(tmp_path / "worker")
+    subprocess.run([sys.executable, "-B", "-c", code, str(PRODUCT / "status-card"), str(owner), checkout],
+                   check=True, capture_output=True)
+    launch = runtime.Launch("listener", "flight", owner)
+    launch.abandoned(None)
+    binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+    current = runtime.read_record(binding_path)
+    original = json.loads(json.dumps(current))
+    for key in ("owner_identity", "ledger_identity"):
+        original[key]["device"] += 1
+    runtime.write_record(binding_path, original)
+    decision = {"reference": "Owner authorizes exact fixture reboot recovery",
+                "original_binding_sha256": runtime.digest(original),
+                "observed_identity": runtime.local_ledger_identity(owner, owner / "runtime-resources")}
+    try:
+        yield owner, checkout, decision, original
+    finally:
+        shutil.rmtree(owner)  # Isolated test directory; the only native process already exited.
+
+
+def test_idle_runtime_ledger_reconciliation_preserves_generations_and_retries(rebooted_local_card, monkeypatch):
+    owner, checkout, decision, original = rebooted_local_card
+    ledger = owner / "runtime-resources"
+    binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+    records = runtime.ledger_generation_records(ledger)
+    with pytest.raises(ValueError, match="identity or generation binding changed"):
+        runtime.verify_local_ledger(owner)
+    write_record = runtime.write_record
+
+    def reconcile(value=decision):
+        return runtime.reconcile_local_ledger(owner, value, task="flight", checkouts={checkout})
+
+    def interrupt(path, value, **kwargs):
+        if path == binding_path:
+            raise OSError("fixture interruption before binding replacement")
+        return write_record(path, value, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(runtime, "write_record", interrupt)
+        with pytest.raises(OSError, match="fixture interruption"):
+            reconcile()
+    assert runtime.read_record(binding_path) == original
+    history, = owner.glob("runtime-resources.reconciliation-*.json")
+    saved = history.read_bytes()
+    assert runtime.read_record(history)["original_binding"] == original
+    result = reconcile()
+    assert result["status"] == "reconciled"
+    assert result["registered_absent"] == 1
+    assert result["reservations_absent"] == 1
+    assert runtime.verify_local_ledger(owner) == ledger
+    assert runtime.ledger_generation_records(ledger) == records
+    assert reconcile()["status"] == "already_reconciled"
+    assert history.read_bytes() == saved
+    with pytest.raises(ValueError, match="different recorded decision"):
+        reconcile(dict(decision, reference="different owner decision"))
+    assert runtime.ledger_generation_records(ledger) == records
+
+
+@pytest.mark.parametrize("changed", ["generation", "ownership", "inode", "observation", "live", "endpoint", "reservation"])
+def test_runtime_ledger_reconciliation_rejects_unverified_identity(rebooted_local_card, monkeypatch, changed):
+    owner, checkout, decision, original = rebooted_local_card
+    ledger = owner / "runtime-resources"
+    binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+    record_path, = ledger.glob("*.json")
+    record = runtime.read_record(record_path)
+    if changed == "generation":
+        runtime.write_record(record_path, dict(record, task="changed"))
+    elif changed == "ownership":
+        original["ownership"][record_path.name]["task"] = "other"
+        runtime.write_record(binding_path, original)
+        decision["original_binding_sha256"] = runtime.digest(original)
+    elif changed == "inode":
+        original["owner_identity"]["inode"] += 1
+        runtime.write_record(binding_path, original)
+        decision["original_binding_sha256"] = runtime.digest(original)
+    elif changed == "observation":
+        decision["observed_identity"]["host"] = "different-host"
+    elif changed == "live":
+        monkeypatch.setattr(runtime, "process_identity", lambda pid: record["process"])
+    elif changed == "endpoint":
+        # Model an otherwise registered listener whose endpoint has a replacement.
+        record["port"] = 12345
+        runtime.write_record(record_path, record)
+        records = runtime.ledger_generation_records(ledger)
+        original["generations"] = runtime.generation_bindings(records)
+        runtime.write_record(binding_path, original)
+        decision["original_binding_sha256"] = runtime.digest(original)
+        monkeypatch.setattr(runtime, "endpoint_open", lambda port: True)
+    elif changed == "reservation":
+        marker, = ledger.glob("*.abandoned")
+        marker.unlink()
+    before = runtime.read_record(binding_path)
+    with pytest.raises(ValueError):
+        runtime.reconcile_local_ledger(owner, decision, task="flight", checkouts={checkout})
+    assert runtime.read_record(binding_path) == before
+    assert not list(owner.glob("runtime-resources.reconciliation-*.json"))
+    assert not list(ledger.glob("*.stop"))

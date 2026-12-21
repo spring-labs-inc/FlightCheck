@@ -4,6 +4,7 @@ import contextlib
 import copy
 import fcntl
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -121,6 +122,44 @@ class LandingCleanupTests(DeferredDispositionCases, unittest.TestCase):
             self.merge = ""
             self.provider_pr(merged=False)
             yield
+
+    def test_owner_runtime_reconciliation_restores_registered_inventory(self):
+        with self.landing_world():
+            record = self.registry.get("fixture")
+            owner = self.registry.directory.parent / "tasks" / record["card"]
+            owner.mkdir(mode=0o700, parents=True)
+            runtime = self.life._runtime_module()
+            external = (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY,
+                        runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION)
+            local_env = {key: value for key, value in os.environ.items() if key not in external}
+            with patch.dict(os.environ, local_env, clear=True):
+                launch = runtime.Launch("monitor", record["card"], owner)
+                launch.abandoned(None)
+            binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+            original = runtime.read_record(binding_path)
+            for key in ("owner_identity", "ledger_identity"):
+                original[key]["device"] += 1
+            runtime.write_record(binding_path, original)
+            decision = {"schema": 1, "authority": "owner", "flight": "fixture", "repository": record["repository"],
+                        "reference": "Fixture owner explicitly reconciles this rebooted ledger", "candidate": self.head,
+                        "owner": str(owner), "original_binding_sha256": runtime.digest(original),
+                        "observed_identity": runtime.local_ledger_identity(owner, owner / "runtime-resources")}
+            before = self.registry.get("fixture")
+            inventory = self.life.runtime_inventory(self.root, self.registry, "fixture")["resources"]
+            self.assertTrue(any(row["state"] == "unresolved" for row in inventory))
+            for invalid in (dict(decision, candidate=self.base), dict(decision, owner=str(self.area / "other")),
+                            dict(decision, authority="controller")):
+                with self.assertRaises(ValueError):
+                    self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", invalid, policy=self.policy)
+                self.assertEqual(runtime.read_record(binding_path), original)
+                self.assertEqual(self.registry.get("fixture"), before)
+            result = self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision, policy=self.policy)
+            self.assertEqual(result["status"], "reconciled")
+            self.assertEqual(self.registry.get("fixture"), before)
+            inventory = self.life.runtime_inventory(self.root, self.registry, "fixture")["resources"]
+            self.assertEqual([row["state"] for row in inventory], ["absent"])
+            self.assertEqual(self.life.reconcile_runtime_ledger(self.root, self.registry, "fixture", decision,
+                                                                 policy=self.policy)["status"], "already_reconciled")
 
     def provider_pr(self, *, merged, head=None):
         state = json.loads(self.provider_control.read_text())
