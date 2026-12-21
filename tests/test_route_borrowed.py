@@ -1,5 +1,6 @@
 """Public duplicate connector invocations retain the actual monitor's route identity."""
 
+import fcntl
 import json
 import os
 import signal
@@ -106,7 +107,17 @@ class BorrowedMonitorTests(unittest.TestCase):
             os.kill(owner_pid, signal.SIGTERM)
         finally:
             resume_owner()
-        startup.StartupTests.stop_monitors(self)
+        # Observe the owning supervisor's completed teardown without stopping
+        # its forward through fixture cleanup and masking a regression.
+        with (connection_path.parent / "monitor.lock").open("a") as lock:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, "Owning supervisor did not finish teardown")
+                    time.sleep(.05)
         with self.subTest(boundary="owning-supervisor-teardown"):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:

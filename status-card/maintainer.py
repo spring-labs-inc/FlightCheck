@@ -278,11 +278,17 @@ def start_listener(snapshot, data, port, deadline=None, *, commit_endpoint=None)
     server = Path(__file__).with_name("serve.py")
     if deadline is not None and time.monotonic() >= deadline:
         raise ValueError("Listener recovery authorization expired before startup")
-    with (snapshot.parent / "listener.log").open("ab") as log:
-        process = subprocess.Popen(
-            [sys.executable, "-B", str(server), "--port", str(port), "--task-status", str(snapshot)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, start_new_session=True,
-        )
+    from runtime_resources import Launch
+    launch = Launch("listener", data["task"], snapshot.parent)
+    try:
+        with (snapshot.parent / "listener.log").open("ab") as log:
+            process = subprocess.Popen(
+                [sys.executable, "-B", str(server), "--port", str(port), "--task-status", str(snapshot)],
+                env=launch.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, start_new_session=True,
+            )
+    except OSError:
+        launch.abandoned(None)
+        raise
     try:
         line = b""
         deadline = min(deadline, time.monotonic() + 5) if deadline is not None else time.monotonic() + 5
@@ -315,6 +321,7 @@ def start_listener(snapshot, data, port, deadline=None, *, commit_endpoint=None)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+        launch.abandoned(process)
         raise
     finally:
         process.stdout.close()

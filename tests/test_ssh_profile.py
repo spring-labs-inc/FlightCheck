@@ -34,7 +34,6 @@ class SSHProfileTests(unittest.TestCase):
     connector = startup.StartupTests.connector
     fake_ssh = startup.StartupTests.fake_ssh
     stop_forwarders = startup.StartupTests.stop_forwarders
-    stop_monitors = startup.StartupTests.stop_monitors
 
     def real_ssh(self):
         if not all(Path(p).is_file() for p in ('/usr/bin/ssh', '/usr/bin/ssh-keygen', '/usr/sbin/sshd')):
@@ -121,27 +120,17 @@ class SSHProfileTests(unittest.TestCase):
                                   FLIGHTCHECK_STATE_DIR=str(self.root/'connector-state'))
 
     def stop_real_ssh(self):
-        self.stop_monitors()
-        # Only the managed child for our private test configuration is eligible.
-        for path in (self.root/'connector-state').glob('connections/*/connection.json'):
-            pid = json.loads(path.read_text()).get('pid')
-            if pid:
-                probe = subprocess.run(['ps', '-ww', '-p', str(pid), '-o', 'uid=', '-o', 'args='],
-                                       capture_output=True, text=True)
-                fields = probe.stdout.strip().split(maxsplit=1)
-                if (len(fields)==2 and fields[0]==str(os.geteuid())
-                        and str(self.client_config) in fields[1]):
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-        for process in reversed(self.processes):
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        try:
+            self.stop_forwarders()
+        finally:
+            # These two native processes are owned directly by this fixture.
+            for process in reversed(self.processes):
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
     def test_shared_profile_keeps_tunnel_owned_and_master_usable(self):
         self.api('prepare', '--execution', 'remote', expected=1)

@@ -61,11 +61,11 @@ ADAPTER_COMPONENTS = (
     "workflow/scripts/capture_check.py", "workflow/scripts/handoff.py", "workflow/scripts/proof.py",
     "workflow/scripts/behavior.py", "workflow/scripts/recovery.py", "workflow/scripts/governing_evidence.py",
     "workflow/scripts/disposition.py", "workflow/scripts/configuration.py", "workflow/scripts/handoff_schema.py",
-    "workflow/scripts/flight_lifecycle.py", "setup/install.py",
+    "workflow/scripts/flight_lifecycle.py", "workflow/scripts/runtime_historical.py", "setup/install.py",
     "src/flightcheck_cli/__init__.py", "src/flightcheck_cli/cli.py", "src/flightcheck_cli/transaction.py",
     "src/flightcheck_cli/source.py", "src/flightcheck_cli/settings.py",
     "status-card/appearance.py", "status-card/theme-palettes.json",
-    "status-card/settings_opener.py", "status-card/connect.py", "status-card/reply.py", "status-card/serve.py", "status-card/settings.html", "status-card/settings.js", "status-card/settings.css", "status-card/card.css", "status-card/shared.css", "status-card/task.html", "status-card/task.js",
+    "status-card/settings_opener.py", "status-card/runtime_resources.py", "status-card/connect.py", "status-card/reply.py", "status-card/serve.py", "status-card/settings.html", "status-card/settings.js", "status-card/settings.css", "status-card/card.css", "status-card/shared.css", "status-card/task.html", "status-card/task.js",
     "docs/settings.md", "docs/settings-external-links.json", "docs/flightcheck-wordmark-tm-dark.svg",
 )
 

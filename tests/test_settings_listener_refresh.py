@@ -25,7 +25,7 @@ class SettingsListenerRefreshTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def stale_listener(self, stale_response, *, verify_stale=True):
-        with self.config_fixture() as (area, root, _, _, cli, _):
+        with self.config_fixture(runtime_cleanup=True) as (area, root, _, _, cli, _):
             from flightcheck_cli import settings
 
             installer = root / ".flightcheck/install.py"

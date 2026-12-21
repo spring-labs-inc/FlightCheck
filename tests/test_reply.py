@@ -10,7 +10,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -23,9 +22,8 @@ PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve
 
 class ReplyTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        from card_fixture import create_runtime_fixture
+        self.root = create_runtime_fixture(self)
         self.checkout = self.root / "checkout with spaces"
         self.checkout.mkdir()
         shutil.copytree(PRODUCT / "status-card", self.checkout / "status-card")
@@ -36,7 +34,6 @@ class ReplyTests(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items() if key not in
                     ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CODESPACES", "REMOTE_CONTAINERS")}
         self.env.update(FLIGHTCHECK_STATE_DIR=str(self.state), PYTHONDONTWRITEBYTECODE="1")
-        self.listeners = set()
         self.addCleanup(self.stop_listeners)
         self.git("init", "-q")
         self.git("add", ".")
@@ -49,26 +46,8 @@ class ReplyTests(unittest.TestCase):
             cwd=self.checkout, env=self.env, text=True, stderr=subprocess.DEVNULL).strip()
 
     def stop_listeners(self):
-        pending = set()
-        for pid in self.listeners:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            else:
-                pending.add(pid)
-        # A successful signal does not establish that the listener has stopped
-        # writing private status. Wait before TemporaryDirectory removes it.
-        deadline = time.monotonic() + 5
-        while pending and time.monotonic() < deadline:
-            for pid in tuple(pending):
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    pending.remove(pid)
-            if pending:
-                time.sleep(.02)
-        self.assertFalse(pending, f"Disposable card listeners did not stop: {pending}")
+        from card_fixture import verify_runtime_fixture
+        verify_runtime_fixture(self.root)
 
     def api(self, command, *args, expected=0, env=None, cwd=None):
         if command == "prepare" and "--context" not in args:
@@ -78,8 +57,6 @@ class ReplyTests(unittest.TestCase):
                                  command, "--task", "test-change", *args],
                                 cwd=cwd or self.checkout, env=env or self.env,
                                 capture_output=True, text=True, timeout=20)
-        for p in self.state.glob("*/tasks/*/endpoint.json"):
-            self.listeners.add(json.loads(p.read_text())["pid"])
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return json.loads(result.stdout)
 

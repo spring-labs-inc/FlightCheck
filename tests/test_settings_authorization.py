@@ -62,7 +62,7 @@ class Fixture:
 class SettingsAuthorizationTests(Fixture, unittest.TestCase):
     def test_direct_entry_without_cli_setup(self):
         self.ui("bootstrap")
-        with self.config_fixture() as (area,root,engine,installed,cli,supplied):
+        with self.config_fixture(runtime_cleanup=True) as (area,root,engine,installed,cli,supplied):
             service=self.service(engine,root)
             with self.listener(service) as (server,origin):
                 owner,editor=self.editor(service,origin)
@@ -81,7 +81,8 @@ class SettingsAuthorizationTests(Fixture, unittest.TestCase):
                 self.assertNotIn("#",projection["browser_settings_url"])
                 self.assertNotEqual(endpoint["port"],49001)
             finally:
-                os.kill(endpoint["pid"],signal.SIGTERM)
+                from card_fixture import verify_runtime_fixture
+                verify_runtime_fixture(area)
 
     def test_anonymous_enable_and_renew_denied(self):
         with self.config_fixture() as (area,root,engine,installed,cli,supplied):

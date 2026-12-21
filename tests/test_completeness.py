@@ -32,8 +32,6 @@ class CompletenessTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", str(self.checkout / "status-card/reply.py"), command,
                                  "--task", "test-change", "--execution", "local", *args],
                                 cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=20)
-        for path in self.state.glob("*/tasks/*/endpoint.json"):
-            self.listeners.add(json.loads(path.read_text())["pid"])
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return json.loads(result.stdout)
 

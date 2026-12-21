@@ -140,34 +140,42 @@ def automatic(checkout, state, args, result):
     """The shared activation/explicit-recovery decision and request publisher."""
     import progress
     directory = Path(state) / "tasks" / args.task
-    monitor = private_object(directory / "monitor.json")
-    binding = monitor.get("recovery", {}).get("checkout_binding") or monitor.get("source_value", {}).get("checkout_binding")
-    details = getattr(args, "details", None)
-    if details:
-        # These are the explicit publication inputs already read by prepare;
-        # unlike private route/profile records, their existing contract also
-        # permits files protected by an owner-only containing directory.
-        declared = maintainer.read_json(Path(details)).get("checkout_binding")
-        if declared and binding and declared != binding:
-            raise ValueError("Current task details conflict with the retained flight binding")
-        binding = declared or binding
-    selected = owner(checkout, binding,
-                     session=getattr(args, "session", None))
-    # Browser transport preparation is not a worker resume. Keep its locator
-    # support without allowing the connector to generate its own next request.
-    adapter = getattr(args, "connection_adapter", False)
-    request = monitor.get("recovery")
-    if not adapter or not request:
-        verified = (result.get("publication") == "verified" and result.get("completeness", {}).get("ready")
-                    and isinstance(result.get("context"), dict))
-        request = {"task": args.task, "checkout": str(Path(checkout).resolve()),
-                   "context": result.get("context"), "candidate": result.get("candidate"),
-                   "requested_at": time.time(), "execution": result.get("execution", "remote"),
-                   "source": "worker" if verified and not adapter else "other"}
-        if selected:
-            request["checkout_binding"] = selected["binding"]
-        monitor["recovery"] = request
-        maintainer.write_json(directory / "monitor.json", monitor)
+    # Serialize the request update with the progress monitor, which also
+    # replaces monitor.json from its observed configuration.
+    publication_verified = result.get("publication") == "verified"
+    with progress.locked(directory, immediate=not publication_verified) as locked:
+        if locked is None:
+            # Preserve the original contention response and any previous
+            # recovery request. A successful publication will retry normally.
+            return result
+        monitor = private_object(directory / "monitor.json")
+        binding = monitor.get("recovery", {}).get("checkout_binding") or monitor.get("source_value", {}).get("checkout_binding")
+        details = getattr(args, "details", None)
+        if details:
+            # These are the explicit publication inputs already read by prepare;
+            # unlike private route/profile records, their existing contract also
+            # permits files protected by an owner-only containing directory.
+            declared = maintainer.read_json(Path(details)).get("checkout_binding")
+            if declared and binding and declared != binding:
+                raise ValueError("Current task details conflict with the retained flight binding")
+            binding = declared or binding
+        selected = owner(checkout, binding,
+                         session=getattr(args, "session", None))
+        # Browser transport preparation is not a worker resume. Keep its locator
+        # support without allowing the connector to generate its own next request.
+        adapter = getattr(args, "connection_adapter", False)
+        request = monitor.get("recovery")
+        if not adapter or not request:
+            verified = (result.get("publication") == "verified" and result.get("completeness", {}).get("ready")
+                        and isinstance(result.get("context"), dict))
+            request = {"task": args.task, "checkout": str(Path(checkout).resolve()),
+                       "context": result.get("context"), "candidate": result.get("candidate"),
+                       "requested_at": time.time(), "execution": result.get("execution", "remote"),
+                       "source": "worker" if verified and not adapter else "other"}
+            if selected:
+                request["checkout_binding"] = selected["binding"]
+            monitor["recovery"] = request
+            maintainer.write_json(directory / "monitor.json", monitor)
     indexed = progress.register_locator(checkout, state, directory, args.task,
                                         selected["binding"] if selected else None,
                                         selected["record"]["configuration"]["values"]["python"] if selected else None)

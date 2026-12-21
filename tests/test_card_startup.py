@@ -16,16 +16,14 @@ import time
 import unittest
 from unittest.mock import patch
 import shutil
-import tempfile
 
 PRODUCT = Path(os.environ.get("FLIGHTCHECK_PRODUCT_ROOT", Path(__file__).resolve().parents[1]))
 
 
 class StartupTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        from card_fixture import create_runtime_fixture
+        self.root = create_runtime_fixture(self)
         self.checkout = self.root / "checkout with spaces"
         self.checkout.mkdir()
         shutil.copytree(PRODUCT / "status-card", self.checkout / "status-card")
@@ -36,7 +34,6 @@ class StartupTests(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items() if key not in
                     ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CODESPACES", "REMOTE_CONTAINERS")}
         self.env.update(FLIGHTCHECK_STATE_DIR=str(self.state), PYTHONDONTWRITEBYTECODE="1")
-        self.listeners = set()
         self.addCleanup(self.stop_listeners)
         self.git("init", "-q")
         self.git("add", ".")
@@ -49,11 +46,8 @@ class StartupTests(unittest.TestCase):
             cwd=self.checkout, env=self.env, text=True, stderr=subprocess.DEVNULL).strip()
 
     def stop_listeners(self):
-        for pid in self.listeners:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+        from card_fixture import verify_runtime_fixture
+        verify_runtime_fixture(self.root)
 
     def write_details(self):
         code = "import sys;from pathlib import Path;sys.path.insert(0,'status-card');import maintainer;print(maintainer.candidate(Path('.')))"
@@ -89,8 +83,6 @@ class StartupTests(unittest.TestCase):
                       command, "--task", "test-change", *args],
                      cwd=cwd or self.checkout, env=env or self.env,
                      capture_output=True, text=True, timeout=20)
-        for p in self.state.glob("*/tasks/*/endpoint.json"):
-            self.listeners.add(json.loads(p.read_text())["pid"])
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
@@ -229,39 +221,9 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                                 SSH_RECORDS=str(self.records),FLIGHTCHECK_STATE_DIR=str(self.root/'connector-state'))
         self.addCleanup(self.stop_forwarders)
 
-    def stop_monitors(self):
-        for path in (self.root/'connector-state').glob('connections/*/connection.json'):
-            record = json.loads(path.read_text())
-            pid = record.get('supervisor_pid')
-            if not pid:
-                continue
-            probe = subprocess.run(['ps', '-ww', '-p', str(pid), '-o', 'uid=', '-o', 'args='],
-                                   capture_output=True, text=True)
-            fields = probe.stdout.strip().split(maxsplit=1)
-            if (len(fields) == 2 and fields[0] == str(os.geteuid())
-                    and str(Path(record.get('helper_directory') or self.root)/'connect.py') in fields[1]
-                    and '--supervise ' in fields[1]):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                deadline = time.monotonic() + 3
-                with (path.parent/'monitor.lock').open('a') as lock:
-                    while time.monotonic() < deadline:
-                        try:
-                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            time.sleep(.02)
-
     def stop_forwarders(self):
-        StartupTests.stop_monitors(self)
-        if self.records.exists():
-            for line in self.records.read_text().splitlines():
-                record=json.loads(line)
-                if '-N' in record['args']:
-                    try:os.kill(record['pid'],signal.SIGTERM)
-                    except ProcessLookupError:pass
+        from card_fixture import verify_runtime_fixture
+        verify_runtime_fixture(self.root / 'connector-state')
 
     def connector(self,*extra,expected=0,env=None):
         with socket.socket() as free:
@@ -273,8 +235,6 @@ with Server(('127.0.0.1',int(local)),Relay) as server:server.serve_forever()
                  '--remote-state-dir',str(self.state),'--task','test-change','--local-port',str(self.local_port),*extra]
         result = StartupTests.prepare_fixture(command, cwd=self.root, env=env or self.connector_env,
                                               capture_output=True, text=True, timeout=40)
-        for p in self.state.glob('*/tasks/*/endpoint.json'):
-            self.listeners.add(json.loads(p.read_text())['pid'])
         self.assertEqual(result.returncode,expected,result.stdout+result.stderr)
         return json.loads(result.stdout)
 

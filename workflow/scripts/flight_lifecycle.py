@@ -11,11 +11,13 @@ import copy
 from datetime import datetime
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -30,7 +32,7 @@ PROTOCOL = "required-v1"
 KINDS = {"worktree": "worktree", "temporary worktree": "worktree",
          "local_branch": "local_branch", "local branch": "local_branch",
          "remote_branch": "remote_branch", "actual remote branch": "remote_branch",
-         "external_output": "external_output",
+         "external_output": "external_output", "runtime_process": "runtime_process",
          "native_operation": "native_operation", "unresolved_native_operation": "native_operation"}
 MAX_FILES = 10000
 from project_config import DISPOSITION_REASONS
@@ -205,14 +207,14 @@ def _artifact(value):
     if not isinstance(value, dict) or value.get("kind") not in KINDS:
         raise LifecycleError("Cleanup inventory requires explicit artifact kinds")
     kind = KINDS[value["kind"]]
-    identity = value.get("identity") or value.get("path" if kind in ("worktree", "external_output") else "ref")
+    identity = value.get("identity") or value.get("path" if kind in ("worktree", "external_output", "runtime_process") else "ref")
     if kind == "worktree":
         _text(identity, "worktree path")
         if not Path(identity).is_absolute():
             raise LifecycleError("Worktree identity must be absolute")
         identity = str(Path(identity).resolve())
-    elif kind == "external_output":
-        path = Path(_text(identity, "external output path"))
+    elif kind in ("external_output", "runtime_process"):
+        path = Path(_text(identity, "private artifact path"))
         if not path.is_absolute() or str(path) != identity or ".." in path.parts:
             raise LifecycleError("External output requires an exact absolute path")
     elif kind != "native_operation":
@@ -225,6 +227,13 @@ def _artifact(value):
     if not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", identifier):
         raise LifecycleError("Artifact id is invalid")
     result = dict(key, id=identifier, owned_ignored_prefixes=_prefixes(value.get("owned_ignored_prefixes", [])))
+    if kind == "runtime_process":
+        runtime_digest = value.get("runtime_sha256")
+        if (not isinstance(runtime_digest, str) or not re.fullmatch("[a-f0-9]{64}", runtime_digest)
+                or value.get("runtime_kind") not in ("monitor", "listener", "supervisor", "forward")
+                or result["owned_ignored_prefixes"]):
+            raise LifecycleError("Runtime cleanup needs the exact registered generation and kind")
+        result.update(runtime_sha256=runtime_digest, runtime_kind=value["runtime_kind"])
     if kind == "external_output":
         producer = value.get("producer")
         if (not isinstance(producer, dict) or set(producer) != {"reference", "sha256"}
@@ -429,6 +438,237 @@ def _advertised(root, endpoint, ref, *, pin_endpoint=False):
     return _oid(rows[0][0]) if rows else None
 
 
+def _runtime_module():
+    base = Path(__file__).resolve().parents[1]
+    source = (base if base.name == ".flightcheck" else base.parent) / "status-card" / "runtime_resources.py"
+    spec = importlib.util.spec_from_file_location("flight_runtime_resources", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _runtime_card_roots(registry, record):
+    namespace = hashlib.sha256(os.fsencode(record["repository"]["git_common_dir"])).hexdigest()[:24]
+    configured = Path(record["configuration"]["values"]["evidence_dir"]) / "status-card" / namespace
+    roots = {registry.directory.parent / "tasks" / record["card"], configured / "tasks" / record["card"]}
+    if os.environ.get("FLIGHTCHECK_STATE_DIR"):
+        roots.add(Path(os.environ["FLIGHTCHECK_STATE_DIR"]).resolve() / namespace / "tasks" / record["card"])
+    return roots
+
+
+def _runtime_scope(registry, record, item):
+    runtime = _runtime_module()
+    path = Path(item["identity"])
+    resource = runtime.read_record(path)
+    owner = Path(resource["owner"])
+    owned_checkouts = {row["path"] for row in (record["checkout"], *record["children"])}
+    if (resource.get("task") != record["card"] or resource.get("scope") != str(owner)
+            or path.parent != owner / "runtime-resources" or resource.get("kind") != item["runtime_kind"]
+            or runtime.digest(resource) != item["runtime_sha256"]):
+        raise LifecycleError("Runtime generation does not match the selected flight and frozen grant")
+    binding = owner / runtime.LOCAL_LEDGER_BINDING
+    if resource.get("local_binding") or binding.exists() or binding.is_symlink():
+        runtime.verify_local_ledger(owner)
+    if resource["kind"] in ("listener", "monitor"):
+        if owner not in _runtime_card_roots(registry, record) or (resource.get("checkout") is not None
+                and resource["checkout"] not in owned_checkouts):
+            raise LifecycleError("Runtime card owner does not match the registered flight")
+    else:
+        # A route on another browser machine is never targeted by worker-local
+        # cleanup. On the same host verify the actual private connector binding.
+        bases = {registry.directory.parent.parent, Path(record["configuration"]["values"]["evidence_dir"]) / "status-card"}
+        if os.environ.get("FLIGHTCHECK_STATE_DIR"):
+            bases.add(Path(os.environ["FLIGHTCHECK_STATE_DIR"]).resolve())
+        if owner.parent not in {base / "connections" for base in bases} or resource.get("checkout") not in owned_checkouts:
+            raise LifecycleError("Connector runtime does not match the flight checkout and local connection state")
+        # An already verified absent generation remains historical evidence
+        # even after a newer connection takes its place. Current ownership is
+        # required before requesting any running generation to stop.
+        if runtime.reconcile(path, scope=owner)["state"] != "absent":
+            connection = runtime.read_record(owner / "connection.json")
+            context = connection.get("confirmation", {}).get("context", {})
+            field = "pid" if resource["kind"] == "forward" else "supervisor_pid"
+            checkout = next(row for row in (record["checkout"], *record["children"]) if row["path"] == resource["checkout"])
+            if (connection.get("task") != record["card"] or context.get("repository") != record["repository"]["git_common_dir"]
+                    or context.get("host") != checkout.get("execution_host")
+                    or connection.get(field) != resource["process"]["pid"]
+                    or (resource["kind"] == "forward" and connection.get("local_port") != resource["port"])):
+                raise LifecycleError("Connector ownership, endpoint or verified project identity changed")
+    return runtime, path, owner
+
+
+def runtime_inventory(control_checkout, registry, flight):
+    """Read-only inventory of verifiably associated local task runtime records."""
+    registry, state, record = _read(registry, flight)
+    _root(control_checkout, record)
+    if not record.get("card"):
+        return {"flight": flight, "resources": [], "authority": "no associated card"}
+    card_roots = _runtime_card_roots(registry, record)
+    ledgers = {root / "runtime-resources" for root in card_roots}
+    connection_roots = set()
+    bases = {registry.directory.parent.parent, Path(record["configuration"]["values"]["evidence_dir"]) / "status-card"}
+    if os.environ.get("FLIGHTCHECK_STATE_DIR"):
+        bases.add(Path(os.environ["FLIGHTCHECK_STATE_DIR"]).resolve())
+    runtime = _runtime_module()
+    for base in bases:
+        connections = base / "connections"
+        connection_roots.update(path.parent for path in connections.glob("*/connection.json"))
+        # A durable binding can survive the loss of both the mutable route
+        # metadata and its runtime ledger. Discover it independently.
+        connection_roots.update(path.parent for path in connections.glob("*/" + runtime.LOCAL_LEDGER_BINDING))
+        ledgers.update(connections.glob("*/runtime-resources"))
+    ledgers.update(owner / "runtime-resources" for owner in connection_roots)
+    if not any(ledger.exists() for ledger in ledgers) and not any(root.exists() for root in card_roots) and not connection_roots:
+        return {"flight": flight, "resources": [], "authority": "no registered local card runtime"}
+    if any(other["flight"] != flight and other.get("card") == record["card"]
+           and other["repository"] == record["repository"] and other["lifecycle"]["state"] != "closed"
+           for other in state["records"]):
+        return {"flight": flight, "resources": [{"state": "unresolved", "reason": "Another unfinished flight shares the card identity"}],
+                "authority": "read-only inventory"}
+    rows = []
+    registered_running = {}
+    owned_checkouts = {row["path"] for row in (record["checkout"], *record["children"])}
+
+    def foreign_connector(ledger, resource):
+        # Connection state is shared across repositories. Both independent
+        # ownership observations must identify an unrelated route before its
+        # generation can be excluded. A conflicting selected checkout blocks.
+        if (ledger.parent in card_roots or resource.get("kind") not in ("supervisor", "forward")
+                or resource.get("owner") != str(ledger.parent) or resource.get("scope") != str(ledger.parent)):
+            return False
+        checkout = resource.get("checkout")
+        if not isinstance(checkout, str) or not Path(checkout).is_absolute() or checkout in owned_checkouts:
+            return False
+        try:
+            connection = runtime.read_record(ledger.parent / "connection.json")
+            context = connection.get("confirmation", {}).get("context", {})
+            repository = context.get("repository")
+            host = context.get("host")
+            if (connection.get("task") != record["card"] or not isinstance(repository, str)
+                    or not Path(repository).is_absolute() or repository == record["repository"]["git_common_dir"]
+                    or not isinstance(host, str) or not host):
+                return False
+            if host == socket.gethostname():
+                common = _out(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                if str(Path(common).resolve(strict=True)) != repository:
+                    return False
+            # Match a live registration to the independently confirmed route;
+            # a verified absent generation remains historical evidence there.
+            result = runtime.reconcile(ledger / (resource["id"] + ".json"), scope=ledger.parent)
+            if result["resource"] != resource:
+                return False
+            if result["state"] == "absent":
+                return True
+            field = "pid" if resource["kind"] == "forward" else "supervisor_pid"
+            return (result["state"] == "running" and connection.get(field) == resource["process"]["pid"]
+                    and (resource["kind"] != "forward" or connection.get("local_port") == resource["port"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            return False
+
+    def selected_ledger(ledger, binding):
+        if ledger.parent in card_roots:
+            return True
+        # A missing record cannot establish a foreign checkout through its
+        # mutable connection metadata. An independently bound same-card claim
+        # or an attributable connection therefore requires full ledger proof.
+        try:
+            claims = runtime.read_record(binding).get("ownership", {})
+            if any(claim.get("task") == record["card"] for claim in claims.values()):
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        try:
+            return runtime.read_record(ledger.parent / "connection.json").get("task") == record["card"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False  # Per-generation ownership checks still apply below.
+
+    for ledger in sorted(ledgers):
+        binding = ledger.parent / runtime.LOCAL_LEDGER_BINDING
+        if (binding.exists() or binding.is_symlink()) and selected_ledger(ledger, binding):
+            try:
+                runtime.verify_local_ledger(ledger.parent)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                rows.append({"record": str(binding), "state": "unresolved", "reason": str(error)})
+                continue
+        observed = set()
+        for path in runtime.entries(ledger):
+            observed.add(path)
+            try:
+                resource = runtime.read_record(path)
+                if resource.get("task") != record["card"] or foreign_connector(ledger, resource):
+                    continue
+                item = _artifact({"kind": "runtime_process", "identity": str(path),
+                                  "runtime_sha256": runtime.digest(resource), "runtime_kind": resource["kind"]})
+                runtime, path, owner = _runtime_scope(registry, record, item)
+                result = runtime.reconcile(path, scope=owner)
+                if result["resource"] != resource:
+                    rows.append({"artifact": item, "state": "unresolved", "reason": "Runtime registration changed during inventory"})
+                    continue
+                if result["state"] == "running":
+                    key = (str(owner), resource["kind"], resource["process"]["pid"], resource.get("port"))
+                    registered_running[key] = resource["process"]
+                rows.append({"artifact": item, "state": result["state"], "reason": result["reason"]})
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                rows.append({"record": str(path), "state": "unresolved", "reason": str(error)})
+        for generation in runtime.launch_dispositions(ledger, ledger.parent, None, observed):
+            resource = generation.get("intent") or generation.get("resource")
+            if resource is not None and resource.get("task") == record["card"]:
+                if not foreign_connector(ledger, resource):
+                    rows.append(generation)
+            elif resource is None and ledger.parent in card_roots:
+                rows.append(generation)
+    # Pre-registration cards and forwards still need disposition. A legacy PID
+    # or endpoint is discovery evidence only, never an automatic kill grant.
+    def legacy(path, field, kind, port_field=None):
+        try:
+            observation = runtime.read_record(path)
+            if not isinstance(observation, dict):
+                raise ValueError("Legacy runtime metadata must be an object")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            rows.append({"record": str(path), "state": "unresolved", "reason": str(error)})
+            return
+        pid = observation.get(field)
+        port = observation.get(port_field) if port_field else None
+        current = None
+        errors = []
+        try:
+            if type(pid) is int:
+                current = runtime.process_identity(pid)
+            if current is not None and (port is None or type(port) is int):
+                key = (str(path.parent.resolve()), kind, pid, port)
+                if registered_running.get(key) == current:
+                    return
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            errors.append(f"Process identity observation failed: {error}")
+        endpoint_present = False
+        try:
+            if port is not None:
+                endpoint_present = runtime.endpoint_open(port)
+        except (OSError, ValueError, TypeError) as error:
+            errors.append(f"Endpoint observation failed: {error}")
+        if current is not None or endpoint_present or errors:
+            reason = "Legacy runtime has no verified creation-time generation; reconcile exact owner and scope"
+            if errors:
+                reason += ". " + ". ".join(errors)
+            rows.append({"record": str(path), "state": "unresolved", "pid": pid, "port": port, "reason": reason})
+
+    for owner in card_roots:
+        legacy(owner / "endpoint.json", "pid", "listener", "port")
+        legacy(owner / "monitor.json", "pid", "monitor")
+    for owner in connection_roots:
+        try:
+            connection = runtime.read_record(owner / "connection.json")
+            if (connection.get("task") == record["card"] and connection.get("confirmation", {}).get("context", {}).get("repository")
+                    == record["repository"]["git_common_dir"]):
+                legacy(owner / "connection.json", "supervisor_pid", "supervisor")
+                legacy(owner / "connection.json", "pid", "forward", "local_port")
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # Unattributable connector data cannot select another flight's runtime.
+    return {"flight": flight, "resources": rows, "authority": "read-only inventory; exact owner grant required"}
+
+
 def register_cleanup(checkout, registry, flight, *, inventory, reference):
     registry, state, record = _read(registry, flight)
     root = _root(checkout, record)
@@ -478,10 +718,15 @@ def _register_cleanup(root, registry, state, record, inventory, reference, *, af
             raise LifecycleError("Ignored-file ownership exceeds the explicit cleanup grant")
         if item.get("git_managed") != by_key[_key(item)].get("git_managed"):
             raise LifecycleError("Ordinary Git removal requires the exact explicit owner classification")
-        if item["kind"] in ("native_operation", "external_output") and item != by_key[_key(item)]:
+        if item["kind"] in ("native_operation", "external_output", "runtime_process") and item != by_key[_key(item)]:
             raise LifecycleError("Native reservations and external outputs must match the exact owner inventory")
     if existing.get("inventory"):
         return record, True
+    runtime_rows = runtime_inventory(root, registry, record["flight"])["resources"]
+    runtime_grants = {item["identity"] for item in requested if item["kind"] == "runtime_process"}
+    if any(row["state"] != "absent" and row.get("artifact", {}).get("identity") not in runtime_grants
+           for row in runtime_rows):
+        raise LifecycleError("Registered flight runtime resources require exact cleanup or retention inventory")
     for item in requested:
         if item["kind"] == "worktree":
             owned = next((row for row in [record["checkout"], *record["children"]] if row["path"] == item["identity"]), None)
@@ -504,6 +749,8 @@ def _register_cleanup(root, registry, state, record, inventory, reference, *, af
         elif item["kind"] == "remote_branch":
             endpoint = _push_endpoint(root, item["remote"], record["repository"]["id"])
             item.update(endpoint=endpoint, initial_oid=_advertised(root, endpoint, item["identity"]))
+        elif item["kind"] == "runtime_process":
+            _runtime_scope(registry, record, item)
         elif item["kind"] == "external_output":
             if grant.get("landing_choice") != "Land and clean up":
                 raise LifecycleError("External output requires the combined flight-scoped cleanup grant")
@@ -1531,7 +1778,7 @@ def _conflicting_reservations(records, record, item):
                     other["repository"]["git_common_dir"] != record["repository"]["git_common_dir"]):
                 continue
             matching = reservation_conflicts(other, ref=item["identity"])
-        elif item["kind"] in ("worktree", "external_output"):
+        elif item["kind"] in ("worktree", "external_output", "runtime_process"):
             matching = reservation_conflicts(other, path=item["identity"])
         else:
             continue
@@ -1626,7 +1873,7 @@ def _dispositions(report, retention):
     report["retained_artifacts"] = []
     for row in report["artifacts"]:
         reservations = copy.deepcopy(row.get("reservations", {"paths": [], "refs": [], "names": []}))
-        if row["kind"] in ("worktree", "external_output"):
+        if row["kind"] in ("worktree", "external_output", "runtime_process"):
             reservations["paths"] = sorted(set(reservations.get("paths", []) + [row["identity"]]))
         elif row["kind"] in ("local_branch", "remote_branch"):
             reservations["refs"] = sorted(set(reservations.get("refs", []) + [row["identity"]]))
@@ -2073,6 +2320,18 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
                                 row["next_action"] = "Restore matching request evidence or reconcile its actual result with ack-native."
                                 raise _RequiredVerification("Pending native request evidence changed; reconcile the original request")
                         raise problem
+            elif item["kind"] == "runtime_process":
+                runtime, path, owner = _runtime_scope(registry, record, item)
+                result = runtime.reconcile(path, scope=owner)
+                row["runtime"] = result
+                if result["state"] == "absent":
+                    row["state"] = "already_absent"
+                elif result["state"] == "unresolved":
+                    raise _RequiredVerification(result["reason"])
+                elif item.get("retain"):
+                    raise _Preserve("retain_for_maintenance", "Runtime explicitly retained under the recorded policy")
+                else:
+                    row["existence"] = "present"
             elif item["kind"] == "external_output":
                 if output_protection_error:
                     raise _RequiredVerification("External output preservation could not be verified: " + output_protection_error)
@@ -2178,6 +2437,19 @@ def _build_plan(checkout, registry, flight, *, delivery=None, policy=None, clien
         if item["kind"] != "worktree" and row["state"] == "already_absent":
             row["existence"] = "absent"
         report["artifacts"].append(row)
+    runtime_rows = runtime_inventory(root, registry, flight)["resources"]
+    report["runtime_inventory"] = runtime_rows
+    runtime_grants = {row["identity"] for row in cleanup["inventory"] if row["kind"] == "runtime_process"}
+    if any(row["state"] != "absent" and row.get("artifact", {}).get("identity") not in runtime_grants
+           for row in runtime_rows):
+        report["blockers"].append("A current flight runtime is outside the frozen cleanup/retention inventory")
+    pending_runtime = any(row["kind"] == "runtime_process" and row["state"] != "already_absent"
+                          and row.get("reason_code") != "retain_for_maintenance" for row in report["artifacts"])
+    if pending_runtime:
+        for row in report["artifacts"]:
+            if row["kind"] in ("worktree", "external_output") and row["state"] == "eligible":
+                row.update(state="retained", reason_code="runtime_pending", operation_state="blocked")
+                row["blockers"].append("Verify the scoped runtime disposition before removing its execution or private output")
     eligible_paths = {row["identity"] for row in report["artifacts"]
                       if row["kind"] == "worktree" and row["state"] == "eligible"}
     for row in report["artifacts"]:
@@ -2301,10 +2573,12 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
         if new:
             _persist(registry, flight, fresh["binding"], {"event": "external_preservation", "receipts": new},
                      fresh["delivery"], expected_revision=fresh["registry_revision"])
-    order = {"worktree": 0, "external_output": 1, "remote_branch": 2, "local_branch": 3, "native_operation": 4}
+    order = {"runtime_process": 0, "worktree": 1, "external_output": 2,
+             "remote_branch": 3, "local_branch": 4, "native_operation": 5}
     pending_requests = []
     native_acknowledgements = []
-    for selected_row in sorted(selected, key=lambda row: order[row["kind"]]):
+    for selected_row in sorted(selected, key=lambda row: (order[row["kind"]],
+            {"supervisor": 0, "monitor": 0, "forward": 1, "listener": 2}.get(row.get("runtime", {}).get("resource", {}).get("kind"), 0))):
         current = _build_plan(root, registry, flight, delivery=delivery, policy=policy,
                               client_state=client_state, preservation=preservation)
         if current.get("global_blockers") or current.get("plan_sha256") != fresh["plan_sha256"]:
@@ -2344,8 +2618,18 @@ def apply(control_checkout, registry, flight, plan, *, artifact_id=None, native_
         elif external_request and native_cleanup is not None:
             _persist(registry, flight, current["binding"], dict(event, event="dispatch", attempted=True), current["delivery"],
                      expected_revision=current["registry_revision"])
-        if row["state"] == "already_absent":
+        if row["state"] == "already_absent" and row["kind"] != "runtime_process":
             _persist(registry, flight, current["binding"], dict(event, event="outcome", state="already_absent"), current["delivery"])
+            continue
+        if row["kind"] == "runtime_process":
+            try:
+                runtime, path, owner = _runtime_scope(registry, record, item)
+                result = runtime.reconcile(path, scope=owner, stop=True, timeout=15)
+                event["runtime"] = result
+                event["state"] = {"stopped": "removed", "absent": "already_absent"}.get(result["state"], "unknown")
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                event.update(state="unknown", error=str(error))
+            _persist(registry, flight, current["binding"], dict(event, event="outcome"), current["delivery"])
             continue
         if row["kind"] == "external_output":
             try:
@@ -2999,6 +3283,18 @@ def _retro_gap(report, item, code, fact, action, *, acknowledgeable=False, outpu
     report["gaps"].append(gap)
 
 
+def _runtime_terminal_outcome(item, outcome):
+    if not outcome or item["kind"] != "runtime_process":
+        return None
+    result = outcome.get("runtime") or {}
+    resource = result.get("resource")
+    expected = {"stopped": "removed", "absent": "already_absent"}.get(result.get("state"))
+    if (expected is None or expected != outcome.get("state") or not result.get("reason")
+            or not isinstance(resource, dict) or _runtime_module().digest(resource) != item["runtime_sha256"]):
+        return None
+    return expected
+
+
 def _retro_operations(record, item, head, normal):
     events = _events(record, item["id"])
     intent = next((entry for entry in reversed(events) if entry.get("event") == "intent"), None)
@@ -3011,7 +3307,8 @@ def _retro_operations(record, item, head, normal):
                 and entry.get("operation_id") == intent.get("operation_id")]
     outcome = _effective_outcome(outcomes)
     removed = (bool(outcome) and outcome.get("state") == "removed" and intent.get("expected_oid") == head
-               and (outcome.get("event") == "native_ack" or outcome.get("exit_code") == 0)
+               and (outcome.get("event") == "native_ack" or outcome.get("exit_code") == 0
+                    or _runtime_terminal_outcome(item, outcome) == "removed")
                and outcome.get("expected_oid", head) == head)
     return intent, outcome, removed
 
@@ -3275,6 +3572,17 @@ def _retro_artifact(root, record, records, item, normal, protected, worktrees, e
             state = _retro_worktree(item, row, worktrees)
         elif kind == "native_operation":
             state = "unknown"
+        elif kind == "runtime_process":
+            observation = normal.get("runtime", {})
+            resource = observation.get("resource")
+            if isinstance(resource, dict) and _runtime_module().digest(resource) == item["runtime_sha256"]:
+                row["runtime"] = copy.deepcopy(observation)
+                terminal = _runtime_terminal_outcome(item, outcome)
+                if terminal:
+                    row["runtime_disposition_verified"] = terminal
+                state = {"absent": "currently_absent", "running": "present"}.get(observation.get("state"), "unknown")
+            else:
+                state = "unknown"
         elif kind == "external_output":
             state = ("currently_absent" if normal.get("state") == "already_absent"
                      else "present" if normal.get("state") == "eligible"
@@ -3359,7 +3667,7 @@ def _retro_artifact(root, record, records, item, normal, protected, worktrees, e
         if not intent and not removed:
             _retro_gap(report, item, "missing_intent", "No recorded removal intent binds this artifact to a prior operation",
                        "Locate the original intent or acknowledge the historical gap; retain the artifact reservation.", acknowledgeable=True)
-        if state == "currently_absent":
+        if state == "currently_absent" and row.get("runtime_disposition_verified") != "already_absent":
             fact = ("There is no recorded outcome for the original cleanup intent" if intent and not outcome else
                     "Current absence does not establish when, how, or by whom this artifact was removed")
             _retro_gap(report, item, "unverified_removal", fact,
@@ -3497,6 +3805,8 @@ def _retrospective_decision(report, decision):
         gaps = [gap for gap in report["gaps"] if gap["artifact_id"] == row["id"]]
         if row["state"] == "removed" and not gaps:
             row.update(disposition="cleanup_complete", operation_state="removed")
+        elif row["state"] == "currently_absent" and row.get("runtime_disposition_verified") == "already_absent" and not gaps:
+            row.update(disposition="cleanup_complete", operation_state="already_absent")
         elif row["disposition"] != "retained_accepted":
             row.update(disposition="retained_accepted", reason="; ".join(gap["fact"] for gap in gaps),
                        next_action=" ".join(gap["next_action"] for gap in gaps), responsible="Flight owner",
@@ -3868,7 +4178,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner",
                                           "prepare-owner", "prepare-synthetic", "reconcile-owner", "retrospective", "status", "record-landing",
-                                          "prepare-landing", "finish-landing"))
+                                          "prepare-landing", "finish-landing", "runtime-inventory",
+                                          "historical-runtime-preview", "historical-runtime-apply"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path, required=True)
     parser.add_argument("--flight")
@@ -3920,6 +4231,22 @@ def main(argv=None):
                 result = finish_landing(args.checkout, args.registry, args.flight,
                                         client_state=read(args.client_state), preservation=read(args.preservation),
                                         decision=read(args.decision))
+            elif args.action in ("historical-runtime-preview", "historical-runtime-apply"):
+                import runtime_historical
+                registry, _, controller = _read(args.registry, args.flight)
+                _root(args.checkout, controller)
+                runtime = _runtime_module()
+                if args.action == "historical-runtime-preview":
+                    result = runtime_historical.preview(registry, read(args.inventory), runtime)
+                else:
+                    if not args.plan or not args.decision or not args.result:
+                        raise LifecycleError("Historical apply requires exact private plan, owner decision and result path")
+                    roots = [Path(row["path"]) for row in [controller["checkout"], *controller["children"]]]
+                    for submission in (args.plan, args.decision):
+                        _private_file(submission, roots)
+                    result = runtime_historical.apply(registry, read(args.plan), read(args.decision), args.result, runtime)
+            elif args.action == "runtime-inventory":
+                result = runtime_inventory(args.checkout, args.registry, args.flight)
             elif args.action == "register":
                 result = register_cleanup(args.checkout, args.registry, args.flight,
                                           inventory=read(args.inventory), reference=args.reference)

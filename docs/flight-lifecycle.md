@@ -221,6 +221,126 @@ A failed or unknown operation may qualify only for expressly approved retention;
 it never becomes successful removal. Merely emitting a native-action request is
 not an attempted cleanup or evidence of an unknown native outcome.
 
+## Runtime ownership and reconciliation
+
+Card listeners, local publishers, browser-machine SSH supervisors and their
+forwards can outlive the process that launched them. New task listeners and
+publishers register a private runtime generation before readiness. The record
+binds the task, owning directory, cleanup scope, host, effective UID, actual
+process identity and the recorded loopback port when applicable. The connection
+supervisor owns its live SSH child handle. Project Settings connections and
+shared discovery watchers have separate project/connection leases and must not
+be inferred to belong to a task merely because they use the same state root.
+
+A task's private `runtime-resources` records and stop/absence receipts are
+retained with its card history. Normal qualification sets a separate explicit
+scope and durable runtime ledger for each collection or shard. Fixture cleanup
+requests the registered generation to exit and checks process and endpoint
+absence before removing its scratch. A private cooperative request addresses one
+generation rather than sending a signal to a saved PID. The qualification
+controller records native worker launch and terminal identities, reaps its worker children, and verifies all remaining registered resources
+before disposing of the outer scratch, and retains `runtime-plan.json`,
+`runtime-cleanup.json` and the original generation records in its reports.
+Before any disposal the current runtime plan binds the outer scratch and each
+prepared shard to their filesystem identities, as well as all three mandatory
+private ledgers. The controller initializes a private generation index alongside
+each external ledger before starting its worker. Each registration and launch
+reservation updates that index before announcing readiness, so loss of even one
+original record blocks cleanup. A generation that registers during the inventory
+is unresolved until its exact disposition is observed. The controller rechecks the complete
+original ledger inventory and terminal dispositions immediately before scratch
+disposal, and retains that final observation. An unmatched detached launch
+reservation, missing ledger, changed scratch, or live/unverified worker prevents
+verified teardown. A compatibility fixture's own local ledger must also remain
+an exact directory through its final scan. Local registration and launch reserve
+the original owner and ledger filesystem identities in a private binding outside
+the ledger before announcing readiness. The binding also records each local registration or launch reservation digest
+and its task, kind and checkout before the original record is written.
+A missing, replaced or linked original ledger or a missing bound generation
+prevents disposal. Any newly observed ledger, registration or launch reservation
+requires verified reconciliation before disposal. The enclosing qualification
+and interrupted-recovery controllers apply the same local settlement before
+removing the original scratch and retain its original local binding, records
+and verified disposition alongside the external ledger report. Registration and
+launch reservation hold shared locks on their owner-directory ancestry through
+record publication. Disposable fixture and qualification cleanup hold an
+exclusive lock on the original selected directory from final settlement through
+removal. Late cooperative launchers cannot publish a new serving generation while
+that scope is closed; an unresolved or unavailable admission lock retains the
+scope for recovery. Independent qualification verification checks both the
+external generation index and the local bindings against the retained records
+and terminal observations. An unresolved teardown fails
+qualification and retains the scratch for recovery. Older qualification receipts
+retain their historical format.
+
+Use the normal lifecycle inventory from stable same-clone control:
+
+```sh
+python3 -B setup/install.py lifecycle runtime-inventory --checkout CONTROL \
+  --registry REGISTRY --flight FLIGHT
+```
+
+The inventory is read-only. Include the exact `runtime_process` artifacts and
+their generation digests in the existing owner cleanup or retention inventory.
+A valid grant and verified delivery remain required for normal `apply`. Stop
+publishers and connector supervisors before their associated listeners or
+forwards, verify disposal, and preserve the private records, snapshots and
+required evidence. Selected local ownership must still match its original ledger
+and generation binding before landing or cleanup. Registered connectors in shared connection state are scoped
+by the recorded checkout and independently confirmed repository; a demonstrably
+foreign route is excluded from the selected inventory. Conflicting ownership
+still prevents cleanup. A missing, replaced or out-of-grant runtime remains
+unresolved. A legacy observation is covered by a registered resource only when
+the actual running generation, owner, kind and endpoint agree. A terminal
+registration cannot hide a live replacement that reuses its PID. An occupied
+legacy listener or attributable forward port remains unresolved even when its
+PID metadata is incomplete or process observation fails. Failed observations
+remain unresolved, preserving the available endpoint identity. Local cleanup
+cannot claim a browser-machine SSH resource stopped without the actual local
+connection identity and verified outcome. A retained final route requires an
+explicit retention decision; the retained card snapshot and history require no
+live listener.
+
+An interrupted qualification's original plan remains outside scratch. Inspect
+it without action using `tools/qualify.py --runtime-preview REPORTS`. With the
+exact authorized original plan digest, use `--resume-runtime-cleanup REPORTS
+--runtime-plan-sha256 DIGEST` from the same clone after its original controller
+has exited. The preview identifies surviving native workers and incomplete
+ledger or directory ownership evidence. Recovery cannot stop or dispose of
+scratch under those conditions. Recovery writes separate receipts and never converts the original
+failed or interrupted qualification into a pass. An absent original scratch path
+supports an already-absent result only with a retained verified prior removal
+for that exact attempt.
+
+For older detached fixture listeners, first collect an explicit request list
+with the owning recorded flight, actual PID, task, terminal recorder `run.json`,
+shard number and exact absent shard scratch root. Run
+`lifecycle historical-runtime-preview --inventory REQUESTS` with the normal
+controller, Registry and flight arguments. The preview requires a closed owner,
+original receipt and shard/manifest/native phase/log digest bindings, an exact
+listener command within the absent scratch, original call-phase and committed
+fixture source establishing the task, process start within the original shard
+interval, the original Registry and temporary state paths, and a verified IPv4 loopback
+endpoint owned by that same process. The original recorder's execution host
+must be the current observer before process or endpoint presence or absence can
+be established. Incomplete ownership, unavailable receipts, active/resumable
+owners and ambiguous endpoints remain unresolved. No process
+name, parent PID or age is alone sufficient. Keep the preview privately.
+
+Historical cleanup is separately authorized by the owner for the exact eligible
+resource IDs and preview digest. Use `lifecycle historical-runtime-apply --plan
+PLAN --decision DECISION --result RESULT` with the normal controller arguments.
+The decision contains `authority: "owner"`, the actual `reference`,
+`plan_sha256` (the canonical JSON digest shown by the preview), and the exact
+approved `resources` IDs. The original grant and receipt persist across retry;
+identity, endpoint and receipt evidence are revalidated before any signal.
+Previously completed outcomes must bind the exact originally approved resource
+and recorded verification; inconsistent outcomes require reconciliation. New
+historical termination requires a process-generation handle, such as Linux
+pidfd signaling. When that capability is unavailable, the receipt remains
+unresolved and preserves the current owner. No numeric PID fallback, broad
+process sweep or escalating signal is performed.
+
 ## Verified disposition inside PR & Merge
 
 Cleanup follows the confirmed actual merge. The observer checks repository,

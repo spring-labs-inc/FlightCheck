@@ -12,6 +12,7 @@ from appearance import resolve_appearance, stylesheet
 from task_details import issue_stages
 from task_status import read_task, task_path
 from progress import freshness_observation
+from runtime_resources import Runtime
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = {
@@ -303,8 +304,16 @@ def main():
         server.snapshot = snapshot
         server.task_file = args.task_status
         server.task_route = route
+        runtime = (Runtime("listener", snapshot["task"], args.task_status.resolve().parent,
+                           port=server.server_port, checkout=snapshot.get("execution", {}).get("path"))
+                   if args.task_status else None)
         print(f"FlightCheck status card at http://127.0.0.1:{server.server_port}{route or '/'}", flush=True)
-        server.serve_forever()
+        if runtime is None:
+            server.serve_forever()
+        else:
+            server.timeout = .2
+            while not runtime.stop_requested():
+                server.handle_request()
 
 
 if __name__ == "__main__":

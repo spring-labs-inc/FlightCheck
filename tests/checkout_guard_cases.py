@@ -140,8 +140,13 @@ class CheckoutCases:
         return self.config.snapshot(path)
 
     @contextlib.contextmanager
-    def fixture(self, guarded=True):
-        with tempfile.TemporaryDirectory(prefix="checkout-guard-") as directory:
+    def fixture(self, guarded=True, *, runtime_cleanup=False):
+        if runtime_cleanup:
+            from card_fixture import owned_fixture_directory
+            context = owned_fixture_directory(prefix="checkout-guard-")
+        else:
+            context = tempfile.TemporaryDirectory(prefix="checkout-guard-")
+        with context as directory:
             self.area = Path(directory).resolve()
             self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                             GIT_TERMINAL_PROMPT="0", GIT_ATTR_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
