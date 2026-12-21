@@ -1018,7 +1018,8 @@ def record_landing(checkout, registry, flight, decision, *, validation=None):
         _open_landing_pr(root, record, prepared["pull_request"], candidate_binding, target)
     scopes = _landing_grant_scope(decision)
     grants = record["grants"]
-    if validation is not None and (validation.get("evidence_collection") or validation.get("disposition_binding")):
+    if validation is not None and (validation.get("evidence_collection") or validation.get("disposition_binding")
+                                   or (validation.get("role") == "CODE" and validation.get("final_code_binding"))):
         # A separately validated provider grant does not change the execution
         # proof that was already collected for this exact source candidate.
         projection = landing.setdefault("evidence_grant_projection", {
@@ -1055,6 +1056,140 @@ def _landing_pr(root, record, number, target):
         if not isinstance(name, str) or name.lower() != repository.lower() or ref.get("ref") != branch:
             raise LifecycleError("Actual PR repository, target or topic differs from the prepared landing")
     return value
+
+
+def _retained_final_code_projection_proof(record, validation):
+    """Check the retained accepted judgment and its original governed file bytes.
+
+    Reconciliation restores execution identity only. Current source qualification
+    and the live final judgment still pass through the ordinary landing gate.
+    """
+    from capture_check import digest
+    from handoff import review_admission, validate_review_admission
+    from proof import content_hash, inside, reviewer_access
+
+    root = Path(record["configuration"]["values"]["evidence_dir"]).resolve(strict=True)
+    binding = validation["final_code_binding"]
+    task = json.loads(inside(root, binding["task"]).read_text())
+    if task.get("final_code_validation") != validation or task.get("candidate") != validation["candidate"]:
+        raise LifecycleError("Original accepted final CODE validation is missing or changed")
+    native = inside(root, binding["review"])
+    sha = digest(native)
+    review = json.loads(native.read_text())
+    if (sha != binding["review_sha256"] or review.get("candidate") != validation["candidate"]
+            or review.get("role") != "CODE" or review.get("phase") != "final"
+            or review.get("verdict") != validation["verdict"]
+            or review.get("decision_basis_sha256") != binding["basis_sha256"]):
+        raise LifecycleError("Original native final CODE judgment changed")
+    admission = review_admission(root)
+    validate_review_admission(admission, task, review, sha)
+    if review.get("admission_id"):
+        archived = inside(root, "review-admissions/" + review["admission_id"] + ".json")
+        if admission is None or json.loads(archived.read_text()) != admission:
+            raise LifecycleError("Original completed final CODE admission changed")
+    report_name = "reviewer-code-final-access.json"
+    report = json.loads(inside(root, report_name).read_text())
+    files = [{"path": row["path"], "sha256": row["sha256"]} for row in report["files"]]
+    manifest = {"candidate": validation["candidate"], "target": "final",
+                "decision_basis_sha256": binding["basis_sha256"], "files": files}
+    if (content_hash(manifest) != report["manifest_sha256"]
+            or reviewer_access(task, root, manifest, report_name)[1] != "verified"
+            or any(digest(inside(root, row["path"])) != row["sha256"] for row in files)):
+        raise LifecycleError("Original final CODE governing evidence or verified access changed")
+
+
+def reconcile_landing_projection(checkout, registry, flight, decision, validation, *, pull_request, policy=None):
+    """Reconcile the exact prior CODE-only Land grant missing its evidence projection.
+
+    Preserve the recorded decision and grants, and require the pre-grant execution
+    identity to match the verified retained validation. A newer clean descendant
+    still needs its own current qualification and landing decision.
+    """
+    import checkout_guard
+    from project_config import captured_review_policy, review_policy_state
+
+    registry, _, initial = _read(registry, flight)
+    root = _landing_control(checkout, initial)
+    with _landing_execution(registry, flight):
+        _, state, record = _read(registry, flight)
+        landing = record.get("landing") or {}
+        history = landing.get("decisions", [])
+        if (record["lifecycle"]["state"] not in ("active", "review") or len(history) != 1
+                or landing.get("prepared") or landing.get("verified_delivery")
+                or captured_review_policy(record) != {"code_review": True, "detailed_evidence": False, "evidence_review": False}):
+            raise LifecycleError("Reconcile only the active, unprepared CODE-only Land decision")
+        original = history[0]
+        if (not isinstance(decision, dict) or decision.get("choice") != "Land"
+                or dict(decision, target=_target_branch(decision.get("target"))) !=
+                {key: value for key, value in original.items() if key != "candidate_binding"}
+                or original.get("authority") != "owner" or original.get("repository") != record["repository"]
+                or original.get("flight") != flight or not original.get("candidate_binding")):
+            raise LifecycleError("Exact recorded candidate-bound owner Land decision required")
+        reference = original["reference"]
+        scope = dict(_landing_grant_scope(original), operation="merge")
+        grants = record["grants"].get("delivery")
+        if not isinstance(grants, list) or grants.count(scope) != 1:
+            raise LifecycleError("Exact original delivery grant is missing or ambiguous")
+        if type(pull_request) is not int or record["pull_requests"] not in ([], [pull_request]):
+            raise LifecycleError("Reconciliation needs the exact open pull request")
+        prior = validation.get("checkout_context", {}) if isinstance(validation, dict) else {}
+        worker = prior.get("checkout", {}) if isinstance(prior, dict) else {}
+        accepted = original["candidate_binding"]
+        if (not isinstance(validation, dict) or not isinstance(prior, dict) or not isinstance(worker, dict)
+                or validation.get("role") != "CODE"
+                or validation.get("verdict") not in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")
+                or validation.get("ready_for_approval") is not True or validation.get("blockers") != []
+                or validation.get("review_policy") != captured_review_policy(record)
+                or prior.get("review_policy_revision") != review_policy_state(record)["revision"]
+                or prior.get("status") != "verified" or prior.get("role") != "main"
+                or prior.get("flight") != flight or prior.get("registry") != str(registry.directory)
+                or prior.get("repository") != record["repository"] or worker.get("dirty") is not False or worker.get("untracked") != []
+                or accepted != {"head": worker.get("commit"), "candidate": validation.get("candidate"),
+                                "observations_sha256": validation.get("observations_sha256")}):
+            raise LifecycleError("Original current final CODE validation does not match the recorded Land grant")
+        with _landing_collection_boundary(record):
+            try:
+                _retained_final_code_projection_proof(record, validation)
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                raise LifecycleError("Cannot verify the retained final CODE projection proof: " + str(error)) from error
+            context = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase="review", policy=policy)
+            actual = context["checkout"]
+            if (actual["dirty"] or actual["untracked"] or not _ancestor(root, accepted["head"], actual["commit"])):
+                raise LifecycleError("Reconciliation requires the original clean checkout or its clean descendant")
+            _open_landing_pr(root, record, pull_request, accepted, original["target"])
+            # An older record did not preserve whether the original delivery list
+            # existed but was empty. Only the exact pre-grant identity can select
+            # the correct projection. Other grants are never removed.
+            empty_choices = [["delivery"]] if len(grants) > 1 else [[], ["delivery"]]
+            matches = []
+            for keep_empty in empty_choices:
+                projected = copy.deepcopy(record)
+                projection = {"references": [reference], "keep_empty": keep_empty}
+                projected["landing"]["evidence_grant_projection"] = projection
+                observed = checkout_guard._report(registry, state["revision"], projected, actual, "review", context["policy"])
+                keys = ("scoped_binding_digest", "scoped_execution_digest")
+                if all(prior.get(key) and observed.get(key) == prior[key] for key in keys):
+                    matches.append(projection)
+            if len(matches) != 1:
+                raise LifecycleError("No unique projection restores the verified pre-landing execution identity")
+            projection = matches[0]
+            receipt = {"reference": reference, "pull_request": pull_request, "head": accepted["head"],
+                       "validation_sha256": _hash(validation), "projection": projection}
+            if landing.get("evidence_grant_projection") is not None:
+                if landing["evidence_grant_projection"] != projection or landing.get("projection_reconciliation") != receipt:
+                    raise LifecycleError("Existing evidence grant projection belongs to a different reconciliation")
+                return {"status": "already_reconciled", "flight": flight, "pull_request": pull_request}
+            if registry.read()["revision"] != state["revision"] or context["registry_revision"] != state["revision"]:
+                raise LifecycleError("Flight association changed during projection reconciliation")
+            latest = checkout_guard.observe(record["checkout"]["path"])
+            if any(latest[key] != actual[key] for key in ("commit", "branch", "git_dir", "dirty", "untracked")):
+                raise LifecycleError("Checkout changed during projection reconciliation")
+            landing["evidence_grant_projection"] = projection
+            landing["projection_reconciliation"] = receipt
+            record["pull_requests"] = [pull_request]
+            registry.save(record, expected_revision=state["revision"])
+            return {"status": "reconciled", "flight": flight, "pull_request": pull_request}
+
 
 
 def prepare_landing(checkout, registry, flight, *, pull_request, validation, policy=None):
@@ -4354,7 +4489,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner",
                                           "prepare-owner", "prepare-synthetic", "reconcile-owner", "retrospective", "status", "record-landing",
-                                          "prepare-landing", "finish-landing", "finish-superseded", "runtime-inventory",
+                                          "prepare-landing", "reconcile-landing-projection", "finish-landing", "finish-superseded", "runtime-inventory",
                                           "historical-runtime-preview", "historical-runtime-apply"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path, required=True)
@@ -4398,6 +4533,16 @@ def main(argv=None):
                         raise LifecycleError("prepare-landing requires exactly one --pr")
                     result = prepare_landing(args.checkout, args.registry, args.flight, pull_request=args.pr[0],
                                              validation=read(args.validation))
+            elif args.action == "reconcile-landing-projection":
+                if args.decision is None or args.validation is None or len(args.pr) != 1:
+                    raise LifecycleError("Projection reconciliation requires the original owner decision, validation and one exact PR")
+                _, _, flight_record = _read(args.registry, args.flight)
+                disposable = [Path(row["path"]) for row in [flight_record["checkout"], *flight_record["children"]]
+                              if row["kind"] == "disposable-temporary"]
+                for submission in (args.decision, args.validation):
+                    _private_file(submission, disposable)
+                result = reconcile_landing_projection(args.checkout, args.registry, args.flight,
+                                                      read(args.decision), read(args.validation), pull_request=args.pr[0])
             elif args.action == "finish-landing":
                 if args.decision is not None:
                     _, _, flight_record = _read(args.registry, args.flight)

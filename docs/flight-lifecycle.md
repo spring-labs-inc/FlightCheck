@@ -88,6 +88,30 @@ prepare again. The Registry retains the old preparation. If the merge completes
 during that handoff, closeout uses the approved preparation matching the actual
 merged head. Once verified, that preparation and lease stay fixed.
 
+### Reconcile an already-recorded CODE-only Land decision
+
+An older final CODE landing record may have the exact owner delivery grant but
+lack its evidence-neutral grant projection. This changes checkout execution
+identity even though the approved source and qualification inputs did not change.
+For one active, unprepared CODE-only Land decision with detailed collection and
+EVIDENCE review disabled, use stable same-clone control and the original private
+owner decision and accepted full final CODE validation:
+
+```sh
+python3 -B setup/install.py lifecycle reconcile-landing-projection --checkout "$control" \
+  --registry "$registry" --flight "$flight" --pr "$pr" --decision "$original_decision" \
+  --validation "$original_validated_verdict"
+```
+
+The helper verifies the exact recorded grant and open PR, original native judgment,
+reviewer access and retained governing file digests, and the original pre-grant
+execution identity. It restores only the matching evidence-grant projection and
+records the reconciliation, leaving the owner's decision and grants intact.
+An exact retry is idempotent. It does not approve another candidate or authorize
+cleanup. For a changed clean descendant, qualify the current candidate and record
+its authorized landing decision before preparing the same PR. For an unchanged
+candidate, the normal handoff and preparation can reverify the retained proof.
+
 Verify required CI and protections, then merge with the prepared head as the
 exact subject. For GitHub CLI use `gh pr merge "$pr" --match-head-commit "$head"`
 with the authorized merge method. Keep the helper runtime outside the worker.
