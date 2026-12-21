@@ -183,6 +183,134 @@ def verify_local_ledger(owner):
     return ledger
 
 
+
+def reconcile_local_ledger(owner, decision, *, task, checkouts, validate_current=None):
+    """Renew only a device-number change on an idle, exact indexed card ledger.
+
+    The lifecycle controller binds the owner decision to the selected flight and
+    candidate and reobserves that boundary before publishing. Preserve the original binding and the observed absence
+    before publishing the compatible replacement binding. No generation is edited.
+    """
+    owner = Path(owner)
+    if not owner.is_dir() or owner != owner.resolve() or stat.S_IMODE(owner.stat().st_mode) & 0o077:
+        raise ValueError("Reconciliation requires the existing exact private card owner")
+    ledger = owner / "runtime-resources"
+    binding_path = owner / LOCAL_LEDGER_BINDING
+    original_sha = decision["original_binding_sha256"]
+    if not isinstance(original_sha, str) or len(original_sha) != 64 or any(c not in "0123456789abcdef" for c in original_sha):
+        raise ValueError("Reconciliation requires the exact original binding digest")
+    history = owner / ("runtime-resources.reconciliation-" + original_sha + ".json")
+    with runtime_admission(owner, dispose=True), generation_lock(owner / "runtime-resources.binding.lock", write=True):
+        identity = local_ledger_identity(owner, ledger)
+        if identity != decision["observed_identity"]:
+            raise ValueError("Observed runtime ledger identity changed since the owner decision")
+        binding = read_record(binding_path)
+        try:
+            previous = read_record(history)
+        except FileNotFoundError:
+            previous = None
+        if previous is not None:
+            if (previous.get("schema") != 1 or previous.get("decision") != decision
+                    or digest(previous.get("original_binding")) != original_sha):
+                raise ValueError("Runtime ledger reconciliation already has a different recorded decision")
+            original = previous["original_binding"]
+        else:
+            original = binding
+        if digest(original) != original_sha or original.get("schema") != 3:
+            raise ValueError("Original schema-3 runtime generation binding changed or is unavailable")
+        if set(original) != {"schema", "generations", "ownership", *identity}:
+            raise ValueError("Original runtime ledger binding is incomplete")
+        prior_identity = {key: original[key] for key in identity}
+        if any(prior_identity[key] != identity[key] for key in ("owner", "ledger", "host")):
+            raise ValueError("Reconciliation requires the same owner path, ledger path and host")
+        for name in ("owner_identity", "ledger_identity"):
+            before, after = prior_identity[name], identity[name]
+            if (set(before) != {"device", "inode"} or before["inode"] != after["inode"]
+                    or before["device"] == after["device"]):
+                raise ValueError("Reconciliation requires unchanged directory inodes and a changed device number")
+        if (prior_identity["owner_identity"]["device"] != prior_identity["ledger_identity"]["device"]
+                or identity["owner_identity"]["device"] != identity["ledger_identity"]["device"]):
+            raise ValueError("Owner and ledger must remain on the same filesystem")
+        renewed = {**original, **identity}
+        if binding not in (original, renewed) or binding == renewed and previous is None:
+            raise ValueError("Runtime ledger binding changed outside this reconciliation")
+        if previous is not None and previous.get("renewed_binding") != renewed:
+            raise ValueError("Recorded reconciliation does not match the observed identity")
+        records = ledger_generation_records(ledger)
+        if original["generations"] != generation_bindings(records) or original["ownership"] != binding_ownership(records):
+            raise ValueError("Original runtime generation evidence or ownership changed")
+        def observe_absence():
+            registered = set()
+            observations = []
+            for name, record in sorted(records.items()):
+                path = ledger / name
+                if (record.get("schema") != 1 or len(path.stem) != 32
+                        or any(c not in "0123456789abcdef" for c in path.stem)
+                        or path.stem != record.get("id") or record.get("host") != identity["host"]
+                        or record.get("task") != task or record.get("owner") != str(owner)
+                        or record.get("scope") != str(owner) or record.get("kind") not in ("monitor", "listener")
+                        or record.get("checkout") not in (None, *checkouts)
+                        or record.get("owner_identity", {}).get("inode") != identity["owner_identity"]["inode"]):
+                    raise ValueError("Runtime generation does not belong to the selected card")
+                if path.suffix == ".json":
+                    observed, state, reason = observe(path, scope=owner)
+                    if observed != record or state != "absent" or process_identity(record["process"]["pid"]) is not None:
+                        raise ValueError("Registered runtime is not independently absent: " + name)
+                    if record.get("child_process") and process_identity(record["child_process"]["pid"]) is not None:
+                        raise ValueError("Registered runtime child is not independently absent: " + name)
+                    if record.get("port") is not None and endpoint_open(record["port"]):
+                        raise ValueError("Registered runtime endpoint is occupied: " + name)
+                    registered.add(path)
+                    observations.append({"id": record["id"], "state": state, "reason": reason})
+            reservations = launch_dispositions(ledger, owner, None, registered)
+            if any(row["state"] != "absent" for row in reservations):
+                raise ValueError("Original runtime launch reservation is unresolved")
+            return registered, observations, reservations
+
+        registered, observations, reservations = observe_absence()
+        receipt = {"schema": 1, "decision": decision, "original_binding": original,
+                   "renewed_binding": renewed, "observations": observations, "reservations": reservations}
+        if previous is not None:
+            saved_reservations = previous.get("reservations")
+            if (set(previous) != set(receipt) or previous.get("observations") != observations
+                    or not isinstance(saved_reservations, list)
+                    or sorted(saved_reservations, key=digest) != sorted(reservations, key=digest)):
+                raise ValueError("The recorded runtime absence evidence changed or is incomplete")
+
+        def verify_inventory():
+            if (local_ledger_identity(owner, ledger) != identity or read_record(binding_path) != binding
+                    or ledger_generation_records(ledger) != records):
+                raise ValueError("Runtime owner or generation inventory changed during reconciliation")
+
+        def reobserve_before_publication():
+            if validate_current is not None:
+                validate_current()
+            verify_inventory()
+            current_registered, current_observations, current_reservations = observe_absence()
+            if (current_registered != registered or current_observations != observations
+                    or sorted(current_reservations, key=digest) != sorted(reservations, key=digest)):
+                raise ValueError("Runtime absence evidence changed during reconciliation")
+            verify_inventory()
+
+        reobserve_before_publication()
+        if previous is None:
+            write_record(history, receipt, replace=False)
+        directory = os.open(owner, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+            if binding == original:
+                reobserve_before_publication()
+                write_record(binding_path, renewed)
+                os.fsync(directory)
+            verify_local_ledger(owner)
+        finally:
+            os.close(directory)
+        return {"status": "reconciled" if binding == original else "already_reconciled",
+                "original_binding_sha256": original_sha, "renewed_binding_sha256": digest(renewed),
+                "history": str(history), "registered_absent": len(registered),
+                "reservations_absent": len(reservations)}
+
+
 def local_ledger(owner):
     binding = owner / LOCAL_LEDGER_BINDING
     try:

@@ -364,6 +364,40 @@ connection identity and verified outcome. A retained final route requires an
 explicit retention decision; the retained card snapshot and history require no
 live listener.
 
+### Reconcile an idle local card ledger after a reboot
+
+For a registered active flight or a verified merged flight awaiting cleanup
+whose original indexed card ledger survives a filesystem device-number change,
+an explicit owner decision can reconcile the same private directory identity.
+Use stable same-clone control and the exact currently verified source candidate:
+
+```sh
+python3 -B setup/install.py lifecycle reconcile-runtime-ledger --checkout CONTROL \
+  --registry REGISTRY --flight FLIGHT --decision PRIVATE_OWNER_DECISION
+```
+
+The private decision contains `schema: 1`, `authority: "owner"`, `reference`,
+`flight`, the Registry `repository` object, the exact clean `candidate` commit,
+`owner` (the selected absolute private card owner), `original_binding_sha256`
+(the canonical digest of the original local binding), and `observed_identity`
+(the current `owner`, `owner_identity`, `ledger`, `ledger_identity`, and `host`).
+Both directories must be the same recorded inodes at the same absolute paths
+on the same host and filesystem, with only their device number changed. All
+indexed generation digests and ownership claims must match. The helper closes
+runtime admission, verifies absence of each registered generation and endpoint
+and terminal disposition of each launch reservation, persists the original
+binding, exact decision and absence observations in an immutable private
+reconciliation receipt, then atomically renews the local binding. The selected
+association and clean exact candidate are reobserved under the runtime locks
+before each publication, followed immediately by fresh verification of the
+registered runtime absence and launch dispositions. For a merged flight, the current provider delivery and
+protected target integration must also match its recorded verified merge. An
+exact retry verifies the complete original receipt against the current indexed
+absence observations. A missing, running, changed, or ambiguous generation blocks
+reconciliation. The helper does not signal processes, delete artifacts, change
+flight scope, or grant landing or cleanup. Run the usual runtime inventory and
+landing continuation afterward with current required proof and owner grants.
+
 An interrupted qualification's original plan remains outside scratch. Inspect
 it without action using `tools/qualify.py --runtime-preview REPORTS`. With the
 exact authorized original plan digest, use `--resume-runtime-cleanup REPORTS

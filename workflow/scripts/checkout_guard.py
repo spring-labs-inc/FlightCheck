@@ -1207,8 +1207,11 @@ def verify(checkout, registry, flight=None, *, phase="implementation", session=N
         raise CheckoutError("Recorded client association changed without explicit checkout reconciliation")
     if guard.get("configuration_revision") != record["configuration"]["revision"]:
         raise CheckoutError("Flight configuration revision changed; explicitly reconcile required checkout/check/evidence revalidation")
-    if record["lifecycle"]["state"] not in ("active", "review"):
+    merged_runtime = phase == "runtime-reconciliation" and record["lifecycle"]["state"] == "merged"
+    if record["lifecycle"]["state"] not in ("active", "review") and not merged_runtime:
         raise CheckoutError("Flight is paused or completed; explicitly reconcile resume before execution")
+    if phase == "runtime-reconciliation" and not merged_runtime:
+        raise CheckoutError("Post-merge runtime verification requires a merged recorded flight")
     _reserved_checkout(state, previous["records"], record)
     if session is not None:
         if isinstance(session, dict):
@@ -1241,6 +1244,11 @@ def verify(checkout, registry, flight=None, *, phase="implementation", session=N
         raise CheckoutError("Checkout identity changed during verification; reconcile the actual native context")
     selected = next(item for item in [record["checkout"], *record["children"]] if item["path"] == fresh["path"])
     _validate_checkout(fresh, selected, record, guard["base"], observed_policy, phase)
+    if merged_runtime:
+        delivery = (record.get("landing") or {}).get("verified_delivery") or {}
+        if (fresh["path"] != record["checkout"]["path"] or delivery.get("merged") is not True
+                or fresh["commit"] != delivery.get("head") or fresh["dirty"] or fresh["untracked"]):
+            raise CheckoutError("Post-merge runtime verification requires the exact original clean merged checkout")
     if registry.read()["revision"] != previous["revision"]:
         raise CheckoutError("Flight associations changed during verification; reread the current ownership")
     state = fresh

@@ -498,6 +498,59 @@ def _runtime_scope(registry, record, item):
     return runtime, path, owner
 
 
+
+def reconcile_runtime_ledger(control_checkout, registry, flight, decision, *, policy=None):
+    """Apply a narrowly scoped owner reconciliation to an active or verified merged flight's card."""
+    import checkout_guard
+    registry, state, record = _read(registry, flight)
+    root = _landing_control(control_checkout, record)
+    required = {"schema", "authority", "reference", "flight", "repository", "candidate", "owner",
+                "original_binding_sha256", "observed_identity"}
+    if (not isinstance(decision, dict) or set(decision) != required or decision["schema"] != 1
+            or decision["authority"] != "owner" or decision["flight"] != flight
+            or decision["repository"] != record["repository"]):
+        raise LifecycleError("Exact owner runtime ledger reconciliation decision required")
+    _text(decision["reference"], "owner runtime reconciliation reference")
+    owner = Path(_text(decision["owner"], "card owner path"))
+    if owner not in _runtime_card_roots(registry, record):
+        raise LifecycleError("Runtime ledger owner does not match the selected flight card")
+    candidate = _oid(decision["candidate"], "owner-approved source candidate")
+
+    def validate_current():
+        phase = "review"
+        if record["lifecycle"]["state"] == "merged":
+            landing = record.get("landing") or {}
+            delivery = landing.get("verified_delivery") or {}
+            prepared = landing.get("merged_preparation") or {}
+            if (delivery.get("head") != candidate or prepared.get("head") != candidate
+                    or prepared.get("pull_request") != delivery.get("pull_request")
+                    or prepared.get("target") != delivery.get("target")):
+                raise LifecycleError("Post-merge reconciliation requires the exact verified merged candidate")
+            provider = _landing_pr(root, record, prepared["pull_request"], prepared["target"])
+            if _normalize_delivery(provider, prepared["source_base"]) != delivery:
+                raise LifecycleError("Actual provider no longer confirms the verified delivery")
+            endpoint = _push_endpoint(root, "origin", record["repository"]["id"])
+            if endpoint != prepared["endpoint"]:
+                raise LifecycleError("Actual target endpoint changed since verified delivery")
+            tip = _advertised(root, endpoint, "refs/heads/" + prepared["target"])
+            integration = integration_status(root, candidate, prepared["target"], delivery=delivery,
+                                             remote_observation={"available": True, "target_tip": tip})
+            if not integration["verified"]:
+                raise LifecycleError("Current merged candidate integration is unverified")
+            phase = "runtime-reconciliation"
+        context = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase=phase, policy=policy)
+        actual = context["checkout"]
+        if (actual["commit"] != candidate or actual["dirty"] or actual["untracked"]
+                or context["registry_revision"] != state["revision"]):
+            raise LifecycleError("Current registered flight candidate or association changed")
+
+    with _landing_execution(registry, flight):
+        validate_current()
+        checkouts = {row["path"] for row in (record["checkout"], *record["children"])}
+        return _runtime_module().reconcile_local_ledger(owner, decision, task=record["card"], checkouts=checkouts,
+                                                        validate_current=validate_current)
+
+
 def runtime_inventory(control_checkout, registry, flight):
     """Read-only inventory of verifiably associated local task runtime records."""
     registry, state, record = _read(registry, flight)
@@ -4484,7 +4537,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("launch", "register", "plan", "apply", "ack-native", "amend-owner",
                                           "prepare-owner", "prepare-synthetic", "reconcile-owner", "retrospective", "status", "record-landing",
-                                          "prepare-landing", "reconcile-landing-projection", "finish-landing", "finish-superseded", "runtime-inventory",
+                                          "prepare-landing", "reconcile-landing-projection", "finish-landing", "finish-superseded",
+                                          "runtime-inventory", "reconcile-runtime-ledger",
                                           "historical-runtime-preview", "historical-runtime-apply"))
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path, required=True)
@@ -4571,6 +4625,14 @@ def main(argv=None):
                     for submission in (args.plan, args.decision):
                         _private_file(submission, roots)
                     result = runtime_historical.apply(registry, read(args.plan), read(args.decision), args.result, runtime)
+            elif args.action == "reconcile-runtime-ledger":
+                if args.decision is None:
+                    raise LifecycleError("Runtime ledger reconciliation requires a private owner decision")
+                _, _, flight_record = _read(args.registry, args.flight)
+                disposable = [Path(row["path"]) for row in [flight_record["checkout"], *flight_record["children"]]
+                              if row["kind"] == "disposable-temporary"]
+                _private_file(args.decision, disposable)
+                result = reconcile_runtime_ledger(args.checkout, args.registry, args.flight, read(args.decision))
             elif args.action == "runtime-inventory":
                 result = runtime_inventory(args.checkout, args.registry, args.flight)
             elif args.action == "register":
