@@ -475,20 +475,21 @@ def _record_review(task, root, path, before_record=None):
                                  "policy_revision": policy_revision(task), "policy": policy}}
     for key, item in current_process.items():
         previous = process.get(key)
+        history = list(previous.get("history", [])) if previous else []
+        # Exact native replay cannot issue a new statement. Keep the latest
+        # provenance, including when a historical legacy response is replayed.
+        if previous and (previous["review_sha256"] == source or any(row["review_sha256"] == source for row in history)):
+            continue
         if (previous and previous["spec"]["severity"] == "BLOCKER" and item["severity"] == "CONCERN"
                 and not process_finding_disposition(task, root, key, previous)):
             raise ValueError("Resolve the exact retained process blocker before restating it as an observation; use a new ID for a separate concern")
-        if (previous is None or previous.get("resolved_by") or previous["spec"] != item
-                or (review["verdict"] == "REVISE" and previous["review_sha256"] != source)):
-            # Evidence/process findings may be restated as new facts become
-            # available. Retain the entire previous statement and resolution
-            # rather than overwriting the native history or rejecting a REVISE.
-            history = list(previous.get("history", [])) if previous else []
-            if previous:
-                history.append({name: value for name, value in previous.items() if name != "history"})
-            process[key] = {"spec": item, "role": review["role"], "phase": review.get("phase"),
-                            "candidate": review["candidate"], "review_sha256": source,
-                            "review_policy_revision": policy_revision(task), "review_verdict": review["verdict"], "history": history}
+        # A fresh native judgment is a new statement even when its finding
+        # text is unchanged. The native SHA binds its actual scope and dispatch.
+        if previous:
+            history.append({name: value for name, value in previous.items() if name != "history"})
+        process[key] = {"spec": item, "role": review["role"], "phase": review.get("phase"),
+                        "candidate": review["candidate"], "review_sha256": source,
+                        "review_policy_revision": policy_revision(task), "review_verdict": review["verdict"], "history": history}
     from disposition import acknowledge
     withdrawals, revisions = acknowledge(task, root, state, review, source)
     if withdrawals:
