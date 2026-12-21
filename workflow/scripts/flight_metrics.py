@@ -139,7 +139,8 @@ def sum_counters(samples):
 def native_usage(path, client, expected_session=None):
     """Extract only usage and native identity metadata from the supplied transcript."""
     source = hashlib.sha256()
-    cumulative, incremental, sessions, models, efforts = [], [], set(), set(), set()
+    cumulative, incremental, incremental_signatures = [], [], []
+    sessions, models, efforts = set(), set(), set()
     invalid_lines = 0
     fork_parent = fork_started = None
     with Path(path).open("rb") as stream:
@@ -176,11 +177,15 @@ def native_usage(path, client, expected_session=None):
                     observed = timestamp(row.get("timestamp"))
                     if fork_started is None or observed is not None and observed > fork_started:
                         models.add(payload.get("model"))
-                        efforts.add(payload.get("effort") or payload.get("reasoning_effort"))
+                        collaboration = payload.get("collaboration_mode")
+                        settings = collaboration.get("settings") if isinstance(collaboration, dict) else None
+                        efforts.add(payload.get("effort") or payload.get("reasoning_effort") or
+                                    (settings.get("reasoning_effort") if isinstance(settings, dict) else None))
                 elif kind == "turn.completed" and isinstance(row.get("usage"), dict):
                     observed = timestamp(row.get("timestamp"))
                     if fork_started is None or observed is not None and observed > fork_started:
                         incremental.append(usage_values(row["usage"], client))
+                        incremental_signatures.append(hashlib.sha256(raw).hexdigest())
                 elif kind == "event_msg" and payload.get("type") == "token_count":
                     info = payload.get("info")
                     total = info.get("total_token_usage") if isinstance(info, dict) else None
@@ -194,6 +199,7 @@ def native_usage(path, client, expected_session=None):
                     efforts.add(row.get("effort"))
                 if kind == "result" and isinstance(row.get("usage"), dict):
                     incremental.append(usage_values(row["usage"], client))
+                    incremental_signatures.append(hashlib.sha256(raw).hexdigest())
     sessions.discard(None)
     if len(sessions) > 1 or (expected_session and sessions and expected_session not in sessions):
         raise ValueError("Native usage source belongs to a different or mixed session")
@@ -217,7 +223,36 @@ def native_usage(path, client, expected_session=None):
             "effort": effort, "counter_mode": mode, "counters": counters,
             "noncomparable": noncomparable, "unparsed_lines": invalid_lines,
             "inherited_context": bool(fork_parent),
+            "incremental_signatures": incremental_signatures,
             "source_sha256": source.hexdigest()}
+
+
+def incremental_usage(rows):
+    """Use the newest append-only snapshot of each observed native log.
+
+    Distinct logs with overlapping turn signatures may be overlapping copies.
+    Without an independent turn identity, do not report their sum as observed.
+    """
+    by_source = defaultdict(list)
+    for row in rows:
+        by_source[row.get("source") or row.get("id") or row["source_sha256"]].append(row)
+    latest = []
+    uncertain = False
+    for snapshots in by_source.values():
+        snapshots.sort(key=lambda row: row["observed_at"])
+        for old, new in zip(snapshots, snapshots[1:]):
+            previous = old.get("incremental_signatures")
+            current = new.get("incremental_signatures")
+            if not previous or not current or current[:len(previous)] != previous:
+                uncertain = True
+        latest.append(snapshots[-1])
+    seen = set()
+    for row in latest:
+        signatures = set(row.get("incremental_signatures") or [])
+        if len(latest) > 1 and (not signatures or signatures & seen):
+            uncertain = True
+        seen.update(signatures)
+    return sum_counters([row["counters"] for row in latest]), uncertain
 
 
 def session_usage(observations):
@@ -253,7 +288,8 @@ def session_usage(observations):
             # A cumulative snapshot may already include incremental logs.
             unsuitable = unsuitable or len(cumulative) != len(rows)
         else:
-            values = sum_counters([row["counters"] for row in rows])
+            values, overlap_uncertain = incremental_usage(rows)
+            unsuitable = unsuitable or overlap_uncertain
         if unsuitable:
             values = dict.fromkeys(COUNTERS)
         status = ("noncomparable" if unsuitable else "observed"
@@ -461,7 +497,8 @@ def measurements(root, task):
                            "review_dispatch_outcomes": dict(Counter(row["state"] for row in dispatched)),
                            "observed_review_invocations": dict(Counter(row["role"] for row in native_reviews)),
                            "revise_judgments": sum(row["verdict"] == "REVISE" for row in reviews),
-                           "observed_repair_iterations": sum(row["category"] == "repair_requalification" for row in native),
+                           "observed_repair_iterations": len({row.get("cycle") or row["id"] for row in native
+                                                             if row["category"] == "repair_requalification"}),
                            "candidate_renewals": sum(row["operation"] == "refresh" and
                                row.get("prior_candidate") != row.get("candidate") for row in operations),
                            "native_attempt_outcomes": dict(Counter(row.get("outcome", "unknown") for row in native)),
@@ -561,6 +598,7 @@ def main():
     parser.add_argument("--model", help="Model observed in the actual native dispatch, when the log omits it")
     parser.add_argument("--effort", help="Effort observed in the actual native dispatch, when the log omits it")
     parser.add_argument("--host", help="Observed native execution host, when available")
+    parser.add_argument("--cycle", help="Stable observed repair cycle identity, shared by its work intervals")
     parser.add_argument("--category", choices=CATEGORIES)
     parser.add_argument("--started-at")
     parser.add_argument("--finished-at")
@@ -586,7 +624,7 @@ def main():
             append_event(root, {"kind": "native", "id": uuid.uuid4().hex, "role": args.role,
                 "client": args.client, "category": args.category, "candidate": task.get("candidate"), **usage,
                 "source": str(args.native_log.absolute()) if args.native_log else None,
-                "execution_host": args.host,
+                "execution_host": args.host, "cycle": args.cycle,
                 "started_at": timing[0] if timing else None, "finished_at": timing[1] if timing else None,
                 "observed_at": time.time(), "outcome": args.outcome})
         value = measurements(root, task) if args.read_only else write_summary(root, task)

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -23,6 +24,103 @@ FULL = {"code_review": True, "detailed_evidence": True, "evidence_review": True}
 class ReviewPolicyRevisionTests(CheckoutCases, unittest.TestCase):
     def request(self, path, expected, policy, ref, **kwargs):
         return self.guard.request_review_policy(path, self.registry, "fixture", expected, policy, ref, **kwargs)
+
+    def policy_dependency_gate_witness(self, path, first, declarations, *, legacy=False):
+        """Real recorder/status reuse with native inputs unchanged across policy revision."""
+        evidence = self.area / "policy-dependent-receipts"
+        evidence.mkdir(mode=0o700)
+        candidate = "fixture-candidate"
+        probe = [sys.executable, "-B", "-c", "print('constant native inputs')"]
+        native = [sys.executable, "-B", "-c", "print('required native gate')"]
+        gates = [{"id": name, "phase": "cheap", "request": {"scope": "required native gate",
+                  "command": native, "fingerprint_command": probe, "summary": None,
+                  "artifacts": [], "configuration_dependencies": paths}}
+                 for name, paths in declarations.items()]
+        task = {"candidate": candidate, "checkout_binding": first["checkout_binding"],
+                "review_policy": first["original_review_policy"], "gates": gates}
+
+        def capture(gate, root=evidence):
+            command = [sys.executable, "-B", str(PRODUCT / "workflow/scripts/capture_check.py"),
+                       "--evidence-dir", str(root), "--candidate", candidate, "--scope", gate["request"]["scope"],
+                       "--gate", gate["id"], "--fingerprint-command", json.dumps(probe),
+                       "--configuration-dependencies", json.dumps(gate["request"]["configuration_dependencies"]),
+                       "--checkout-binding", json.dumps(first["checkout_binding"]), "--", *native]
+            result = subprocess.run(command, cwd=path, env=self.env, text=True, capture_output=True, timeout=45)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        def status(selected_task, root=evidence):
+            result = self.handoff_checks(path, root, selected_task)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return {row["id"]: row["status"] for row in json.loads(result.stdout)["checks"]}
+
+        def receipt(gate, root=evidence):
+            run = json.loads((root / ("gate-" + gate["id"] + ".json")).read_text())
+            return root / run / "run.json"
+
+        original = {}
+        for gate in gates:
+            self.assertNotIn("Check reused", capture(gate))
+            run = receipt(gate)
+            original[gate["id"]] = (run, run.read_bytes())
+        self.assertEqual(status(task), {gate["id"]: "passed" for gate in gates})
+
+        result = self.request(path, first["review_policy_revision"], LIGHT,
+                              "Owner changes effective detailed collection and EVIDENCE")
+        self.assertEqual(result["policy"], LIGHT)
+        self.assertEqual(self.guard.verify(path, self.registry, "fixture")["checkout"]["commit"],
+                         first["checkout"]["commit"])
+        after = status(task)
+        for gate in gates:
+            name = gate["id"]
+            dependencies = gate["request"]["configuration_dependencies"]
+            affected = any(dep in ("review_policy", "review_policy.detailed_evidence", "review_policy.evidence_review")
+                           for dep in dependencies)
+            with self.subTest(dependency=name, observation="status"):
+                self.assertEqual(after[name], "stale" if affected else "passed")
+            with self.subTest(dependency=name, observation="recorder"):
+                output = capture(gate)
+                self.assertEqual("Check reused" in output, not affected, output)
+                previous, previous_bytes = original[name]
+                self.assertEqual(receipt(gate) == previous, not affected)
+                self.assertEqual(previous.read_bytes(), previous_bytes)
+                if affected:
+                    renewed = json.loads(receipt(gate).read_bytes())
+                    self.assertEqual(renewed["checkout_context"]["review_policy"], LIGHT)
+        if legacy:
+            gate = next(row for row in gates if row["id"] == "unchanged-code")
+            previous, previous_bytes = original[gate["id"]]
+            old_root = self.area / "legacy-policy-receipts"
+            old_root.mkdir(mode=0o700)
+            shutil.copytree(previous.parent, old_root / previous.parent.name)
+            (old_root / ("gate-" + gate["id"] + ".json")).write_text(json.dumps(previous.parent.name))
+            copied = old_root / previous.parent.name / "run.json"
+            old_packet = json.loads(copied.read_bytes())
+            for context in (old_packet["checkout_context"], old_packet["checkout_context_after"]):
+                for key in ("review_policy", "original_review_policy", "review_policy_revision",
+                            "review_policy_revisions", "pending_review_policy"):
+                    context.pop(key, None)
+            copied.write_text(json.dumps(old_packet))
+            saved = copied.read_bytes()
+            with self.subTest(dependency="legacy-missing-policy", observation="status"):
+                self.assertEqual(status({**task, "gates": [gate]}, old_root)[gate["id"]], "stale")
+            with self.subTest(dependency="legacy-missing-policy", observation="recorder"):
+                self.assertNotIn("Check reused", capture(gate, old_root))
+                self.assertNotEqual(receipt(gate, old_root), copied)
+                self.assertEqual(copied.read_bytes(), saved)
+                self.assertEqual(previous.read_bytes(), previous_bytes)
+
+    def test_policy_dependent_gate_reuse_tracks_effective_policy(self):
+        with self.fixture():
+            path = self.worktree(self.area / "policy-gates", "policy-gates")
+            self.configure(path, review_policy=FULL)
+            first = self.adopt(path)
+            self.policy_dependency_gate_witness(path, first, {
+                "whole-policy": ["review_policy"],
+                "changed-detail": ["review_policy.detailed_evidence"],
+                "unchanged-code": ["review_policy.code_review"],
+                "unrelated": ["resources"],
+            }, legacy=True)
 
     def test_recorded_policy_waits_for_required_native_check_and_preserves_receipt(self):
         with self.fixture():
@@ -146,6 +244,102 @@ class ReviewPolicyRevisionTests(CheckoutCases, unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "append-only"):
                 self.registry.save(forged, expected_revision=self.registry.read()["revision"])
 
+    def test_review_admission_rejects_stale_reconciliation_while_replacement_runs(self):
+        # Two independent real registered flights exercise each delayed action
+        # against a replacement dispatch with identical candidate, policy and proof.
+        for delayed in ("interrupt", "response"):
+            with self.subTest(delayed=delayed), self.fixture():
+                path = self.worktree(self.area / "selected", "topic")
+                self.configure(path, review_policy=LIGHT)
+                verified = self.adopt(path)
+                evidence = self.area / "review-evidence"
+                evidence.mkdir(mode=0o700)
+                candidate = verified["checkout"]["commit"]
+                task_file = evidence / "task.json"
+                native = [sys.executable, "-c", "print('required native proof')"]
+                fingerprint = [sys.executable, "-c", "print('unchanged proof input')"]
+                request = {"command": native, "scope": "Required review proof", "summary": None,
+                           "fingerprint_command": fingerprint, "artifacts": []}
+                task = {"candidate": candidate, "saved_candidate": candidate,
+                        "checkout_binding": verified["checkout_binding"], "review_policy": LIGHT,
+                        "plan": {"complete": True}, "preview": {"applicable": False, "reason": "Fixture"},
+                        "gates": [{"id": "required", "phase": "cheap", "owner": "controller", "request": request}],
+                        "acceptance": [{"id": "fixture", "description": "Required gate passes", "proofs": [
+                            {"kind": "check", "gate": "required", "assertion": "Native proof passes"}]}],
+                        "early_code_decision": {"candidate": candidate, "required": False, "reason": "Fixture"},
+                        "resume_state": {"phase": "awaiting_final_review", "pending_work": False,
+                                         "pending_decisions": False, "active_processes": False},
+                        "diff": "candidate.diff", "delivery": "Local fixture only"}
+                (evidence / "candidate.diff").write_text("Fixture diff")
+                task_file.write_text(json.dumps(task))
+
+                def ctl(mode, *args, expected=0):
+                    result = subprocess.run([sys.executable, "-B", str(PRODUCT / "workflow/scripts/handoff.py"),
+                        mode, "--task", str(task_file), "--evidence-dir", str(evidence), *args], cwd=path,
+                        env=self.env, capture_output=True, text=True, timeout=60)
+                    if expected is not None:
+                        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    return result
+
+                ctl("preflight")
+                recorded = subprocess.run([sys.executable, "-B", str(PRODUCT / "workflow/scripts/capture_check.py"),
+                    "--evidence-dir", str(evidence), "--candidate", candidate, "--scope", request["scope"],
+                    "--gate", "required", "--owner", "controller", "--fingerprint-command", json.dumps(fingerprint),
+                    "--checkout-binding", json.dumps(verified["checkout_binding"]), "--", *native], cwd=path,
+                    env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(recorded.returncode, 0, recorded.stdout + recorded.stderr)
+                packet = json.loads(ctl("final-code-review", "--prepare").stdout)["code_evidence"]
+                task["reviewer_access"] = {"session": "fixture-reviewer", "boundary": {"read_only": True, "write_rejected": True}}
+                report = dict(task["reviewer_access"], manifest_sha256=packet["access_manifest_sha256"],
+                              files=[{**row, "readable": True} for row in packet["access_manifest"]["files"]])
+                (evidence / packet["access_report"]).write_text(json.dumps(report))
+                task_file.write_text(json.dumps(task))
+                first = json.loads(ctl("review-admit", "--target", "final").stdout)
+
+                # The legacy controller supplied no dispatch identity. This
+                # compatibility branch exercises the original unsafe operation
+                # rather than failing the before witness merely on CLI syntax.
+                def interruption(admission):
+                    identity = admission.get("admission_id")
+                    return ["--interrupted", "Fixture A was interrupted", *(["--admission-id", identity] if identity else [])]
+
+                def native_response(admission, filename):
+                    response = {"candidate": candidate, "role": "CODE", "phase": "final", "verdict": "APPROVE",
+                                "decision_basis_sha256": admission["decision_basis_sha256"],
+                                "criteria": [{"id": "fixture", "sufficient": True, "reason": "Inspected native proof"}],
+                                "case_assessments": [], "coverage": "Fixture proof", "challenge": "Independent fixture challenge",
+                                "findings": [], "test_requests": []}
+                    if admission.get("admission_id"):
+                        response["admission_id"] = admission["admission_id"]
+                    result = evidence / filename
+                    result.write_text(json.dumps(response))
+                    return result
+
+                delayed_response = native_response(first, "native-a.json")
+                ctl("review-interrupt", *interruption(first))
+                second = json.loads(ctl("review-admit", "--target", "final").stdout)
+                self.assertEqual(first["decision_basis_sha256"], second["decision_basis_sha256"])
+                waiting = self.request(path, verified["review_policy_revision"], FULL, "Owner revises while B executes")
+                self.assertEqual(waiting["pending"]["policy"], FULL)
+                if delayed == "interrupt":
+                    rejected = ctl("review-interrupt", *interruption(first), expected=None)
+                else:
+                    rejected = ctl("verdict", "--review", str(delayed_response), expected=None)
+                marker = json.loads((evidence / "review-admission.json").read_text())
+                current = self.guard.review_policy_state(self.registry, "fixture")
+                self.assertNotEqual(rejected.returncode, 0, "Delayed A operation must not reconcile replacement B")
+                self.assertEqual(marker, second)
+                self.assertEqual(current["policy"], LIGHT)
+                self.assertEqual(current["pending"]["policy"], FULL)
+                self.assertTrue(first.get("admission_id"), "Dispatched review needs an attempt-specific identity")
+                self.assertNotEqual(first["admission_id"], second["admission_id"])
+                completed = ctl("verdict", "--review", str(native_response(second, "native-b.json")))
+                self.assertTrue(json.loads(completed.stdout)["ready_for_approval"])
+                self.assertEqual(self.verify(path)["review_policy"], FULL)
+                history = [json.loads(file.read_text()) for file in (evidence / "review-admissions").glob("*.json")]
+                self.assertEqual({row["admission_id"]: row["state"] for row in history},
+                                 {first["admission_id"]: "interrupted", second["admission_id"]: "completed"})
+
     def test_new_source_launch_captures_contributor_preferences_for_both_clients(self):
         explicit = {"code_review": False, "detailed_evidence": True, "evidence_review": False}
         for client, preferred, override in [("codex", LIGHT, None), ("claude", FULL, None), ("claude", FULL, explicit)]:
@@ -209,6 +403,8 @@ class ReviewPolicyRevisionTests(CheckoutCases, unittest.TestCase):
                 expected = override if override is not None else preferred
                 self.assertEqual(result["review_policy"], expected)
                 self.assertEqual(result["original_review_policy"], expected)
+                self.assertTrue({"review_policy", *("review_policy." + flag for flag in expected)}
+                                <= set(result["configuration_dependency_paths"]))
                 self.assertFalse((path / ".flightcheck").exists())
                 self.assertFalse((self.root / ".flightcheck").exists())
                 state = self.config.contributor_policy_state(self.root)
@@ -217,6 +413,12 @@ class ReviewPolicyRevisionTests(CheckoutCases, unittest.TestCase):
                 self.assertEqual(self.guard.launch(self.root, self.registry, record, base=self.base, client_observation=observation)["review_policy"], expected)
                 if client == "codex":
                     self.source_settings_witness(path, expected)
+                elif override is None:
+                    # The configured generated default is LIGHT, while the
+                    # captured contributor preference is FULL. Gate reuse
+                    # follows the effective capture and later owner revision.
+                    self.policy_dependency_gate_witness(path, result,
+                        {"source-effective-detail": ["review_policy.detailed_evidence"]})
 
     def source_settings_witness(self, path, expected):
         """Normal publisher binding, browser editing grant, and active confirmation."""

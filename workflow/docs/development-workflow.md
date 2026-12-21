@@ -72,14 +72,20 @@ actual read-only access, and give the independent CODE reviewer all applicable
 acceptance criteria and completed checks. Capture a response with role CODE,
 phase final and the current decision basis. Submit either final role's complete
 native response with `handoff.py verdict`. Outstanding findings and owner
-approval for `APPROVE_WITH_OBSERVATIONS` apply to both roles.
+approval for `APPROVE_WITH_OBSERVATIONS` apply to both roles. New process
+blockers and restatements bind their exact retained native provenance into the
+review basis, so an earlier approval cannot resolve a later finding. A fresh
+assessment records its resolution against the retained statement.
 
 Register an actual reviewer dispatch with `handoff.py review-admit --target code`
 for early CODE or `--target final` for the applicable final role, using the same
-task and evidence arguments. Record the native response through `requests` or
+task and evidence arguments. Supply the returned `admission_id` to that actual
+reviewer and retain it verbatim in the native response through `requests` or
 `verdict`. If it is interrupted, retain that outcome using `review-interrupt
---interrupted "ACTUAL INTERRUPTION"`. A running registered reviewer keeps its
-original policy; a pending change becomes eligible at the next safe boundary.
+--admission-id ID --interrupted "ACTUAL INTERRUPTION"`. Reconciliation must
+match the exact dispatch even when repeated reviews share a candidate and
+proof basis. A running registered reviewer keeps its original policy; a pending
+change becomes eligible at the next safe boundary.
 
 Only when both independent reviewers are disabled, run `handoff.py disposition`
 after all required gates and obligations. A ready result reports `CHECKS_PASSED`.

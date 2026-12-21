@@ -32,7 +32,8 @@ def codex_snapshot(session, total):
 def observation(path, role, client, at):
     return {"kind": "native", "id": path.name, "role": role, "client": client,
             "category": "review" if role in ("CODE", "EVIDENCE") else "implementation",
-            "outcome": "completed", "observed_at": at, **metrics.native_usage(path, client)}
+            "outcome": "completed", "observed_at": at, "source": str(path),
+            **metrics.native_usage(path, client)}
 
 
 def test_native_metrics_deduplicate_cumulative_resume_and_distinguish_client_counters(tmp_path):
@@ -69,6 +70,22 @@ def test_noncomparable_reset_and_shared_role_counters_not_double_counted(tmp_pat
     usage = metrics.session_usage([row, dict(row, role="controller")])
     assert usage["worker"]["sessions"][0]["status"] == "shared-role-unattributed"
     assert usage["controller"]["counters"]["input_tokens"] is None
+
+
+def test_incremental_log_append_does_not_double_count_prior_turns(tmp_path):
+    growing, separate = tmp_path / "growing.jsonl", tmp_path / "invocation.jsonl"
+    thread = {"type": "thread.started", "thread_id": "s"}
+    turn = lambda total: {"type": "turn.completed", "usage": counters(total)}
+    native_log(growing, [thread, turn(10)])
+    first = observation(growing, "CODE", "codex", 1)
+    native_log(growing, [thread, turn(10), turn(7)])
+    extended = observation(growing, "CODE", "codex", 2)
+    assert metrics.session_usage([first, extended, extended])["CODE"]["counters"]["input_tokens"] in (17, None)
+    native_log(separate, [thread, turn(3)])
+    independent = observation(separate, "CODE", "codex", 3)
+    # Two independent native invocation logs with disjoint observations count
+    # each turn once. An ambiguous overlap must never be reported as observed.
+    assert metrics.session_usage([extended, independent])["CODE"]["counters"]["input_tokens"] == 20
 
 
 def test_forked_codex_worker_excludes_inherited_parent_metadata_and_tokens(tmp_path):

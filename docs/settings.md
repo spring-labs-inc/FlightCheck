@@ -256,6 +256,10 @@ review or collection and missing proof. Previously verified required checks
 can be reused when their actual bindings and inputs are still current. Reducing
 review rigor does not dismiss findings or create an approval. Delivery and
 cleanup still require their separately recorded authority.
+If a required check declares a dependency on an effective review setting whose
+value changes, its result needs renewal. A check with unchanged or unrelated
+declared dependencies can retain verified proof when its other bindings and
+inputs match.
 
 | Control | Purpose and default | Choices, scope and effect |
 | --- | --- | --- |
@@ -319,6 +323,7 @@ in an installed project). Its `summarize` operation takes the existing
 flight. The `observe` operation also takes the actual `--role`, `--client`,
 `--category` and, where available, the `--native-log`, `--session` and
 observed ISO start/end timestamps (`--started-at` and `--finished-at`).
+For work during the same observed repair cycle, use the same `--cycle` identity.
 Omitted counters or time attribution remain unknown. Cumulative native session
 counters are counted once across resumed observations.
 

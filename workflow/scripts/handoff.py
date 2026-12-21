@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ from behavior import challenge_brief, proposal_packet, record_plan, status as be
 from disposition import review_packet as disposition_packet
 from proof import (ledger, incremental_status, incremental_configuration, review_protocol,
                    declared_dependencies, claim_checkpoint, INCREMENTAL_PROTOCOL)
-from proof import content_hash, workflow_version, CURRENT_WORKFLOW, effective_review_policy, reviewer_access, owner_decision, final_review_role, policy_revision, unresolved_process_findings
+from proof import content_hash, workflow_version, CURRENT_WORKFLOW, effective_review_policy, reviewer_access, owner_decision, final_review_role, policy_revision, unresolved_process_findings, bind_process_statements
 
 LEGACY_STAGES = ("Plan", "Implement", "Cheap Tests", "Interactive UI Approval",
                  "Independent Code Review", "Authoritative Gates", "Skeptical Evidence Review",
@@ -227,8 +228,9 @@ def _gate_status(root, gate, candidate, final, checkout_context=None):
                             "source_receipt_sha256": digest(run / "run.json"), "inputs": current}
                 if any(reuse[key] != value for key, value in expected.items()):
                     return dict(result, status="unverified", reason="reuse decision does not match the latest pass")
-                if not same_checkout(reuse.get("checkout_context"), checkout_context):
-                    return dict(result, status="stale", reason="reuse checkout execution identity changed")
+                if (not same_checkout(reuse.get("checkout_context"), checkout_context)
+                        or not same_pass_checkout(reuse.get("checkout_context"), checkout_context, request_dependencies(request))):
+                    return dict(result, status="stale", reason="reuse checkout execution identity or declared policy inputs changed")
                 result["reuse"] = str(reuse_path)
                 status = "reused"
             elif receipt["candidate"] == candidate:
@@ -488,6 +490,7 @@ def _code_review_packet(task, root):
     recovery = recovery_plan(task, root, all_checks, "code")
     packet["recovery"] = recovery
     packet["behavior_evidence"] = recovery["behavior_evidence"]
+    packet["process_findings"] = [item for item in unresolved_process_findings(task, root) if item["role"] == "CODE"]
     if not effective_review_policy(task, root)["evidence_review"]:
         scope = code_assessment_scope(task, root, packet["behavior_evidence"])
         packet["code_assessment_scope"] = scope
@@ -581,6 +584,8 @@ def compact_code_evidence(task, root, packet, target="code"):
 
     require(task["diff"])
     require("acceptance-contract.json")
+    process_statements, process_blockers = bind_process_statements(task, root, target, require)
+    blockers.extend(process_blockers)
     state = ledger(root)
     relevant = ({gate["id"] for gate in task["gates"]} if target == "final" else code_gate_ids(task, state))
     for group, mapping, gate_key in (("requests", "request_checks", "gate"),
@@ -636,6 +641,8 @@ def compact_code_evidence(task, root, packet, target="code"):
              "obligations": state, "request_checks": task.get("request_checks", {}),
              "regressions": task.get("regressions", {}), "decisions": task.get("decisions", []),
              "preview": task.get("preview"), "delivery": task["delivery"]}
+    if process_statements:
+        basis["process_findings"] = process_statements
     if (task.get("_checkout_context") or {}).get("review_policy_revisions"):
         basis["review_policy_revision"] = policy_revision(task)
     manifest = {"candidate": task["candidate"], "target": target, "decision_basis_sha256": content_hash(basis),
@@ -1164,38 +1171,64 @@ def admit_review(task, root, target):
         raise ValueError("Reuse the full current early CODE judgment via verdict; no new reviewer dispatch is necessary")
     from checkout_guard import bind_review_evidence_root
     bind_review_evidence_root(task, root)
-    result = {"state": "running", "role": role, "phase": target, "candidate": task["candidate"],
+    result = {"admission_id": secrets.token_hex(16), "state": "running", "role": role,
+              "phase": target, "candidate": task["candidate"],
               "review_policy_revision": policy_revision(task), "policy": policy,
               "decision_basis_sha256": code_decision_basis(packet), "started_at": time.time()}
     write_private_admission(root / "review-admission.json", result)
     return result
 
 
-def finish_review_admission(root, task, review=None, review_sha=None, interrupted=None):
+def admission_identity(admission):
+    # An earlier in-flight marker can only be explicitly reconciled against
+    # its exact retained bytes; new admissions always carry a random ID.
+    return admission.get("admission_id") or content_hash(admission)[:32]
+
+
+def finish_review_admission(root, task, review=None, review_sha=None, interrupted=None, admission_id=None):
     previous = review_admission(root)
     if not previous or previous.get("state") != "running":
         if interrupted:
             raise ValueError("No actual dispatched reviewer is outstanding")
         return None
+    identity = admission_identity(previous)
     if review is not None:
         if not matches_review_admission(previous, task, review):
             raise ValueError("The native response differs from the admitted reviewer, review policy or candidate")
-        result = dict(previous, state="completed", native_review_sha256=review_sha, finished_at=time.time())
+        result = dict(previous, admission_id=identity, state="completed", native_review_sha256=review_sha, finished_at=time.time())
     else:
-        result = dict(previous, state="interrupted", interruption=interrupted, finished_at=time.time())
+        if admission_id != identity:
+            raise ValueError("Stale review interruption; identify the exact currently dispatched reviewer")
+        result = dict(previous, admission_id=identity, state="interrupted", interruption=interrupted, finished_at=time.time())
     history = root / "review-admissions"
     history.mkdir(mode=0o700, exist_ok=True)
-    write_private_admission(history / (content_hash(previous) + ".json"), result)
+    write_private_admission(history / (identity + ".json"), result)
     write_private_admission(root / "review-admission.json", result)
     return result
 
 
 def matches_review_admission(admission, task, review):
-    return (admission["candidate"] == task["candidate"] == review.get("candidate")
+    return (admission_identity(admission) == review.get("admission_id")
+            and admission["candidate"] == task["candidate"] == review.get("candidate")
             and admission["review_policy_revision"] == policy_revision(task)
             and admission["role"] == review.get("role")
             and admission["phase"] == (review.get("phase") or "final")
             and admission["decision_basis_sha256"] == review.get("decision_basis_sha256"))
+
+
+def validate_review_admission(admission, task, review, native_sha):
+    if admission and admission["state"] == "running":
+        if not matches_review_admission(admission, task, review):
+            raise ValueError("Native response does not match the currently admitted review identity")
+    elif admission and admission.get("admission_id"):
+        # Exact revalidation of the latest completed native response (for
+        # example after candidate-specific observations are accepted) is valid.
+        # No older or interrupted dispatch can replace that actual response.
+        if (admission["state"] != "completed" or review.get("admission_id") != admission["admission_id"]
+                or native_sha != admission.get("native_review_sha256")):
+            raise ValueError("Native response belongs to a stale or incomplete review admission")
+    elif review.get("admission_id") is not None:
+        raise ValueError("Native response names an unknown review admission")
 
 
 def main():
@@ -1219,6 +1252,7 @@ def main():
     parser.add_argument("--owner", choices=("controller", "worker"), default="controller")
     parser.add_argument("--receipt", help="Exact terminal native recorder receipt to collect")
     parser.add_argument("--interrupted", help="Reconcile an observed interruption with no terminal receipt")
+    parser.add_argument("--admission-id", help="Exact dispatched reviewer ID for review-interrupt")
     args = parser.parse_args()
     if args.candidate is not None and args.mode != "refresh":
         parser.error("--candidate is only available during refresh")
@@ -1229,6 +1263,10 @@ def main():
     final = args.mode in ("review", "final-code-review")
     if args.mode in ("requests", "verdict", "challenges", "challenge-review") and args.review is None:
         parser.error("--review is required for requests/verdict/challenges")
+    if args.admission_id is not None and args.mode != "review-interrupt":
+        parser.error("--admission-id is only available with review-interrupt")
+    if args.mode == "review-interrupt" and not args.admission_id:
+        parser.error("review-interrupt requires the exact --admission-id")
     if args.amend_contract and args.mode != "preflight":
         parser.error("--amend-contract is only available during preflight")
     if args.prepare and not final:
@@ -1296,7 +1334,7 @@ def main():
             elif args.mode == "review-interrupt":
                 if not args.interrupted or not args.interrupted.strip():
                     raise ValueError("Record the actual interruption before releasing the reviewer admission")
-                packet = finish_review_admission(root, task, interrupted=args.interrupted)
+                packet = finish_review_admission(root, task, interrupted=args.interrupted, admission_id=args.admission_id)
             elif args.mode == "evidence-register":
                 _, error = contract_status(task, root)
                 if error:
@@ -1339,10 +1377,20 @@ def main():
                 # The packet this native review is bound to, before its own
                 # obligations are appended; a claim checkpoint uses exactly it.
                 admission = review_admission(root)
-                if admission and admission.get("state") == "running":
-                    _, observed_review, _ = response(root, args.review, "review")
-                    if not matches_review_admission(admission, task, observed_review):
-                        raise ValueError("Native response does not match the currently admitted review")
+                if admission and (admission.get("state") == "running" or admission.get("admission_id")):
+                    _, observed_review, native_sha = response(root, args.review, "review")
+                    validate_review_admission(admission, task, observed_review, native_sha)
+                else:
+                    # Preserve the existing legacy response-validation and
+                    # checkpoint-retirement route. An identified native response
+                    # still cannot claim an unknown modern admission.
+                    try:
+                        observed_review = read_json(args.review)
+                    except (OSError, TypeError, ValueError):
+                        observed_review = None
+                    if isinstance(observed_review, dict) and "admission_id" in observed_review:
+                        _, observed_review, native_sha = response(root, args.review, "review")
+                        validate_review_admission(admission, task, observed_review, native_sha)
                 tracked = governing.required(root, task)
                 final_code = final_review_role(policy) == "CODE"
                 reviewed_packet = (build_packet(task, root, final=True, final_code=final_code) if args.mode == "verdict"
@@ -1561,7 +1609,7 @@ def main():
                 if args.prepare:
                     packet["action"] = "prepare"
         verify_checkout(Path.cwd(), task, context, guard_phase)
-        if args.mode != "challenge-brief":
+        if args.mode not in ("challenge-brief", "review-admit", "review-interrupt"):
             packet.setdefault("checkout_context", context)
             packet.setdefault("review_policy", policy)
     except (OSError, KeyError, TypeError, ValueError) as error:

@@ -362,6 +362,7 @@ def _record_review(task, root, path, before_record=None):
     if review.get("phase") not in (None, "code", "final", "disposition"):
         raise ValueError("Unknown native review phase")
     known = {c["id"] for c in criteria(task, root)}
+    packet = None
     final_code = review["role"] == "CODE" and review.get("phase") == "final"
     if final_code and final_review_role(policy) != "CODE":
         raise ValueError("CODE is not the authorized final reviewer for this policy")
@@ -421,21 +422,50 @@ def _record_review(task, root, path, before_record=None):
     process = retained_process_findings(task, root)
     current_process = {item["id"]: item for item in review["findings"]
                        if item["kind"] == "process" and item["severity"] in ("BLOCKER", "CONCERN")}
-    resolved = {item["id"]: item["reason"] for item in review.get("resolved_process_findings", [])}
+    resolved = {item["id"]: item for item in review.get("resolved_process_findings", [])}
     if len(resolved) != len(review.get("resolved_process_findings", [])) or not set(resolved) <= set(process):
         raise ValueError("Unknown or duplicate process finding resolution")
+    evidence = ((packet or {}).get("code_evidence") or (packet or {}).get("incremental_evidence") or {})
+    bound_statements = evidence.get("decision_basis", {}).get("process_findings", [])
+    complete = False
+    if packet is None and review["verdict"] != "REVISE":
+        # Legacy exact-source acknowledgment retains its original review
+        # protocol. It still requires an explicit finding digest, since no
+        # decision-basis packet can establish an implicit resolution.
+        complete = (len(review["criteria"]) == len(known)
+                    and {row["id"] for row in review["criteria"]} == known
+                    and all(row.get("sufficient") is True for row in review["criteria"]))
+    if evidence.get("access_status") in ("verified", "reused") and review["verdict"] != "REVISE":
+        if "code_assessment_scope" in packet:
+            from handoff import code_assessment_blockers
+            complete = not code_assessment_blockers(packet["code_assessment_scope"], review)
+        else:
+            from behavior import assessment_blockers
+            complete = (len(review["criteria"]) == len(known)
+                        and {row["id"] for row in review["criteria"]} == known
+                        and all(row.get("sufficient") is True for row in review["criteria"])
+                        and not assessment_blockers(review, packet["behavior_evidence"]))
     for key, previous in process.items():
         if key in current_process or previous.get("resolved_by"):
             continue
+        statement = process_statement(previous)
+        bound = statement in bound_statements
         same_review_scope = (previous["role"] == review["role"] and previous.get("phase") == review.get("phase")
                              and previous.get("review_policy_revision") == policy_revision(task))
         authorized_final = review.get("phase") not in ("code", "disposition") and review["role"] == final_review_role(policy)
-        complete = (review["verdict"] != "REVISE" and review["criteria"] and all(row.get("sufficient") is True for row in review["criteria"]))
-        if complete and (same_review_scope or authorized_final and key in resolved):
-            previous["resolved_by"] = {"review_sha256": source, "reason": resolved.get(key, "Current independent assessment resolved this process finding")}
+        explicit = resolved.get(key)
+        explicit_current = explicit and (bound or explicit.get("finding_review_sha256") == statement["review_sha256"])
+        # A current independent approval can resolve only a statement actually
+        # included in its decision basis, or an explicitly identified exact
+        # earlier finding. Omission from a replayed approval is not evidence.
+        if complete and (bound and same_review_scope or explicit_current and (same_review_scope or authorized_final)):
+            previous["resolved_by"] = {"review_sha256": source,
+                "reason": explicit["reason"] if explicit else "Current independent assessment resolved this process finding",
+                "statement_sha256": content_hash(statement), "decision_basis_sha256": review.get("decision_basis_sha256")}
     for key, item in current_process.items():
         previous = process.get(key)
-        if previous is None or previous.get("resolved_by") or previous["spec"] != item:
+        if (previous is None or previous.get("resolved_by") or previous["spec"] != item
+                or (review["verdict"] == "REVISE" and previous["review_sha256"] != source)):
             # Evidence/process findings may be restated as new facts become
             # available. Retain the entire previous statement and resolution
             # rather than overwriting the native history or rejecting a REVISE.
@@ -444,7 +474,7 @@ def _record_review(task, root, path, before_record=None):
                 history.append({name: value for name, value in previous.items() if name != "history"})
             process[key] = {"spec": item, "role": review["role"], "phase": review.get("phase"),
                             "candidate": review["candidate"], "review_sha256": source,
-                            "review_policy_revision": policy_revision(task), "history": history}
+                            "review_policy_revision": policy_revision(task), "review_verdict": review["verdict"], "history": history}
     from disposition import acknowledge
     withdrawals, revisions = acknowledge(task, root, state, review, source)
     if withdrawals:
@@ -597,8 +627,52 @@ def retained_process_findings(task, root):
             if finding.get("kind") == "process" and finding.get("severity") in ("BLOCKER", "CONCERN"):
                 process.setdefault(finding["id"], {"spec": finding, "role": judgment["role"],
                     "phase": judgment.get("phase"), "candidate": judgment["candidate"],
-                    "review_sha256": sha})
+                    "review_sha256": sha, "review_verdict": judgment["verdict"]})
     return process
+
+
+def process_statement(item):
+    """Preserve the immutable statement separately from its resolution."""
+    return {key: item.get(key) for key in ("spec", "role", "phase", "candidate", "review_sha256",
+                                           "review_policy_revision", "review_verdict")}
+
+
+def process_decision_statements(task, root, target):
+    """Bind governing process judgments and earlier restatements in order.
+
+    A REVISE finding changes the decision basis even when the candidate and all
+    native check receipts are unchanged. Resolving it leaves the reviewed
+    statement and its provenance intact. Ordinary approving observations are
+    governed by candidate-specific owner approval; they cannot be omitted to
+    silently resolve an outstanding concern from an older assessment.
+    """
+    result = []
+    for key, item in sorted(retained_process_findings(task, root).items()):
+        statements = [*item.get("history", []), item]
+        if not any(row["spec"]["severity"] == "BLOCKER" or row.get("review_verdict") == "REVISE"
+                   for row in statements):
+            continue
+        result.extend(process_statement(row) for row in statements if target == "final" or row["role"] == "CODE")
+    return result
+
+
+def bind_process_statements(task, root, target, require):
+    statements = process_decision_statements(task, root, target)
+    blockers = []
+    for statement in statements:
+        sha = statement["review_sha256"]
+        reference = "reviews/" + sha + ".json"
+        try:
+            native = read(inside(root, reference))
+            valid = (require(reference) == sha and statement["spec"] in native["findings"]
+                     and statement["role"] == native["role"] and statement["candidate"] == native["candidate"]
+                     and statement["phase"] == native.get("phase")
+                     and statement.get("review_verdict") in (None, native["verdict"]))
+        except (OSError, KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            blockers.append("process finding provenance:" + statement["spec"]["id"])
+    return statements, blockers
 
 
 def unresolved_process_findings(task, root, excluding=()):
@@ -620,6 +694,8 @@ def unresolved_process_findings(task, root, excluding=()):
                 resolving = inside(root, "reviews/" + resolution["review_sha256"] + ".json")
                 judgment = read(resolving)
                 if (digest(resolving) == resolution["review_sha256"] and judgment["verdict"] != "REVISE"
+                        and resolution.get("statement_sha256") == content_hash(process_statement(item))
+                        and resolution.get("decision_basis_sha256") == judgment.get("decision_basis_sha256")
                         and (judgment["role"] == item["role"] or any(row["id"] == key for row in judgment.get("resolved_process_findings", [])))):
                     continue
                 rows.append(item)
@@ -977,6 +1053,8 @@ def incremental_status(task, root, packet, target="final"):
         previous = {key: row for key, row in previous.items() if key not in reopened_by_checkpoint}
     all_checks = {row["id"]: row for row in packet.get("checks", [])}
     state = ledger(root)
+    process_statements, process_blockers = bind_process_statements(task, root, target, require)
+    blockers.extend(process_blockers)
     obligations = packet.get("review_obligations", {}).get("obligations", [])
     unresolved = [row for row in obligations if not row["verified"]]
     relevant = {gate["id"] for gate in task["gates"]
@@ -1112,6 +1190,8 @@ def incremental_status(task, root, packet, target="final"):
              "regressions": task.get("regressions", {}), "case_controls": task.get("case_controls", {}),
              "decisions": task.get("decisions", []), "preview": task.get("preview"),
              "delivery": task["delivery"], "prerequisite_blockers": list(packet.get("blockers", []))}
+    if process_statements:
+        basis["process_findings"] = process_statements
     if (task.get("_checkout_context") or {}).get("review_policy_revisions"):
         basis["review_policy_revision"] = policy_revision(task)
     if target == "final" and final_review_role(effective_review_policy(task, root)) == "CODE":

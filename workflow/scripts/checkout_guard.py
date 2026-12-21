@@ -24,7 +24,7 @@ import launch_detection
 from flight_associations import (
     AssociationError, Registry, encoded, no_links, repository_identity, reservation_conflicts, validate_record,
 )
-from project_config import (META, normalize, captured_review_policy, original_review_policy, protected, dependency_paths,
+from project_config import (META, normalize, original_review_policy, protected, dependency_paths,
                             review_policy_state as record_policy_state, normalize_review_policy, review_revision_token,
                             contributor_source, contributor_policy_state, set_contributor_policy)
 
@@ -595,13 +595,14 @@ def _report(registry, revision, record, state, phase, policy):
     scoped_identity = dict(identity, policy=scope) if scope is not None else None
     scoped_execution = ({key: value for key, value in scoped_identity.items() if key != "configuration"}
                         if scoped_identity is not None else None)
+    effective = record_policy_state(record)
     return {"schema": 1, "status": "verified", "flight": record["flight"],
             "registry": str(registry.directory), "registry_revision": revision,
             "checkout_binding": binding, "phase": phase, "repository": copy.deepcopy(record["repository"]),
             "checkout": copy.deepcopy(state), "role": identity["role"],
-            "configuration_revision": record["configuration"]["revision"], "review_policy": captured_review_policy(record),
+            "configuration_revision": record["configuration"]["revision"], "review_policy": effective["policy"],
             "original_review_policy": original_review_policy(record),
-            "review_policy_revision": record_policy_state(record)["revision"],
+            "review_policy_revision": effective["revision"],
             "review_policy_revisions": copy.deepcopy(record.get("review_policy_revisions", [])),
             "pending_review_policy": copy.deepcopy(record.get("pending_review_policy")),
             "base": copy.deepcopy(guard["base"]),
@@ -614,7 +615,8 @@ def _report(registry, revision, record, state, phase, policy):
                                     if scoped_identity is not None else None),
             "scoped_execution_digest": _digest(scoped_execution) if scoped_execution is not None else None,
             "settings_adoptions": copy.deepcopy(record.get("settings_adoptions", [])),
-            "configuration_dependency_paths": dependency_paths(record["configuration"]["values"]),
+            "configuration_dependency_paths": dependency_paths(dict(record["configuration"]["values"],
+                                                                     review_policy=effective["policy"])),
             "unfinished_identity": state["unfinished_identity"], "generation": guard["generation"],
             "limits": ["Point-in-time verification; native selection/recovery is observed, never performed",
                        "No universal interception of external Git, native-client or provider commands",

@@ -78,17 +78,19 @@ class HandoffTests(unittest.TestCase):
             check=False, capture_output=True, text=True, timeout=10,
         )
 
-    def handoff(self, mode, expected_exit, review=None, amendment=None, error=None, target=None, interrupted=None):
+    def handoff(self, mode, expected_exit, review=None, amendment=None, error=None, target=None, interrupted=None, admission_id=None):
         self.manifest.write_text(json.dumps(self.task))
         result = subprocess.run(
             [sys.executable, "-B", str(SCRIPTS / "handoff.py"), mode, "--task", str(self.manifest),
              "--evidence-dir", str(self.evidence), *(["--review", str(review)] if review else []),
              *(["--amend-contract", amendment] if amendment else []),
              *(["--target", target] if target else []),
-             *(["--interrupted", interrupted] if interrupted else [])],
+             *(["--interrupted", interrupted] if interrupted else []),
+             *(["--admission-id", admission_id] if admission_id else [])],
             cwd=self.checkout, check=False, capture_output=True, text=True, timeout=10,
         )
-        self.assertEqual(result.returncode, expected_exit, result.stderr)
+        if expected_exit is not None:
+            self.assertEqual(result.returncode, expected_exit, result.stderr)
         if error is not None:
             self.assertIn(error, result.stderr)
             self.assertEqual(result.stdout.strip(), "")
@@ -972,16 +974,56 @@ class FinalReviewRoutingTests(unittest.TestCase):
         self.assertEqual(admission["role"], "CODE")
         self.assertEqual((self.evidence / "review-admission.json").stat().st_mode & 0o077, 0)
         self.handoff("review-admit", 2, target="final", error="prior dispatched review is still running")
-        stopped = self.handoff("review-interrupt", 0, interrupted="Fixture reviewer interrupted")
+        stopped = self.handoff("review-interrupt", 0, interrupted="Fixture reviewer interrupted",
+                               admission_id=admission.get("admission_id"))
         self.assertEqual(stopped["state"], "interrupted")
-        self.handoff("review-admit", 0, target="final")
-        native = self.review_file(role="CODE", phase="final", decision_basis_sha256=ready["code_evidence"]["decision_basis_sha256"])
+        second = self.handoff("review-admit", 0, target="final")
+        identity = {"admission_id": second["admission_id"]} if second.get("admission_id") else {}
+        native = self.review_file(role="CODE", phase="final", decision_basis_sha256=ready["code_evidence"]["decision_basis_sha256"], **identity)
         result = self.handoff("verdict", 0, native)
         self.assertTrue(result["ready_for_approval"])
         terminal = json.loads((self.evidence / "review-admission.json").read_text())
         self.assertEqual(terminal["state"], "completed")
         self.assertEqual(terminal["native_review_sha256"], hashlib.sha256(native.read_bytes()).hexdigest())
         self.assertEqual(len(list((self.evidence / "review-admissions").glob("*.json"))), 2)
+
+    def test_process_only_revise_changes_code_basis_and_rejects_old_approval(self):
+        self.initialize()
+        self.assertEqual(self.record(owner="controller").returncode, 0)
+        self.probe(self.handoff("final-code-review", 1))
+        before = self.handoff("final-code-review", 0)["code_evidence"]
+        old = self.evidence / "original-approval.json"
+        old.write_bytes(self.review_file(role="CODE", phase="final", decision_basis_sha256=before["decision_basis_sha256"]).read_bytes())
+        self.assertTrue(self.handoff("verdict", 0, old)["ready_for_approval"])
+        self.task = json.loads(self.manifest.read_text())
+        process = {"id": "process-blocker", "kind": "process", "severity": "BLOCKER",
+                   "reference": "Current required evidence", "impact": "A newly identified proof gap"}
+        revise = self.evidence / "new-process-revise.json"
+        revise.write_bytes(self.review_file(role="CODE", phase="final", verdict="REVISE", findings=[process],
+                           decision_basis_sha256=before["decision_basis_sha256"]).read_bytes())
+        self.assertEqual(self.handoff("verdict", 1, revise)["verdict"], "REVISE")
+        self.task = json.loads(self.manifest.read_text())
+        new = self.handoff("final-code-review", None)["code_evidence"]
+        # Exercise the delayed old response even when the before implementation
+        # incorrectly produces an identical basis and has no access delta.
+        replay = self.handoff("verdict", None, old)
+        self.assertFalse(replay["ready_for_approval"], "Old approval must not resolve the later process blocker")
+        self.assertNotEqual(before["decision_basis_sha256"], new["decision_basis_sha256"])
+        retained = json.loads((self.evidence / "process-findings.json").read_text())[process["id"]]
+        self.assertNotIn("resolved_by", retained)
+        provenance = hashlib.sha256(revise.read_bytes()).hexdigest()
+        self.assertTrue(any(row["sha256"] == provenance for row in new["access_manifest"]["files"]))
+        self.task = json.loads(self.manifest.read_text())
+        packet = self.handoff("final-code-review", None)
+        self.probe(packet)
+        current = self.handoff("final-code-review", 0)
+        self.assertEqual(current["process_findings"][0]["spec"], process)
+        fresh = self.review_file(role="CODE", phase="final", decision_basis_sha256=current["code_evidence"]["decision_basis_sha256"],
+                                 resolved_process_findings=[{"id": process["id"], "reason": "Reassessed original proof gap with current native proof"}])
+        result = self.handoff("verdict", 0, fresh)
+        self.assertTrue(result["ready_for_approval"])
+        self.assertEqual(json.loads((self.evidence / "process-findings.json").read_text())[process["id"]]["resolved_by"]["review_sha256"],
+                         hashlib.sha256(fresh.read_bytes()).hexdigest())
 
     def test_final_code_nits_observations_revise_and_stale_result(self):
         for verdict, severity, expected in (("APPROVE_WITH_NITS", "NIT", 0),
