@@ -112,6 +112,43 @@ artifacts** follow verified release. **Merged with cleanup pending** keeps
 execution ownership open and includes the affected artifact, blocker and next
 action in the closeout report. Issue and board changes follow their own grants.
 
+An exact ordered two-parent merge of a dependent flight can have a unique
+merge base preceding its launch pin when the predecessor's work was still
+unmerged at launch. The integration verifier requires comparable ancestry and
+checks the entire source delta from the actual merge base, including inherited
+predecessor changes.
+
+### Retire an undelivered superseded flight
+
+After its explicitly recorded dependent successor has verified merged and
+completed cleanup, an owner can retire a paused original Git-managed flight.
+This is a separate disposition, not a merge of the original source. Record
+the original exact local head, the verified successor head, and an independently
+recoverable bundle of the original topic in private storage outside disposable
+checkouts. Keep all historical Registry, card and qualification records.
+
+The private decision has `schema: 1`, `authority: "owner"`, `reference`,
+`flight`, `repository`, `source_head`, `successor`, `successor_head`, `bundle`
+(`reference` and `sha256`), and `inventory`. Include the exact Git-managed
+original worktree, local topic, and applicable registered runtime artifacts.
+An undelivered remote topic must be absent. The original checkout must be
+clean and have no unknown ignored files. Use the recorded owner-safe-leave
+observation and the existing scope-bound runtime and Git disposition:
+
+```sh
+python3 -B setup/install.py lifecycle finish-superseded --checkout "$control" \
+  --registry "$registry" --flight "$original" --decision "$owner_decision" \
+  --client-state "$safe_leave"
+```
+
+This verifies the bundle's exact source from an empty Git repository before
+registration, retains the same owner decision on retry, checks the successor's
+verified integration and cleanup, and revalidates the frozen local artifact
+scope before disposal. A missing or changed bundle, unresolved runtime,
+unexpected remote topic or changed checkout preserves the affected artifacts.
+Only verified disposition releases the original flight as **superseded cleanup
+complete**.
+
 Newly adopted flights carry required cleanup state. Missing authorization remains
 pending. A helper save cannot remove that protocol to obtain legacy closeout.
 Existing markerless records remain readable without reconstructing archives or
