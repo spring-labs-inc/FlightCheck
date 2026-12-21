@@ -8,6 +8,7 @@ import argparse
 import copy
 from datetime import datetime, timezone
 from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import hashlib
 import json
@@ -575,7 +576,52 @@ def _execution_grants(record):
     return execution_grants
 
 
+_landing_projection_preview = ContextVar("landing_projection_preview", default=None)
+
+
+@contextmanager
+def preview_landing_projection(registry_path, revision, flight, candidate, projection):
+    """Observe proof for the exact already-authorized Land grant before publishing its projection."""
+    from flight_lifecycle import _landing_grant_scope
+
+    registry = _registry(registry_path)
+    snapshot = registry.read()
+    record = next((row for row in snapshot["records"] if row["flight"] == flight), None)
+    if (record is None or snapshot["revision"] != revision
+            or record["lifecycle"]["state"] not in ("active", "review")):
+        raise CheckoutError("Landing projection preview requires the unchanged active association")
+    landing = record.get("landing") or {}
+    decisions = landing.get("decisions", [])
+    if (len(decisions) != 1 or landing.get("prepared") or landing.get("verified_delivery")
+            or record_policy_state(record)["policy"] != {"code_review": True, "detailed_evidence": False,
+                                                       "evidence_review": False}):
+        raise CheckoutError("Landing projection preview requires one unprepared CODE-only Land decision")
+    decision = decisions[0]
+    if (decision.get("authority") != "owner" or decision.get("choice") != "Land"
+            or decision.get("candidate_binding", {}).get("head") != candidate
+            or decision.get("flight") != flight or decision.get("repository") != record["repository"]
+            or projection.get("references") != [decision["reference"]]
+            or projection.get("keep_empty") not in ([], ["delivery"], ["cleanup"], ["delivery", "cleanup"])
+            or landing.get("evidence_grant_projection") not in (None, projection)
+            or record["grants"].get("delivery", []).count(dict(_landing_grant_scope(decision), operation="merge")) != 1):
+        raise CheckoutError("Landing projection preview requires the exact existing candidate-bound grant")
+    token = _landing_projection_preview.set((str(registry.directory), revision, flight, candidate,
+                                             copy.deepcopy(projection)))
+    try:
+        yield
+    finally:
+        _landing_projection_preview.reset(token)
+
+
 def _report(registry, revision, record, state, phase, policy):
+    preview = _landing_projection_preview.get()
+    if preview is not None:
+        if (preview[:4] != (str(registry.directory), revision, record["flight"], state["commit"])
+                or phase not in ("review", "check") or state["path"] != record["checkout"]["path"]
+                or state["dirty"] or state["untracked"]):
+            raise CheckoutError("Landing projection preview is limited to the exact clean review checkout")
+        record = copy.deepcopy(record)
+        record["landing"]["evidence_grant_projection"] = preview[4]
     guard = record["checkout_guard"]
     main = state["path"] == record["checkout"]["path"]
     binding = {"registry": str(registry.directory), "flight": record["flight"]}

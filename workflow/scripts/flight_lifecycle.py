@@ -868,18 +868,21 @@ def _verify_landing_disposition(record, validation, worker, policy):
     raise LifecycleError("Check disposition changed; obtain the current verified disposition before landing")
 
 
-def _verify_landing_final_code(record, validation, worker, policy):
+def _verify_landing_final_code(record, validation, worker, policy, *, projection_preview=None):
     try:
         binding = validation["final_code_binding"]
         root = Path(record["configuration"]["values"]["evidence_dir"]).resolve(strict=True)
         task = (root / binding["task"]).resolve(strict=True)
         if root not in task.parents:
             raise ValueError("Task path is outside configured evidence directory")
-        script = ("import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-                  "from handoff import landing_final_code; "
-                  "print(json.dumps(landing_final_code(Path(sys.argv[2]), Path(sys.argv[3]))))")
+        script = ("import json, sys; from pathlib import Path; from contextlib import nullcontext; "
+                  "sys.path.insert(0, sys.argv[1]); from checkout_guard import preview_landing_projection; "
+                  "from handoff import landing_final_code; preview = json.loads(sys.argv[4]); \n"
+                  "with preview_landing_projection(**preview) if preview else nullcontext():\n"
+                  "    print(json.dumps(landing_final_code(Path(sys.argv[2]), Path(sys.argv[3]))))")
         result = subprocess.run([sys.executable, "-B", "-c", script, str(Path(__file__).resolve().parent),
-                                 str(task), str(root)], cwd=worker["path"], capture_output=True, text=True, timeout=180)
+                                 str(task), str(root), json.dumps(projection_preview)], cwd=worker["path"],
+                                capture_output=True, text=True, timeout=180)
         if result.returncode:
             raise ValueError(result.stderr.strip() or "Current final CODE judgment could not be read")
         packet = json.loads(result.stdout)
@@ -1059,14 +1062,10 @@ def _landing_pr(root, record, number, target):
 
 
 def _retained_final_code_projection_proof(record, validation):
-    """Check the retained accepted judgment and its original governed file bytes.
-
-    Reconciliation restores execution identity only. Current source qualification
-    and the live final judgment still pass through the ordinary landing gate.
-    """
+    """Bind the original accepted handoff and completed native review admission."""
     from capture_check import digest
     from handoff import review_admission, validate_review_admission
-    from proof import content_hash, inside, reviewer_access
+    from proof import inside
 
     root = Path(record["configuration"]["values"]["evidence_dir"]).resolve(strict=True)
     binding = validation["final_code_binding"]
@@ -1076,35 +1075,22 @@ def _retained_final_code_projection_proof(record, validation):
     native = inside(root, binding["review"])
     sha = digest(native)
     review = json.loads(native.read_text())
-    if (sha != binding["review_sha256"] or review.get("candidate") != validation["candidate"]
-            or review.get("role") != "CODE" or review.get("phase") != "final"
-            or review.get("verdict") != validation["verdict"]
-            or review.get("decision_basis_sha256") != binding["basis_sha256"]):
-        raise LifecycleError("Original native final CODE judgment changed")
+    if sha != binding["review_sha256"]:
+        raise LifecycleError("Original native CODE judgment changed")
     admission = review_admission(root)
     validate_review_admission(admission, task, review, sha)
     if review.get("admission_id"):
         archived = inside(root, "review-admissions/" + review["admission_id"] + ".json")
         if (admission is None or admission.get("state") != "completed"
                 or json.loads(archived.read_text()) != admission):
-            raise LifecycleError("Original completed final CODE admission changed")
-    report_name = "reviewer-code-final-access.json"
-    report = json.loads(inside(root, report_name).read_text())
-    files = [{"path": row["path"], "sha256": row["sha256"]} for row in report["files"]]
-    manifest = {"candidate": validation["candidate"], "target": "final",
-                "decision_basis_sha256": binding["basis_sha256"], "files": files}
-    if (content_hash(manifest) != report["manifest_sha256"]
-            or reviewer_access(task, root, manifest, report_name)[1] != "verified"
-            or any(digest(inside(root, row["path"])) != row["sha256"] for row in files)):
-        raise LifecycleError("Original final CODE governing evidence or verified access changed")
+            raise LifecycleError("Original completed CODE admission changed")
 
 
 def reconcile_landing_projection(checkout, registry, flight, decision, validation, *, pull_request, policy=None):
     """Reconcile the exact prior CODE-only Land grant missing its evidence projection.
 
     Preserve the recorded decision and grants, and require the pre-grant execution
-    identity to match the verified retained validation. A newer clean descendant
-    still needs its own current qualification and landing decision.
+    identity and full live final CODE verification to match the retained validation.
     """
     import checkout_guard
     from project_config import captured_review_policy, review_policy_state
@@ -1155,8 +1141,8 @@ def reconcile_landing_projection(checkout, registry, flight, decision, validatio
                 raise LifecycleError("Cannot verify the retained final CODE projection proof: " + str(error)) from error
             context = checkout_guard.verify(record["checkout"]["path"], registry, flight, phase="review", policy=policy)
             actual = context["checkout"]
-            if (actual["dirty"] or actual["untracked"] or not _ancestor(root, accepted["head"], actual["commit"])):
-                raise LifecycleError("Reconciliation requires the original clean checkout or its clean descendant")
+            if actual["dirty"] or actual["untracked"] or actual["commit"] != accepted["head"]:
+                raise LifecycleError("Reconciliation requires the original exact clean approved checkout")
             _open_landing_pr(root, record, pull_request, accepted, original["target"])
             # An older record did not preserve whether the original delivery list
             # existed but was empty. Only the exact pre-grant identity can select
@@ -1177,6 +1163,10 @@ def reconcile_landing_projection(checkout, registry, flight, decision, validatio
             if len(matches) != 1:
                 raise LifecycleError("No unique projection restores the verified pre-landing execution identity")
             projection = matches[0]
+            preview = {"registry_path": str(registry.directory), "revision": state["revision"],
+                       "flight": flight, "candidate": accepted["head"], "projection": projection}
+            _verify_landing_final_code(record, validation, actual, captured_review_policy(record),
+                                       projection_preview=preview)
             receipt = {"reference": reference, "pull_request": pull_request, "head": accepted["head"],
                        "validation_sha256": _hash(validation), "projection": projection}
             if landing.get("evidence_grant_projection") is not None:
@@ -1188,6 +1178,7 @@ def reconcile_landing_projection(checkout, registry, flight, decision, validatio
             latest = checkout_guard.observe(record["checkout"]["path"])
             if any(latest[key] != actual[key] for key in ("commit", "branch", "git_dir", "dirty", "untracked")):
                 raise LifecycleError("Checkout changed during projection reconciliation")
+            _open_landing_pr(root, record, pull_request, accepted, original["target"])
             landing["evidence_grant_projection"] = projection
             landing["projection_reconciliation"] = receipt
             record["pull_requests"] = [pull_request]

@@ -104,13 +104,14 @@ python3 -B setup/install.py lifecycle reconcile-landing-projection --checkout "$
 ```
 
 The helper verifies the exact recorded grant and open PR, original native judgment,
-reviewer access and retained governing file digests, and the original pre-grant
-execution identity. It restores only the matching evidence-grant projection and
-records the reconciliation, leaving the owner's decision and grants intact.
-An exact retry is idempotent. It does not approve another candidate or authorize
-cleanup. For a changed clean descendant, qualify the current candidate and record
-its authorized landing decision before preparing the same PR. For an unchanged
-candidate, the normal handoff and preparation can reverify the retained proof.
+the exact original clean checkout, and the original pre-grant execution identity.
+It reobserves the complete final CODE decision basis through the normal verifier,
+including required receipt bytes and reviewer access, before publishing the
+matching evidence-grant projection. This also supports a verified complete early
+CODE judgment reused by the final handoff. The owner's decision and grants stay
+intact, and an exact retry is idempotent. Reconcile while the original candidate
+is still current. Qualify subsequent source changes and record their authorized
+landing decision before preparing the same PR. Cleanup requires its own authority.
 
 Verify required CI and protections, then merge with the prepared head as the
 exact subject. For GitHub CLI use `gh pr merge "$pr" --match-head-commit "$head"`
