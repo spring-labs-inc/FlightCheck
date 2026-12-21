@@ -75,7 +75,16 @@ native response with `handoff.py verdict`. Outstanding findings and owner
 approval for `APPROVE_WITH_OBSERVATIONS` apply to both roles. New process
 blockers and restatements bind their exact retained native provenance into the
 review basis, so an earlier approval cannot resolve a later finding. A fresh
-assessment records its resolution against the retained statement.
+assessment records its resolution against the retained statement. Reconciliation
+binds the exact original native evidence; repeated finding IDs, including a
+later NIT, cannot remove an earlier blocker. Incomplete historical resolution
+metadata stays outstanding until a current authorized reviewer renews the exact
+statement or the owner explicitly disposes it. Retain the original resolution
+and its replacement. A private `process_dispositions` entry references an
+authorized owner decision containing the current candidate, finding ID,
+`authority: "owner"`, `accepted: true`, source, reason and `statement_sha256`
+(the canonical immutable statement digest, including its native review SHA).
+A materially restated finding requires a new decision for the new statement.
 
 Register an actual reviewer dispatch with `handoff.py review-admit --target code`
 for early CODE or `--target final` for the applicable final role, using the same

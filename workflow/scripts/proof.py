@@ -141,15 +141,17 @@ def test_names(names):
     return set(names)
 
 
-def owner_decision(root, reference, candidate, key, value):
+def owner_decision(root, reference, candidate, key, value, *, bindings=None):
     path = inside(root, reference)
-    decision = read(path)
+    raw = path.read_bytes()
+    decision = json.loads(raw)
     if (decision.get("candidate") != candidate or decision.get(key) != value
+            or any(decision.get(name) != expected for name, expected in (bindings or {}).items())
             or decision.get("accepted") is not True or decision.get("authority") != "owner"):
         raise ValueError("Current explicit owner decision required")
     nonempty(decision["source"])
     nonempty(decision["reason"])
-    return {"reference": reference, "sha256": digest(path), "reason": decision["reason"]}
+    return {"reference": reference, "sha256": hashlib.sha256(raw).hexdigest(), "reason": decision["reason"]}
 
 
 def gate_contracts(task):
@@ -420,8 +422,8 @@ def _record_review(task, root, path, before_record=None):
     # policy revision cannot silently dismiss an unresolved reviewer judgment.
     process_path = root / "process-findings.json"
     process = retained_process_findings(task, root)
-    current_process = {item["id"]: item for item in review["findings"]
-                       if item["kind"] == "process" and item["severity"] in ("BLOCKER", "CONCERN")}
+    reported_process = {item["id"]: item for item in review["findings"] if item["kind"] == "process"}
+    current_process = {key: item for key, item in reported_process.items() if item["severity"] in ("BLOCKER", "CONCERN")}
     resolved = {item["id"]: item for item in review.get("resolved_process_findings", [])}
     if len(resolved) != len(review.get("resolved_process_findings", [])) or not set(resolved) <= set(process):
         raise ValueError("Unknown or duplicate process finding resolution")
@@ -435,7 +437,8 @@ def _record_review(task, root, path, before_record=None):
         complete = (len(review["criteria"]) == len(known)
                     and {row["id"] for row in review["criteria"]} == known
                     and all(row.get("sufficient") is True for row in review["criteria"]))
-    if evidence.get("access_status") in ("verified", "reused") and review["verdict"] != "REVISE":
+    if (evidence.get("access_status") in ("verified", "reused") and review["verdict"] != "REVISE"
+            and packet.get("action") != "blocked" and packet.get("ready_for_review", True)):
         if "code_assessment_scope" in packet:
             from handoff import code_assessment_blockers
             complete = not code_assessment_blockers(packet["code_assessment_scope"], review)
@@ -446,7 +449,9 @@ def _record_review(task, root, path, before_record=None):
                         and all(row.get("sufficient") is True for row in review["criteria"])
                         and not assessment_blockers(review, packet["behavior_evidence"]))
     for key, previous in process.items():
-        if key in current_process or previous.get("resolved_by"):
+        if key in current_process or valid_process_resolution(root, previous):
+            continue
+        if not valid_process_origin(root, previous):
             continue
         statement = process_statement(previous)
         bound = statement in bound_statements
@@ -454,16 +459,25 @@ def _record_review(task, root, path, before_record=None):
                              and previous.get("review_policy_revision") == policy_revision(task))
         authorized_final = review.get("phase") not in ("code", "disposition") and review["role"] == final_review_role(policy)
         explicit = resolved.get(key)
-        explicit_current = explicit and (bound or explicit.get("finding_review_sha256") == statement["review_sha256"])
-        # A current independent approval can resolve only a statement actually
-        # included in its decision basis, or an explicitly identified exact
-        # earlier finding. Omission from a replayed approval is not evidence.
-        if complete and (bound and same_review_scope or explicit_current and (same_review_scope or authorized_final)):
+        explicit_digest = explicit.get("finding_review_sha256") if explicit else None
+        explicit_current = explicit and (explicit_digest == statement["review_sha256"] or bound and explicit_digest is None)
+        # A repeated finding ID (even a NIT) is not a resolution. A current
+        # approval can implicitly resolve a bound statement only within the
+        # original review scope when it does not report that finding again.
+        implicit_current = bound and same_review_scope and key not in reported_process and explicit is None
+        if complete and (implicit_current or explicit_current and (same_review_scope or authorized_final)):
+            if previous.get("resolved_by"):
+                previous.setdefault("resolution_history", []).append(previous["resolved_by"])
             previous["resolved_by"] = {"review_sha256": source,
                 "reason": explicit["reason"] if explicit else "Current independent assessment resolved this process finding",
-                "statement_sha256": content_hash(statement), "decision_basis_sha256": review.get("decision_basis_sha256")}
+                "statement_sha256": content_hash(statement), "decision_basis_sha256": review.get("decision_basis_sha256"),
+                "review_scope": {"candidate": review["candidate"], "role": review["role"], "phase": review.get("phase"),
+                                 "policy_revision": policy_revision(task), "policy": policy}}
     for key, item in current_process.items():
         previous = process.get(key)
+        if (previous and previous["spec"]["severity"] == "BLOCKER" and item["severity"] == "CONCERN"
+                and not process_finding_disposition(task, root, key, previous)):
+            raise ValueError("Resolve the exact retained process blocker before restating it as an observation; use a new ID for a separate concern")
         if (previous is None or previous.get("resolved_by") or previous["spec"] != item
                 or (review["verdict"] == "REVISE" and previous["review_sha256"] != source)):
             # Evidence/process findings may be restated as new facts become
@@ -656,80 +670,149 @@ def process_decision_statements(task, root, target):
     return result
 
 
+def native_process_review(root, sha):
+    raw = inside(root, "reviews/" + sha + ".json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError("Retained native review changed")
+    return json.loads(raw)
+
+
+def valid_process_origin(root, item):
+    try:
+        native = native_process_review(root, item["review_sha256"])
+        return (item["spec"] in native["findings"] and item["role"] == native["role"]
+                and item["candidate"] == native["candidate"] and item.get("phase") == native.get("phase")
+                and item.get("review_verdict") in (None, native["verdict"]))
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
 def bind_process_statements(task, root, target, require):
     statements = process_decision_statements(task, root, target)
     blockers = []
     for statement in statements:
         sha = statement["review_sha256"]
-        reference = "reviews/" + sha + ".json"
-        try:
-            native = read(inside(root, reference))
-            valid = (require(reference) == sha and statement["spec"] in native["findings"]
-                     and statement["role"] == native["role"] and statement["candidate"] == native["candidate"]
-                     and statement["phase"] == native.get("phase")
-                     and statement.get("review_verdict") in (None, native["verdict"]))
-        except (OSError, KeyError, TypeError, ValueError):
-            valid = False
-        if not valid:
+        if require("reviews/" + sha + ".json") != sha or not valid_process_origin(root, statement):
             blockers.append("process finding provenance:" + statement["spec"]["id"])
     return statements, blockers
 
 
-def unresolved_process_findings(task, root, excluding=()):
+def valid_process_resolution(root, item):
+    """Verify the same exact reconciliation for recording and projection."""
+    try:
+        resolution = item["resolved_by"]
+        if not valid_process_origin(root, item) or resolution["statement_sha256"] != content_hash(process_statement(item)):
+            return False
+        judgment = native_process_review(root, resolution["review_sha256"])
+        if (judgment["verdict"] not in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS")
+                or resolution["decision_basis_sha256"] != judgment.get("decision_basis_sha256")
+                or not nonempty_text(resolution["reason"])):
+            return False
+        basis = judgment.get("decision_basis_sha256")
+        basis_bound = isinstance(basis, str) and bool(re.fullmatch(r"[a-f0-9]{64}", basis))
+        explicit = next((row for row in judgment.get("resolved_process_findings", [])
+                         if row["id"] == item["spec"]["id"]), None)
+        explicit_digest = explicit.get("finding_review_sha256") if explicit else None
+        exact_explicit = bool(explicit and explicit_digest == item["review_sha256"])
+        bound_explicit = bool(explicit and explicit_digest is None and basis_bound)
+        scope = resolution.get("review_scope")
+        revision = item.get("review_policy_revision")
+        resolving_policy = None
+        if scope is not None:
+            if (scope["candidate"] != judgment["candidate"] or scope["role"] != judgment["role"]
+                    or scope["phase"] != judgment.get("phase")):
+                return False
+            revision = scope["policy_revision"]
+            resolving_policy = scope.get("policy")
+        if judgment.get("admission_id"):
+            # New admitted judgments retain an exact native attempt and its
+            # policy revision, not merely matching role and phase labels.
+            admission_id = judgment["admission_id"]
+            admitted = read(inside(root, "review-admissions/" + admission_id + ".json"))
+            if (admitted["admission_id"] != admission_id or admitted["state"] != "completed"
+                    or admitted["native_review_sha256"] != resolution["review_sha256"]
+                    or admitted["candidate"] != judgment["candidate"] or admitted["role"] != judgment["role"]
+                    or admitted["phase"] != (judgment.get("phase") or "final")
+                    or admitted["decision_basis_sha256"] != basis
+                    or scope is not None and admitted["review_policy_revision"] != revision
+                    or resolving_policy is not None and admitted["policy"] != resolving_policy):
+                return False
+            revision = admitted["review_policy_revision"]
+            resolving_policy = admitted["policy"]
+        same_scope = (judgment["role"] == item["role"] and judgment.get("phase") == item.get("phase")
+                      and revision == item.get("review_policy_revision"))
+        repeated = any(finding["kind"] == "process" and finding["id"] == item["spec"]["id"]
+                       for finding in judgment.get("findings", []))
+        if explicit is not None:
+            # A different reviewer scope can resolve the latest exact
+            # statement only as the authorized complete final reviewer.
+            final_scope = judgment.get("phase") not in ("code", "disposition") and (
+                resolving_policy is None or final_review_role(resolving_policy) == judgment["role"])
+            return (same_scope or final_scope) and (exact_explicit or bound_explicit)
+        return basis_bound and same_scope and not repeated
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def process_finding_disposition(task, root, key, item):
+    """Current governing proof of resolution, if the original is intact."""
+    if not valid_process_origin(root, item):
+        return None
+    if valid_process_resolution(root, item):
+        return {"kind": "reviewer", "resolution": item["resolved_by"]}
+    if item["spec"]["severity"] == "CONCERN":
+        # A prior successful candidate-specific observation approval may
+        # already have explicitly disposed this exact native observation.
+        validation = task.get("final_code_validation") if item["role"] == "CODE" else task.get("review_validation")
+        if (validation and validation.get("candidate") == task["candidate"] == item["candidate"]
+                and validation.get("ready_for_approval") is True and validation.get("verdict") == "APPROVE_WITH_OBSERVATIONS"):
+            native_sha = ((validation.get("final_code_binding") or {}).get("review_sha256")
+                          or ((validation.get("incremental_context") or {}).get("native_review") or {}).get("sha256"))
+            if native_sha == item["review_sha256"]:
+                try:
+                    decision = owner_decision(root, task["observation_approval"], task["candidate"],
+                                              "observations_sha256", validation["observations_sha256"])
+                    return {"kind": "owner-observation", "decision": decision}
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
+    try:
+        decision = owner_decision(root, task["process_dispositions"][key], task["candidate"], "finding", key,
+                                  bindings={"statement_sha256": content_hash(process_statement(item))})
+        return {"kind": "owner-statement", "decision": decision}
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def process_disposition_basis(task, root):
+    return [{"statement_sha256": content_hash(process_statement(item)),
+             "previous_statements": [content_hash(process_statement(row)) for row in item.get("history", [])],
+             "disposition": process_finding_disposition(task, root, key, item)}
+            for key, item in sorted(retained_process_findings(task, root).items())]
+
+
+def current_process_observation(task, root, item, review, native_sha):
+    # Only this exact native CONCERN is evaluated by the current response's
+    # candidate-specific owner-observation gate. Neither an unrelated or
+    # downgraded same-ID finding nor a previous assessment qualifies.
+    return (review is not None and review.get("verdict") == "APPROVE_WITH_OBSERVATIONS"
+            and item["spec"]["severity"] == "CONCERN" and item["review_sha256"] == native_sha
+            and item["candidate"] == task["candidate"] == review.get("candidate")
+            and item["role"] == review.get("role") and item.get("phase") == review.get("phase")
+            and item.get("review_policy_revision") == policy_revision(task)
+            and item["spec"] in review.get("findings", []) and valid_process_origin(root, item))
+
+
+def unresolved_process_findings(task, root, review=None, native_sha=None):
     """Retained process findings must be resolved by review or explicit owner disposition."""
-    rows = []
-    process = retained_process_findings(task, root)
-    for key, item in process.items():
-        # A retained process finding and its resolution carry actual native
-        # provenance. Unreadable or changed records keep this obligation open.
-        try:
-            original = inside(root, "reviews/" + item["review_sha256"] + ".json")
-            native = read(original)
-            if (digest(original) != item["review_sha256"] or item["spec"] not in native["findings"]
-                    or native["role"] != item["role"] or native["candidate"] != item["candidate"]):
-                rows.append(item)
-                continue
-            if item.get("resolved_by"):
-                resolution = item["resolved_by"]
-                resolving = inside(root, "reviews/" + resolution["review_sha256"] + ".json")
-                judgment = read(resolving)
-                if (digest(resolving) == resolution["review_sha256"] and judgment["verdict"] != "REVISE"
-                        and resolution.get("statement_sha256") == content_hash(process_statement(item))
-                        and resolution.get("decision_basis_sha256") == judgment.get("decision_basis_sha256")
-                        and (judgment["role"] == item["role"] or any(row["id"] == key for row in judgment.get("resolved_process_findings", [])))):
-                    continue
-                rows.append(item)
-                continue
-        except (OSError, KeyError, TypeError, ValueError):
-            rows.append(item)
-            continue
-        if key in excluding:
-            continue
-        if item["spec"]["severity"] == "CONCERN":
-            # A prior successful candidate-specific observation approval may
-            # already have explicitly disposed this exact native observation.
-            validation = task.get("final_code_validation") if item["role"] == "CODE" else task.get("review_validation")
-            if (validation and validation.get("candidate") == task["candidate"] == item["candidate"]
-                    and validation.get("ready_for_approval") is True and validation.get("verdict") == "APPROVE_WITH_OBSERVATIONS"):
-                native_sha = ((validation.get("final_code_binding") or {}).get("review_sha256")
-                              or ((validation.get("incremental_context") or {}).get("native_review") or {}).get("sha256"))
-                if native_sha == item["review_sha256"]:
-                    try:
-                        owner_decision(root, task["observation_approval"], task["candidate"], "observations_sha256", validation["observations_sha256"])
-                        continue
-                    except (OSError, KeyError, TypeError, ValueError):
-                        pass
-        try:
-            owner_decision(root, task["process_dispositions"][key], task["candidate"], "finding", key)
-        except (OSError, KeyError, TypeError, ValueError):
-            rows.append(item)
-    return rows
+    return [item for key, item in retained_process_findings(task, root).items()
+            if not process_finding_disposition(task, root, key, item)
+            and not current_process_observation(task, root, item, review, native_sha)]
 
 
 def verdict_status(task, root, packet, review, native_review_sha256=None):
     blockers = list(packet["blockers"])
-    current_process = [item["id"] for item in review.get("findings", []) if item["kind"] == "process"]
-    blockers.extend("unresolved process finding:" + item["spec"]["id"] for item in unresolved_process_findings(task, root, current_process))
+    blockers.extend("unresolved process finding:" + item["spec"]["id"]
+                    for item in unresolved_process_findings(task, root, review, native_review_sha256))
     role = final_review_role(effective_review_policy(task, root))
     if role is None or review.get("role") != role or review.get("candidate") != task["candidate"]:
         blockers.append("current independent final reviewer")

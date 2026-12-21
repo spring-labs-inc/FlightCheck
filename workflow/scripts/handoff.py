@@ -24,7 +24,7 @@ from behavior import challenge_brief, proposal_packet, record_plan, status as be
 from disposition import review_packet as disposition_packet
 from proof import (ledger, incremental_status, incremental_configuration, review_protocol,
                    declared_dependencies, claim_checkpoint, INCREMENTAL_PROTOCOL)
-from proof import content_hash, workflow_version, CURRENT_WORKFLOW, effective_review_policy, reviewer_access, owner_decision, final_review_role, policy_revision, unresolved_process_findings, bind_process_statements
+from proof import content_hash, workflow_version, CURRENT_WORKFLOW, effective_review_policy, reviewer_access, owner_decision, final_review_role, policy_revision, unresolved_process_findings, bind_process_statements, process_disposition_basis
 
 LEGACY_STAGES = ("Plan", "Implement", "Cheap Tests", "Interactive UI Approval",
                  "Independent Code Review", "Authoritative Gates", "Skeptical Evidence Review",
@@ -1019,13 +1019,17 @@ def workflow_disposition(task, root):
                        else "resume_work")
     # Bind an exact current observation for the separate owner landing gate.
     # File/digest integrity is reverified in the recorded checkout at landing.
-    packet["disposition_basis_sha256"] = content_hash({"candidate": candidate, "policy": policy,
+    disposition_basis = {"candidate": candidate, "policy": policy,
         "policy_revision": policy_revision(task),
         "contract": digest(evidence_path(root, "acceptance-contract.json")), "checks": checks,
         "acceptance": acceptance, "obligations": obligations, "behavior": behavior,
         "code": code_receipt, "code_decision": task.get("early_code_decision"), "code_observations": observations,
         "collection": packet.get("evidence_collection"), "delivery": task["delivery"],
-        "preview": task.get("preview"), "resume": task.get("resume_state"), "blockers": packet["blockers"]})
+        "preview": task.get("preview"), "resume": task.get("resume_state"), "blockers": packet["blockers"]}
+    process = process_disposition_basis(task, root)
+    if process:
+        disposition_basis["process_findings"] = process
+    packet["disposition_basis_sha256"] = content_hash(disposition_basis)
     return packet
 
 
