@@ -663,11 +663,24 @@ def process_decision_statements(task, root, target):
     """
     result = []
     for key, item in sorted(retained_process_findings(task, root).items()):
-        statements = [*item.get("history", []), item]
-        if not any(row["spec"]["severity"] == "BLOCKER" or row.get("review_verdict") == "REVISE"
-                   for row in statements):
-            continue
-        result.extend(process_statement(row) for row in statements if target == "final" or row["role"] == "CODE")
+        for row in [*item.get("history", []), item]:
+            if target != "final" and row["role"] != "CODE":
+                continue
+            if row["spec"]["severity"] != "BLOCKER":
+                verdict = row.get("review_verdict")
+                if verdict is None:
+                    try:
+                        if valid_process_origin(root, row):
+                            verdict = native_process_review(root, row["review_sha256"])["verdict"]
+                    except (OSError, KeyError, TypeError, ValueError):
+                        pass
+                # Classify each immutable statement separately. An approving
+                # restatement must not add its own native SHA to its premises
+                # merely because an earlier statement belonged to a REVISE.
+                # Unknown legacy origins remain subject to provenance checks.
+                if verdict in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS"):
+                    continue
+            result.append(process_statement(row))
     return result
 
 
@@ -683,6 +696,7 @@ def valid_process_origin(root, item):
         native = native_process_review(root, item["review_sha256"])
         return (item["spec"] in native["findings"] and item["role"] == native["role"]
                 and item["candidate"] == native["candidate"] and item.get("phase") == native.get("phase")
+                and native["verdict"] in ("APPROVE", "APPROVE_WITH_NITS", "APPROVE_WITH_OBSERVATIONS", "REVISE")
                 and item.get("review_verdict") in (None, native["verdict"]))
     except (OSError, KeyError, TypeError, ValueError):
         return False
