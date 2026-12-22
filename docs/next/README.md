@@ -1,0 +1,41 @@
+# FlightCheck-Next · Phase 0 and 1 development
+
+This is the experimental local controller for the [approved architecture and phased implementation plan](https://chatgpt.com/space/page_2ef0f888b8b08191b7df13c4a47758dc), dated 22 December 2026. The existing `flightcheck` command, contributor workflow, installed clients and legacy flights continue under their captured contracts. Next is a separate source-development entry point until the migration and release phase.
+
+- [Controller contract and state](controller.md)
+- [First flight and interruption recovery](first-flight.md)
+- [Documentation and component inventory](inventory.md)
+- [Implementation and measurement record](implementation-record.md)
+
+## Isolated development
+
+The approved source is `spring-labs-inc/FlightCheck` at `b1b8f3785ff6436f2b193914cc8c4d490e1b1248` (merge PR #267). Work takes place at `/Volumes/exdsk/FlightCheck-Next` on `codex/flightcheck-next`. The owner granted ordinary Codex development for Phases 0 and 1 in this clone. The original checkout, active flights, installation and services are separate. Do not use the source contributor activation route to develop this phase under that exception.
+
+The working directory was empty before cloning. It uses separate Git objects and configuration (`git clone --no-hardlinks --no-checkout` from the original clone, then set the canonical upstream URL and create the branch at the pinned commit). The clone has no alternates or linked workers. GitHub's compare endpoint initially reported `main` identical to the full baseline SHA. The original checkout's cached `origin/main` agreed. See the implementation record for the final observation.
+
+To verify the development checkout, use the following read-only commands from its root.
+
+```sh
+git rev-parse --show-toplevel --git-common-dir
+git branch --show-current
+git merge-base --is-ancestor b1b8f3785ff6436f2b193914cc8c4d490e1b1248 HEAD
+git remote -v
+git status --short
+git check-ignore AGENTS.override.md CLAUDE.local.md
+```
+
+The local exception is recorded in ignored `AGENTS.override.md` and `CLAUDE.local.md`, with exclusions in this clone's `.git/info/exclude`. The tracked contributor instructions and project skills retain their released behavior. This arrangement is reversible by removing those two local files and their two local exclude lines, after owner approval to end the exception. The current ordinary Codex session also has the direct owner authorization. A fresh client invocation must receive the scope and honor its local instruction discovery rules. Fresh Claude and Codex sessions have not been launched or qualified under this checkpoint. No FlightCheck skill invocation, FlightCheck Registry enrollment, managed worker, governing card, evidence workflow or recursive review is needed for the approved development.
+
+## Source checks and measurement
+
+Run these commands from the Next checkout using Python 3.9 or newer on POSIX.
+
+```sh
+PYTHONPATH=src python3 -B -m flightcheck_cli.next_controller --help
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_next_controller.py -q
+python3 -B tools/next_controller_demo.py
+```
+
+The demo creates a disposable synthetic Git checkout and a private Registry in a temporary directory, runs the actual CLI, reports the walked stages and latency samples, and removes only its own fixture when finished. Its recorded review and owner references are synthetic. It never contacts a provider or invokes the released controller. The focused tests need the native Git executable and no network, service or extra Python dependency. This scope is distinct from release qualification and the comparative benchmark.
+
+For native token accounting, pass the current Codex session's explicitly selected native JSONL file to `tools/next_controller_demo.py --counters-only --codex-log PATH`. The command emits only the most recent cumulative counters, including uncached input (total input less cached input when both are available), cached input, output and reasoning output. Reasoning output belongs to output and should not be added again. No other session is required. Record the measurement time and scope. Native counters can lag and include the entire session up to the latest event. No token or timing target is inferred from unobserved work.

@@ -1,0 +1,603 @@
+"""Phase 1 local controller. No installation, provider or legacy state access."""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+SCHEMA = 1
+STAGES = (
+    "PLAN", "UI_APPROVAL", "IMPLEMENT", "CHEAP_TESTS", "EARLY_CODE",
+    "AUTHORITATIVE_GATES", "EVIDENCE_REVIEW", "FINAL_VERDICT", "PR_MERGE",
+)
+POLICIES = ("essential", "standard", "high-assurance")
+
+
+class Blocked(Exception):
+    """An unsupported or unsafe controller operation."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Blocked(message)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def native_environment():
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
+def git(root, *args):
+    # Inherited Git environment must not redirect checkout verification.
+    command = ["git", "--no-optional-locks", "-C", str(root), *args]
+    result = subprocess.run(command, env=native_environment(), capture_output=True, text=True, timeout=5)
+    require(result.returncode == 0, "Git checkout verification failed: " + result.stderr.strip())
+    return result.stdout.rstrip("\n")
+
+
+def checkout_identity(root):
+    require(Path(git(root, "rev-parse", "--show-toplevel")).resolve() == root,
+            "Use the exact repository checkout root")
+    git_dir = Path(git(root, "rev-parse", "--absolute-git-dir")).resolve()
+    common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    branch = git(root, "symbolic-ref", "--short", "HEAD")
+    admin = git_dir.stat()
+    shared = common.stat()
+    return {"root": str(root), "git_dir": str(git_dir), "common_dir": str(common),
+            "git_identity": [admin.st_dev, admin.st_ino],
+            "common_identity": [shared.st_dev, shared.st_ino], "branch": branch,
+            "origin": git(root, "remote", "get-url", "origin")}
+
+
+def observation(root):
+    return {"commit": git(root, "rev-parse", "HEAD"),
+            "clean": not bool(git(root, "status", "--porcelain=v1", "--untracked-files=all"))}
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def contract_from(raw):
+    """Validate and normalize the explicitly captured owner/project contract."""
+    require(isinstance(raw, dict), "Contract must be a JSON object")
+    allowed = {"title", "scope", "acceptance", "owner_reference", "policy", "independent_code", "detailed_evidence", "evidence_review",
+               "ui", "material_risk", "risk_reason", "checks", "checkout_branch",
+               "cheap_skip_reason", "authoritative_skip_reason"}
+    require(not (set(raw) - allowed), "Unknown contract keys")
+    policy = raw.get("policy", "standard")
+    require(policy in POLICIES, "Unknown policy")
+    require(nonempty(raw.get("title")), "Contract needs a title")
+    require(nonempty(raw.get("scope")) and nonempty(raw.get("owner_reference")), "Record scope and owner authority reference")
+    acceptance = raw.get("acceptance")
+    require(isinstance(acceptance, list) and acceptance and all(nonempty(item) for item in acceptance),
+            "Record project acceptance criteria")
+    require(nonempty(raw.get("checkout_branch")), "Contract needs an authorized checkout_branch")
+    for key in ("independent_code", "detailed_evidence", "evidence_review", "material_risk"):
+        require(key not in raw or type(raw[key]) is bool, key + " must be boolean")
+    code = raw.get("independent_code", policy != "essential")
+    detailed = raw.get("detailed_evidence", False)
+    evidence = raw.get("evidence_review", False)
+    require(policy == "essential" or code, "Standard and High Assurance require CODE policy")
+    require(policy == "high-assurance" or not (detailed or evidence),
+            "Detailed collection and EVIDENCE review are High Assurance options")
+    require(not evidence or detailed, "EVIDENCE review requires detailed collection")
+    require(type(raw.get("material_risk")) is bool and nonempty(raw.get("risk_reason")),
+            "Record material risk and its reason")
+    ui = raw.get("ui")
+    require(isinstance(ui, dict) and type(ui.get("applicable")) is bool,
+            "Declare UI applicability")
+    required_ui_keys = {"applicable", "surface" if ui["applicable"] else "reason"}
+    require(set(ui) == required_ui_keys and all(nonempty(ui[key]) for key in required_ui_keys - {"applicable"}),
+            "Declare the UI surface or explain why UI approval is inapplicable")
+    checks = raw.get("checks")
+    require(isinstance(checks, list) and checks, "At least one project check is required")
+    normalized = []
+    for check in checks:
+        require(isinstance(check, dict) and set(check) <= {"id", "stage", "command", "timeout_seconds"},
+                "Invalid check definition")
+        require(nonempty(check.get("id")) and check["id"] not in [item["id"] for item in normalized],
+                "Check IDs must be nonempty and unique")
+        require(check.get("stage") in ("CHEAP_TESTS", "AUTHORITATIVE_GATES"), "Invalid check stage")
+        command = check.get("command")
+        require(isinstance(command, list) and command and all(nonempty(arg) for arg in command),
+                "Check command must be a nonempty argument array")
+        timeout = check.get("timeout_seconds", 60)
+        require(type(timeout) is int and 0 < timeout <= 3600, "Invalid check timeout")
+        normalized.append(dict(check, timeout_seconds=timeout))
+    for stage, key in (("CHEAP_TESTS", "cheap_skip_reason"),
+                       ("AUTHORITATIVE_GATES", "authoritative_skip_reason")):
+        if not any(check["stage"] == stage for check in normalized):
+            require(nonempty(raw.get(key)), "Explain the inapplicable " + stage + " stage")
+        elif key in raw:
+            raise Blocked("Cannot skip a stage with required checks")
+    return dict(raw, policy=policy, independent_code=code, detailed_evidence=detailed,
+                evidence_review=evidence, checks=normalized)
+
+
+@contextmanager
+def locked(path, nonblocking=False):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        try:
+            fcntl.flock(fd, flags)
+        except BlockingIOError:
+            raise Blocked("A native check is already running; resume after it finishes") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, state):
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(state, output, indent=2, sort_keys=True, allow_nan=False)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def event(state, kind, **detail):
+    state["revision"] += 1
+    state["history"].append({"revision": state["revision"], "at": now(), "kind": kind, **detail})
+
+
+def invalidate(state, reason):
+    old = state["candidate"]
+    state["candidate"] = None
+    state["work_revision"] += 1
+    state["implementation"] = None
+    state["result"] = None
+    if state["contract"]["ui"]["applicable"]:
+        state["stage"] = "UI_APPROVAL"
+        state["prototype"] = None
+        state["ui_decision"] = None
+    else:
+        state["stage"] = "IMPLEMENT"
+    event(state, "candidate_invalidated", candidate=old, reason=reason, stage=state["stage"])
+
+
+def current_attempt(state, check_id):
+    return next((attempt for attempt in reversed(state["attempts"])
+                 if attempt["check_id"] == check_id and attempt["candidate"] == state["candidate"]), None)
+
+
+def current_review(state, phase):
+    return next((review for review in reversed(state["reviews"])
+                 if review["phase"] == phase and review["candidate"] == state["candidate"]), None)
+
+
+def review_role(state, phase):
+    if phase == "early":
+        return "CODE"
+    if state["contract"]["evidence_review"]:
+        return "EVIDENCE"
+    return "CODE" if state["contract"]["independent_code"] else None
+
+
+def check_block(state):
+    for check in state["contract"]["checks"]:
+        if check["stage"] == state["stage"]:
+            attempt = current_attempt(state, check["id"])
+            if not attempt or attempt["outcome"] != "PASSED":
+                return "Run required check " + check["id"] + " (" + (attempt["outcome"] if attempt else "PENDING") + ")"
+    return None
+
+
+def review_block(state, phase):
+    review = current_review(state, phase)
+    if review and review["verdict"] == "REVISE":
+        return "Repair required before renewing the candidate judgment"
+    if not review or review["verdict"] not in ("APPROVE", "APPROVE_WITH_OBSERVATIONS"):
+        return "Record current " + review_role(state, phase) + " " + phase + " judgment"
+    if review["verdict"] == "APPROVE_WITH_OBSERVATIONS" and not review.get("owner_decision"):
+        return "Record owner acceptance of current review observations"
+    return None
+
+
+def prerequisite(state, observed):
+    stage = state["stage"]
+    if stage == "PLAN" and not state["plan"]:
+        return "Record completed Plan"
+    if stage == "UI_APPROVAL" and not state["ui_decision"]:
+        return "Record prototype/loading checks and owner UI approval or waiver"
+    if stage == "IMPLEMENT":
+        if not state["implementation"]:
+            return "Record implementation completion"
+        if not observed["clean"]:
+            return "Commit the exact candidate on the authorized branch"
+    if stage in ("CHEAP_TESTS", "AUTHORITATIVE_GATES"):
+        return check_block(state)
+    if stage == "EARLY_CODE":
+        return review_block(state, "early")
+    if stage == "EVIDENCE_REVIEW":
+        return review_block(state, "final")
+    if stage == "FINAL_VERDICT" and review_role(state, "final"):
+        return review_block(state, "final")
+    if stage == "PR_MERGE":
+        return "Delivery/cleanup require separate authorization and a later-phase controller"
+    return None
+
+
+def next_action(state, block):
+    """A small adapter-facing action contract independent of UI wording."""
+    stage = state["stage"]
+    if any(attempt["outcome"] == "RUNNING" for attempt in state["attempts"]):
+        return {"command": "resume"}
+    if block is None:
+        return {"command": "next"}
+    if stage == "PLAN":
+        return {"command": "progress", "kind": "plan"}
+    if stage == "UI_APPROVAL":
+        return {"command": "progress", "kind": "ui-approve" if state["prototype"] else "prototype",
+                "owner_decision_required": bool(state["prototype"]), "surface": state["ui_surface"]}
+    if stage == "IMPLEMENT":
+        return {"command": "progress", "kind": "implemented"} if not state["implementation"] else {"command": None, "action": "commit-candidate"}
+    if stage in ("CHEAP_TESTS", "AUTHORITATIVE_GATES"):
+        for check in state["contract"]["checks"]:
+            attempt = current_attempt(state, check["id"])
+            if check["stage"] == stage and (not attempt or attempt["outcome"] != "PASSED"):
+                return {"command": "check", "id": check["id"]}
+    if stage in ("EARLY_CODE", "EVIDENCE_REVIEW", "FINAL_VERDICT"):
+        phase = "early" if stage == "EARLY_CODE" else "final"
+        review = current_review(state, phase)
+        if review and review["verdict"] == "REVISE":
+            return {"command": "progress", "kind": "repair"}
+        if review and review["verdict"] == "APPROVE_WITH_OBSERVATIONS":
+            return {"command": "progress", "kind": "accept-observations", "owner_decision_required": True}
+        return {"command": "review", "role": review_role(state, phase), "phase": phase}
+    return {"command": None, "action": "await-delivery-authority", "owner_decision_required": True}
+
+
+class Controller:
+    def __init__(self, checkout, directory):
+        self.root = Path(checkout).resolve(strict=True)
+        self.directory = Path(directory).resolve()
+        require(self.directory != self.root and self.root not in self.directory.parents,
+                "Use a private state directory outside the checkout")
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = self.directory.stat()
+        require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o077 == 0,
+                "State directory must be private and owned by the current user (mode 0700)")
+        key = hashlib.sha256(os.fsencode(self.root)).hexdigest()
+        self.path = self.directory / (key + ".json")
+        self.lock = self.directory / (key + ".lock")
+        self.run_lock = self.directory / (key + ".run.lock")
+
+    def load(self):
+        require(self.path.is_file(), "No flight registered for this checkout in the selected Registry")
+        with self.path.open(encoding="utf-8") as stream:
+            state = json.load(stream)
+        require(isinstance(state, dict) and state.get("schema") == SCHEMA, "Unsupported flight record schema")
+        require({"flight_id", "revision", "work_revision", "checkout", "base", "contract", "stage",
+                 "plan", "prototype", "ui_surface", "ui_decision", "implementation", "candidate",
+                 "attempts", "reviews", "result", "requests", "history"} <= state.keys()
+                and state["stage"] in STAGES, "Incomplete flight record; recover the private record before proceeding")
+        return state
+
+    def verify(self, state, flight=None):
+        require(flight is None or flight == state["flight_id"], "Wrong flight identity")
+        require(checkout_identity(self.root) == state["checkout"], "Checkout identity changed")
+        git(self.root, "merge-base", "--is-ancestor", state["base"], "HEAD")
+        return observation(self.root)
+
+    def reconcile(self, state, observed):
+        candidate = state["candidate"]
+        if candidate and (not observed["clean"] or candidate["commit"] != observed["commit"]):
+            invalidate(state, "Checkout differs from frozen candidate")
+            atomic_write(self.path, state)
+        elif candidate:
+            for check in state["contract"]["checks"]:
+                attempt = current_attempt(state, check["id"])
+                if attempt and attempt["outcome"] == "PASSED" and not (self.directory / attempt["log"]).is_file():
+                    invalidate(state, "Current native check log is missing: " + check["id"])
+                    atomic_write(self.path, state)
+                    break
+
+    def summary(self, state, observed, replayed=False):
+        checks = []
+        current_attempts = 0
+        for check in state["contract"]["checks"]:
+            attempt = current_attempt(state, check["id"])
+            if attempt:
+                current_attempts += 1
+            checks.append({"id": check["id"], "stage": check["stage"],
+                           "outcome": attempt["outcome"] if attempt else "PENDING"})
+        block = prerequisite(state, observed)
+        final = current_review(state, "final")
+        early = current_review(state, "early")
+        qualified = state["candidate"] is not None and all(check["outcome"] == "PASSED" for check in checks)
+        return {"ok": True, "flight_id": state["flight_id"], "title": state["contract"]["title"],
+                "revision": state["revision"],
+                "work_revision": state["work_revision"], "stage": state["stage"],
+                "policy": state["contract"]["policy"], "candidate": state["candidate"],
+                "review_policy": {key: state["contract"][key] for key in ("independent_code", "detailed_evidence", "evidence_review")},
+                "checkout": observed, "ui_surface": state["ui_surface"],
+                "ui_decision": state["ui_decision"], "checks": checks,
+                "qualification": "CHECKS_PASSED" if qualified else "PENDING",
+                "early_judgment": early["verdict"] if early else None,
+                "final_judgment": final["verdict"] if final else None, "result": state["result"],
+                "historical_attempts": len(state["attempts"]) - current_attempts,
+                "historical_reviews": len(state["reviews"]) - int(early is not None) - int(final is not None),
+                "next": "next" if block is None else "blocked", "next_action": next_action(state, block),
+                "reason": block, "replayed": replayed}
+
+    def start(self, raw):
+        contract = contract_from(raw)
+        with locked(self.lock):
+            if self.path.exists():
+                state = self.load()
+                observed = self.verify(state)
+                require(state["contract"] == contract, "Checkout already has a flight with a different contract")
+                self.reconcile(state, observed)
+                return self.summary(state, observed, replayed=True)
+            checkout = checkout_identity(self.root)
+            require(checkout["branch"] == contract["checkout_branch"], "Wrong authorized branch")
+            require(checkout["branch"] not in ("main", "master"), "Use a dedicated development branch")
+            observed = observation(self.root)
+            require(observed["clean"], "Start requires a clean checkout")
+            state = {"schema": SCHEMA, "flight_id": str(uuid.uuid4()), "revision": 0,
+                     "work_revision": 0, "checkout": checkout, "base": observed["commit"],
+                     "contract": contract, "stage": "PLAN", "plan": None, "prototype": None,
+                     "ui_surface": contract["ui"].get("surface"), "ui_decision": None,
+                     "implementation": None, "candidate": None, "attempts": [], "reviews": [],
+                     "result": None, "requests": {}, "history": []}
+            event(state, "started", contract=contract)
+            atomic_write(self.path, state)
+            return self.summary(state, observed)
+
+    def status(self, flight=None, resume=False):
+        with locked(self.lock):
+            state = self.load()
+            observed = self.verify(state, flight)
+            self.reconcile(state, observed)
+            if resume:
+                try:
+                    with locked(self.run_lock, nonblocking=True):
+                        revision = state["revision"]
+                        for attempt in state["attempts"]:
+                            if attempt["outcome"] == "RUNNING":
+                                attempt["outcome"] = "INTERRUPTED"
+                                event(state, "check_interrupted", attempt_id=attempt["id"])
+                        if state["revision"] != revision:
+                            atomic_write(self.path, state)
+                except Blocked:
+                    pass  # A live check owns the execution lease.
+                for temporary in self.directory.glob(self.path.name + ".tmp-*"):
+                    temporary.unlink()
+            return self.summary(state, observed)
+
+    def prepare(self, state, request_id, expected, operation, payload):
+        require(nonempty(request_id), "A request ID is required")
+        request = {"operation": operation, "payload": payload, "expected": expected}
+        if request_id in state["requests"]:
+            require(state["requests"][request_id] == request, "Request ID was used for different input")
+            return False
+        require(state["revision"] == expected, "Stale state revision; query status and retry with a new request ID")
+        state["requests"][request_id] = request
+        return True
+
+    def mutate(self, args, operation, payload):
+        with locked(self.lock):
+            state = self.load()
+            observed = self.verify(state, args.flight)
+            self.reconcile(state, observed)
+            if not self.prepare(state, args.request_id, args.expected_revision, operation, payload):
+                return self.summary(state, observed, replayed=True)
+            require(not any(attempt["outcome"] == "RUNNING" for attempt in state["attempts"]),
+                    "A native check is running or interrupted; resume before changing workflow state")
+            if operation == "next":
+                self.advance(state, observed)
+            elif operation == "review":
+                self.record_review(state, **payload)
+            else:
+                self.progress(state, **payload)
+            atomic_write(self.path, state)
+            return self.summary(state, observed)
+
+    def progress(self, state, kind, reference, surface):
+        require(nonempty(reference), "A decision or progress reference is required")
+        stage = state["stage"]
+        if kind == "plan":
+            require(stage == "PLAN", "Plan can only be completed in PLAN")
+            state["plan"] = reference
+        elif kind == "prototype":
+            require(stage == "UI_APPROVAL" and surface == state["ui_surface"], "Prototype needs current UI surface")
+            state["prototype"] = {"surface": surface, "reference": reference}
+            state["ui_decision"] = None
+        elif kind in ("ui-approve", "ui-waive"):
+            require(stage == "UI_APPROVAL" and surface == state["ui_surface"], "Decision needs current UI surface")
+            require(state["prototype"] is not None, "Record working prototype and loading checks first")
+            state["ui_decision"] = {"surface": surface, "kind": kind, "reference": reference}
+        elif kind == "implemented":
+            require(stage == "IMPLEMENT", "Implementation completion requires IMPLEMENT")
+            state["implementation"] = reference
+        elif kind == "surface-change":
+            require(stage != "PLAN" and state["contract"]["ui"]["applicable"] and nonempty(surface)
+                    and surface != state["ui_surface"], "Declare a different applicable UI surface")
+            invalidate(state, reference)
+            state["ui_surface"] = surface
+        elif kind == "repair":
+            require(stage in STAGES[3:], "Repair requires an existing qualification candidate")
+            invalidate(state, reference)
+        elif kind == "accept-observations":
+            require(stage in ("EARLY_CODE", "EVIDENCE_REVIEW", "FINAL_VERDICT"), "No applicable review stage")
+            review = current_review(state, "early" if stage == "EARLY_CODE" else "final")
+            require(review and review["verdict"] == "APPROVE_WITH_OBSERVATIONS", "No current observations to accept")
+            review["owner_decision"] = reference
+        elif kind != "note":
+            raise Blocked("Unknown progress event")
+        event(state, "progress", action=kind, reference=reference, surface=surface)
+
+    def record_review(self, state, role, verdict, reference):
+        stage = state["stage"]
+        require(stage in ("EARLY_CODE", "EVIDENCE_REVIEW", "FINAL_VERDICT"), "Review is out of order")
+        require(state["candidate"] is not None, "Review requires a frozen candidate")
+        phase = "early" if stage == "EARLY_CODE" else "final"
+        require(role == review_role(state, phase), "Wrong reviewer role for captured policy")
+        require(not (stage == "FINAL_VERDICT" and role == "EVIDENCE"), "EVIDENCE judgment belongs in EVIDENCE_REVIEW")
+        require(nonempty(reference), "Retain the independent native judgment reference")
+        previous = current_review(state, phase)
+        require(not previous or previous["verdict"] != "REVISE", "Repair the candidate before requesting a new judgment")
+        review = {"phase": phase, "role": role, "verdict": verdict, "reference": reference,
+                  "candidate": state["candidate"]}
+        state["reviews"].append(review)
+        event(state, "review_recorded", **review)
+
+    def advance(self, state, observed):
+        block = prerequisite(state, observed)
+        require(block is None, block)
+        stage = state["stage"]
+        if stage == "IMPLEMENT":
+            state["work_revision"] += 1
+            state["candidate"] = {"commit": observed["commit"], "work_revision": state["work_revision"]}
+            event(state, "candidate_frozen", candidate=state["candidate"])
+        if stage == "FINAL_VERDICT":
+            review = current_review(state, "final")
+            state["result"] = review["verdict"] if review else "CHECKS_PASSED"
+        contract = state["contract"]
+        skips = {"UI_APPROVAL": None if contract["ui"]["applicable"] else contract["ui"].get("reason"),
+                 "CHEAP_TESTS": contract.get("cheap_skip_reason"),
+                 "EARLY_CODE": None if contract["independent_code"] and contract["material_risk"] else
+                 (contract["risk_reason"] if contract["independent_code"] else "Independent CODE optional and disabled"),
+                 "AUTHORITATIVE_GATES": contract.get("authoritative_skip_reason"),
+                 "EVIDENCE_REVIEW": None if contract["evidence_review"] else "EVIDENCE review disabled by captured policy"}
+        index = STAGES.index(stage) + 1
+        while skips.get(STAGES[index]):
+            event(state, "stage_skipped", stage=STAGES[index], reason=skips[STAGES[index]])
+            index += 1
+        state["stage"] = STAGES[index]
+        event(state, "advanced", previous=stage, stage=state["stage"], result=state["result"])
+
+    def check(self, args):
+        with locked(self.run_lock, nonblocking=True):
+            with locked(self.lock):
+                state = self.load()
+                observed = self.verify(state, args.flight)
+                self.reconcile(state, observed)
+                payload = {"id": args.id}
+                if not self.prepare(state, args.request_id, args.expected_revision, "check", payload):
+                    return self.summary(state, observed, replayed=True)
+                check = next((check for check in state["contract"]["checks"] if check["id"] == args.id), None)
+                require(check and check["stage"] == state["stage"], "Check is unknown or out of order")
+                require(state["candidate"] is not None, "Check requires a frozen candidate")
+                require(not any(attempt["outcome"] == "RUNNING" for attempt in state["attempts"]),
+                        "Resume to reconcile the interrupted check first")
+                attempt_id = str(uuid.uuid4())
+                log = self.directory / ("check-" + attempt_id + ".log")
+                attempt = {"id": attempt_id, "check_id": check["id"], "candidate": state["candidate"],
+                           "command": check["command"], "log": log.name, "outcome": "RUNNING"}
+                state["attempts"].append(attempt)
+                event(state, "check_started", **attempt)
+                atomic_write(self.path, state)
+            started = time.monotonic()
+            exit_code = None
+            with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+                try:
+                    result = subprocess.run(check["command"], cwd=self.root, stdout=output,
+                                            stderr=subprocess.STDOUT, timeout=check["timeout_seconds"],
+                                            env=native_environment())
+                    exit_code = result.returncode
+                    outcome = "PASSED" if exit_code == 0 else "FAILED"
+                except subprocess.TimeoutExpired:
+                    outcome = "INTERRUPTED"
+                except OSError as error:
+                    output.write(str(error).encode())
+                    outcome = "UNAVAILABLE"
+                output.flush()
+                os.fsync(output.fileno())
+            with locked(self.lock):
+                state = self.load()
+                # Retain the actual native fact even when checkout verification fails.
+                recorded = next(item for item in state["attempts"] if item["id"] == attempt_id)
+                recorded.update(outcome=outcome, exit_code=exit_code, elapsed_seconds=time.monotonic() - started)
+                event(state, "check_finished", **recorded)
+                try:
+                    observed = self.verify(state, args.flight)
+                except (Blocked, OSError, subprocess.TimeoutExpired):
+                    if state["candidate"] is not None:
+                        invalidate(state, "Checkout verification failed after check")
+                    atomic_write(self.path, state)
+                    raise
+                self.reconcile(state, observed)
+                atomic_write(self.path, state)
+                return self.summary(state, observed)
+
+
+def parser():
+    root = argparse.ArgumentParser(description="FlightCheck-Next Phase 1 local controller (JSON responses)")
+    root.add_argument("--checkout", required=True, help="Exact root of authorized Git checkout")
+    root.add_argument("--state-dir", required=True, help="Private external Registry directory (0700)")
+    root.add_argument("--flight", help="Optional additional exact flight identity assertion")
+    commands = root.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", help="Read current local state")
+    commands.add_parser("resume", help="Reconcile interrupted writes and native check attempts")
+    start = commands.add_parser("start", help="Capture a new flight contract; Standard is default")
+    start.add_argument("--contract", required=True, type=Path, help="JSON owner/project contract")
+    descriptions = {"progress": "Record a stage input, progress note or repair", "next": "Advance one eligible stage",
+                    "check": "Run and retain a declared native check", "review": "Record an applicable independent judgment"}
+    for name, description in descriptions.items():
+        command = commands.add_parser(name, help=description)
+        command.add_argument("--expected-revision", type=int, required=True)
+        command.add_argument("--request-id", required=True, help="Stable ID for safe exact retries")
+        if name == "progress":
+            command.add_argument("--kind", required=True, choices=("plan", "prototype", "ui-approve", "ui-waive",
+                                                                "implemented", "surface-change", "repair",
+                                                                "accept-observations", "note"))
+            command.add_argument("--reference", required=True)
+            command.add_argument("--surface")
+        elif name == "check":
+            command.add_argument("--id", required=True, help="Declared project check ID")
+        elif name == "review":
+            command.add_argument("--role", required=True, choices=("CODE", "EVIDENCE"))
+            command.add_argument("--verdict", required=True, choices=("APPROVE", "APPROVE_WITH_OBSERVATIONS", "REVISE"))
+            command.add_argument("--reference", required=True)
+    return root
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        controller = Controller(args.checkout, args.state_dir)
+        if args.command == "start":
+            require(args.flight is None, "Start assigns its own stable flight ID")
+            result = controller.start(json.loads(args.contract.read_text()))
+        elif args.command in ("status", "resume"):
+            result = controller.status(args.flight, resume=args.command == "resume")
+        elif args.command == "check":
+            result = controller.check(args)
+        else:
+            fields = {"progress": ("kind", "reference", "surface"), "review": ("role", "verdict", "reference"), "next": ()}
+            result = controller.mutate(args, args.command, {key: getattr(args, key) for key in fields[args.command]})
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(json.dumps({"ok": False, "reason": str(error)}, sort_keys=True))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
