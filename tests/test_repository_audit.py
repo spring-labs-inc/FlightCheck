@@ -2122,3 +2122,78 @@ class RuntimeAuditTests(LifecycleCases, unittest.TestCase):
                         self.assertFalse(empty.directory.exists())
                         gaps = json.dumps(report['runtime']['evidence_gaps']).lower()
                         self.assertIn('helper unavailable' if mode == 'helper-unavailable' else 'deadline exhausted', gaps)
+
+    def test_explicit_invalid_scratch_keeps_private_reports_available(self):
+        import hashlib
+        import stat
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                receipts = self.area / 'explicit-invalid-scratch-receipts'
+                receipts.mkdir(mode=0o700)
+                safe_parent = self.area / 'private-report-output'
+                safe_parent.mkdir(mode=0o700)
+                scratch = self.area / 'fc-q-valid-retained-scratch'
+                scratch.mkdir(mode=0o700)
+                (scratch / 'retained-data').write_text('Keep the fixture scratch private and unchanged')
+                invalid = receipts / 'runtime-recovery-invalid.json'
+                valid = receipts / 'runtime-recovery-valid.json'
+                damaged = self.qualification_receipt('invalid-scratch', scratch)
+                damaged['scratch'] = str(self.area / 'fc-q-invalid-scratch') + '\x00suffix'
+                runtime.write_record(invalid, damaged)
+                runtime.write_record(valid, self.qualification_receipt('valid-scratch', scratch,
+                    workers=[{'scope': '1', 'state': 'terminal', 'record': {'exit_code': 41}}]))
+                self.assertIn('\x00', json.loads(invalid.read_text())['scratch'])
+                digest = hashlib.sha256(valid.read_bytes()).hexdigest()
+                empty = self.associations.Registry(self.area / 'absent-invalid-scratch-registry')
+                paths = [self.root, self.source, self.remote, empty.directory, receipts, scratch]
+                with patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unowned preview dispatched')):
+                    report = self.assert_runtime_readonly(audit, runtime, paths,
+                        lambda pid: self.fail('Unexpected current process observation'),
+                        lambda port: self.fail('Unexpected current endpoint observation'), registry=empty,
+                        known_context=[invalid, valid])
+                before = self.snapshot(paths)
+                # Exercise the real publication consumer before asserting the
+                # model's invalid-path diagnostic; an invalid exclusion root
+                # must not prevent either independently useful report format.
+                with patch.dict(os.environ, TMPDIR=str(safe_parent)):
+                    audit.save_reports(report)
+                outputs = {kind: Path(path) for kind, path in report['report_files'].items()}
+                self.assertEqual(set(outputs), {'html', 'json'})
+                for path in outputs.values():
+                    self.assertEqual(path.parent.parent, safe_parent)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+                saved = json.loads(outputs['json'].read_text())
+                self.assertEqual(saved['runtime'], report['runtime'])
+                history, = [entry for row in saved['runtime']['explicit_qualification']
+                            for entry in row.get('cleanup_history', []) if entry.get('state') == 'recorded']
+                self.assertEqual(history['path'], str(valid))
+                self.assertEqual(history['receipt_sha256'], digest)
+                worker, = history['workers']
+                self.assertEqual(worker['recorded_exit_code'], 41)
+                self.assertEqual(worker['observation'], 'historical')
+                html = outputs['html'].read_text()
+                self.assertIn(str(valid), html)
+                self.assertIn(digest, html)
+                sources = {entry['path']: entry for entry in saved['coverage']['explicit_context']}
+                self.assertEqual(sources[str(valid)]['qualification'], 'qualified')
+                self.assertEqual(sources[str(invalid)]['qualification'], 'unqualified')
+                limitation = sources[str(invalid)].get('limit', '').lower()
+                self.assertIn('path', limitation)
+                self.assertIn('invalid', limitation)
+                self.assertTrue(any(str(invalid) in gap for gap in saved['runtime']['evidence_gaps']))
+                self.assertFalse(any('\x00' in root for root in saved['excluded_output_roots']))
+                self.assertIn(str(scratch), saved['excluded_output_roots'])
+                original_open = os.open
+                def guard_open(path, flags, mode=0o777, *, dir_fd=None):
+                    if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                        self.fail('Audit attempted an output write inside the valid retained scratch')
+                    return original_open(path, flags, mode, dir_fd=dir_fd)
+                with patch.dict(os.environ, TMPDIR=str(scratch)), \
+                     patch.object(os, 'mkdir', side_effect=AssertionError('Audit attempted output directory creation')), \
+                     patch.object(os, 'open', side_effect=guard_open):
+                    with self.assertRaises(audit.AuditUnavailable):
+                        audit.save_reports(report)
+                self.assertEqual(self.snapshot(paths), before)
+                self.assertFalse(empty.directory.exists())

@@ -798,8 +798,7 @@ def _remnant(path, deadline=None):
 def _qualification_document_kind(value):
     if not isinstance(value, dict) or any(key in value for key in ('authority', 'repository', 'flight', 'retained_artifacts', 'dependencies', 'native_operation')):
         return None
-    scratch = _absolute_metadata_path(value.get('scratch'))
-    if not scratch or not Path(scratch).name.startswith('fc-q-') or not _runtime_text(value.get('attempt')):
+    if not _runtime_text(value.get('attempt')):
         return None
     if value.get('schema') == 2 and all(_absolute_metadata_path(value.get(key)) for key in ('checkout', 'common_dir')):
         if (isinstance(value.get('host'), str) and type(value.get('uid')) is int
@@ -878,9 +877,12 @@ def _known_dependencies(paths, repository, common, limits, records, worktrees, r
                 import hashlib
                 observation.update(producer_metadata=producer_kind, runtime_projection='unavailable',
                                    binding_limit='Exact explicit native metadata only; no owner or cleanup authority established')
-                # The top-level scratch path is already qualified for output
-                # protection even if its nested receipt observations are damaged.
-                roots.append(value['scratch'])
+                scratch = _absolute_metadata_path(value.get('scratch'))
+                if not scratch or not Path(scratch).name.startswith('fc-q-'):
+                    raise ValueError('Explicit qualification scratch pathname is invalid or outside the producer scope')
+                # The validated scratch path qualifies for output protection
+                # even if its nested receipt observations are damaged.
+                roots.append(scratch)
                 runtime_documents.append((path, producer_kind, value, hashlib.sha256(data).hexdigest(), observation))
                 if producer_kind == 'receipt':
                     _qualification_observation_shape(value)
@@ -1279,7 +1281,13 @@ def _runtime_reason(value):
 
 
 def _absolute_metadata_path(value):
-    return value if isinstance(value, str) and Path(value).is_absolute() and len(value) <= 4096 else None
+    if not isinstance(value, str) or len(value) > 4096 or '\0' in value:
+        return None
+    try:
+        encoded = os.fsencode(value)
+    except (UnicodeError, ValueError):
+        return None
+    return value if len(encoded) <= 4096 and Path(value).is_absolute() else None
 
 
 def _directory_metadata(path):
