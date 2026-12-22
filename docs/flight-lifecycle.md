@@ -838,8 +838,10 @@ Registry/state, recorded runtime/evidence roots and explicitly supplied inputs.
 The audit reads bounded original qualification plans before optional runtime
 observation so that registered scratch stays excluded even when the observer is
 unavailable. If qualification containment metadata is partial, report parents
-inside the producer's `fc-q-` scratch directory namespace are also refused;
-this destination restriction supplies no runtime ownership or cleanup authority.
+inside separately located potential `fc-q-` scratch directories are also
+refused. A scratch-named ancestor containing the inspected Git clone alone does
+not establish a subject scratch root; exact recorded roots remain excluded.
+This destination restriction supplies no runtime ownership or cleanup authority.
 Pure in-process `audit()` callers, including Settings, return the model without writing reports. No selected flight,
 Registry creation or project installation is required merely to inspect a repository.
 

@@ -2531,6 +2531,7 @@ def save_reports(report):
     candidates = [supplied] if supplied is not None else tempfile._candidate_tempdir_list()
     excluded = [Path(x).resolve(strict=False) for x in report['excluded_output_roots']]
     containment_partial = report.get('runtime', {}).get('qualification_metadata', {}).get('state') == 'partial'
+    common = Path(report['repository']['git_common_dir']).resolve(strict=False) if containment_partial else None
     descriptor = None
     for candidate in candidates:
         try:
@@ -2542,8 +2543,13 @@ def save_reports(report):
                 raise AuditUnavailable('Report TMPDIR is not a directory; no existing target is overwritten')
             if any(parent == root or root in parent.parents for root in excluded):
                 raise AuditUnavailable('Report TMPDIR is within an audited checkout, Git, Registry/state or supplied input root')
-            if containment_partial and any(path.name.startswith('fc-q-') for path in (parent, *parent.parents)):
-                raise AuditUnavailable('Report TMPDIR may be qualification scratch; original containment metadata is incomplete')
+            if containment_partial:
+                # A source clone can itself be inside another qualification's
+                # disposable shard. Only separately located potential scratch
+                # needs the name-based fallback; known roots are excluded above.
+                if any(path.name.startswith('fc-q-') and path not in common.parents and path != common
+                       for path in (parent, *parent.parents)):
+                    raise AuditUnavailable('Report TMPDIR may be qualification scratch; original containment metadata is incomplete')
             # Metadata-only availability check; never create a discovery file.
             if supplied is None and not os.access(parent, os.W_OK | os.X_OK):
                 continue

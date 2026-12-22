@@ -2195,7 +2195,11 @@ class RuntimeAuditTests(LifecycleCases, unittest.TestCase):
                 self.assertTrue(all(row['cleanup_authorized'] is False for row in rows))
 
     def test_automatic_scratch_exclusion_without_observations(self):
-        with self.world(grant=False):
+        import tempfile
+        # Match comprehensive qualification's nested disposable source clone;
+        # its enclosing scratch name alone cannot establish a subject resource.
+        with tempfile.TemporaryDirectory(prefix='fc-q-enclosing-audit-fixture-') as enclosing, \
+             patch.object(tempfile, 'tempdir', enclosing), self.world(grant=False):
             audit = self.feature('repository_audit')
             with self.runtime_fixture(audit) as runtime, self.qualification_fixture(runtime) as qualification:
                 scratch, reports, plan = self.prepare_runtime_plan(qualification, 'automatic-protected-scratch')
