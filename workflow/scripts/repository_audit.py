@@ -1093,6 +1093,7 @@ def _history(reader, root, rows, refs, worktrees, remotes):
 
 # Inventory is intentionally limited to existing flight and recorder associations.
 RUNTIME_AUDIT_SECONDS = 60
+QUALIFICATION_METADATA_SECONDS = 10
 MAX_RUNTIME_FLIGHTS = 100
 MAX_RUNTIME_ROWS = 1000
 MAX_RUNTIME_RESOURCES = 5000
@@ -1703,28 +1704,34 @@ def _in_qualification_evidence(reports_dir, root):
                                  and reports_dir.parent.name.startswith('check-'))
 
 
-def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, repository, checkout_owners, evidence_roots):
+def _qualification_plans(record, excluded, gaps, metadata_deadline, *, repository, checkout_owners, evidence_roots):
+    """Read each original plan once, protecting known scratch before optional runtime observation."""
     import platform
-    if not _runtime_budget(reader, 'qualification plan'):
-        gaps.append('Qualification evidence observation deadline exhausted')
-        return []
+    rows, plans = [], []
+    if time.monotonic() >= metadata_deadline:
+        gaps.append('Qualification metadata deadline exhausted; recorded scratch containment is partial')
+        return rows, plans, False
     evidence = _absolute_metadata_path(record['configuration']['values'].get('evidence_dir'))
     if not evidence:
         gaps.append('No confirmed private evidence root for qualification runtime observations')
-        return []
+        return rows, plans, False
     evidence = Path(evidence)
     try:
         attempts, truncated = _exact_children(evidence, ('check-', 'collect-'), MAX_QUALIFICATION_PLANS)
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        gaps.append('Configured private qualification evidence root absent: ' + str(evidence))
+        return rows, plans, True
+    except (OSError, ValueError, RuntimeError):
         gaps.append('Configured private qualification evidence root unavailable: ' + str(evidence))
-        return []
+        return rows, plans, False
+    complete = not truncated
     if truncated:
         gaps.append('Qualification attempt enumeration truncated: ' + str(evidence))
     reports = [evidence, *[attempt / 'reports' if attempt.name.startswith('check-') else attempt for attempt in attempts]]
-    rows = []
     for reports_dir in reports:
-        if not _runtime_budget(reader, 'qualification plan'):
-            gaps.append('Qualification evidence observation deadline exhausted')
+        if time.monotonic() >= metadata_deadline:
+            gaps.append('Qualification metadata deadline exhausted; recorded scratch containment is partial')
+            complete = False
             break
         plan_path = reports_dir / 'runtime-plan.json'
         try:
@@ -1734,12 +1741,13 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
         except (OSError, ValueError, RuntimeError):
             rows.append({'plan': str(plan_path), 'state': 'unknown', 'reason': 'Private qualification runtime plan cannot be observed',
                          'ownership': 'unverified', 'cleanup_authorized': False, 'next_action': 'Preserve and recover the original qualification plan'})
+            complete = False
             continue
         scratch = _absolute_metadata_path(plan.get('scratch'))
         row = {'plan': str(plan_path), 'attempt': _runtime_text(plan.get('attempt')), 'candidate': _runtime_text(plan.get('candidate')),
                'host': _runtime_text(plan.get('host')), 'scratch': scratch, 'plan_sha256': plan_sha,
                'recorded_checkout': _absolute_metadata_path(plan.get('checkout')),
-               'controller_identity': _process_metadata(plan.get('controller'), runtime), 'state': 'unknown', 'ownership': 'unverified',
+               'controller_identity': None, 'state': 'unknown', 'ownership': 'unverified',
                'orphan_candidate': False, 'scratch_state': 'unknown', 'cleanup_authorized': False,
                'cleanup_eligibility': 'Requires separate owner authority and fresh producer recovery proof',
                'next_action': 'Preserve qualification evidence and scratch pending exact producer recovery and separate owner authorization',
@@ -1753,21 +1761,16 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
         if (plan.get('schema') != 2 or not scratch or not Path(scratch).name.startswith('fc-q-')
                 or plan.get('common_dir') != repository['git_common_dir']):
             row['reason'] = 'Qualification plan scope or clone identity is unverified'
+            complete = False
             continue
+        # Retain the path protection even when the original flight, host, or
+        # current process observation cannot establish cleanup ownership.
+        excluded.add(scratch)
+        local_host = plan.get('host') == platform.node() and plan.get('uid') == os.geteuid()
         if not associated:
             row['reason'] = ('Qualification plan checkout is shared by multiple Registry flights; exact historical owner is unverified'
                              if len(bound_flights) > 1 else 'Qualification plan checkout is outside this flight association or owner is unverified')
             gaps.append(row['reason'])
-            # A matching-clone plan may document a surviving scratch but is
-            # never automatically attributed to a different flight by name.
-            if plan.get('host') == platform.node() and plan.get('uid') == os.geteuid():
-                row['scratch_state'] = _directory_metadata(Path(scratch))['state']
-                row['orphan_candidate'] = row['scratch_state'] == 'present' and (not bound_flights or len(bound_flights) > 1 or not plan_in_recorded_evidence)
-                excluded.add(scratch)
-            # Preserve available historical receipts for unverified owners,
-            # but never run a process preview using their unidentified scope.
-        excluded.add(scratch)
-        local_host = plan.get('host') == platform.node() and plan.get('uid') == os.geteuid()
         if not local_host:
             row['reason'] = 'Qualification scratch host or user differs; current runtime observation unavailable'
             gaps.append(row['reason'])
@@ -1777,8 +1780,23 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
                                          if observed['state'] == 'present' else None)
         if associated:
             row['ownership'] = 'recorded-association'
+        elif local_host and observed['state'] == 'present':
+            row['orphan_candidate'] = not bound_flights or len(bound_flights) > 1 or not plan_in_recorded_evidence
         if observed['state'] == 'present' and row['scratch_identity_match'] is False:
             row.update(ownership='unverified', orphan_candidate=True, state='unresolved', reason='Original qualification scratch identity changed')
+        plans.append((reports_dir, plan, row, associated, local_host))
+    return rows, plans, complete
+
+
+def _qualification_reports(reader, root, plans, runtime, excluded, gaps):
+    """Enrich the already protected plan observations with optional producer history and preview."""
+    for reports_dir, plan, row, associated, local_host in plans:
+        if not _runtime_budget(reader, 'qualification plan'):
+            gaps.append('Qualification runtime observation deadline exhausted')
+            row['preview']['reason'] = 'Qualification runtime observation deadline exhausted'
+            continue
+        scratch, plan_sha = row['scratch'], row['plan_sha256']
+        row['controller_identity'] = _process_metadata(plan.get('controller'), runtime)
         row['ledgers'] = []
         ledgers = plan.get('ledgers') if isinstance(plan.get('ledgers'), dict) else {}
         for name in ('c', '1', '2'):
@@ -1843,7 +1861,7 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
                 row.update(state='unresolved', reason='Qualification preview projection incomplete within bounded runtime observation coverage')
             elif unresolved:
                 row.update(state='unresolved', reason='Original qualification cleanup remains unresolved; see producer preview blockers and runtime scopes')
-            elif observed['state'] == 'absent':
+            elif row['scratch_state'] == 'absent':
                 row.update(state='absent', reason='Producer preview reports no current teardown blockers; original scratch absent')
             else:
                 row.update(state='unresolved', reason='Original qualification scratch remains present; no disposal was requested')
@@ -1856,7 +1874,6 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
         if row['scratch_state'] == 'absent' and row['preview']['state'] != 'observed':
             row['state'] = 'unresolved'
             row['reason'] = 'Original qualification scratch is absent; current verified removal proof unavailable'
-    return rows
 
 
 def _runtime_report(reader, root, registry, records, foreign, excluded, association_coverage, repository, runtime_documents, registry_records):
@@ -1875,16 +1892,6 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
         excluded.update((str(registry.directory.parent / 'tasks'), str(registry.directory.parent.parent / 'connections')))
     if os.environ.get('FLIGHTCHECK_STATE_DIR'):
         excluded.add(str(Path(os.environ['FLIGHTCHECK_STATE_DIR']).resolve()))
-    previous = sys.dont_write_bytecode
-    try:
-        sys.dont_write_bytecode = True
-        from flight_lifecycle import _runtime_card_roots, _runtime_module
-        runtime = _runtime_module()
-    except (OSError, ImportError, ValueError):
-        report['evidence_gaps'].append('Trusted local runtime observation helper unavailable')
-        return report
-    finally:
-        sys.dont_write_bytecode = previous
     checkout_owners = {}
     evidence_roots = {}
     card_associations = {}
@@ -1901,15 +1908,47 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
             evidence_roots[record['flight']] = Path(root_path)
         for item in [record['checkout'], *record['children']]:
             checkout_owners.setdefault(item['path'], []).append(record['flight'])
-    for record in reader.limit(records, MAX_RUNTIME_FLIGHTS, 'Registry runtime flights'):
+    selected = reader.limit(records, MAX_RUNTIME_FLIGHTS, 'Registry runtime flights')
+    metadata_complete = (len(selected) == len(records) and not foreign and association_coverage['status'] == 'observed'
+                         and association_coverage.get('registry_present', True))
+    metadata_deadline = time.monotonic() + QUALIFICATION_METADATA_SECONDS
+    flights = []
+    for record in selected:
         row = {'flight': record['flight'], 'card': record['card'], 'lifecycle': record['lifecycle']['state'],
                'checkout_host': _runtime_text(record['checkout'].get('execution_host')), 'resources': [], 'card_history': [],
                'qualification': [], 'state': 'unknown', 'evidence_gaps': [], 'cleanup_authorized': False}
         report['flights'].append(row)
         gaps = row['evidence_gaps']
         gaps.append('Browser-machine runtime beyond local registered connection observations is unavailable; absence is unknown')
+        observations, plans, complete = _qualification_plans(record, excluded, gaps, metadata_deadline,
+            repository=repository, checkout_owners=checkout_owners, evidence_roots=evidence_roots)
+        row['qualification'] = observations
+        metadata_complete = metadata_complete and complete
+        flights.append((record, row, plans))
+    report['qualification_metadata'] = {'state': 'observed' if metadata_complete else 'partial',
+        'scope': 'Bounded original plans in recorded flight evidence roots', 'deadline_seconds': QUALIFICATION_METADATA_SECONDS}
+    if not metadata_complete:
+        report['evidence_gaps'].append('Automatic qualification scratch containment is partial; unverified qualification scratch destinations are excluded from report publication')
+    previous = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        from flight_lifecycle import _runtime_card_roots, _runtime_module
+        runtime = _runtime_module()
+    except (OSError, ImportError, ValueError):
+        report['evidence_gaps'].append('Trusted local runtime observation helper unavailable')
+        for _, row, plans in flights:
+            row['evidence_gaps'].append('Trusted local runtime observation helper unavailable')
+            for _, _, qualification, _, _ in plans:
+                qualification['preview']['reason'] = 'Trusted local runtime observation helper unavailable'
+        return report
+    finally:
+        sys.dont_write_bytecode = previous
+    for record, row, plans in flights:
+        gaps = row['evidence_gaps']
         if not _runtime_budget(reader, 'flight'):
             gaps.append('Runtime observation deadline exhausted')
+            for _, _, qualification, _, _ in plans:
+                qualification['preview']['reason'] = 'Runtime observation deadline exhausted'
             continue
         card_roots = None
         try:
@@ -1954,8 +1993,7 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
             except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
                 gaps.append('Retained card history unavailable or malformed')
         try:
-            row['qualification'] = _qualification_reports(reader, root, record, runtime, excluded, gaps,
-                                                          repository=repository, checkout_owners=checkout_owners, evidence_roots=evidence_roots)
+            _qualification_reports(reader, root, plans, runtime, excluded, gaps)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
             gaps.append('Retained qualification evidence unavailable or malformed')
         if not row['qualification']:
@@ -2347,6 +2385,7 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
     except (OSError, ValueError):
         after = None
     if after != saved["revision"]:
+        runtime['qualification_metadata']['state'] = 'partial'
         reader.limits.append("Registry changed during audit; ownership observations need fresh reconciliation")
         runtime['evidence_gaps'].append('Registry changed during audit; runtime ownership requires fresh reconciliation')
         for flight in runtime['flights']:
@@ -2491,6 +2530,7 @@ def save_reports(report):
     # its cold-cache writability probe writes before containment validation.
     candidates = [supplied] if supplied is not None else tempfile._candidate_tempdir_list()
     excluded = [Path(x).resolve(strict=False) for x in report['excluded_output_roots']]
+    containment_partial = report.get('runtime', {}).get('qualification_metadata', {}).get('state') == 'partial'
     descriptor = None
     for candidate in candidates:
         try:
@@ -2502,6 +2542,8 @@ def save_reports(report):
                 raise AuditUnavailable('Report TMPDIR is not a directory; no existing target is overwritten')
             if any(parent == root or root in parent.parents for root in excluded):
                 raise AuditUnavailable('Report TMPDIR is within an audited checkout, Git, Registry/state or supplied input root')
+            if containment_partial and any(path.name.startswith('fc-q-') for path in (parent, *parent.parents)):
+                raise AuditUnavailable('Report TMPDIR may be qualification scratch; original containment metadata is incomplete')
             # Metadata-only availability check; never create a discovery file.
             if supplied is None and not os.access(parent, os.W_OK | os.X_OK):
                 continue

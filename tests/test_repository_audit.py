@@ -2194,6 +2194,67 @@ class RuntimeAuditTests(LifecycleCases, unittest.TestCase):
                 self.assertTrue(any(str(malformed) in gap for gap in report['runtime']['evidence_gaps']))
                 self.assertTrue(all(row['cleanup_authorized'] is False for row in rows))
 
+    def test_automatic_scratch_exclusion_without_observations(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime, self.qualification_fixture(runtime) as qualification:
+                scratch, reports, plan = self.prepare_runtime_plan(qualification, 'automatic-protected-scratch')
+                (scratch / 'retained-fixture-data').write_text('Preserve original scratch data')
+                safe = self.area / 'safe-report-parent'
+                safe.mkdir(mode=0o700)
+                paths = [self.root, self.source, self.remote, self.registry.directory, reports, scratch]
+                def observe(pid):
+                    self.fail('Metadata-only qualification attempted a process observation: ' + str(pid))
+                for mode in ('helper-unavailable', 'runtime-budget-exhausted', 'metadata-budget-exhausted'):
+                    with self.subTest(mode=mode), contextlib.ExitStack() as stack:
+                        if mode == 'helper-unavailable':
+                            stack.enter_context(patch.object(self.life, '_runtime_module', side_effect=ImportError('fixture helper unavailable')))
+                        else:
+                            stack.enter_context(patch.object(audit, 'RUNTIME_AUDIT_SECONDS', 0))
+                        if mode == 'metadata-budget-exhausted':
+                            stack.enter_context(patch.object(audit, 'QUALIFICATION_METADATA_SECONDS', 0, create=True))
+                        stack.enter_context(patch.object(audit, '_runtime_inventory', side_effect=AssertionError('Unverified inventory dispatched')))
+                        stack.enter_context(patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unverified preview dispatched')))
+                        report = self.assert_runtime_readonly(audit, runtime, paths, observe,
+                            lambda port: self.fail('Unexpected endpoint observation'))
+                        before = self.snapshot(paths)
+                        attempted = []
+                        original_open = os.open
+                        def deny_directory(path, *args, **kwargs):
+                            attempted.append(('mkdir', path))
+                            self.fail('Audit attempted report directory creation inside retained scratch')
+                        def guard_open(path, flags, mode=0o777, *, dir_fd=None):
+                            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                                attempted.append(('write-open', path))
+                                self.fail('Audit attempted report file creation inside retained scratch')
+                            return original_open(path, flags, mode, dir_fd=dir_fd)
+                        with patch.dict(os.environ, TMPDIR=str(scratch / '1')), \
+                             patch.object(os, 'mkdir', side_effect=deny_directory), \
+                             patch.object(os, 'open', side_effect=guard_open):
+                            with self.assertRaises(audit.AuditUnavailable):
+                                audit.save_reports(report)
+                        self.assertEqual(attempted, [])
+                        self.assertEqual(self.snapshot(paths), before)
+                        selected = self.runtime_flight(report)
+                        gaps = json.dumps(report['runtime']).lower()
+                        if mode == 'metadata-budget-exhausted':
+                            self.assertIn('qualification metadata deadline exhausted', gaps)
+                            self.assertEqual(report['runtime']['qualification_metadata']['state'], 'partial')
+                        else:
+                            self.assertIn(str(scratch), report['excluded_output_roots'])
+                            attempt, = [row for row in selected['qualification'] if row.get('plan') == str(plan.path)]
+                            self.assertEqual(attempt['scratch_state'], 'present')
+                            self.assertIs(attempt['scratch_identity_match'], True)
+                            self.assertEqual(attempt['preview']['state'], 'unavailable')
+                            self.assertIs(attempt['cleanup_authorized'], False)
+                            self.assertTrue(attempt['next_action'])
+                            self.assertIn('helper unavailable' if mode == 'helper-unavailable' else 'deadline exhausted', gaps)
+                        with patch.dict(os.environ, TMPDIR=str(safe)):
+                            audit.save_reports(report)
+                        for name in ('html', 'json'):
+                            self.assertTrue(Path(report['report_files'][name]).is_file())
+                        self.assertEqual(self.snapshot(paths), before)
+
     def test_explicit_scratch_exclusion_without_observations(self):
         with self.world(grant=False):
             audit = self.feature('repository_audit')

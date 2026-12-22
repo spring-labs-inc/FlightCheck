@@ -834,8 +834,13 @@ and `report.json` in a fresh owner-only directory under standard temporary stora
 (`TMPDIR` when supplied). The files are owner-readable/writable only. Unsafe,
 missing or overlapping destinations fail without overwriting an existing target.
 Outputs stay outside audited current/historical checkouts, common Git,
-Registry/state, recorded runtime/evidence roots and explicitly supplied inputs. Pure in-process `audit()` callers,
-including Settings, return the model without writing reports. No selected flight,
+Registry/state, recorded runtime/evidence roots and explicitly supplied inputs.
+The audit reads bounded original qualification plans before optional runtime
+observation so that registered scratch stays excluded even when the observer is
+unavailable. If qualification containment metadata is partial, report parents
+inside the producer's `fc-q-` scratch directory namespace are also refused;
+this destination restriction supplies no runtime ownership or cleanup authority.
+Pure in-process `audit()` callers, including Settings, return the model without writing reports. No selected flight,
 Registry creation or project installation is required merely to inspect a repository.
 
 `--registry` and `--repository` are optional. An explicit `--registry` overrides
