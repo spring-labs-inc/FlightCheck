@@ -1544,6 +1544,8 @@ def _card_history(card_roots, record, runtime, reader, excluded, gaps, *, ambigu
                     receipt = _metadata_json(path)
                     old, new = receipt['original_binding'], receipt['renewed_binding']
                     decision = receipt['decision']
+                    if not all(isinstance(value, dict) for value in (old, new, decision)):
+                        raise ValueError('Malformed reconciliation binding or decision')
                     if ambiguous and decision.get('flight') != record['flight']:
                         continue
                     digest = runtime.digest(old)
@@ -1556,7 +1558,9 @@ def _card_history(card_roots, record, runtime, reader, excluded, gaps, *, ambigu
                         'original_binding_sha256': digest, 'renewed_binding_sha256': runtime.digest(new),
                         'candidate': _runtime_text(decision.get('candidate'))})
                 except (OSError, ValueError, TypeError, KeyError):
-                    row['reconciliation_history'].append({'path': str(path), 'state': 'unresolved', 'reason': 'Reconciliation history unavailable or mismatched'})
+                    reason = 'Reconciliation history unavailable or mismatched'
+                    row['reconciliation_history'].append({'path': str(path), 'state': 'unresolved', 'reason': reason})
+                    gaps.append(reason + ': ' + str(path))
         except (OSError, ValueError):
             gaps.append('Retained ledger reconciliation history unavailable: ' + str(owner))
     if not rows:
@@ -1794,13 +1798,16 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
                     break
                 try:
                     receipt = _metadata_json(path)
-                    if receipt.get('schema') != 1 or receipt.get('attempt') != plan.get('attempt') or receipt.get('scratch') != scratch:
-                        raise ValueError('Qualification receipt identity mismatch')
+                    if (_qualification_document_kind(receipt) != 'receipt' or receipt.get('attempt') != plan.get('attempt')
+                            or receipt.get('scratch') != scratch):
+                        raise ValueError('Qualification receipt outcome or identity is unverified')
                     row['cleanup_history'].append({'path': str(path), 'state': 'recorded', 'observation': 'historical',
-                        'scratch_disposition': _runtime_text(receipt.get('scratch_disposition')), 'recorded_clean': receipt.get('clean') is True,
+                        'scratch_disposition': _runtime_text(receipt['scratch_disposition']), 'recorded_clean': receipt['clean'],
                         **_qualification_observations(receipt, runtime, reader, excluded, historical=True)})
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
-                    row['cleanup_history'].append({'path': str(path), 'state': 'unresolved', 'reason': 'Original cleanup receipt unavailable or mismatched'})
+                    reason = 'Original cleanup receipt outcome unavailable or mismatched'
+                    row['cleanup_history'].append({'path': str(path), 'state': 'unresolved', 'reason': reason})
+                    gaps.append(reason + ': ' + str(path))
         except (OSError, ValueError, RuntimeError):
             gaps.append('Qualification cleanup history unavailable: ' + str(reports_dir))
         if not associated or not local_host:
@@ -1940,14 +1947,17 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
                 gaps.append('Existing lifecycle runtime inventory unavailable for this flight; ownership and liveness remain unknown')
         if row['checkout_host'] != report['observer_host']:
             gaps.append('Recorded checkout host is different or unavailable; local process inventory cannot establish remote browser or worker state')
-        try:
-            if card_roots is not None:
+        if card_roots is not None:
+            try:
                 row['card_history'] = _card_history(card_roots, record, runtime, reader, excluded, gaps,
                                                     ambiguous=card_associations.get(record['card'], 0) > 1)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                gaps.append('Retained card history unavailable or malformed')
+        try:
             row['qualification'] = _qualification_reports(reader, root, record, runtime, excluded, gaps,
                                                           repository=repository, checkout_owners=checkout_owners, evidence_roots=evidence_roots)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
-            gaps.append('Retained runtime/card/qualification evidence unavailable or malformed')
+            gaps.append('Retained qualification evidence unavailable or malformed')
         if not row['qualification']:
             gaps.append('No bounded original qualification runtime plan observed; interrupted fixture history and scratch elsewhere remain unknown')
     if runtime_documents:
