@@ -1741,7 +1741,12 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
         if not _runtime_budget(reader, 'flight'):
             gaps.append('Runtime observation deadline exhausted')
             continue
+        card_roots = None
         try:
+            # Task card IDs are canonical single path components (task_details.task_id).
+            # A historical Registry association alone does not qualify arbitrary paths.
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', record['card']):
+                raise ValueError('Invalid recorded task card ID')
             card_roots = _runtime_card_roots(registry, record)
             excluded.update(str(x) for x in card_roots)
             source = _runtime_inventory(reader, root, registry.directory, record['flight'])
@@ -1760,12 +1765,16 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
                 if resource.get('host') and resource['host'] != report['observer_host']:
                     gaps.append('Recorded resource belongs to another host; current process and endpoint observation unavailable')
         except (AuditUnavailable, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError):
-            gaps.append('Existing lifecycle runtime inventory unavailable for this flight; ownership and liveness remain unknown')
+            if card_roots is None:
+                gaps.append('Recorded card path identity unavailable or invalid; no card runtime or history inferred')
+            else:
+                gaps.append('Existing lifecycle runtime inventory unavailable for this flight; ownership and liveness remain unknown')
         if row['checkout_host'] != report['observer_host']:
             gaps.append('Recorded checkout host is different or unavailable; local process inventory cannot establish remote browser or worker state')
         try:
-            row['card_history'] = _card_history(_runtime_card_roots(registry, record), record, runtime, reader, excluded, gaps,
-                                                ambiguous=active_cards.get(record['card'], 0) > 1)
+            if card_roots is not None:
+                row['card_history'] = _card_history(card_roots, record, runtime, reader, excluded, gaps,
+                                                    ambiguous=active_cards.get(record['card'], 0) > 1)
             row['qualification'] = _qualification_reports(reader, root, record, runtime, excluded, gaps,
                                                           repository=repository, checkout_owners=checkout_owners, evidence_roots=evidence_roots)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):

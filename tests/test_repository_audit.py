@@ -1374,6 +1374,21 @@ class RuntimeAuditTests(LifecycleCases, unittest.TestCase):
         self.assertNotIn('PRIVATE_PROCESS_COMMAND_250', json.dumps(report))
         return report
 
+    def test_invalid_recorded_card_cannot_select_runtime_or_history_paths(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            record = self.registry.get('fixture')
+            record['card'] = '../../outside-card'
+            self.registry.save(record, expected_revision=self.registry.read()['revision'])
+            with patch.object(audit, '_runtime_inventory', side_effect=AssertionError('invalid card selected runtime inventory')), \
+                 patch.object(audit, '_card_history', side_effect=AssertionError('invalid card selected history')):
+                report = audit.audit(self.root, self.registry, 'fixture/repo', policy=self.policy, remote=False)
+            flight = self.runtime_flight(report)
+            self.assertEqual(flight['resources'], [])
+            self.assertEqual(flight['card_history'], [])
+            self.assertTrue(any('card path identity unavailable or invalid' in gap for gap in flight['evidence_gaps']))
+            self.assertIs(flight['cleanup_authorized'], False)
+
     def test_runtime_generations_history_and_unverified_candidates(self):
         with self.world(grant=False):
             audit = self.feature('repository_audit')
