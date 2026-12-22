@@ -333,9 +333,18 @@ class DeferredBoundaryRequestTests(DeferredDispositionCases, unittest.TestCase):
             "import sys,json;sys.path.insert(0,sys.argv[1]);from flight_lifecycle import integration_status;"
             "print(json.dumps(integration_status(sys.argv[2],sys.argv[3],sys.argv[4],"
             "delivery=json.loads(sys.argv[5]),remote_observation=json.loads(sys.argv[6]))))"}
+        runtime_assessor = (
+            "import sys,json;sys.path.insert(0,sys.argv[1]);from flight_lifecycle import runtime_inventory;"
+            "print(json.dumps(runtime_inventory(sys.argv[2],sys.argv[3],sys.argv[4])))")
+        runtime_flights = {record['flight'] for record in self.registry.read()['records']}
         def bounded_assessor(argv):
-            return (argv[:4] == [sys.executable, '-I', '-B', '-c'] and len(argv) >= 6
-                    and argv[4] in assessor_codes and argv[5] == str(PRODUCT / 'workflow/scripts'))
+            if (argv[:4] != [sys.executable, '-I', '-B', '-c'] or len(argv) < 6
+                    or argv[5] != str(PRODUCT / 'workflow/scripts')):
+                return False
+            if argv[4] == runtime_assessor:
+                return (len(argv) == 9 and argv[6:8] == [str(self.root), str(self.registry.directory)]
+                        and argv[8] in runtime_flights)
+            return argv[4] in assessor_codes
         def dispatch(argv, *args, **kwargs):
             argv = list(map(str, argv)); commands.append(argv)
             helper = str(PRODUCT / 'workflow/scripts/repository_audit.py')
@@ -497,6 +506,12 @@ class DeferredBoundaryRequestTests(DeferredDispositionCases, unittest.TestCase):
                 self.assertEqual(self.snapshot([self.root, self.remote, pending, deferred_path, self.registry.directory]), before)
                 for report in (backend, public):
                     self.assert_stateful_audit(report, decision['artifacts'][0]['id'], unknown)
+                    runtime = report['runtime']
+                    self.assertIs(runtime['cleanup_authorized'], False)
+                    flights = {row['flight']: row for row in runtime['flights']}
+                    for flight in ('fixture', 'deferred-flight'):
+                        self.assertEqual(flights[flight]['state'], 'observed')
+                        self.assertIs(flights[flight]['cleanup_authorized'], False)
                     deferred = [x for row in report['artifacts'] for x in row.get('retained_obligations', [])
                                 if x['flight'] == 'deferred-flight']
                     self.assertTrue(deferred)
