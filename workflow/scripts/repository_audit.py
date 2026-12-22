@@ -795,7 +795,25 @@ def _remnant(path, deadline=None):
     return result
 
 
-def _known_dependencies(paths, repository, common, limits, records, worktrees):
+def _qualification_document_kind(value):
+    if not isinstance(value, dict) or any(key in value for key in ('authority', 'repository', 'flight', 'retained_artifacts', 'dependencies', 'native_operation')):
+        return None
+    scratch = _absolute_metadata_path(value.get('scratch'))
+    if not scratch or not Path(scratch).name.startswith('fc-q-') or not _runtime_text(value.get('attempt')):
+        return None
+    if value.get('schema') == 2 and all(_absolute_metadata_path(value.get(key)) for key in ('checkout', 'common_dir')):
+        if (isinstance(value.get('host'), str) and type(value.get('uid')) is int
+                and isinstance(value.get('controller'), dict) and isinstance(value.get('scratch_identity'), dict)
+                and all(isinstance(value.get(key), dict) for key in ('ledgers', 'scopes', 'workers'))):
+            return 'plan'
+    if (value.get('schema') == 1 and type(value.get('clean')) is bool
+            and value.get('scratch_disposition') in ('pending', 'retained', 'removed', 'already_absent')
+            and all(isinstance(value.get(key), list) for key in ('scopes', 'local_scopes', 'workers', 'blockers'))):
+        return 'receipt'
+    return None
+
+
+def _known_dependencies(paths, repository, common, limits, records, worktrees, runtime_documents):
     """Read explicitly supplied observations without rebinding the Registry.
 
     Existing public records and post-setup owner decisions are consumed directly.
@@ -853,6 +871,15 @@ def _known_dependencies(paths, repository, common, limits, records, worktrees):
                 if parent_fd is not None:
                     os.close(parent_fd)
             value = json.loads(data)
+            producer_kind = _qualification_document_kind(value)
+            if producer_kind:
+                if checked.st_uid != os.geteuid() or checked.st_mode & 0o077 or path != path.resolve():
+                    raise ValueError('Explicit native qualification metadata is not an exact private owner-only file')
+                import hashlib
+                observation.update(qualification='qualified', producer_metadata=producer_kind,
+                                   binding_limit='Exact explicit native metadata only; no owner or cleanup authority established')
+                runtime_documents.append((path, producer_kind, value, hashlib.sha256(data).hexdigest()))
+                continue
             if not isinstance(value, dict) or value.get('schema') != 1:
                 raise ValueError('Unsupported explicit metadata document')
             # Retain the exact recorded distinctions even when clone binding
@@ -1139,7 +1166,32 @@ def _runtime_inventory(reader, root, registry_path, flight):
     return json.loads(result.stdout)
 
 
-def _qualification_preview(reader, root, reports):
+def _qualification_scope_observations(plan):
+    """Check original directory identities before any producer traversal.
+
+    Missing scope remains meaningful evidence for the existing preview. A
+    present replacement, symlink, or unverifiable scope cannot be traversed.
+    """
+    scratch = Path(plan['scratch'])
+    original = _directory_metadata(scratch)
+    match = (original.get('identity') == plan.get('scratch_identity') and original.get('private') is True
+             if original['state'] == 'present' else None)
+    result = {'scratch_state': original['state'], 'scratch_identity_match': match, 'shards': [], 'conflicts': []}
+    if original['state'] != 'absent' and match is not True:
+        result['conflicts'].append('Original qualification scratch directory identity changed or unavailable')
+        return result
+    scopes = plan.get('scopes') if isinstance(plan.get('scopes'), dict) else {}
+    for name in ('c', '1', '2'):
+        observed = _directory_metadata(scratch / name)
+        match = (observed.get('identity') == scopes.get(name) and observed.get('private') is True
+                 if observed['state'] == 'present' else None)
+        result['shards'].append({'scope': name, 'state': observed['state'], 'identity_match': match})
+        if observed['state'] != 'absent' and match is not True:
+            result['conflicts'].append('Native shard scratch identity changed or unavailable: ' + name)
+    return result
+
+
+def _qualification_preview(reader, root, reports, plan_sha):
     # Contributor tooling is not part of an installed adopter helper bundle.
     # Only use the qualification producer colocated with THIS source helper.
     scripts = Path(__file__).resolve().parent
@@ -1147,12 +1199,17 @@ def _qualification_preview(reader, root, reports):
     producer = source_tools / 'qualify.py'
     if scripts.parent.name != 'workflow' or not producer.is_file():
         raise AuditUnavailable('Trusted source qualification preview is unavailable in this helper installation')
-    code = ("import json,sys\nfrom pathlib import Path\nsys.path.insert(0,sys.argv[1])\n"
-            "from qualify import runtime_recovery,private_directory\nroot=Path(sys.argv[2])\n"
-            "try:\n reports=private_directory(Path(sys.argv[3]),root)\n result=runtime_recovery(root,reports)\n"
+    code = ("import json,sys\nfrom pathlib import Path\nsys.path[:0]=[sys.argv[1],sys.argv[2]]\n"
+            "from qualify import runtime_recovery,private_directory\n"
+            "from repository_audit import _metadata_json,_qualification_scope_observations\nroot=Path(sys.argv[3])\n"
+            "try:\n reports=private_directory(Path(sys.argv[4]),root)\n"
+            " plan,digest=_metadata_json(reports/'runtime-plan.json',with_digest=True)\n"
+            " if digest!=sys.argv[5] or _qualification_scope_observations(plan)['conflicts']:\n"
+            "  result={'unavailable':'Original scratch or plan identity changed before preview'}\n"
+            " else:\n  result=runtime_recovery(root,reports)\n"
             "except (OSError,ValueError,KeyError,TypeError) as error:\n result={'unavailable':str(error)}\n"
             "print(json.dumps(result))")
-    result = reader.run([sys.executable, '-I', '-B', '-c', code, str(source_tools), str(root), str(reports)],
+    result = reader.run([sys.executable, '-I', '-B', '-c', code, str(source_tools), str(scripts), str(root), str(reports), plan_sha],
                         'qualification runtime preview', seconds=25)
     return json.loads(result.stdout)
 
@@ -1229,8 +1286,13 @@ def _directory_metadata(path):
         return {'state': 'present', 'identity': {'device': info.st_dev, 'inode': info.st_ino, 'uid': info.st_uid},
                 'private': info.st_uid == os.geteuid() and not stat.S_IMODE(info.st_mode) & 0o077}
     except FileNotFoundError:
+        try:
+            if path != path.resolve():
+                return {'state': 'unresolved', 'reason': 'Path is no longer the exact nonsymlink directory'}
+        except (OSError, ValueError, RuntimeError):
+            return {'state': 'unknown', 'reason': 'Directory metadata unavailable'}
         return {'state': 'absent'}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return {'state': 'unknown', 'reason': 'Directory metadata unavailable'}
 
 
@@ -1282,7 +1344,18 @@ def _runtime_rows(raw, runtime, reader, excluded, *, record=None, historical=Fal
                'reason': _runtime_reason(reason), 'ownership': 'unverified', 'observed_existence': 'unknown',
                'observation': 'current' if state in ('running', 'stopped', 'absent') else 'unavailable', 'orphan_candidate': False,
                'cleanup_authorized': False, 'cleanup_eligibility': 'Requires separate owner authority and fresh lifecycle proof'}
-        if path and not historical:
+        if historical:
+            if isinstance(value, dict):
+                row.update(_runtime_generation(value, runtime))
+            elif artifact:
+                # An older receipt can retain an artifact identity/digest even
+                # when it does not embed the original generation bytes.
+                row['generation_sha256'] = _runtime_text(artifact.get('runtime_sha256'))
+            row.update(observation='historical', observed_existence='unknown', ownership='recorded-association', orphan_candidate=False,
+                       next_action='Preserve the original receipt; recover missing generation evidence through separately authorized lifecycle proof')
+            rows.append(row)
+            continue
+        if path:
             excluded.add(str(Path(path).parent))
         if artifact and path:
             try:
@@ -1305,7 +1378,7 @@ def _runtime_rows(raw, runtime, reader, excluded, *, record=None, historical=Fal
                     row.update(_runtime_generation(generation, runtime))
             except (OSError, ValueError, TypeError):
                 pass
-        if isinstance(value, dict) and not historical:
+        if isinstance(value, dict):
             for field in ('owner', 'scope'):
                 if row.get(field):
                     excluded.add(row[field])
@@ -1341,8 +1414,6 @@ def _runtime_rows(raw, runtime, reader, excluded, *, record=None, historical=Fal
             # or endpoint observation. Probe failures alone supply no existence.
             if 'observation failed' not in reason:
                 row.update(orphan_candidate=True, observed_existence='present', observation='current')
-        if historical:
-            row.update(observation='historical', observed_existence='unknown', ownership='recorded-association', orphan_candidate=False)
         import socket
         row['observation_host'] = socket.gethostname()
         row['next_action'] = ('Preserve original generation evidence and request fresh independently authorized lifecycle disposition'
@@ -1369,39 +1440,40 @@ def _card_history(card_roots, record, runtime, reader, excluded, gaps, *, ambigu
             status = _metadata_json(owner / 'status.json')
             if not directory.get('private') or status.get('task') != record['card']:
                 raise ValueError('Snapshot owner or task does not match Registry card')
-            row['state'] = 'recorded'
-            row['ownership'] = 'unverified' if ambiguous else 'recorded-association'
             if ambiguous:
-                gaps.append('Multiple unfinished flights share the card identity; snapshot task alone cannot verify flight ownership')
-            row['candidate'] = _runtime_text(status.get('candidate'))
-            freshness = status.get('freshness') if isinstance(status.get('freshness'), dict) else {}
-            row['observed_at'] = _runtime_text(freshness.get('published_at') or status.get('updated_at') or status.get('observed_at'))
-            row['freshness'] = {key: _runtime_text(freshness.get(key)) for key in ('published_at', 'activity_at', 'publisher_heartbeat_at', 'owner_expires_at')}
-            row['freshness']['recorded_state'] = _runtime_text(freshness.get('state'))
-            if type(freshness.get('revision')) is int:
-                row['freshness']['revision'] = freshness['revision']
-            row['history_count'] = len(status['history']) if isinstance(status.get('history'), list) else None
-            row['recorded_verdict'] = (status.get('verdict') if status.get('verdict') in
-                ('Pending', 'APPROVE', 'APPROVE_WITH_NITS', 'APPROVE_WITH_OBSERVATIONS', 'REVISE', 'CHECKS_PASSED') else None)
-            row['verdict_candidate'] = _runtime_text(status.get('verdict_candidate'))
-            workflow_version = status.get('workflow_version')
-            if workflow_version in ('legacy-v1', 'ui-after-plan-v1'):
-                row['workflow_version'] = workflow_version
-            review = status.get('review_policy')
-            if isinstance(review, dict) and all(type(review.get(key)) is bool for key in ('code_review', 'detailed_evidence', 'evidence_review')):
-                row['review_policy'] = {key: review[key] for key in ('code_review', 'detailed_evidence', 'evidence_review')}
-                row['review_policy_revision'] = _runtime_text(status.get('review_policy_revision'))
-            stage_names = ('Plan', 'Interactive UI Approval', 'Implement', 'Cheap Tests', 'Independent Code Review',
-                           'Authoritative Gates', 'Skeptical Evidence Review', 'Final Verdict', 'PR & Merge')
-            stages = status.get('stages')
-            if isinstance(stages, dict):
-                row['stages'] = {name: stages[name] for name in stage_names
-                                 if stages.get(name) in ('completed', 'current', 'skipped', 'pending')}
-            clocks = status.get('stage_updated_at')
-            if isinstance(clocks, dict):
-                row['stage_updated_at'] = {name: _runtime_text(clocks.get(name)) for name in stage_names if name in clocks}
-            if isinstance(status.get('events'), list):
-                row['event_count'] = len(status['events'])
+                row.update(state='unresolved', ownership='unverified', reason='Ambiguous card association: multiple Registry flights share the card identity; snapshot task alone cannot verify flight ownership')
+                gaps.append(row['reason'])
+            else:
+                row.update(state='recorded', ownership='recorded-association')
+                row['candidate'] = _runtime_text(status.get('candidate'))
+                freshness = status.get('freshness') if isinstance(status.get('freshness'), dict) else {}
+                row['observed_at'] = _runtime_text(freshness.get('published_at') or status.get('updated_at') or status.get('observed_at'))
+                row['freshness'] = {key: _runtime_text(freshness.get(key)) for key in ('published_at', 'activity_at', 'publisher_heartbeat_at', 'owner_expires_at')}
+                row['freshness']['recorded_state'] = _runtime_text(freshness.get('state'))
+                if type(freshness.get('revision')) is int:
+                    row['freshness']['revision'] = freshness['revision']
+                row['history_count'] = len(status['history']) if isinstance(status.get('history'), list) else None
+                row['recorded_verdict'] = (status.get('verdict') if status.get('verdict') in
+                    ('Pending', 'APPROVE', 'APPROVE_WITH_NITS', 'APPROVE_WITH_OBSERVATIONS', 'REVISE', 'CHECKS_PASSED') else None)
+                row['verdict_candidate'] = _runtime_text(status.get('verdict_candidate'))
+                workflow_version = status.get('workflow_version')
+                if workflow_version in ('legacy-v1', 'ui-after-plan-v1'):
+                    row['workflow_version'] = workflow_version
+                review = status.get('review_policy')
+                if isinstance(review, dict) and all(type(review.get(key)) is bool for key in ('code_review', 'detailed_evidence', 'evidence_review')):
+                    row['review_policy'] = {key: review[key] for key in ('code_review', 'detailed_evidence', 'evidence_review')}
+                    row['review_policy_revision'] = _runtime_text(status.get('review_policy_revision'))
+                stage_names = ('Plan', 'Interactive UI Approval', 'Implement', 'Cheap Tests', 'Independent Code Review',
+                               'Authoritative Gates', 'Skeptical Evidence Review', 'Final Verdict', 'PR & Merge')
+                stages = status.get('stages')
+                if isinstance(stages, dict):
+                    row['stages'] = {name: stages[name] for name in stage_names
+                                     if stages.get(name) in ('completed', 'current', 'skipped', 'pending')}
+                clocks = status.get('stage_updated_at')
+                if isinstance(clocks, dict):
+                    row['stage_updated_at'] = {name: _runtime_text(clocks.get(name)) for name in stage_names if name in clocks}
+                if isinstance(status.get('events'), list):
+                    row['event_count'] = len(status['events'])
         except (OSError, ValueError, TypeError):
             row.update(state='unavailable', reason='Retained card snapshot is missing, unreadable or mismatched')
             gaps.append(row['reason'] + ': ' + str(owner))
@@ -1414,6 +1486,7 @@ def _card_history(card_roots, record, runtime, reader, excluded, gaps, *, ambigu
             def identity_fields(value):
                 return {key: value.get(key) for key in ('device', 'inode') if type(value.get(key)) is int} if isinstance(value, dict) else None
             row['ledger_binding'] = {'path': str(binding_path), 'sha256': runtime.digest(binding),
+                                     'ownership': 'unverified' if ambiguous else 'recorded-association',
                                      'recorded_host': _runtime_text(prior['host']),
                                      'recorded_owner_identity': identity_fields(prior['owner_identity']),
                                      'recorded_ledger_identity': identity_fields(prior['ledger_identity'])}
@@ -1457,6 +1530,8 @@ def _card_history(card_roots, record, runtime, reader, excluded, gaps, *, ambigu
                     receipt = _metadata_json(path)
                     old, new = receipt['original_binding'], receipt['renewed_binding']
                     decision = receipt['decision']
+                    if ambiguous and decision.get('flight') != record['flight']:
+                        continue
                     digest = runtime.digest(old)
                     if (receipt.get('schema') != 1 or path.name != 'runtime-resources.reconciliation-' + digest + '.json'
                             or old.get('owner') != str(owner) or new.get('owner') != str(owner)
@@ -1515,28 +1590,77 @@ def _qualification_observations(raw, runtime, reader, excluded, *, historical=Fa
     return result
 
 
-def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, repository, checkout_owners, evidence_roots, explicit_paths=None):
+def _explicit_qualification_documents(documents, runtime, reader, excluded, gaps, repository, checkout_owners, evidence_roots):
+    import platform
+    rows = []
+    for path, kind, value, digest in documents:
+        if not _runtime_budget(reader, 'explicit qualification document'):
+            gaps.append('Explicit qualification metadata observation deadline exhausted')
+            break
+        scratch = value['scratch']
+        excluded.update((str(path), scratch))
+        row = {'source': str(path), 'attempt': _runtime_text(value['attempt']), 'scratch': scratch,
+               'state': 'unresolved', 'ownership': 'unverified', 'scratch_state': 'unknown', 'orphan_candidate': False,
+               'cleanup_authorized': False, 'cleanup_eligibility': 'Requires separate owner authority and fresh producer recovery proof',
+               'next_action': 'Preserve exact qualification evidence; independently verify scope and owner before recovery',
+               'cleanup_history': [], 'preview': {'state': 'unavailable', 'reason': 'Explicit metadata only; no sibling or current process observation'}}
+        if kind == 'receipt':
+            row['reason'] = 'Explicit historical qualification receipt provides recorded outcomes only; plan and current owner remain unverified'
+            row['cleanup_history'].append({'path': str(path), 'state': 'recorded', 'observation': 'historical', 'receipt_sha256': digest,
+                'scratch_disposition': value['scratch_disposition'], 'recorded_clean': value['clean'],
+                **_qualification_observations(value, runtime, reader, excluded, historical=True)})
+        else:
+            row.update(plan=str(path), plan_sha256=digest, candidate=_runtime_text(value.get('candidate')),
+                       recorded_checkout=_absolute_metadata_path(value.get('checkout')), host=_runtime_text(value.get('host')),
+                       controller_identity=_process_metadata(value.get('controller'), runtime), state='unknown', flight=None)
+            if value.get('common_dir') != repository['git_common_dir']:
+                row['reason'] = 'Explicit qualification plan clone identity does not match this audit'
+            elif value.get('host') != platform.node() or value.get('uid') != os.geteuid():
+                row['reason'] = 'Explicit qualification plan host or user differs; current scratch state unknown'
+            else:
+                observed = _directory_metadata(Path(scratch))
+                row['scratch_state'] = observed['state']
+                row['scratch_identity_match'] = (observed.get('identity') == value.get('scratch_identity') and observed.get('private') is True
+                                                 if observed['state'] == 'present' else None)
+                owners = checkout_owners.get(value.get('checkout'), [])
+                flight = owners[0] if len(owners) == 1 else None
+                # A second observation under a registered evidence root is
+                # already covered by its flight-qualified inventory. External
+                # plan metadata cannot independently verify a flight owner.
+                associated = path.name == 'runtime-plan.json' and _in_qualification_evidence(path.parent, evidence_roots.get(flight))
+                if associated and row['scratch_identity_match'] is not False:
+                    row.update(ownership='recorded-association', flight=flight)
+                else:
+                    row['orphan_candidate'] = observed['state'] == 'present'
+                row['reason'] = 'Explicit qualification plan is retained metadata; verify original scope and owner independently'
+        rows.append(row)
+    return rows
+
+
+def _in_qualification_evidence(reports_dir, root):
+    return root is not None and (reports_dir == root or reports_dir.parent == root and reports_dir.name.startswith('collect-')
+                                 or reports_dir.name == 'reports' and reports_dir.parent.parent == root
+                                 and reports_dir.parent.name.startswith('check-'))
+
+
+def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, repository, checkout_owners, evidence_roots):
     import platform
     if not _runtime_budget(reader, 'qualification plan'):
         gaps.append('Qualification evidence observation deadline exhausted')
         return []
-    if explicit_paths is not None:
-        reports = sorted(set(Path(x).absolute().parent for x in explicit_paths))
-        excluded.update(str(x) for x in reports)
-    else:
-        evidence = _absolute_metadata_path(record['configuration']['values'].get('evidence_dir'))
-        if not evidence:
-            gaps.append('No confirmed private evidence root for qualification runtime observations')
-            return []
-        evidence = Path(evidence)
-        try:
-            attempts, truncated = _exact_children(evidence, ('check-', 'collect-'), MAX_QUALIFICATION_PLANS)
-        except (OSError, ValueError):
-            gaps.append('Configured private qualification evidence root unavailable: ' + str(evidence))
-            return []
-        if truncated:
-            gaps.append('Qualification attempt enumeration truncated: ' + str(evidence))
-        reports = [evidence, *[attempt / 'reports' if attempt.name.startswith('check-') else attempt for attempt in attempts]]
+    evidence = _absolute_metadata_path(record['configuration']['values'].get('evidence_dir'))
+    if not evidence:
+        gaps.append('No confirmed private evidence root for qualification runtime observations')
+        return []
+    evidence = Path(evidence)
+    try:
+        attempts, truncated = _exact_children(evidence, ('check-', 'collect-'), MAX_QUALIFICATION_PLANS)
+    except (OSError, ValueError):
+        gaps.append('Configured private qualification evidence root unavailable: ' + str(evidence))
+        return []
+    if truncated:
+        gaps.append('Qualification attempt enumeration truncated: ' + str(evidence))
+    reports = [evidence, *[attempt / 'reports' if attempt.name.startswith('check-') else attempt for attempt in attempts]]
     rows = []
     for reports_dir in reports:
         if not _runtime_budget(reader, 'qualification plan'):
@@ -1546,32 +1670,6 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
         try:
             plan, plan_sha = _metadata_json(plan_path, with_digest=True)
         except FileNotFoundError:
-            if explicit_paths is not None:
-                for supplied in explicit_paths:
-                    if not _runtime_budget(reader, 'explicit qualification receipt'):
-                        gaps.append('Explicit qualification receipt observation deadline exhausted')
-                        break
-                    supplied = Path(supplied).absolute()
-                    if supplied.parent != reports_dir or supplied.name == 'runtime-plan.json':
-                        continue
-                    try:
-                        receipt = _metadata_json(supplied)
-                        scratch = _absolute_metadata_path(receipt.get('scratch'))
-                        if receipt.get('schema') != 1 or not scratch or not Path(scratch).name.startswith('fc-q-'):
-                            raise ValueError('Not an original qualification runtime receipt')
-                        excluded.add(scratch)
-                        rows.append({'plan': str(plan_path), 'state': 'unresolved', 'ownership': 'unverified',
-                            'reason': 'Explicit historical qualification receipt has no matching original runtime plan',
-                            'scratch': scratch, 'scratch_state': 'unknown',
-                            'cleanup_authorized': False, 'cleanup_eligibility': 'Requires separate owner authority and fresh producer recovery proof',
-                            'next_action': 'Recover and verify original runtime plan and owner',
-                            'cleanup_history': [{'path': str(supplied), 'state': 'recorded', 'observation': 'historical',
-                                'scratch_disposition': _runtime_text(receipt.get('scratch_disposition')),
-                                **_qualification_observations(receipt, runtime, reader, excluded, historical=True)}]})
-                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                        gaps.append('Explicit qualification receipt unavailable or malformed: ' + str(supplied))
-                if any(Path(x).absolute() == plan_path for x in explicit_paths):
-                    gaps.append('Explicit qualification runtime plan is missing: ' + str(plan_path))
             continue
         except (OSError, ValueError):
             rows.append({'plan': str(plan_path), 'state': 'unknown', 'reason': 'Private qualification runtime plan cannot be observed',
@@ -1588,12 +1686,8 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
                'cleanup_history': [], 'preview': {'state': 'unavailable'}}
         rows.append(row)
         bound_flights = checkout_owners.get(plan.get('checkout'), []) if isinstance(plan.get('checkout'), str) else []
-        flight_id = record['flight'] if record is not None else (bound_flights[0] if len(bound_flights) == 1 else None)
-        evidence_root = evidence_roots.get(flight_id)
-        plan_in_recorded_evidence = (evidence_root is not None and (reports_dir == evidence_root
-                                     or reports_dir.parent == evidence_root and reports_dir.name.startswith('collect-')
-                                     or reports_dir.name == 'reports' and reports_dir.parent.parent == evidence_root
-                                     and reports_dir.parent.name.startswith('check-')))
+        flight_id = record['flight']
+        plan_in_recorded_evidence = _in_qualification_evidence(reports_dir, evidence_roots.get(flight_id))
         associated = flight_id is not None and bound_flights == [flight_id] and plan_in_recorded_evidence
         row['flight'] = flight_id if associated else None
         if (plan.get('schema') != 2 or not scratch or not Path(scratch).name.startswith('fc-q-')
@@ -1656,8 +1750,17 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
         if not associated or not local_host:
             row['preview']['reason'] = 'Original flight ownership or local host identity is unverified; no current process preview attempted'
             continue
+        scopes = _qualification_scope_observations(plan)
+        row.update(scratch_state=scopes['scratch_state'], scratch_identity_match=scopes['scratch_identity_match'], shards=scopes['shards'])
+        if scopes['conflicts']:
+            reason = '; '.join(scopes['conflicts'])
+            row.update(state='unresolved', ownership='unverified', reason=reason,
+                       orphan_candidate=row['scratch_state'] == 'present' or any(shard['state'] == 'present' for shard in scopes['shards'] if shard['identity_match'] is False))
+            row['preview']['reason'] = 'Original scope identity is unverified; no current process preview attempted'
+            gaps.append(reason)
+            continue
         try:
-            preview = _qualification_preview(reader, root, reports_dir)
+            preview = _qualification_preview(reader, root, reports_dir, plan_sha)
             if preview.get('unavailable'):
                 row['preview']['reason'] = _runtime_reason(preview['unavailable'])
                 raise ValueError('Qualification preview unavailable')
@@ -1693,7 +1796,7 @@ def _qualification_reports(reader, root, record, runtime, excluded, gaps, *, rep
     return rows
 
 
-def _runtime_report(reader, root, registry, records, foreign, excluded, association_coverage, repository, explicit_paths):
+def _runtime_report(reader, root, registry, records, foreign, excluded, association_coverage, repository, runtime_documents, registry_records):
     import socket
     report = {'observed_at': _now(), 'observer_host': socket.gethostname(), 'flights': [], 'evidence_gaps': [], 'explicit_qualification': [],
               'cleanup_authorized': False}
@@ -1705,7 +1808,7 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
         report['evidence_gaps'].append('Foreign-clone Registry runtime observations unavailable in this checkout: ' + ', '.join(x['flight'] for x in reader.limit(foreign, MAX_RUNTIME_FLIGHTS, 'Foreign clone runtime associations')))
     report['evidence_gaps'].append('Browser-machine SSH/renderer observations are unavailable outside local registered connection state; missing observations do not establish absence')
     # Preserve existing card and connection state even if the observer fails.
-    excluded.update(str(Path(path).absolute().parent) for path in explicit_paths)
+    excluded.update(str(path) for path, _, _, _ in runtime_documents)
     if registry is not None:
         excluded.update((str(registry.directory.parent / 'tasks'), str(registry.directory.parent.parent / 'connections')))
     if os.environ.get('FLIGHTCHECK_STATE_DIR'):
@@ -1722,13 +1825,18 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
         sys.dont_write_bytecode = previous
     checkout_owners = {}
     evidence_roots = {}
-    active_cards = {}
+    card_associations = {}
+    checkout_associations = {}
+    # An explicitly selected Registry may contain records from several clones.
+    # Its shared task directory can still be ambiguous across those records.
+    for association in registry_records:
+        card_associations[association['card']] = card_associations.get(association['card'], 0) + 1
+        for item in [association['checkout'], *association['children']]:
+            checkout_associations.setdefault(item['path'], set()).add(association['flight'])
     for record in records:
         root_path = _absolute_metadata_path(record['configuration']['values'].get('evidence_dir'))
         if root_path:
             evidence_roots[record['flight']] = Path(root_path)
-        if record['lifecycle']['state'] != 'closed':
-            active_cards[record['card']] = active_cards.get(record['card'], 0) + 1
         for item in [record['checkout'], *record['children']]:
             checkout_owners.setdefault(item['path'], []).append(record['flight'])
     for record in reader.limit(records, MAX_RUNTIME_FLIGHTS, 'Registry runtime flights'):
@@ -1760,6 +1868,12 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
             if not row['resources']:
                 gaps.append('No matching local registered runtime observations; running or stopped resources elsewhere remain unknown')
             for resource in row['resources']:
+                if (card_associations.get(record['card'], 0) > 1 and resource['ownership'] == 'verified'
+                        and checkout_associations.get(resource.get('checkout')) != {record['flight']}):
+                    resource['ownership'] = 'unverified'
+                    resource['ownership_scope'] = 'Ambiguous recorded task identity without an independently unique checkout association'
+                    resource['next_action'] = 'Reconcile exact generation and flight ownership before any separately authorized cleanup'
+                    gaps.append(resource['ownership_scope'])
                 if resource['state'] in ('unknown', 'unresolved'):
                     gaps.append(resource['reason'])
                 if resource.get('host') and resource['host'] != report['observer_host']:
@@ -1774,29 +1888,28 @@ def _runtime_report(reader, root, registry, records, foreign, excluded, associat
         try:
             if card_roots is not None:
                 row['card_history'] = _card_history(card_roots, record, runtime, reader, excluded, gaps,
-                                                    ambiguous=active_cards.get(record['card'], 0) > 1)
+                                                    ambiguous=card_associations.get(record['card'], 0) > 1)
             row['qualification'] = _qualification_reports(reader, root, record, runtime, excluded, gaps,
                                                           repository=repository, checkout_owners=checkout_owners, evidence_roots=evidence_roots)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
             gaps.append('Retained runtime/card/qualification evidence unavailable or malformed')
         if not row['qualification']:
             gaps.append('No bounded original qualification runtime plan observed; interrupted fixture history and scratch elsewhere remain unknown')
-    if explicit_paths:
+    if runtime_documents:
         try:
-            report['explicit_qualification'] = _qualification_reports(reader, root, None, runtime, excluded, report['evidence_gaps'],
-                                                                      repository=repository, checkout_owners=checkout_owners, evidence_roots=evidence_roots,
-                                                                      explicit_paths=explicit_paths)
+            report['explicit_qualification'] = _explicit_qualification_documents(runtime_documents, runtime, reader, excluded, report['evidence_gaps'],
+                                                                                 repository, checkout_owners, evidence_roots)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
             report['evidence_gaps'].append('Explicit qualification metadata unavailable or malformed')
     return report
 
 
 
-def _enrich_report(report, reader, root, records, refs, worktrees, remotes, policy, known_context):
+def _enrich_report(report, reader, root, records, refs, worktrees, remotes, policy, context):
     repository = report['repository']['id']; common = report['repository']['git_common_dir']
     pulls, provider = _provider_inventory(reader, repository, report.pop('_remote_enabled'))
     report['coverage']['provider'] = provider
-    dependencies, context_roots, context_sources = _known_dependencies(known_context, repository, common, report['coverage']['limits'], records, worktrees)
+    dependencies, context_roots, context_sources = context
     report['coverage']['explicit_context'] = context_sources
     excluded = {str(root), common, report.pop('_registry_root'), *context_roots, *report.pop('_runtime_roots')}
     for record in records:
@@ -2146,15 +2259,11 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
                  {"available": False, "existence": "unknown", "operation_state": obligation.get("operation_state"),
                   "reason": "Retained obligation has no authoritative physical artifact observation in this bounded inventory"},
                  retained_rows=[obligation])
-    # Existing explicit context remains the only non-Registry metadata input.
-    # Route exact qualification producer files through their own schema rather
-    # than interpreting a native plan or receipt as an owner retention decision.
-    supplied_context = list(known_context or [])
-    explicit_runtime = [path for path in supplied_context[:50] if Path(path).name in ('runtime-plan.json', 'runtime-cleanup.json')
-                        or Path(path).name.startswith('runtime-recovery-') and Path(path).suffix == '.json']
-    known_context = [path for path in supplied_context[:50] if path not in explicit_runtime]
-    if len(supplied_context) > 50:
-        reader.limits.append('Explicit context source list truncated at 50')
+    # Preserve the existing context parser and its owner-retention semantics.
+    # Content-qualified native producer documents are passed as the exact bytes
+    # observed by that same parser, without another read or sibling discovery.
+    runtime_documents = []
+    context = _known_dependencies(known_context, repository_id, common, reader.limits, records + foreign, worktrees, runtime_documents)
     runtime_roots = set()
     # Runtime evidence has a separate finite budget. Charging this observation
     # to the original branch reader would silently degrade its proven provider
@@ -2164,9 +2273,11 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
     runtime_reader.deadline = runtime_start + RUNTIME_AUDIT_SECONDS
     try:
         runtime = _runtime_report(runtime_reader, root, registry_reader, records, foreign, runtime_roots, association_coverage,
-                                  {'id': repository_id, 'git_common_dir': common}, explicit_runtime)
+                                  {'id': repository_id, 'git_common_dir': common}, runtime_documents, saved['records'])
     finally:
         reader.deadline += time.monotonic() - runtime_start
+    runtime['evidence_gaps'].extend('Explicit context unavailable or unqualified: ' + source['path']
+                                    for source in context[2] if source['qualification'] != 'qualified')
     runtime['coverage'] = {'operation_timeout_seconds': RUNTIME_AUDIT_SECONDS, 'commands': runtime_reader.commands,
                            'limits': runtime_reader.limits, 'scope': 'Registry-associated and explicitly supplied metadata only'}
     try:
@@ -2214,7 +2325,7 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
     report['_runtime_roots'] = sorted(runtime_roots)
     report['_remote_enabled'] = remote
     report['_registry_root'] = str(registry.directory if isinstance(registry, Registry) else Path(registry).absolute())
-    return _enrich_report(report, reader, root, records + foreign, refs, worktrees, remotes, protection, known_context)
+    return _enrich_report(report, reader, root, records + foreign, refs, worktrees, remotes, protection, context)
 
 
 REPORT_CSS = 'body{font:15px/1.5 system-ui,sans-serif;max-width:1600px;margin:32px auto;padding:0 20px;color:#17212b;background:#f7f9fb}h1,h2{line-height:1.2}header,section{background:white;padding:22px;margin:18px 0;border:1px solid #dce2e8;border-radius:10px}code{font-size:12px;overflow-wrap:anywhere}a{color:#0757a8}table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid #dce2e8}th{background:#edf2f7;position:sticky;top:0}td:last-child{min-width:260px}td:first-child{min-width:190px}.scroll{overflow:auto}input,select{font:inherit;padding:8px;margin-right:10px;border:1px solid #aab7c4;border-radius:4px}tr[data-category=candidate]{background:#f0faf4}tr[data-category=metadata]{background:#fff8e8}.muted{color:#586879}.stats{font-size:17px;font-weight:600}nav a{margin-right:18px}.controls{position:sticky;top:0;background:#f7f9fb;padding:12px 0;z-index:5}.controls input{width:min(550px,70vw)}@media print{.controls{display:none}body{background:white;margin:0}section{page-break-inside:auto}.scroll{overflow:visible}th{position:static}}'

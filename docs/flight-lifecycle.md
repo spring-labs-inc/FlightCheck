@@ -911,8 +911,10 @@ Recorded card snapshots and runtime/history artifacts remain useful after their
 listeners stop or the worker checkout disappears. The report surfaces retained
 metadata with its original evidence basis and recovery obligation, including the
 recorded candidate, stages, review policy, verdict and observation clocks when
-available. It does not
-renew an old card's progress, restore a listener or reopen the flight. Existing
+available. A shared card location across active and closed flights requires
+independent ownership evidence before attributing its snapshot to either flight.
+Independently bound reconciliation receipts remain reportable. The audit does
+not renew an old card's progress, restore a listener or reopen the flight. Existing
 Registry retention and cleanup decisions remain authoritative in their scoped
 lifecycle operations.
 
@@ -921,8 +923,15 @@ evidence directory, including its direct `runtime-plan.json` or the existing
 `check-*/reports/runtime-plan.json` or `collect-*/runtime-plan.json` layout.
 An explicitly authorized `--known-context` may also name an original
 `runtime-plan.json` or retained `runtime-cleanup.json` / `runtime-recovery-*.json`
-receipt. Missing plan or Registry association remains unqualified history; no
-preview is dispatched for unverified ownership. The report identifies the exact
+receipt. Existing owner decisions and dependency documents retain their
+qualification by validated content regardless of these filenames. An explicit
+native file selects that exact input. Sibling plans or receipts require their
+own authorized input or a recorded flight evidence root. Missing inputs remain
+explicit gaps. Historical resource details come from retained bytes, and an
+unresolved record pathname supplies no current generation identity. Preview
+requires unambiguous original flight and filesystem identities; a replaced
+scratch or symlinked/replaced shard prevents dispatch. Supported absent-scratch
+observations retain their original limits. The report identifies the exact
 recorded attempt, checkout/host identity, scratch existence, retained cleanup
 history and unresolved blockers. When the trusted source qualification helper is available, the audit uses
 its read-only runtime preview. Installed or copied helpers without that source
