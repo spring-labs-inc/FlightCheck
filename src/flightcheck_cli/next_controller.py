@@ -15,6 +15,8 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from . import next_qualification as qualification
+
 
 SCHEMA = 1
 STAGES = (
@@ -97,7 +99,7 @@ def contract_from(raw):
     require(isinstance(raw, dict), "Contract must be a JSON object")
     allowed = {"title", "scope", "acceptance", "owner_reference", "policy", "independent_code", "detailed_evidence", "evidence_review",
                "ui", "material_risk", "risk_reason", "checks", "checkout_branch",
-               "cheap_skip_reason", "authoritative_skip_reason", "card_context"}
+               "cheap_skip_reason", "authoritative_skip_reason", "card_context", "qualification"}
     require(not (set(raw) - allowed), "Unknown contract keys")
     policy = raw.get("policy", "standard")
     require(policy in POLICIES, "Unknown policy")
@@ -128,7 +130,7 @@ def contract_from(raw):
     require(isinstance(checks, list) and checks, "At least one project check is required")
     normalized = []
     for check in checks:
-        require(isinstance(check, dict) and set(check) <= {"id", "stage", "command", "timeout_seconds"},
+        require(isinstance(check, dict) and set(check) <= {"id", "stage", "command", "timeout_seconds", "proof"},
                 "Invalid check definition")
         require(nonempty(check.get("id")) and check["id"] not in [item["id"] for item in normalized],
                 "Check IDs must be nonempty and unique")
@@ -138,15 +140,22 @@ def contract_from(raw):
                 "Check command must be a nonempty argument array")
         timeout = check.get("timeout_seconds", 60)
         require(type(timeout) is int and 0 < timeout <= 3600, "Invalid check timeout")
-        normalized.append(dict(check, timeout_seconds=timeout))
+        item = dict(check, timeout_seconds=timeout)
+        if "qualification" in raw:
+            item["proof"] = qualification.normalize_proof(check.get("proof"))
+        else:
+            require("proof" not in check, "A proof declaration requires a qualification plan")
+        normalized.append(item)
+    normalized_contract = dict(raw, policy=policy, independent_code=code, detailed_evidence=detailed,
+                               evidence_review=evidence, checks=normalized)
+    if "qualification" in raw:
+        normalized_contract["qualification"] = qualification.normalize_plan(raw["qualification"], normalized)
     for stage, key in (("CHEAP_TESTS", "cheap_skip_reason"),
                        ("AUTHORITATIVE_GATES", "authoritative_skip_reason")):
-        if not any(check["stage"] == stage for check in normalized):
+        if not any(check["stage"] == stage for check in qualification.required_checks(normalized_contract)):
             require(nonempty(raw.get(key)), "Explain the inapplicable " + stage + " stage")
         elif key in raw:
             raise Blocked("Cannot skip a stage with required checks")
-    normalized_contract = dict(raw, policy=policy, independent_code=code, detailed_evidence=detailed,
-                               evidence_review=evidence, checks=normalized)
     if "card_context" in raw:
         normalized_contract["card_context"] = card_context_from(raw["card_context"])
     return normalized_contract
@@ -161,7 +170,7 @@ def locked(path, nonblocking=False):
             fcntl.flock(fd, flags)
         except BlockingIOError:
             raise Blocked("A native check is already running; resume after it finishes") from None
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -232,7 +241,7 @@ def stage_skips(contract):
 
 
 def check_block(state):
-    for check in state["contract"]["checks"]:
+    for check in qualification.required_checks(state["contract"]):
         if check["stage"] == state["stage"]:
             attempt = current_attempt(state, check["id"])
             if not attempt or attempt["outcome"] != "PASSED":
@@ -290,9 +299,11 @@ def next_action(state, block):
     if stage == "IMPLEMENT":
         return {"command": "progress", "kind": "implemented"} if not state["implementation"] else {"command": None, "action": "commit-candidate"}
     if stage in ("CHEAP_TESTS", "AUTHORITATIVE_GATES"):
-        for check in state["contract"]["checks"]:
+        for check in qualification.required_checks(state["contract"]):
             attempt = current_attempt(state, check["id"])
-            if check["stage"] == stage and (not attempt or attempt["outcome"] != "PASSED"):
+            dependencies = [current_attempt(state, identity) for identity in check.get("proof", {}).get("requires", [])]
+            if check["stage"] == stage and (not attempt or attempt["outcome"] != "PASSED") and all(
+                    dependency and dependency["outcome"] == "PASSED" for dependency in dependencies):
                 return {"command": "check", "id": check["id"]}
     if stage in ("EARLY_CODE", "EVIDENCE_REVIEW", "FINAL_VERDICT"):
         phase = "early" if stage == "EARLY_CODE" else "final"
@@ -341,6 +352,8 @@ class Controller:
         candidate = state["candidate"]
         if candidate and (not observed["clean"] or candidate["commit"] != observed["commit"]):
             return "Checkout differs from frozen candidate"
+        if "qualification" in state["contract"]:
+            return qualification.current_problem(state, self.directory, self.root)
         if candidate:
             for check in state["contract"]["checks"]:
                 attempt = current_attempt(state, check["id"])
@@ -357,7 +370,7 @@ class Controller:
     def summary(self, state, observed, replayed=False):
         checks = []
         current_attempts = 0
-        for check in state["contract"]["checks"]:
+        for check in qualification.required_checks(state["contract"]):
             attempt = current_attempt(state, check["id"])
             if attempt:
                 current_attempts += 1
@@ -367,7 +380,7 @@ class Controller:
         final = current_review(state, "final")
         early = current_review(state, "early")
         qualified = state["candidate"] is not None and all(check["outcome"] == "PASSED" for check in checks)
-        return {"ok": True, "flight_id": state["flight_id"], "title": state["contract"]["title"],
+        result = {"ok": True, "flight_id": state["flight_id"], "title": state["contract"]["title"],
                 "revision": state["revision"],
                 "work_revision": state["work_revision"], "stage": state["stage"],
                 "policy": state["contract"]["policy"], "candidate": state["candidate"],
@@ -381,6 +394,9 @@ class Controller:
                 "historical_reviews": len(state["reviews"]) - int(early is not None) - int(final is not None),
                 "next": "next" if block is None else "blocked", "next_action": next_action(state, block),
                 "reason": block, "replayed": replayed}
+        if "qualification" in state["contract"]:
+            result["qualification_plan"] = qualification.plan_summary(state)
+        return result
 
     def start(self, raw):
         contract = contract_from(raw)
@@ -417,9 +433,13 @@ class Controller:
                         revision = state["revision"]
                         for attempt in state["attempts"]:
                             if attempt["outcome"] == "RUNNING":
-                                attempt["outcome"] = "INTERRUPTED"
-                                event(state, "check_interrupted", attempt_id=attempt["id"])
+                                if attempt.get("execution") == "native":
+                                    self.finish_qualification_attempt(state, attempt)
+                                else:
+                                    attempt["outcome"] = "INTERRUPTED"
+                                    event(state, "check_interrupted", attempt_id=attempt["id"])
                         if state["revision"] != revision:
+                            self.reconcile(state, observed)
                             atomic_write(self.path, state)
                 except Blocked:
                     pass  # A live check owns the execution lease.
@@ -513,6 +533,8 @@ class Controller:
             state["candidate"] = {"commit": observed["commit"], "work_revision": state["work_revision"]}
             event(state, "candidate_frozen", candidate=state["candidate"])
         if stage == "FINAL_VERDICT":
+            if "qualification" in state["contract"]:
+                require(qualification.plan_summary(state)["required_complete"], "Current required qualification is incomplete")
             review = current_review(state, "final")
             state["result"] = review["verdict"] if review else "CHECKS_PASSED"
         skips = stage_skips(state["contract"])
@@ -524,6 +546,93 @@ class Controller:
         event(state, "advanced", previous=stage, stage=state["stage"], result=state["result"])
 
     def check(self, args):
+        if "qualification" in self.load()["contract"]:
+            return self.qualification_check(args)
+        return self.legacy_check(args)
+
+    def finish_qualification_attempt(self, state, attempt):
+        paths = qualification.artifact_paths(self.directory, attempt["id"])
+        if not paths["receipt"].exists():
+            attempt.update(outcome="INTERRUPTED", native_reason="Execution lease released without a terminal native receipt")
+            event(state, "check_interrupted", attempt_id=attempt["id"], reason=attempt["native_reason"])
+            return
+        try:
+            check = qualification.check_by_id(state, attempt["check_id"])
+            receipt, digest = qualification.verified_receipt(self.directory, attempt, check)
+            attempt.update(outcome=receipt["outcome"], exit_code=receipt["exit_code"], elapsed_seconds=receipt["elapsed_seconds"],
+                           receipt_digest=digest, log_digest=receipt["log_digest"], report_digest=receipt["report_digest"],
+                           coverage_count=len(receipt["coverage"]), coverage_digest=qualification.digest_json(receipt["coverage"]),
+                           native_reason=receipt["reason"])
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            attempt.update(outcome="UNAVAILABLE", native_reason="Native receipt could not be verified: " + str(error)[:240])
+        event(state, "check_finished", **attempt)
+
+    def qualification_check(self, args):
+        with locked(self.run_lock, nonblocking=True) as lease:
+            with locked(self.lock):
+                state = self.load()
+                observed = self.verify(state, args.flight)
+                self.reconcile(state, observed)
+                rerun = getattr(args, "rerun", False)
+                payload = {"id": args.id, **({"rerun": True} if rerun else {})}
+                if not self.prepare(state, args.request_id, args.expected_revision, "check", payload):
+                    return self.summary(state, observed, replayed=True)
+                check = next((item for item in qualification.required_checks(state["contract"]) if item["id"] == args.id), None)
+                require(check and check["stage"] == state["stage"], "Check is unknown, unselected or out of order")
+                require(state["candidate"] is not None, "Check requires a frozen candidate")
+                require(not any(item["outcome"] == "RUNNING" for item in state["attempts"]), "Resume to reconcile the interrupted check first")
+                for dependency in check["proof"]["requires"]:
+                    prior = current_attempt(state, dependency)
+                    require(prior and prior["outcome"] == "PASSED", "Run prerequisite check " + dependency + " first")
+                identity = str(uuid.uuid4())
+                paths = qualification.artifact_paths(self.directory, identity)
+                attempt = {"id": identity, "check_id": check["id"], "candidate": state["candidate"],
+                           "command": check["command"], "log": paths["log"].name}
+                try:
+                    attempt["binding"] = qualification.binding(check, self.root)
+                except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                    attempt.update(execution="unavailable", outcome="UNAVAILABLE", decision="Declared inputs or runtime unavailable: " + str(error)[:240])
+                    state["attempts"].append(attempt)
+                    event(state, "check_unavailable", **attempt)
+                    self.reconcile(state, observed)
+                    atomic_write(self.path, state)
+                    return self.summary(state, observed)
+                source, decision = (None, "Explicit native rerun requested") if rerun else qualification.reuse_decision(
+                    state, self.directory, check, attempt["binding"])
+                attempt["decision"] = decision
+                if source is not None:
+                    attempt.update(execution="reused", outcome="PASSED", source_attempt=source["id"], log=source["log"],
+                                   coverage_count=len(check["proof"]["identities"]), coverage_digest=qualification.digest_json(check["proof"]["identities"]))
+                    state["attempts"].append(attempt)
+                    event(state, "check_reused", **attempt)
+                    atomic_write(self.path, state)
+                    return self.summary(state, observed)
+                attempt.update(execution="native", outcome="RUNNING")
+                state["attempts"].append(attempt)
+                event(state, "check_started", **attempt)
+                atomic_write(self.path, state)
+            # The admitted native runner and its foreground child inherit this exact lease
+            # description. A controller interruption cannot admit another execution.
+            command = [sys.executable, "-B", "-c",
+                       "import sys; sys.path.insert(0, sys.argv.pop(1)); from flightcheck_cli.next_qualification_runner import main; main()",
+                       str(Path(__file__).resolve().parents[1]), str(self.path), identity, str(lease)]
+            try:
+                runner = subprocess.Popen(command, env=native_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, pass_fds=(lease,), start_new_session=True)
+            except OSError as error:
+                with locked(self.lock):
+                    state = self.load()
+                    recorded = next(item for item in state["attempts"] if item["id"] == identity)
+                    recorded.update(execution="unavailable", outcome="UNAVAILABLE", native_reason="Native runner could not start: " + str(error)[:240])
+                    event(state, "check_unavailable", **recorded)
+                    atomic_write(self.path, state)
+            else:
+                runner.wait()
+        # Reacquire an independent lease in resume. If a descendant still owns the
+        # inherited lease, the attempt stays RUNNING even if the runner exited.
+        return self.status(args.flight, resume=True)
+
+    def legacy_check(self, args):
         with locked(self.run_lock, nonblocking=True):
             with locked(self.lock):
                 state = self.load()
@@ -579,7 +688,7 @@ class Controller:
 
 
 def parser():
-    root = argparse.ArgumentParser(description="FlightCheck-Next Phase 1 local controller (JSON responses)")
+    root = argparse.ArgumentParser(description="FlightCheck-Next local controller and qualification plan (JSON responses)")
     root.add_argument("--checkout", required=True, help="Exact root of authorized Git checkout")
     root.add_argument("--state-dir", required=True, help="Private external Registry directory (0700)")
     root.add_argument("--flight", help="Optional additional exact flight identity assertion")
@@ -602,6 +711,7 @@ def parser():
             command.add_argument("--surface")
         elif name == "check":
             command.add_argument("--id", required=True, help="Declared project check ID")
+            command.add_argument("--rerun", action="store_true", help="Force a native execution instead of verified reuse")
         elif name == "review":
             command.add_argument("--role", required=True, choices=("CODE", "EVIDENCE"))
             command.add_argument("--verdict", required=True, choices=("APPROVE", "APPROVE_WITH_OBSERVATIONS", "REVISE"))
@@ -625,6 +735,9 @@ def main(argv=None):
             result = controller.mutate(args, args.command, {key: getattr(args, key) for key in fields[args.command]})
         print(json.dumps(result, sort_keys=True))
         return 0
+    except KeyboardInterrupt:
+        print(json.dumps({"ok": False, "reason": "Controller interrupted; resume to reconcile admitted native work"}, sort_keys=True))
+        return 130
     except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"ok": False, "reason": str(error)}, sort_keys=True))
         return 1

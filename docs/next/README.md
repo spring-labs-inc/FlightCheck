@@ -10,10 +10,12 @@ This is the experimental local controller for the [approved architecture and pha
 - [Phase 2 presentation · Checkpoint D approved](phase2-card-proposal.md)
 - [Phase 2 implementation and verification record](phase2-record.md)
 - [Actual local card screenshots](screenshots.md)
+- [Phase 3 qualification and reuse contract](qualification.md)
+- [Phase 3 implementation and verification record](phase3-record.md)
 
 ## Isolated development
 
-The approved source is `spring-labs-inc/FlightCheck` at `b1b8f3785ff6436f2b193914cc8c4d490e1b1248` (merge PR #267). Work takes place at `/Volumes/exdsk/FlightCheck-Next` on `codex/flightcheck-next`. The owner granted ordinary Codex development for Phases 0, 1 and 2 in this clone, with Checkpoint D for material presentation work and separate approval before Phase 3. The original checkout, active flights, installation and services are separate. Do not use the source contributor activation route to develop this phase under that exception.
+The approved source is `spring-labs-inc/FlightCheck` at `b1b8f3785ff6436f2b193914cc8c4d490e1b1248` (merge PR #267). Work takes place at `/Volumes/exdsk/FlightCheck-Next` on `codex/flightcheck-next`. The owner granted ordinary Codex development for Phases 0, 1, 2 and 3 in this clone, with Checkpoint D approved for the Phase 2 renderer and separate approval before Phase 4. Phase 2 was accepted at `0274aca`. The original checkout, active flights, installation and services are separate. Do not use the source contributor activation route to develop this phase under that exception.
 
 The working directory was empty before cloning. It uses separate Git objects and configuration (`git clone --no-hardlinks --no-checkout` from the original clone, then set the canonical upstream URL and create the branch at the pinned commit). The clone has no alternates or linked workers. GitHub's compare endpoint initially reported `main` identical to the full baseline SHA. The original checkout's cached `origin/main` agreed. See the implementation record for the final observation.
 

@@ -1,4 +1,4 @@
-# Phase 1 controller contract
+# Phase 1 controller contract and Phase 3 extension
 
 The on-demand POSIX Python controller is implemented in [next_controller.py](../../src/flightcheck_cli/next_controller.py) and can be invoked as `flightcheck-next` through the existing distribution's entry point. During source development use `PYTHONPATH=src python3 -B -m flightcheck_cli.next_controller`. The released CLI and legacy data formats continue to work through their original entry points. No installation or provider access is required by Next.
 
@@ -56,13 +56,17 @@ Each mode retains declared native checks, applicable UI decisions, the recorded 
 | `FINAL_VERDICT` | Require final CODE judgment or the preceding EVIDENCE judgment as applicable; Essential check-only mode yields `CHECKS_PASSED`. Observation acceptance and `REVISE` handling still apply. |
 | `PR_MERGE` | The disposition is available for later integration. All attempts to advance or deliver are blocked in Phase 1. |
 
-`progress --kind repair` returns a frozen candidate to editing with its prior results retained as historical. A new candidate must pass the required stages in order. Phase 1 does not implement input-aware reuse. A `REVISE` cannot be overwritten by a new judgment on the same work revision. `accept-observations` records the current review's owner decision without treating it as a different review. A review or decision for a previous candidate cannot be recorded with a stale state revision.
+`progress --kind repair` returns a frozen candidate to editing with its prior results retained as historical. A new candidate must pass the required stages in order. Phase 1 contracts do not implement input-aware reuse; the explicit Phase 3 plan described below supports verified reuse. A `REVISE` cannot be overwritten by a new judgment on the same work revision. `accept-observations` records the current review's owner decision without treating it as a different review. A review or decision for a previous candidate cannot be recorded with a stale state revision.
 
 Machine-readable responses include `flight_id`, `revision`, `work_revision`, `stage`, `policy`, `review_policy`, current check outcomes, candidate and observation, UI decision, qualification, early and final judgment, result, historical counts, `next_action`, and a plain-language blocking reason. `next_action` identifies the next local action and whether an owner decision is needed. `ok: false` and process exit 1 mean the operation was blocked. A successful `check` command means the execution result was recorded even if the native result failed. Read the reported check outcome. Command-line syntax errors use normal `argparse` behavior.
+
+## Phase 3 qualification extension
+
+New qualification contracts can explicitly capture a Phase 3 plan with required inventory, exact coverage and dependency declarations. The controller verifies each native attempt or reused source receipt on managed operations and reports a scoped `qualification_plan` with aggregate current obligations. A native execution lease survives controller interruption; resume imports a verified terminal receipt when available. The existing captured Phase 1 behavior remains supported by its original contract. See [Phase 3 qualification and verified reuse](qualification.md) for check selection, proof declaration, result integrity, review and recovery.
 
 ## Integration boundaries
 
 - Phase 2 projects a validated small snapshot from these facts with stable `flight_id` and its own monotonically increasing publication revision. The controller never opens a browser, renews a producer lease or starts a listener. The separate [Phase 2 projection](card.md) consumes the record and optional captured card context. Adopt #258/#259 and #237 only after their design and acceptance review.
-- Phase 3 replaces the coarse commit check contract with an exact qualification plan, input declarations, recorded attempts, equivalence checks, coverage, stronger log integrity and process recovery. Consume #250 at that interface. Keep historical attempts distinct and require current qualification.
+- Phase 3 provides an opt-in exact local qualification plan, input declarations, native attempts, equivalence checks, coverage, log integrity and process recovery. Consume #250 at that interface. Keep historical attempts distinct and require current qualification.
 - Phase 4 adapts ordinary client sessions and independent review admission to the stage/receipt contract. It owns native review provenance, repair findings, optional evidence and authentic owner decisions.
 - Phase 5 adds provider authority, existing Registry interoperability, remote connectors and lifecycle/retention. No local approval implies PR, merge, cleanup, lease renewal or external write permission. Legacy data remains under its captured policy. Phase 7 will supply compatibility readers and migration.
