@@ -72,3 +72,7 @@ New qualification contracts can explicitly capture a Phase 3 plan with required 
 - Phase 3 provides an opt-in exact local qualification plan, input declarations, native attempts, equivalence checks, coverage, log integrity and process recovery. Consume #250 at that interface. Keep historical attempts distinct and require current qualification.
 - Phase 4 implements the [common client adapter](client.md) and candidate-bound signed decision admission, incremental findings and optional detailed manifests. The private Registry remains the authority; brief files are derived, and signed receipts are retained and validated.
 - Phase 5 adds provider authority, existing Registry interoperability, remote connectors and lifecycle/retention. No local approval implies PR, merge, cleanup, lease renewal or external write permission. Legacy data remains under its captured policy. Phase 7 will supply compatibility readers and migration.
+
+## Read-only observation boundary
+
+The [performance refinement](performance-refinement.md) separates the card listener's bounded metadata-based read cache from authoritative operations. Checkout identity and clean-candidate observation use grouped native Git queries. Workflow mutations, check and review admission, resume reconciliation and producer publication always use current authoritative facts; the read-only card cache cannot authorize or advance them. The card projection omits the detailed qualification summary while still deriving stages and verdicts from the same controller.

@@ -15,6 +15,7 @@ This is the experimental local controller for the [approved architecture and pha
 - [Phase 4 ordinary client and signed decisions](client.md)
 - [Phase 4 authority assessment, first use and session replacement](authority-and-experience.md)
 - [Phase 4 implementation and verification record](phase4-record.md)
+- [Pre-Phase 5 local observation performance refinement](performance-refinement.md)
 
 ## Isolated development
 

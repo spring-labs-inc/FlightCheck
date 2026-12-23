@@ -27,7 +27,7 @@ class CardTests(unittest.TestCase):
         self.registry = self.root / "registry"
         self.registry.mkdir(mode=0o700)
         self.time = 1000.0
-        self.store = cards.CardStore(self.registry, clock=lambda: self.time)
+        self.store = cards.CardStore(self.registry, clock=lambda: self.time, monotonic=lambda: self.time)
         self.token = b"a" * 32
         self.counter = 0
 
@@ -103,6 +103,62 @@ class CardTests(unittest.TestCase):
         self.assertEqual(renewed["current"]["historical"]["checks"], {"cheap": "PASSED"})
         self.assertEqual(renewed["publication_revision"], initial["publication_revision"] + 1)
         self.assertEqual(renewed["current"]["context"]["issue"]["number"], 184)
+
+    def test_unchanged_observation_is_shared_and_full_verification_is_bounded(self):
+        flight, identity = self.flight("observation")
+        # An empty, untracked directory does not appear in Git's tracked inventory.
+        empty = flight.root / "empty"
+        empty.mkdir()
+        self.complete(flight)
+        self.publish(flight, identity)
+        current = self.store.view(identity)
+        self.assertEqual(current["source_observation"], "full")
+        card_bytes, state_bytes = self.store.path(identity).read_bytes(), flight.path.read_bytes()
+        with patch.object(controller, "git", wraps=controller.git) as native_git, \
+             patch.object(controller.Controller, "load", side_effect=AssertionError("Unexpected flight parse")):
+            self.time += 1.2
+            for _ in range(3):
+                cached = self.store.view(identity)
+                self.assertEqual(cached["source_observation"], "metadata")
+                self.assertEqual(cached["source_verified_at"], current["source_verified_at"])
+                self.assertEqual(cached["current"]["result"], "APPROVE")
+            native_git.assert_not_called()
+        # Concurrent observers of one route coalesce a due full verification.
+        self.time += cards.observation.VERIFY_INTERVAL
+        verify = controller.Controller.verify
+        with patch.object(controller.Controller, "verify", autospec=True, side_effect=verify) as full, \
+             ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.store.view(identity), range(4)))
+        self.assertEqual(full.call_count, 1)
+        self.assertEqual(sum(result["source_observation"] == "full" for result in results), 1)
+        # A new file in an existing empty directory is covered by the bounded
+        # full Git observation even though no tracked path metadata changed.
+        (empty / "new.txt").write_text("untracked\n")
+        self.time += cards.observation.VERIFY_INTERVAL
+        outdated = self.store.view(identity)
+        self.assertEqual(outdated["state"], "updating")
+        self.assertIsNone(outdated["current"])
+        self.assertEqual(outdated["last_coherent"]["result"], "APPROVE")
+        self.assertEqual(self.store.path(identity).read_bytes(), card_bytes)
+        self.assertEqual(flight.path.read_bytes(), state_bytes)
+
+    def test_observation_cache_invalidates_tracked_edits_and_bounded_overflow(self):
+        flight, identity = self.flight("watched")
+        self.complete(flight)
+        self.publish(flight, identity)
+        first = self.store.view(identity)
+        self.assertEqual(first["current"]["result"], "APPROVE")
+        (flight.root / "product.txt").write_text("dirty fixture\n")
+        changed = self.store.view(identity)
+        self.assertEqual(changed["state"], "updating")
+        self.assertEqual(changed["source_observation"], "full")
+        # A too-large or uncertain change inventory cannot authorize a cache hit.
+        fresh = cards.CardStore(self.registry, clock=lambda: self.time, monotonic=lambda: self.time)
+        with patch.object(cards.observation, "MAX_WATCH_PATHS", 1):
+            first = fresh.view(identity)
+            second = fresh.view(identity)
+        self.assertEqual(first["state"], "updating")
+        self.assertEqual(second["source_observation"], "full")
 
     def test_invalid_projection_and_forged_result_preserve_last_coherent(self):
         flight, identity = self.flight("invalid")

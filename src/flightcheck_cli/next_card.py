@@ -4,16 +4,20 @@ import hmac
 import json
 import math
 import os
+from collections import OrderedDict
+import copy
 from pathlib import Path
 import re
 import stat
 import subprocess
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit
 
 from .next_controller import (Blocked, Controller, EngineeringSessionBlocked, POLICIES, STAGES, atomic_write,
                               card_context_from, locked, require, stage_skips)
+from . import next_card_observation as observation
 
 
 PROTOCOL = "flightcheck-next-card-v1"
@@ -96,7 +100,7 @@ def previous_candidate(state):
 
 
 def status_projection(controller, state, observed, context):
-    summary = controller.summary(state, observed)
+    summary = controller.summary(state, observed, details=False)
     index = STAGES.index(summary["stage"])
     skips = stage_skips(state["contract"])
     stages = []
@@ -205,16 +209,71 @@ def valid_time(value):
 
 
 class CardStore:
-    def __init__(self, registry, clock=time.time):
+    def __init__(self, registry, clock=time.time, monotonic=time.monotonic):
         self.registry = private_directory(registry)
         self.directory = self.registry / "cards"
         self.directory.mkdir(mode=0o700, exist_ok=True)
         private_directory(self.directory)
         require(not self.directory.is_symlink(), "Card directory must be local to the Registry")
         self.clock = clock
+        self.monotonic = monotonic
+        self._records = OrderedDict()
+        self._observations = OrderedDict()
+        self._cache_lock = threading.RLock()
+        # Bounded single-flight synchronization, without serializing every card.
+        self._observation_locks = tuple(threading.Lock() for _ in range(16))
+        self._related = {}
+        self._directory_stamp = None
+        self._index_checked = None
 
     def path(self, identity):
         return self.directory / (flight_id(identity) + ".json")
+
+    def _remember(self, cache, key, value):
+        with self._cache_lock:
+            cache[key] = value
+            cache.move_to_end(key)
+            if len(cache) > observation.CACHE_LIMIT:
+                cache.popitem(last=False)
+
+    def _cached(self, cache, key):
+        with self._cache_lock:
+            value = cache.get(key)
+            if value is not None:
+                cache.move_to_end(key)
+            return value
+
+    def _read_record(self, identity):
+        path = self.path(identity)
+        before = observation.stamp(path)
+        cached = self._cached(self._records, identity)
+        if before is not None and cached and cached[0] == before:
+            return cached
+        record = self.load(identity)
+        if before is not None and observation.stamp(path) == before:
+            pair = (before, record)
+            self._remember(self._records, identity, pair)
+            return pair
+        return None, record
+
+    def _related_to(self, identity):
+        with self._cache_lock:
+            marker = observation.stamp(self.directory)
+            now = self.monotonic()
+            if marker != self._directory_stamp or self._index_checked is None or now - self._index_checked >= 30:
+                children = {}
+                for path in sorted(self.directory.glob("*.json")):
+                    try:
+                        _, record = self._read_record(path.stem)
+                        parent = record["snapshot"]["data"]["context"]["parent_flight_id"]
+                        if parent:
+                            children.setdefault(parent, []).append(path.stem)
+                    except (Blocked, OSError, ValueError, TypeError, KeyError):
+                        continue
+                self._related = children
+                self._directory_stamp = marker
+                self._index_checked = now
+            return tuple(self._related.get(identity, ()))
 
     def load(self, identity):
         with self.path(identity).open(encoding="utf-8") as stream:
@@ -305,51 +364,117 @@ class CardStore:
                 return {"flight_id": identity, "publication_revision": revision, "published_at": now,
                         "producer_expires_at": record["expires_at"]}
 
-    def view(self, identity, related=True):
-        record = self.load(identity)
-        snapshot = record["snapshot"]
-        data = snapshot["data"]
+    def _watch_source(self, record, source, state, expired):
+        watch = observation.Watch()
+        watch.add(self.path(record["flight_id"]))
+        observation.watch_checkout(watch, source, state, worktree=not expired)
+        if not expired:
+            observation.watch_qualification(watch, source, state)
+        parent = state["contract"].get("card_context", {}).get("parent_flight_id")
+        if parent:
+            watch.add(self.path(parent))
+            _, parent_record = self._read_record(parent)
+            parent_source = Controller(parent_record["checkout_root"], self.registry)
+            watch.add(parent_source.path)
+            parent_state = parent_source.load()
+            observation.watch_checkout(watch, parent_source, parent_state, worktree=False)
+        return watch
+
+    def _inspect(self, identity, record_stamp, record, expired):
+        cached = self._cached(self._observations, identity)
+        interval = observation.PAUSED_VERIFY_INTERVAL if expired else observation.VERIFY_INTERVAL
+        watch = None
+        if cached and record_stamp is not None and cached["record_stamp"] == record_stamp and cached["expired"] == expired:
+            if cached["watch"].matches():
+                watch = cached["watch"]
+                if self.monotonic() - cached["checked"] < interval and self.clock() >= cached["verified_at"]:
+                    return cached, "association-only" if expired else "metadata"
+        data = record["snapshot"]["data"]
         warning = record["diagnostic"]
         status = "degraded" if warning else "current"
         associated = False
+        verified_at = None
         try:
-            controller, state, observed = self.source(record)
+            source = Controller(record["checkout_root"], self.registry)
+            state_stamp = observation.stamp(source.path)
+            state = source.load()
+            if watch is None:
+                try:
+                    watch = self._watch_source(record, source, state, expired)
+                except (observation.WatchUnavailable, Blocked, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+                    # A large/uncertain inventory permits a full observation, never a cache hit.
+                    watch = None
+            observed = source.verify(state, identity)
             context = self.context(state)
             associated = (context == data["context"] and state["contract"]["title"] == data["title"]
                           and state["contract"]["scope"] == data["scope"])
-            problem = controller.candidate_problem(state, observed)
-            actual = status_projection(controller, state, observed, context)
-            if problem or actual != data or controller.load()["revision"] != state["revision"]:
+            if not expired:
+                problem = source.candidate_problem(state, observed)
+                actual = status_projection(source, state, observed, context)
+                if problem or actual != data:
+                    status = "updating" if not warning else "degraded"
+                    warning = warning or "Controller changed; awaiting a current projection"
+            if (observation.stamp(source.path) != state_stamp or
+                    record_stamp is None or observation.stamp(self.path(identity)) != record_stamp or
+                    watch is not None and not watch.matches()):
                 status = "updating" if not warning else "degraded"
-                warning = warning or "Controller changed; awaiting a current projection"
+                warning = warning or "Controller changed during observation; awaiting a current projection"
+                associated = False
+                watch = None
+            else:
+                verified_at = self.clock()
         except (Blocked, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
             status = "degraded"
             warning = warning or "Current controller or checkout could not be verified"
-        now = self.clock()
-        if now < snapshot["published_at"] or now >= record["expires_at"]:
-            status = "paused"
-            warning = "Producer observation expired" if not warning else "Producer observation expired; " + warning
-        view = {"protocol": PROTOCOL, "flight_id": identity, "state": status, "warning": warning,
-                "publication_revision": snapshot["publication_revision"], "published_at": snapshot["published_at"],
-                "activity_at": snapshot["activity_at"], "producer_expires_at": record["expires_at"], "server_time": now,
-                "current": data if status == "current" else None, "last_coherent": data if status != "current" else None,
-                "related": []}
+            watch = None
+        checked = self.monotonic()
+        result = {"record_stamp": record_stamp, "expired": expired, "watch": watch,
+                  "checked": checked, "verified_at": verified_at, "state": status,
+                  "warning": warning, "associated": associated}
+        if watch is not None and verified_at is not None:
+            self._remember(self._observations, identity, result)
+        else:
+            with self._cache_lock:
+                self._observations.pop(identity, None)
+        return result, ("unavailable" if verified_at is None else "association-only" if expired else "full")
+
+    def view(self, identity, related=True):
+        identity = flight_id(identity)
+        # The lock covers only this observation. Related views run after release.
+        with self._observation_locks[int(identity[:8], 16) % len(self._observation_locks)]:
+            record_stamp, record = self._read_record(identity)
+            snapshot = record["snapshot"]
+            data = snapshot["data"]
+            now = self.clock()
+            expired = not snapshot["published_at"] <= now < record["expires_at"]
+            result, mode = self._inspect(identity, record_stamp, record, expired)
+            status, warning, associated = result["state"], result["warning"], result["associated"]
+            now = self.clock()
+            verified_at = result["verified_at"]
+            if verified_at is not None and verified_at > now:
+                status, warning, mode = "degraded", "Source observation clock moved backwards", "unavailable"
+                verified_at = None
+            if now < snapshot["published_at"] or now >= record["expires_at"]:
+                status = "paused"
+                warning = "Producer observation expired" if not warning else "Producer observation expired; " + warning
+            view = {"protocol": PROTOCOL, "flight_id": identity, "state": status, "warning": warning,
+                    "publication_revision": snapshot["publication_revision"], "published_at": snapshot["published_at"],
+                    "activity_at": snapshot["activity_at"], "producer_expires_at": record["expires_at"], "server_time": now,
+                    "source_verified_at": verified_at, "source_observation": mode,
+                    "current": data if status == "current" else None, "last_coherent": data if status != "current" else None,
+                    "related": []}
         if related:
-            for path in sorted(self.directory.glob("*.json")):
-                if path.stem == identity:
-                    continue
+            for child_id in self._related_to(identity):
                 try:
-                    child = self.load(path.stem)
-                    if child["snapshot"]["data"]["context"]["parent_flight_id"] != identity:
-                        continue
-                    child_view, verified = self.view(path.stem, related=False)
-                    if not verified:
-                        continue
+                    child_view, verified = self.view(child_id, related=False)
                     value = child_view["current"] or child_view["last_coherent"]
-                    view["related"].append({"flight_id": path.stem, "title": value["title"], "stage": value["stage"],
+                    if not verified or value["context"]["parent_flight_id"] != identity:
+                        continue
+                    view["related"].append({"flight_id": child_id, "title": value["title"], "stage": value["stage"],
                                             "state": child_view["state"], "publication_revision": child_view["publication_revision"],
                                             "published_at": child_view["published_at"], "activity_at": child_view["activity_at"],
                                             "producer_expires_at": child_view["producer_expires_at"], "server_time": child_view["server_time"]})
                 except (Blocked, OSError, ValueError, TypeError, KeyError):
                     continue
-        return view if related else (view, associated)
+        # Returned observations must never allow a caller to mutate the cached projection.
+        return copy.deepcopy(view) if related else (copy.deepcopy(view), associated)

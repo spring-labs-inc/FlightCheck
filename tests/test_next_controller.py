@@ -338,6 +338,22 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(nextc.Blocked, "Checkout identity changed"):
             self.controller.status()
 
+    def test_combined_git_observation_in_linked_checkout(self):
+        linked = self.area / "linked checkout"
+        self.git("worktree", "add", "-q", "-b", "linked-topic", str(linked))
+        flight = nextc.Controller(linked, self.registry)
+        state = flight.start({**self.contract, "checkout_branch": "linked-topic"})
+        captured = flight.load()["checkout"]
+        self.assertEqual(captured["root"], str(linked.resolve()))
+        self.assertEqual(captured["common_dir"], str((self.root / ".git").resolve()))
+        self.assertNotEqual(captured["git_dir"], captured["common_dir"])
+        self.assertEqual(flight.status()["flight_id"], state["flight_id"])
+        (linked / "untracked\nfile.txt").write_text("dirty\n")
+        self.assertFalse(flight.status()["checkout"]["clean"])
+        subprocess.run(["git", "-C", str(linked), "switch", "-qc", "wrong-linked-branch"], check=True)
+        with self.assertRaisesRegex(nextc.Blocked, "Checkout identity changed"):
+            flight.status()
+
     def test_missing_check_log_invalidates_candidate(self):
         self.to_final()
         self.review()

@@ -57,10 +57,13 @@ def git(root, *args):
 
 
 def checkout_identity(root):
-    require(Path(git(root, "rev-parse", "--show-toplevel")).resolve() == root,
-            "Use the exact repository checkout root")
-    git_dir = Path(git(root, "rev-parse", "--absolute-git-dir")).resolve()
-    common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    paths = git(root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir").split("\n")
+    if len(paths) != 3:  # Preserve exact paths containing embedded newlines.
+        paths = [git(root, "rev-parse", "--show-toplevel"), git(root, "rev-parse", "--absolute-git-dir"),
+                 git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")]
+    top, git_path, common_path = map(lambda value: Path(value).resolve(), paths)
+    require(top == root, "Use the exact repository checkout root")
+    git_dir, common = git_path, common_path
     branch = git(root, "symbolic-ref", "--short", "HEAD")
     admin = git_dir.stat()
     shared = common.stat()
@@ -70,9 +73,15 @@ def checkout_identity(root):
             "origin": git(root, "remote", "get-url", "origin")}
 
 
-def observation(root):
-    return {"commit": git(root, "rev-parse", "HEAD"),
-            "clean": not bool(git(root, "status", "--porcelain=v1", "--untracked-files=all"))}
+def observation(root, expected_branch=None):
+    # Porcelain v2 provides the commit, branch and dirty records in one native query.
+    lines = git(root, "status", "--porcelain=v2", "--branch", "--untracked-files=all").splitlines()
+    commit = next((line[len("# branch.oid "):] for line in lines if line.startswith("# branch.oid ")), "")
+    branch = next((line[len("# branch.head "):] for line in lines if line.startswith("# branch.head ")), "")
+    require(len(commit) in (40, 64) and all(character in "0123456789abcdef" for character in commit),
+            "Git checkout commit is unavailable")
+    require(expected_branch is None or branch == expected_branch, "Checkout identity changed")
+    return {"commit": commit, "clean": all(line.startswith("# ") for line in lines)}
 
 
 def nonempty(value):
@@ -364,7 +373,7 @@ class Controller:
         require(flight is None or flight == state["flight_id"], "Wrong flight identity")
         require(checkout_identity(self.root) == state["checkout"], "Checkout identity changed")
         git(self.root, "merge-base", "--is-ancestor", state["base"], "HEAD")
-        return observation(self.root)
+        return observation(self.root, state["checkout"]["branch"])
 
     def candidate_problem(self, state, observed):
         candidate = state["candidate"]
@@ -388,7 +397,7 @@ class Controller:
             invalidate(state, problem)
             atomic_write(self.path, state)
 
-    def summary(self, state, observed, replayed=False):
+    def summary(self, state, observed, replayed=False, *, details=True):
         checks = []
         current_attempts = 0
         for check in qualification.required_checks(state["contract"]):
@@ -415,9 +424,9 @@ class Controller:
                 "historical_reviews": len(state["reviews"]) - int(early is not None) - int(final is not None),
                 "next": "next" if block is None else "blocked", "next_action": next_action(state, block),
                 "reason": block, "replayed": replayed}
-        if "qualification" in state["contract"]:
+        if details and "qualification" in state["contract"]:
             result["qualification_plan"] = qualification.plan_summary(state)
-        if "authority" in state["contract"]:
+        if details and "authority" in state["contract"]:
             result["engineering_session"] = signed_review.engineering_sessions(state)[-1]
             result["review_provenance"] = {"early": early.get("provenance") if early else None,
                                            "final": final.get("provenance") if final else None}
@@ -439,7 +448,7 @@ class Controller:
             checkout = checkout_identity(self.root)
             require(checkout["branch"] == contract["checkout_branch"], "Wrong authorized branch")
             require(checkout["branch"] not in ("main", "master"), "Use a dedicated development branch")
-            observed = observation(self.root)
+            observed = observation(self.root, checkout["branch"])
             require(observed["clean"], "Start requires a clean checkout")
             state = {"schema": SCHEMA, "flight_id": str(uuid.uuid4()), "revision": 0,
                      "work_revision": 0, "checkout": checkout, "base": observed["commit"],

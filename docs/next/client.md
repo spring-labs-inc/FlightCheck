@@ -1,6 +1,6 @@
 # Next ordinary client workflow
 
-Phase 4 is a source prototype shared by Codex and Claude Code. The [controller](controller.md), [qualification plan](qualification.md) and [local card](card.md) remain authoritative. The released client adapters and registered flights retain their existing contracts. No automatic installation or client launch is part of this prototype. See [first use, authority assessment and replacement recovery](authority-and-experience.md) for the current user experience and a proposed native trust model awaiting owner decision.
+Phase 4 is a source prototype shared by Codex and Claude Code. The [controller](controller.md), [qualification plan](qualification.md) and [local card](card.md) remain authoritative. The released client adapters and registered flights retain their existing contracts. No automatic installation or client launch is part of this prototype. See [first use, authority assessment and replacement recovery](authority-and-experience.md) for the current user experience and the approved conditional native trust direction, awaiting equivalent authority verification.
 
 ## Capture policy and authority once
 

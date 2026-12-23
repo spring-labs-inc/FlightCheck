@@ -75,6 +75,12 @@ function validateResponse(response) {
   const current = response.state === "current";
   expect(current ? response.current && response.last_coherent === null : response.current === null && response.last_coherent, "Invalid current/historical attribution");
   expect(!current || (response.server_time >= response.published_at && response.server_time < response.producer_expires_at), "Invalid current producer observation");
+  if (response.source_observation !== undefined) {
+    expect(["full", "metadata", "association-only", "unavailable"].includes(response.source_observation) &&
+      (response.source_verified_at === null || timeValue(response.source_verified_at)) &&
+      (!current || (["full", "metadata"].includes(response.source_observation) &&
+        timeValue(response.source_verified_at) && response.source_verified_at <= response.server_time)), "Invalid source verification observation");
+  }
   const data = response.current || response.last_coherent;
   validateData(data);
   expect(response.warning === null || typeof response.warning === "string", "Invalid diagnostic");
@@ -95,6 +101,7 @@ let receiptMonotonic = null;
 let serverTimeAtReceipt = null;
 let failure = null;
 let renderSignature = "";
+let renderTimer = null;
 const children = new Map();
 const leaseDeadline = (view, sentAt) => sentAt + Math.max(0, (view.producer_expires_at - view.server_time) * 1000);
 
@@ -298,7 +305,33 @@ function render() {
   const progress = age === null ? "Last progress unknown" : age < 60 ? `Last progress ${age}s ago` : `Last progress ${dateLabel(observation.activity_at)}`;
   text("progress-summary", (isCurrent ? progress : `${states[status.state]} · ${observation ? `Last coherent ${dateLabel(observation.published_at)}` : "No coherent observation"}`) + " · Details");
   text("connection-status", `Connection: ${failure?.state === "disconnected" || !observation ? "Unavailable" : "Local"} · Updates: ${states[status.state]}`);
-  text("receipt-status", `Last received: ${receipt ? dateLabel(receipt) : "unknown"}${observation ? ` · Publication ${observation.publication_revision} · ${progress}` : ""}`);
+  const verified = observation?.source_verified_at;
+  const verification = timeValue(verified) ? ` · ${observation.source_observation === "association-only" ? "Source association checked" : isCurrent ? "Source verified" : "Source checked"} ${dateLabel(verified)}` : "";
+  text("receipt-status", `Last received: ${receipt ? dateLabel(receipt) : "unknown"}${observation ? ` · Publication ${observation.publication_revision} · ${progress}` : ""}${verification}`);
+}
+
+function scheduleRender(renderedAt) {
+  clearTimeout(renderTimer);
+  const now = performance.now();
+  let delay = Infinity;
+  if (observation) {
+    const age = Math.max(0, serverTimeAtReceipt + (now - receiptMonotonic) / 1000 - observation.activity_at);
+    if (age < 60) delay = (Math.floor(age) + 1 - age) * 1000;
+    if (!failure && observation.state === "current" && deadline > renderedAt) delay = Math.min(delay, deadline - now);
+    if (!failure) {
+      for (const helper of children.values()) {
+        if (helper.available && helper.value.state === "current" && helper.deadline > renderedAt) delay = Math.min(delay, helper.deadline - now);
+      }
+    }
+  }
+  // Update only when the displayed age or a known lease deadline can change.
+  if (Number.isFinite(delay)) renderTimer = setTimeout(redraw, Math.max(1, Math.ceil(delay)));
+}
+
+function redraw() {
+  const renderedAt = performance.now();
+  render();
+  scheduleRender(renderedAt);
 }
 
 async function refresh() {
@@ -314,7 +347,7 @@ async function refresh() {
     failure = {state: "disconnected", message: "Local status endpoint unavailable"};
   } finally {
     clearTimeout(timeout);
-    render();
+    redraw();
     setTimeout(refresh, 1200); // One bounded in-flight request, with native retry on the same route.
   }
 }
@@ -335,6 +368,6 @@ for (const button of document.querySelectorAll(".identity-value")) {
     } catch (_) { text("identity-copy-live", "Copy unavailable"); }
   });
 }
-setInterval(render, 250); // Lease deadlines use a monotonic clock even if the endpoint is unreachable.
-render();
+document.addEventListener("visibilitychange", redraw);
+redraw();
 refresh();

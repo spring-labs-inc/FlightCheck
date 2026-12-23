@@ -1,6 +1,6 @@
 # Phase 4 refinement · authority and first use
 
-The local source prototype uses signed decisions. The approved architecture prioritizes an ordinary engineering session with deterministic administration. The following distinguishes the executable source experience from a proposed lower-friction authority model. The proposal requires owner approval and later observed client qualification before it can replace the current mechanism.
+The local source prototype uses signed decisions. The approved architecture prioritizes an ordinary engineering session with deterministic administration. The following distinguishes the executable source experience from a proposed lower-friction authority model. The owner accepted the direction at the a0ed9f7 checkpoint, conditional on later observed equivalent client authority. It cannot replace the current mechanism until that verification succeeds.
 
 ## Minimum authority
 
@@ -29,7 +29,7 @@ Sources (read during this refinement):
 
 The native review and prompt events make a simpler design plausible. Native tool permission dialogs concern granting a tool capability; the owner must explicitly approve the product decision and its exact basis. A locally executable hook, environment variable or transcript file that the engineer controls cannot establish provenance by itself. The actual installed Codex and Claude Code contexts, their access boundaries, and delivery of owner and reviewer events into the controller have not been observed in this prototype.
 
-## Proposed default authority model — owner decision required
+## Default authority model — approved direction, conditional verification
 
 Use a trusted native client integration, if qualification demonstrates that it can preserve the same authority guarantees. The trusted component owns the decision channel and retained receipts; ordinary Codex or Claude Code continues doing engineering. It can capture the owner's explicit request/approval, initiate one applicable independent review using a native client facility, and receive that review's exact outcome directly. Retain the existing candidate-bound admission and native result validation. No per-flight handoff assembly or user-managed signing ceremony is needed when the trusted channel supplies both role provenance and immutable receipt integrity.
 
@@ -37,7 +37,7 @@ One-time setup would authorize the integration and establish its owner-only conf
 
 If native integration cannot supply this boundary on an ordinary installed client, the smallest practical fallback is the current scoped signer mechanism with one durable owner identity and, where required, one durable independent CODE identity (plus EVIDENCE only when enabled). Reuse these provisioned identities across local flights. An owner-approved, role-separated signer or platform credential store could eventually manage the keys and generate the retained artifacts automatically, but that is a change to how the trust boundary is established and needs its own qualification. Do not introduce a fresh key per flight. The controller must never hold another role's private key in the engineering context.
 
-**Recommendation:** approve investigation and verification of native host authority as the intended default for Essential and Standard, retaining signed receipts as the portable fallback until an end-to-end client implementation proves equivalent guarantees. No material change to the approved signing model has been implemented in this refinement. The direct owner response and replacement commands merely express the existing signed decisions without hand-written decision JSON.
+**Approved direction:** native host authority is the intended default for Essential and Standard, retaining signed receipts as the portable fallback until an end-to-end client implementation proves equivalent guarantees. No material change to the approved signing model has been implemented in this refinement. The direct owner response and replacement commands merely express the existing signed decisions without hand-written decision JSON.
 
 ## Executable first-use experience
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 import test_next_qualification
 from flightcheck_cli import next_client, next_controller, next_review, next_qualification
@@ -526,6 +527,37 @@ class ClientTests(unittest.TestCase):
         finally:
             if process.poll() is None:
                 process.terminate(); process.wait(timeout=3)
+
+    def test_card_metadata_observation_detects_current_runtime_and_receipt_changes(self):
+        fixture = Scenario(self, risk=False)
+        fixture.start()
+        pending = fixture.progress("implemented")
+        signed = fixture.reply(pending, "CODE", judgment())
+        result = fixture.engineer("resume")
+        self.assert_stage(result, "PR_MERGE")
+        identity = result["state"]["flight_id"]
+        reader = CardStore(fixture.registry)
+        state_bytes = fixture.controller.path.read_bytes()
+        self.assertEqual(reader.view(identity)["current"]["result"], "APPROVE")
+        with patch.object(next_qualification, "file_digest", wraps=next_qualification.file_digest) as hashes:
+            cached = reader.view(identity)
+            self.assertEqual(cached["source_observation"], "metadata")
+            hashes.assert_not_called()
+        runtime = fixture.base.runtime
+        native_log = next_qualification.artifact_paths(fixture.registry, fixture.controller.load()["attempts"][0]["id"])["log"]
+        for path in (runtime, signed, native_log):
+            original = path.read_bytes()
+            original_stat = path.stat()
+            path.write_bytes(b"x" * len(original))
+            os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            changed = reader.view(identity)
+            self.assertEqual(changed["state"], "updating", path)
+            self.assertIsNone(changed["current"])
+            self.assertEqual(changed["last_coherent"]["result"], "APPROVE")
+            path.write_bytes(original)
+            restored = reader.view(identity)
+            self.assertEqual(restored["current"]["result"], "APPROVE")
+        self.assertEqual(fixture.controller.path.read_bytes(), state_bytes)
 
 
 if __name__ == "__main__":
