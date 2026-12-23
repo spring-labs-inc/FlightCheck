@@ -1,6 +1,6 @@
-# Phase 2 card presentation · Checkpoint D proposal
+# Phase 2 card presentation · Checkpoint D approved
 
-The Phase 2 local card uses the existing dark card styling, hero, nine-stage workflow order, check rows, execution identity group and bottom Details surface. The [released presentation guide](../status-card-style-guide.md) governs color, typography and stage symbols. The following synthetic wireframes describe the material presentation changes for owner approval. Values are illustrative.
+The Phase 2 local card uses the existing dark card styling, hero, nine-stage workflow order, check rows, execution identity group and bottom Details surface. The [released presentation guide](../status-card-style-guide.md) governs color, typography and stage symbols. The following synthetic wireframes preserve the material presentation changes approved by the owner at Checkpoint D. Values are illustrative.
 
 ## Healthy parent with active helper
 
@@ -69,4 +69,4 @@ Current stages and results, once available, use the existing visual semantics. D
 
 If browser data transport fails, the same card remains visible with an explicit Disconnected warning and dated last-known information; current approval and checks are suppressed until a validated current observation. Automatic recovery updates the same route and last-known display. Publication, endpoint service, open request, render and foreground observation are independent facts. The existing bottom Details surface reports concise status and receipt information. No extra Settings UI, palette, external destinations or changes to the released card are proposed.
 
-The proposal is for the new local Phase 2 renderer only. Existing shipped cards, active flights and installations keep their current surfaces. Implementation of these visible changes is subject to owner Checkpoint D approval. Remote/installed recovery remains Phase 5.
+The proposal is for the new local Phase 2 renderer only. Existing shipped cards, active flights and installations keep their current surfaces. Checkpoint D authorized the local visible implementation. The [actual fixture screenshots](screenshots.md) and [Phase 2 record](phase2-record.md) document the implemented presentation and observations. Remote/installed recovery remains Phase 5.

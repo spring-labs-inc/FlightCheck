@@ -1,20 +1,48 @@
 """Read-only loopback route and bounded, foreground-owned Next card recovery."""
 import argparse
 import hashlib
+import io
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import tarfile
 import threading
 
 from .next_card import CardStore, PROTOCOL, credential, flight_id
 from .next_controller import Blocked, Controller, require
 
 
-ROUTE = re.compile(r"/card/([a-f0-9-]{36})/status\.json")
+ROUTE = re.compile(r"/card/([a-f0-9-]{36})/(status\.json)?")
 MAX_RESPONSE = 512 * 1024
+ASSETS = {
+    "/card.css": ("status-card/card.css", "text/css"),
+    "/shared.css": ("status-card/shared.css", "text/css"),
+    "/next-card.css": ("status-card/next-card.css", "text/css"),
+    "/next-task.js": ("status-card/next-task.js", "text/javascript"),
+    "/flightcheck-wordmark.svg": ("docs/flightcheck-wordmark-tm-dark.svg", "image/svg+xml"),
+}
+PAGE = "status-card/next-task.html"
+
+
+def card_assets():
+    """Load only the designated renderer and shared assets from this source or its verified bundle."""
+    names = [PAGE] + [path for path, _ in ASSETS.values()]
+    root = Path(__file__).resolve().parents[2]
+    if not Path(__file__).with_name("manifest.json").is_file() and all((root / name).is_file() for name in names):
+        return {name: (root / name).read_bytes() for name in names}
+    from .source import bundle
+    _, _, archive, _ = bundle()
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as source:
+        result = {}
+        for name in names:
+            member = source.getmember(name)
+            require(member.isfile(), "Invalid packaged card resource")
+            with source.extractfile(member) as stream:
+                result[name] = stream.read()
+        return result
 
 
 def registry_route(store):
@@ -30,10 +58,28 @@ class CardHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def send_asset(self, body, content_type):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type + ("; charset=utf-8" if content_type.startswith("text/") or content_type == "application/json" else ""))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # A disconnected observer never changes the producer record.
+
     def do_GET(self):
         expected_host = f"127.0.0.1:{self.server.server_address[1]}"
         if self.headers.get("Host") != expected_host or self.headers.get("Origin") not in (None, "http://" + expected_host):
             self.send_error(403, "Use the exact local card route")
+            return
+        if self.path in ASSETS:
+            filename, content_type = ASSETS[self.path]
+            self.send_asset(self.server.assets[filename], content_type)
             return
         match = ROUTE.fullmatch(self.path)
         if not match:
@@ -41,6 +87,12 @@ class CardHandler(BaseHTTPRequestHandler):
             return
         try:
             identity = flight_id(match.group(1))
+            if match.group(2) is None:
+                self.server.store.load(identity)
+                body = self.server.assets[PAGE].replace(b"__FLIGHT_ID__", identity.encode("ascii")).replace(
+                    b"__ROUTE_ID__", self.server.route_id.encode("ascii"))
+                self.send_asset(body, "text/html")
+                return
             payload = self.server.store.view(identity)
             response = {**payload, "route_id": self.server.route_id}
             body = json.dumps(response, allow_nan=False).encode("utf-8")
@@ -51,16 +103,7 @@ class CardHandler(BaseHTTPRequestHandler):
         except (Blocked, OSError, ValueError, TypeError, KeyError):
             self.send_error(503, "Card observation unavailable")
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # A disconnected observer never changes the producer record.
+        self.send_asset(body, "application/json")
 
 
 class CardServer(ThreadingHTTPServer):
@@ -70,6 +113,7 @@ class CardServer(ThreadingHTTPServer):
     def __init__(self, store, port):
         self.store = store
         self.route_id = registry_route(store)
+        self.assets = card_assets()
         super().__init__(("127.0.0.1", port), CardHandler)
 
 

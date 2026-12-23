@@ -1,0 +1,273 @@
+{
+  "browser_mode": "headless",
+  "observations": [
+    {
+      "name": "initial",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 1,
+      "controller_revision": 1,
+      "presentation_state": "current",
+      "verdict": "Pending",
+      "stage": "Current stage: Plan",
+      "issue": "Issue #184 \u203a",
+      "related": [],
+      "renderer_detected_ms": 484.73,
+      "screenshot_ms_from_trigger": 527.28,
+      "foreground_check_ms_from_trigger": 528.59,
+      "screenshot": "initial.png",
+      "width": 440,
+      "height": 661,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "name": "parent-helper",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 1,
+      "controller_revision": 1,
+      "presentation_state": "current",
+      "verdict": "Pending",
+      "stage": "Current stage: Plan",
+      "issue": "Issue #184 \u203a",
+      "related": [
+        {
+          "flight_id": "ba3e3503-71f0-4c0b-ac4f-94563b1714b0",
+          "state": "current",
+          "text": "Publication repair \u00b7 ba3e3503 \u203a[ Cheap Tests ] \u00b7 Helper flightPublished Dec 23, 11:06:31 AM CST \u00b7 Progress Dec 23, 11:06:31 AM CST",
+          "href": "/card/ba3e3503-71f0-4c0b-ac4f-94563b1714b0/"
+        }
+      ],
+      "renderer_detected_ms": 693.27,
+      "screenshot_ms_from_trigger": 764.75,
+      "foreground_check_ms_from_trigger": 766.78,
+      "screenshot": "parent-helper.png",
+      "width": 900,
+      "height": 694,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "name": "parent-helper-paused",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 2,
+      "controller_revision": 1,
+      "presentation_state": "current",
+      "verdict": "Pending",
+      "stage": "Current stage: Plan",
+      "issue": "Issue #184 \u203a",
+      "related": [
+        {
+          "flight_id": "ba3e3503-71f0-4c0b-ac4f-94563b1714b0",
+          "state": "paused",
+          "text": "Publication repair \u00b7 ba3e3503 \u203aPaused \u00b7 Last recorded: Cheap TestsPublished Dec 23, 11:06:31 AM CST \u00b7 Progress Dec 23, 11:06:31 AM CST",
+          "href": "/card/ba3e3503-71f0-4c0b-ac4f-94563b1714b0/"
+        }
+      ],
+      "renderer_detected_ms": 1382.49,
+      "screenshot_ms_from_trigger": 1449.62,
+      "foreground_check_ms_from_trigger": 1450.64,
+      "screenshot": "parent-helper-paused.png",
+      "width": 900,
+      "height": 694,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "name": "healthy",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 3,
+      "controller_revision": 15,
+      "presentation_state": "current",
+      "verdict": "APPROVE",
+      "stage": "Current stage: PR & Merge",
+      "issue": "Issue #184 \u203a",
+      "related": [
+        {
+          "flight_id": "ba3e3503-71f0-4c0b-ac4f-94563b1714b0",
+          "state": "current",
+          "text": "Publication repair \u00b7 ba3e3503 \u203a[ Cheap Tests ] \u00b7 Helper flightPublished Dec 23, 11:07:04 AM CST \u00b7 Progress Dec 23, 11:06:31 AM CST",
+          "href": "/card/ba3e3503-71f0-4c0b-ac4f-94563b1714b0/"
+        }
+      ],
+      "renderer_detected_ms": 1230.45,
+      "screenshot_ms_from_trigger": 1268.79,
+      "foreground_check_ms_from_trigger": 1269.65,
+      "screenshot": "healthy.png",
+      "width": 440,
+      "height": 868,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "name": "degraded",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 3,
+      "controller_revision": 15,
+      "presentation_state": "degraded",
+      "verdict": "Pending",
+      "stage": "Last recorded stage: PR & Merge \u00b7 current observations unavailable",
+      "issue": "Issue #184 \u203a",
+      "related": [
+        {
+          "flight_id": "ba3e3503-71f0-4c0b-ac4f-94563b1714b0",
+          "state": "current",
+          "text": "Publication repair \u00b7 ba3e3503 \u203a[ Cheap Tests ] \u00b7 Helper flightPublished Dec 23, 11:07:04 AM CST \u00b7 Progress Dec 23, 11:06:31 AM CST",
+          "href": "/card/ba3e3503-71f0-4c0b-ac4f-94563b1714b0/"
+        }
+      ],
+      "renderer_detected_ms": 1122.72,
+      "screenshot_ms_from_trigger": 1184.74,
+      "foreground_check_ms_from_trigger": 1185.59,
+      "screenshot": "degraded.png",
+      "width": 440,
+      "height": 964,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "name": "paused",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 4,
+      "controller_revision": 15,
+      "presentation_state": "paused",
+      "verdict": "Pending",
+      "stage": "Last recorded stage: PR & Merge \u00b7 current observations unavailable",
+      "issue": "Issue #184 \u203a",
+      "related": [
+        {
+          "flight_id": "ba3e3503-71f0-4c0b-ac4f-94563b1714b0",
+          "state": "paused",
+          "text": "Publication repair \u00b7 ba3e3503 \u203aPaused \u00b7 Last recorded: Cheap TestsPublished Dec 23, 11:07:04 AM CST \u00b7 Progress Dec 23, 11:06:31 AM CST",
+          "href": "/card/ba3e3503-71f0-4c0b-ac4f-94563b1714b0/"
+        }
+      ],
+      "renderer_detected_ms": 4120.92,
+      "screenshot_ms_from_trigger": 4153.06,
+      "foreground_check_ms_from_trigger": 4153.9,
+      "screenshot": "paused.png",
+      "width": 440,
+      "height": 964,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "name": "updating",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 5,
+      "controller_revision": 15,
+      "presentation_state": "updating",
+      "verdict": "Pending",
+      "stage": "Last recorded stage: PR & Merge \u00b7 current observations unavailable",
+      "issue": "Issue #184 \u203a",
+      "related": [
+        {
+          "flight_id": "ba3e3503-71f0-4c0b-ac4f-94563b1714b0",
+          "state": "paused",
+          "text": "Publication repair \u00b7 ba3e3503 \u203aPaused \u00b7 Last recorded: Cheap TestsPublished Dec 23, 11:07:04 AM CST \u00b7 Progress Dec 23, 11:06:31 AM CST",
+          "href": "/card/ba3e3503-71f0-4c0b-ac4f-94563b1714b0/"
+        }
+      ],
+      "renderer_detected_ms": 1533.64,
+      "screenshot_ms_from_trigger": 1583.97,
+      "foreground_check_ms_from_trigger": 1584.89,
+      "screenshot": "updating.png",
+      "width": 440,
+      "height": 964,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "name": "disconnected",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 7,
+      "controller_revision": 27,
+      "presentation_state": "disconnected",
+      "verdict": "Pending",
+      "stage": "Last recorded stage: PR & Merge \u00b7 current observations unavailable",
+      "issue": "Issue #184 \u203a",
+      "related": [
+        {
+          "flight_id": "ba3e3503-71f0-4c0b-ac4f-94563b1714b0",
+          "state": "disconnected",
+          "text": "Publication repair \u00b7 ba3e3503 \u203aDisconnected \u00b7 Last recorded: Cheap TestsPublished Dec 23, 11:07:04 AM CST \u00b7 Progress Dec 23, 11:06:31 AM CST",
+          "href": "/card/ba3e3503-71f0-4c0b-ac4f-94563b1714b0/"
+        }
+      ],
+      "renderer_detected_ms": 1334.07,
+      "screenshot_ms_from_trigger": 1394.17,
+      "foreground_check_ms_from_trigger": 1395.07,
+      "screenshot": "disconnected.png",
+      "width": 440,
+      "height": 1050,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "name": "recovered",
+      "flight_id": "5f172208-84d9-49fa-b763-b5594403885d",
+      "publication_revision": 7,
+      "controller_revision": 27,
+      "presentation_state": "current",
+      "verdict": "APPROVE",
+      "stage": "Current stage: PR & Merge",
+      "issue": "Issue #184 \u203a",
+      "related": [
+        {
+          "flight_id": "ba3e3503-71f0-4c0b-ac4f-94563b1714b0",
+          "state": "paused",
+          "text": "Publication repair \u00b7 ba3e3503 \u203aPaused \u00b7 Last recorded: Cheap TestsPublished Dec 23, 11:07:04 AM CST \u00b7 Progress Dec 23, 11:06:31 AM CST",
+          "href": "/card/ba3e3503-71f0-4c0b-ac4f-94563b1714b0/"
+        }
+      ],
+      "renderer_detected_ms": 1285.13,
+      "screenshot_ms_from_trigger": 1367.07,
+      "foreground_check_ms_from_trigger": 1367.93,
+      "screenshot": "recovered.png",
+      "width": 900,
+      "height": 904,
+      "document_visibility": "visible",
+      "document_focused": true,
+      "window_state": "normal",
+      "native_frontmost_matches_fixture": null,
+      "foreground_visibility": "unknown"
+    }
+  ],
+  "events": {
+    "initial_publication_ms": 83.16,
+    "initial_endpoint_ms": 85.77,
+    "initial_open_request_ms": 90.58,
+    "expiry_fixture": "browser expired locally while repeated HTTP responses retained the same revision and server time",
+    "restored_endpoint_ms": 375.73,
+    "opening_requests": 1,
+    "same_route_recovery": true,
+    "producer_record_unchanged_during_transport": true,
+    "old_and_wrong_flight_responses_rejected": true,
+    "altered_helper_progress_and_lease_rejected": true,
+    "narrow_320_no_horizontal_overflow": true
+  },
+  "browser": "Chrome/159.0.8154.113"
+}

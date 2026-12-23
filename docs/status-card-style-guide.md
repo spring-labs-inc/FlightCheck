@@ -1,6 +1,6 @@
 # Status card presentation
 
-The [FlightCheck-Next Checkpoint D proposal](next/phase2-card-proposal.md) identifies the material presentation additions for owner decision. This guide remains the released card's visual reference.
+The owner approved the [FlightCheck-Next Checkpoint D presentation](next/phase2-card-proposal.md). The local Next renderer uses this guide's shared visual assets and retains the hero, nine-stage two-column layout, local check rows, execution identity group and Details surface. Its pinned scoped issue is a distinct link near the task heading. Its separately attributed helper rows carry a separate stage, publication and progress timestamp; a stale helper loses the active color and shows its last recorded stage. Skipped stages are explicitly labelled and optional EVIDENCE is disabled in Standard from the first display. Updating, Degraded, Paused and Disconnected use the attention color and labelled historical information, with current approval suppressed. Pending, historical and unavailable are distinct text states. Narrow widths allow longer stage and identity labels to wrap in the existing columns. See [actual local screenshots](next/screenshots.md). This guide continues to describe the released interface as well.
 
 The task card is the canonical reference. It uses the existing CSS variables in
 `card.css`, with semantic aliases and shared component rules in `shared.css`.

@@ -1,0 +1,23 @@
+/* Next uses the released card.css and shared.css for the visual system. */
+.next-card .issue { margin: 2px 0 4px; }
+.next-card .issue a { font-family: var(--mono); overflow-wrap: anywhere; }
+.next-card #parent-link { margin-left: 1ch; }
+.next-card .review { align-self: end; }
+.next-card .review .verdict { max-width: 22ch; }
+.next-card .notice { overflow-wrap: anywhere; }
+.next-card .task-stages [data-state="skipped"] { color: var(--support); }
+.next-card .task-stages [data-state="historical"] { color: var(--support); }
+.next-card .task-stages .stage-name { white-space: normal; overflow-wrap: anywhere; }
+.next-card .stage-description { align-items: start; }
+.next-card .stage-closing-mark { align-self: end; }
+.next-card .related-flights li { display: block; }
+.next-card .related-flights a { display: inline; overflow-wrap: anywhere; }
+.next-card .related-flights a[data-state="current"] { color: var(--active); font-weight: 700; }
+.next-card .related-flights [data-state="current"] .related-stage { color: var(--active); font-weight: 700; }
+.next-card .related-flights .gate-detail { color: var(--support); }
+.next-card .related-flights .related-identity { display: inline; color: var(--support); font-family: var(--mono); font-weight: 400; }
+.next-card .historical-observations { color: var(--support); font-size: var(--task-help-size); overflow-wrap: anywhere; }
+.next-card .historical-observations h3 { margin-top: 6px; color: var(--primary); }
+.next-card .historical-observations p { margin: 2px 0; }
+.next-card .historical-observations ul { padding-left: 1.2em; margin: 2px 0 4px; }
+.next-card .identity-context { overflow-wrap: anywhere; }

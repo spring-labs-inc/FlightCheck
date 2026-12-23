@@ -102,9 +102,10 @@ def status_projection(controller, state, observed, context):
     stages = []
     for offset, stage in enumerate(STAGES):
         outcome = "current" if offset == index else "pending"
-        if offset < index:
-            outcome = "skipped" if skips.get(stage) else "complete"
-        stages.append({"id": stage, "state": outcome})
+        if skips.get(stage):
+            stages.append({"id": stage, "state": "skipped", "reason": skips[stage]})
+        else:
+            stages.append({"id": stage, "state": "complete" if offset < index else outcome})
     return {"flight_id": state["flight_id"], "title": summary["title"], "scope": state["contract"]["scope"],
             "state_revision": summary["revision"], "work_revision": summary["work_revision"],
             "policy": summary["policy"], "stage": summary["stage"], "stages": stages,
@@ -138,8 +139,10 @@ def validate_projection(data):
     require(data["policy"] in POLICIES and data["stage"] in STAGES, "Invalid workflow stage or policy")
     require(isinstance(data["stages"], list) and len(data["stages"]) == len(STAGES), "Invalid stage inventory")
     for stage, item in zip(STAGES, data["stages"]):
-        shape(item, ("id", "state"), "Invalid stage fields")
+        require(isinstance(item, dict) and set(item) in ({"id", "state"}, {"id", "state", "reason"}), "Invalid stage fields")
         require(item["id"] == stage and item["state"] in ("pending", "current", "complete", "skipped"), "Invalid stage observation")
+        if "reason" in item:
+            require(item["state"] == "skipped" and isinstance(item["reason"], str) and item["reason"].strip(), "Invalid stage skip reason")
     require([item["id"] for item in data["stages"] if item["state"] == "current"] == [data["stage"]],
             "Stage attribution is inconsistent")
     candidate = data["candidate"]
@@ -341,7 +344,9 @@ class CardStore:
                         continue
                     value = child_view["current"] or child_view["last_coherent"]
                     view["related"].append({"flight_id": path.stem, "title": value["title"], "stage": value["stage"],
-                                            "state": child_view["state"], "published_at": child_view["published_at"]})
+                                            "state": child_view["state"], "publication_revision": child_view["publication_revision"],
+                                            "published_at": child_view["published_at"], "activity_at": child_view["activity_at"],
+                                            "producer_expires_at": child_view["producer_expires_at"], "server_time": child_view["server_time"]})
                 except (Blocked, OSError, ValueError, TypeError, KeyError):
                     continue
         return view if related else (view, associated)

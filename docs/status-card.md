@@ -1,6 +1,6 @@
 # FlightCheck status cards
 
-FlightCheck-Next's experimental local card data and route have a separate [Phase 2 contract](next/card.md). The released card behavior described here remains applicable to existing flights and installations.
+FlightCheck-Next's experimental local card and browser route have a separate [Phase 2 contract, glossary and recovery walkthrough](next/card.md). The [actual local screenshots](next/screenshots.md) demonstrate the owner-approved pinned issue, independently attributed helper, rollover, expiry and disconnected/recovered presentations. Native publication, endpoint, opening, rendering and foreground observations are recorded independently. The released card behavior below remains applicable to existing flights and installations.
 
 For cross-machine measurement, target definitions, and contributor/adopter qualification, see the [SSH status-card reliability contract](ssh-status-card-reliability.md).
 

@@ -7,8 +7,9 @@ This is the experimental local controller for the [approved architecture and pha
 - [Documentation and component inventory](inventory.md)
 - [Implementation and measurement record](implementation-record.md)
 - [Phase 2 local status-card contract](card.md)
-- [Phase 2 presentation · Checkpoint D proposal](phase2-card-proposal.md)
-- [Phase 2 backend implementation and verification record](phase2-record.md)
+- [Phase 2 presentation · Checkpoint D approved](phase2-card-proposal.md)
+- [Phase 2 implementation and verification record](phase2-record.md)
+- [Actual local card screenshots](screenshots.md)
 
 ## Isolated development
 
