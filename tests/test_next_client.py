@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -12,7 +13,8 @@ from unittest.mock import patch
 
 import test_next_qualification
 from flightcheck_cli import next_client, next_controller, next_review, next_qualification
-from flightcheck_cli.next_card import CardStore
+from flightcheck_cli.next_card import CardStore, LEASE_SECONDS
+from flightcheck_cli.next_card_server import LocalCardHost, probe_page
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -376,6 +378,129 @@ class ClientTests(unittest.TestCase):
         finally:
             if process.poll() is None:
                 process.terminate(); process.wait(timeout=3)
+
+    def test_expired_publication_resumes_only_with_authorized_producer(self):
+        for cli in (False, True):
+            with self.subTest(context="adopter source CLI" if cli else "contributor source adapter"):
+                fixture = Scenario(self, cli=cli, risk=False)
+                if cli:
+                    # Select a private source copy like the configured-adopter fixture.
+                    package = fixture.area / "adopter-source" / "flightcheck_cli"
+                    package.mkdir(parents=True)
+                    for source in (ROOT / "src" / "flightcheck_cli").glob("next_*.py"):
+                        shutil.copy2(source, package / source.name)
+                    shutil.copy2(ROOT / "src" / "flightcheck_cli" / "__init__.py", package / "__init__.py")
+                    fixture.env["PYTHONPATH"] = str(package.parent)
+                    fixture.engineer_env["PYTHONPATH"] = str(package.parent)
+
+                fixture.start()
+                pending = fixture.progress("implemented")
+                self.assert_stage(pending, "FINAL_VERDICT")
+                identity = pending["state"]["flight_id"]
+                store = CardStore(fixture.registry)
+                path = store.path(identity)
+
+                def expire():
+                    # Backdate the exact fixture snapshot to model natural lease expiry.
+                    record = store.load(identity)
+                    snapshot = record["snapshot"]
+                    age = LEASE_SECONDS + 1
+                    snapshot["published_at"] -= age
+                    snapshot["activity_at"] -= age
+                    record["expires_at"] = snapshot["published_at"] + LEASE_SECONDS
+                    next_controller.atomic_write(path, record)
+                    return store.load(identity)
+
+                with LocalCardHost(store) as host:
+                    route = host.ensure(identity)["card_url"]
+                    expire()
+                    idle = path.read_bytes()
+                    waited = fixture.engineer("wait", "--seconds", "1")
+                    self.assertEqual(waited["decision_request"], pending["decision_request"])
+                    self.assertEqual(path.read_bytes(), idle)
+                    fixture.reply(pending, "CODE", judgment())
+                    checked = fixture.engineer("resume")
+                    self.assert_stage(checked, "PR_MERGE")
+                    self.assertEqual(checked["state"]["result"], "APPROVE")
+
+                    previous = expire()
+                    previous_bytes = path.read_bytes()
+                    state_bytes = fixture.controller.path.read_bytes()
+                    paused = store.view(identity)
+                    self.assertEqual(paused["state"], "paused")
+                    self.assertIsNone(paused["current"])
+                    self.assertEqual(paused["last_coherent"]["result"], "APPROVE")
+                    self.assertTrue(probe_page(host.port, identity, host.route_id))
+                    self.assertEqual(host.ensure(identity)["card_state"], "paused")
+                    if cli:
+                        fixture.run(fixture.client_command + ["status"], fixture.engineer_env)
+                    else:
+                        next_client.Adapter(fixture.controller, fixture.client, fixture.session).status()
+                    waited = fixture.engineer("wait", "--seconds", "1")
+                    self.assertTrue(waited["card"]["observation_only"])
+                    self.assertEqual(path.read_bytes(), previous_bytes)
+
+                    resumed = fixture.engineer("resume")
+                    self.assert_stage(resumed, "PR_MERGE")
+                    renewed = store.load(identity)
+                    self.assertFalse(resumed["card"].get("observation_only", False))
+                    self.assertEqual(renewed["snapshot"]["publication_revision"], previous["snapshot"]["publication_revision"] + 1)
+                    self.assertGreater(renewed["expires_at"], time.time())
+                    self.assertEqual(renewed["snapshot"]["activity_at"], previous["snapshot"]["activity_at"])
+                    self.assertEqual(renewed["snapshot"]["data"], previous["snapshot"]["data"])
+                    self.assertEqual(renewed["producer_digest"], previous["producer_digest"])
+                    self.assertEqual(fixture.controller.path.read_bytes(), state_bytes)
+                    self.assertEqual(store.view(identity)["current"]["result"], "APPROVE")
+                    self.assertEqual(host.ensure(identity)["card_url"], route)
+                    fresh_bytes = path.read_bytes()
+                    repeat = fixture.engineer("resume")
+                    self.assertTrue(repeat["card"]["observation_only"])
+                    self.assertEqual(path.read_bytes(), fresh_bytes)
+
+                    expire()
+                    expired_bytes = path.read_bytes()
+                    original = fixture.session
+                    expired_revision = store.load(identity)["snapshot"]["publication_revision"]
+                    wrong_key = fixture.area / "wrong-producer.key"
+                    wrong_key.write_bytes(b"x" * 32)
+                    wrong_key.chmod(0o600)
+                    wrong = next_client.Adapter(fixture.controller, fixture.client, original, wrong_key).resume()
+                    self.assertIn("producer authority", wrong["card"]["warning"])
+                    self.assertEqual(path.read_bytes(), expired_bytes)
+                    self.assertTrue(fixture.replacement(original, "replacement-after-expiry")["ok"])
+                    with self.assertRaises(next_controller.EngineeringSessionBlocked):
+                        next_client.Adapter(fixture.controller, fixture.client, original).resume()
+                    self.assertEqual(path.read_bytes(), expired_bytes)
+                    fixture.select_replacement("codex", "replacement-after-expiry")
+                    replacement = fixture.engineer("resume")
+                    self.assertEqual(replacement["state"]["candidate"], checked["state"]["candidate"])
+                    self.assertEqual(store.load(identity)["snapshot"]["publication_revision"], expired_revision + 1)
+                    self.assertEqual(host.ensure(identity)["card_url"], route)
+                    self.assertEqual(store.view(identity)["current"]["result"], "APPROVE")
+
+    def test_expired_pending_decision_explicit_resume_preserves_admission(self):
+        fixture = Scenario(self, risk=False)
+        fixture.start()
+        pending = fixture.progress("implemented")
+        identity = pending["state"]["flight_id"]
+        store = CardStore(fixture.registry)
+        record = store.load(identity)
+        snapshot = record["snapshot"]
+        snapshot["published_at"] -= LEASE_SECONDS + 1
+        snapshot["activity_at"] -= LEASE_SECONDS + 1
+        record["expires_at"] = snapshot["published_at"] + LEASE_SECONDS
+        next_controller.atomic_write(store.path(identity), record)
+        before = fixture.controller.path.read_bytes()
+        self.assertEqual(store.view(identity)["state"], "paused")
+        resumed = fixture.engineer("resume")
+        self.assertEqual(resumed["decision_request"], pending["decision_request"])
+        self.assertEqual(fixture.controller.path.read_bytes(), before)
+        renewed = store.load(identity)
+        self.assertEqual(renewed["snapshot"]["publication_revision"], snapshot["publication_revision"] + 1)
+        self.assertEqual(renewed["snapshot"]["activity_at"], snapshot["activity_at"])
+        self.assertEqual(renewed["snapshot"]["data"], snapshot["data"])
+        self.assertGreater(renewed["expires_at"], time.time())
+        self.assertEqual(store.view(identity)["state"], "current")
 
     def test_replacement_preserves_current_qualification_and_decisions(self):
         fixture = Scenario(self, ui=True, cli=True)

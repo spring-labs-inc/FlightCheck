@@ -72,12 +72,15 @@ class Adapter:
         self.operations.append("resume" if resume else "status")
         return self.controller.status(resume=resume)
 
-    def publish_if_needed(self, state):
+    def publish_if_needed(self, state, *, renew_expired=False):
         if state["next_action"]["command"] != "resume":
             try:
-                record = CardStore(self.controller.directory).load(state["flight_id"])
+                store = CardStore(self.controller.directory)
+                record = store.load(state["flight_id"])
                 snapshot = record["snapshot"]
-                if snapshot["data"]["state_revision"] == state["revision"]:
+                # Only explicit authorized resume can refresh an unchanged expired projection.
+                expired_resume = renew_expired and store.clock() >= record["expires_at"]
+                if snapshot["data"]["state_revision"] == state["revision"] and not expired_resume:
                     self.card = {"flight_id": state["flight_id"], "publication_revision": snapshot["publication_revision"],
                                  "published_at": snapshot["published_at"], "producer_expires_at": record["expires_at"],
                                  "observation_only": True}
@@ -113,7 +116,7 @@ class Adapter:
         state = self.mutate(state, "progress", kind=kind, reference=reference, surface=surface)
         return self.drive(state)
 
-    def drive(self, state, retry=False):
+    def drive(self, state, retry=False, *, renew_expired=False):
         """Mechanically advance only supported actions; return at work, signed decisions or native failures."""
         max_actions = len(state["qualification_plan"]["obligations"]) + 36
         for _ in range(max_actions):
@@ -141,7 +144,7 @@ class Adapter:
                     state = self.status()
                     if state["stage"] != pending["stage"] or state["work_revision"] != pending["work_revision"]:
                         continue
-                    self.publish_if_needed(state)
+                    self.publish_if_needed(state, renew_expired=renew_expired)
                     return self.result(self.status(), pending=pending)
                 self.operations.append("decision.consume")
                 try:
@@ -155,11 +158,11 @@ class Adapter:
                 state = self.mutate(state, "progress", kind="repair", reference="Current independent review requires repair", surface=None)
                 continue
             break
-        self.publish_if_needed(state)
+        self.publish_if_needed(state, renew_expired=renew_expired)
         return self.result(self.status())
 
     def resume(self, retry=False):
-        return self.drive(self.status(resume=True), retry=retry)
+        return self.drive(self.status(resume=True), retry=retry, renew_expired=True)
 
     def wait(self, seconds):
         """One bounded native wait for an admitted check or paired decision response."""
@@ -175,9 +178,10 @@ class Adapter:
             end = time.monotonic() + seconds
             while time.monotonic() < end:
                 if Path(pending["response"]).exists():
-                    return self.resume()
+                    break
                 time.sleep(0.25)
-            return self.resume()
+            # Reconcile a decision or timeout without granting idle waiting producer authority.
+            return self.drive(self.status(resume=True))
         self.operations.append("native.wait")
         end = time.monotonic() + seconds
         next_heartbeat = time.monotonic() + 10

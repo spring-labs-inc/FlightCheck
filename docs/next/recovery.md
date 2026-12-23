@@ -52,6 +52,8 @@ On a normal stop, let the foreground helper exit and release its exact forward. 
 | Rendering | Browser DOM acknowledgment of the matching flight/revision and state. In the source fixture this is a headless browser observation. |
 | Foreground | Independently observed visible active native window/task or an explicit owner observation. Unknown when unavailable. |
 
+For a naturally expired publication, the current authorized engineering session can explicitly `resume` through the [source client](client.md#ordinary-engineering). The producer revalidates current source facts and refreshes an unchanged expired publication on the original route. An unchanged valid publication is reused, and idle waits, old sessions and read-only browser or recovery operations cannot supply the expired producer renewal.
+
 The existing renderer retains the last coherent view in memory and retries the original status URL. Transport loss suppresses current verdicts; recovery accepts only a compatible response for that flight. A producer's activity and expiry are never renewed by opening, polling, forwarding, reaching an endpoint or reading retained history. No periodic model activity is needed. An offline reload or new browser process cannot obtain a private worker snapshot without an available route; browser-side persistent history, opt-in startup, disablement and retention changes are reserved for Checkpoint C. A new material presentation or recovery UI requires D.
 
 ## Lifecycle and retained history

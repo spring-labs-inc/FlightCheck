@@ -73,7 +73,7 @@ Use the [#257 contract](../ssh-status-card-reliability.md#targets) for future ob
 
 ## Phase 4 producer integration
 
-The shared [client adapter](client.md#ordinary-engineering) publishes revision changes and native running check activity using the established producer credential. An unchanged decision request or idle status read does not refresh the lease. A local listener remains independently available; its publication, endpoint availability and exact rendered/foreground observations retain their existing distinctions. No renderer or visual-system change was made in Phase 4.
+The shared [client adapter](client.md#ordinary-engineering) publishes revision changes and native running check activity using the established producer credential. Explicit current engineering-session `resume` can renew an expired unchanged publication through the same verified producer operation. It retains the matching candidate, applicable qualification and meaningful activity timestamp. Passive lookup or idle waiting on an unchanged decision request and idle status reads leave the lease unchanged. A local listener remains independently available; its publication, endpoint availability and exact rendered/foreground observations retain their existing distinctions. No renderer or visual-system change was made in Phase 4.
 
 An owner-authorized Phase 4 session replacement retains the same flight route and producer credential. The old assignment is rejected under the controller lock even when it retains a producer credential. The replacement resumes publication on the same route; listener availability and coherent fallback remain independent of producer assignment. See [replacement recovery](authority-and-experience.md#replacement-session-recovery).
 
