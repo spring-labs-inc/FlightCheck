@@ -28,13 +28,14 @@ GENERATION = "FLIGHTCHECK_RUNTIME_GENERATION"
 LOCAL_LEDGER_BINDING = "runtime-resources.binding.json"
 
 
-def private_directory(path):
+def private_directory(path, *, create=True):
     path = Path(path)
     if not path.is_absolute() or path != path.resolve():
         raise ValueError("Runtime records require an exact absolute nonsymlink path")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
     metadata = path.stat()
-    if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077:
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077:
         raise ValueError("Runtime records require an owner-only directory")
     return path
 
@@ -105,7 +106,7 @@ def verify_external_ledger(ledger, *, observed=None, owner_root=None):
     ledger = Path(ledger)
     if not ledger.is_dir() or ledger.is_symlink():
         raise ValueError("Required external runtime ledger is unavailable")
-    ledger = private_directory(ledger)
+    ledger = private_directory(ledger, create=False)
     expected = os.environ.get(LEDGER_IDENTITY)
     if expected and owner_identity(ledger) != json.loads(expected):
         raise ValueError("Original external runtime ledger identity changed")
@@ -365,7 +366,7 @@ def external_generation_index(ledger, scope, *, required=False, initialize=False
         return None
     if not ledger.is_dir() or ledger.is_symlink():
         raise ValueError("Required external runtime ledger is unavailable")
-    private_directory(ledger)
+    private_directory(ledger, create=False)
     lock = marker.with_suffix(".lock")
     with generation_lock(lock, write=write):
         records = ledger_generation_records(ledger)
@@ -608,7 +609,7 @@ def entries(ledger):
     ledger = Path(ledger)
     if not ledger.exists():
         return []
-    private_directory(ledger)
+    private_directory(ledger, create=False)
     return sorted(ledger.glob("*.json"))
 
 

@@ -122,7 +122,7 @@ Handoffs carry check receipts and original output between stages. Fingerprints t
 | --- | --- | --- | --- |
 | `flightcheck-init` | Set up FlightCheck or review and change existing project settings. | `$flightcheck-init` | `/flightcheck-init` |
 | `flightcheck` | Start or resume a development flight through checks, review, and authorized delivery. | `$flightcheck` | `/flightcheck` |
-| `flightcheck-audit` | Inspect branches and worktrees and save private reports with recommendations. Read-only. | `$flightcheck-audit` | `/flightcheck-audit` |
+| `flightcheck-audit` | Inspect branches, worktrees, runtime and retained obligations in private reports with recommendations. Read-only. | `$flightcheck-audit` | `/flightcheck-audit` |
 | `flightcheck-card` | Reopen or recover an existing flight's status card. | `$flightcheck-card` | `/flightcheck-card` |
 | `flightcheck-benchmark` | Plan, run, and review benchmark trials. Available starting in 0.2.1. | `$flightcheck-benchmark` | `/flightcheck-benchmark` |
 

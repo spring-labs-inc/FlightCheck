@@ -834,8 +834,16 @@ and `report.json` in a fresh owner-only directory under standard temporary stora
 (`TMPDIR` when supplied). The files are owner-readable/writable only. Unsafe,
 missing or overlapping destinations fail without overwriting an existing target.
 Outputs stay outside audited current/historical checkouts, common Git,
-Registry/state and explicitly supplied inputs. Pure in-process `audit()` callers,
-including Settings, return the model without writing reports. No selected flight,
+Registry/state, recorded runtime/evidence roots and explicitly supplied inputs.
+The audit reads bounded original qualification plans before optional runtime
+observation so that registered scratch stays excluded even when the observer is
+unavailable. If qualification containment metadata is partial, including
+unavailable, malformed or unqualified explicit inputs that could conceal a
+retained scratch root, report parents inside separately located potential
+`fc-q-` scratch directories are also refused. A scratch-named ancestor containing the inspected Git clone alone does
+not establish a subject scratch root; exact recorded roots remain excluded.
+This destination restriction supplies no runtime ownership or cleanup authority.
+Pure in-process `audit()` callers, including Settings, return the model without writing reports. No selected flight,
 Registry creation or project installation is required merely to inspect a repository.
 
 `--registry` and `--repository` are optional. An explicit `--registry` overrides
@@ -891,6 +899,57 @@ physical identity is unavailable. Report their policy, actual outcome, retention
 reason, next action, responsibility and exact reservations. Keep missing identity
 and native coverage limits explicit; recommendations remain read-only.
 
+The additive `runtime` report uses the same selected Registry and lifecycle
+`runtime-inventory` observations for each matching flight. It reports locally
+observable card listeners, publisher/monitor generations, and connector supervisors
+and forwards. Registered generation identity and digest, recorded flight, kind,
+host, current observation and reason remain distinct from earlier verified absence
+or retained history. A process or endpoint observation alone proves neither
+creation-time ownership nor disposal eligibility. A legacy positive observation
+without verified generation ownership is an orphan candidate with ownership
+unverified. Missing or unavailable Registry, browser-machine, runtime, or history
+observations remain explicit gaps. No broad process census, remote browser probe,
+SSH connection or discovery of unrelated private directories is part of the audit.
+The audit does not replace a separately observed browser-machine inventory or prove
+that missing browser-side resources are absent. A same-path ledger identity
+discrepancy, including a reboot-related device change, remains unresolved until the
+existing owner-authorized reconciliation path verifies it.
+
+Recorded card snapshots and runtime/history artifacts remain useful after their
+listeners stop or the worker checkout disappears. The report surfaces retained
+metadata with its original evidence basis and recovery obligation, including the
+recorded candidate, stages, review policy, verdict and observation clocks when
+available. A shared card location across active and closed flights requires
+independent ownership evidence before attributing its snapshot to either flight.
+Independently bound reconciliation receipts remain reportable. The audit does
+not renew an old card's progress, restore a listener or reopen the flight. Existing
+Registry retention and cleanup decisions remain authoritative in their scoped
+lifecycle operations.
+
+The audit observes bounded qualification runtime plans in the recorded flight
+evidence directory, including its direct `runtime-plan.json` or the existing
+`check-*/reports/runtime-plan.json` or `collect-*/runtime-plan.json` layout.
+An explicitly authorized `--known-context` may also name an original
+`runtime-plan.json` or retained `runtime-cleanup.json` / `runtime-recovery-*.json`
+receipt. Existing owner decisions and dependency documents retain their
+qualification by validated content regardless of these filenames. An explicit
+native file selects that exact input. Sibling plans or receipts require their
+own authorized input or a recorded flight evidence root. Missing inputs remain
+explicit gaps. Historical resource details come from retained bytes, and an
+unresolved record pathname supplies no current generation identity. Preview
+requires unambiguous original flight and filesystem identities; a replaced
+scratch or symlinked/replaced shard prevents dispatch. Supported absent-scratch
+observations retain their original limits. The report identifies the exact
+recorded attempt, checkout/host identity, scratch existence, retained cleanup
+history and unresolved blockers. When the trusted source qualification helper is available, the audit uses
+its read-only runtime preview. Installed or copied helpers without that source
+producer retain metadata and report unavailable current preview. A missing plan,
+ledger or scratch does not prove completed teardown. Conflicting identities remain
+unverified. The responsible flight/qualification owner can use the existing
+`tools/qualify.py --runtime-preview REPORTS` and separately authorized recovery
+operation described above. The audit neither executes recovery nor converts an
+interrupted qualification into a passing check.
+
 The report separates conservative classification from enriched recommendation,
 confidence, present eligibility and authorization. Missing issue/Registry links
 alone need not prevent a conditional delivered retirement recommendation with
@@ -905,8 +964,9 @@ before a batch that would lose the last observed anchors. The audit creates none
 
 Audit is strictly read-only: no fetch, even without prune; no prune, delete,
 archive, checkout switch, commit, stash, configured-check execution or client-state
-write, owner amendment, manual reconciliation, execution release or Registry
-mutation. Its sole write allowance is the fresh private report output above.
+write, process termination, runtime stop or ledger reconciliation, scratch disposal,
+owner amendment, manual reconciliation, execution release or Registry mutation.
+Its sole write allowance is the fresh private report output above.
 It cannot silently transition into maintenance execution. Use bounded
 read commands with optional locks and filesystem monitoring
 disabled. Unsafe/custom remote helpers, unavailable authorization or policy,

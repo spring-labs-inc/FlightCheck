@@ -110,6 +110,8 @@ class RepositoryAuditTests(LifecycleCases, unittest.TestCase):
                 self.assert_report(report)
                 self.assertEqual(self.snapshot(), before, route)
                 self.assertFalse(self.registry.directory.exists(), "Read-only audit must not create ownership storage")
+                self.assertEqual(report["runtime"]["flights"], [])
+                self.assertIn("registry", json.dumps(report["runtime"]["evidence_gaps"]).lower())
                 self.assertFalse(marker.exists(), "Recorded project commands remain data during audit")
                 self.assertNotIn("PRIVATE_CONFIG_CONTENT_SENTINEL_81", json.dumps(report))
                 row = self.artifact(report, "worktree", path=self.source)
@@ -1109,7 +1111,20 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
         with self.world():
             audit = self.feature('repository_audit')
             parent = self.area / 'private-report-parent'; parent.mkdir(mode=0o700)
+            # Use the real subprocess inventory and renderer with a bound
+            # historical generation that requires no process or port probe.
+            runtime = self.life._runtime_module()
+            task = self.registry.get('fixture')['card']
+            owner = self.registry.directory.parent / 'tasks' / task
+            owner.mkdir(mode=0o700, parents=True)
+            external = (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY,
+                        runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION)
+            with patch.dict(os.environ, {key: value for key, value in os.environ.items() if key not in external}, clear=True):
+                abandoned = runtime.Launch('monitor', task, owner)
+                abandoned.abandoned(None)
+            before = self.snapshot([owner, self.registry.directory])
             code, report = self.cli(audit, parent)
+            self.assertEqual(self.snapshot([owner, self.registry.directory]), before)
             self.assertEqual(code, 0, report)
             paths = report['report_files']
             human, machine = Path(paths['html']), Path(paths['json'])
@@ -1118,7 +1133,13 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual(saved['artifacts'], report['artifacts'])
             self.assertEqual(saved['recommendations'], report['recommendations'])
             self.assertEqual(saved['actions'], report['actions'])
+            self.assertEqual(saved['runtime'], report['runtime'])
+            flight, = [row for row in saved['runtime']['flights'] if row['flight'] == 'fixture']
+            generation, = [row for row in flight['resources'] if row.get('generation') == abandoned.generation]
+            self.assertEqual(generation['state'], 'absent')
+            self.assertIs(generation['cleanup_authorized'], False)
             text = human.read_text()
+            self.assertIn(abandoned.generation, text)
             from html.parser import HTMLParser
             class Rows(HTMLParser):
                 ids = []
@@ -1300,3 +1321,1141 @@ class ActionableAuditTests(DeferredDispositionCases, unittest.TestCase):
             self.assertEqual([x for x in cold['operations'] if Path(x['path']) == self.root
                               or self.root in Path(x['path']).parents], [], cold['operations'])
             self.assertNotIn('report_files', result)
+
+
+class RuntimeAuditTests(LifecycleCases, unittest.TestCase):
+    """Exercise the actual inventory and preview with isolated generation records.
+
+    Native process and endpoint observations are synthetic. These fixtures do
+    not start listeners, inspect host processes, dispatch cleanup or change a
+    live Registry or card.
+    """
+
+    def identity(self, pid, *, command='fixture runtime PRIVATE_PROCESS_COMMAND_250'):
+        return {'pid': pid, 'uid': os.geteuid(), 'started': 'Mon Jan  1 00:00:00 2024',
+                'command': command}
+
+    @contextlib.contextmanager
+    def runtime_fixture(self, audit):
+        runtime = self.life._runtime_module()
+        external = (runtime.SCOPE, runtime.LEDGER, runtime.LEDGER_IDENTITY,
+                    runtime.EXTERNAL_BINDING_REQUIRED, runtime.GENERATION)
+        environment = {key: value for key, value in os.environ.items() if key not in external}
+        with patch.dict(os.environ, environment, clear=True), \
+             patch.object(self.life, '_runtime_module', return_value=runtime), \
+             patch.object(audit, '_runtime_inventory', side_effect=lambda reader, root, registry, flight:
+                          self.life.runtime_inventory(root, self.registry, flight)):
+            yield runtime
+
+    def runtime_generation(self, runtime, owner, kind, task, pid, *, checkout=None, port=None):
+        owner.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with patch.object(runtime, 'process_identity', return_value=self.identity(pid)):
+            return runtime.Runtime(kind, task, owner, checkout=checkout, port=port)
+
+    def runtime_flight(self, report, flight='fixture'):
+        rows = [row for row in report['runtime']['flights'] if row['flight'] == flight]
+        self.assertEqual(len(rows), 1, rows)
+        return rows[0]
+
+    def assert_runtime_readonly(self, audit, runtime, paths, observations, endpoint, *, registry=None, known_context=None):
+        before = self.snapshot(paths)
+        with patch.object(runtime, 'process_identity', side_effect=observations), \
+             patch.object(runtime, 'endpoint_open', side_effect=endpoint), \
+             patch.object(runtime, 'write_record', side_effect=AssertionError('audit attempted a runtime write')), \
+             patch.object(Path, 'mkdir', side_effect=AssertionError('audit attempted to create a directory')), \
+             patch.object(os, 'kill', side_effect=AssertionError('audit attempted a process signal')), \
+             patch.object(self.associations.Registry, 'save', side_effect=AssertionError('audit attempted Registry write')), \
+             patch.dict(os.environ, FC_AUDIT_READONLY='1'):
+            report = audit.audit(self.root, registry or self.registry, 'fixture/repo', policy=self.policy, remote=False,
+                                 known_context=known_context)
+        self.assertEqual(self.snapshot(paths), before)
+        self.assertIs(report['cleanup_authorized'], False)
+        self.assertIs(report['runtime']['cleanup_authorized'], False)
+        self.assertNotIn('PRIVATE_PROCESS_COMMAND_250', json.dumps(report))
+        return report
+
+    def test_invalid_recorded_card_cannot_select_runtime_or_history_paths(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            record = self.registry.get('fixture')
+            record['card'] = '../../outside-card'
+            self.registry.save(record, expected_revision=self.registry.read()['revision'])
+            with patch.object(audit, '_runtime_inventory', side_effect=AssertionError('invalid card selected runtime inventory')), \
+                 patch.object(audit, '_card_history', side_effect=AssertionError('invalid card selected history')):
+                report = audit.audit(self.root, self.registry, 'fixture/repo', policy=self.policy, remote=False)
+            flight = self.runtime_flight(report)
+            self.assertEqual(flight['resources'], [])
+            self.assertEqual(flight['card_history'], [])
+            self.assertTrue(any('card path identity unavailable or invalid' in gap for gap in flight['evidence_gaps']))
+            self.assertIs(flight['cleanup_authorized'], False)
+
+    def test_runtime_generations_history_and_unverified_candidates(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                flight = self.registry.get('fixture')
+                task = flight['card']
+                owner = self.registry.directory.parent / 'tasks' / task
+                running = self.runtime_generation(runtime, owner, 'listener', task, 19001,
+                                                  checkout=self.source, port=59001)
+                absent = self.runtime_generation(runtime, owner, 'monitor', task, 19002, checkout=self.source)
+                historical = self.runtime_generation(runtime, owner, 'monitor', task, 19003, checkout=self.source)
+                runtime.write_record(historical.path.with_suffix('.outcome'),
+                                     {'record_sha256': runtime.digest(historical.record), 'state': 'verified_absent'})
+                conflict = self.runtime_generation(runtime, owner, 'monitor', task, 19004, checkout=self.source)
+                unavailable = self.runtime_generation(runtime, owner, 'monitor', task, 19005, checkout=self.source)
+                runtime.write_record(owner / 'endpoint.json', {'pid': 19006, 'port': 59006})
+                runtime.write_record(owner / 'monitor.json', {'pid': 19010})
+                runtime.write_record(owner / 'status.json', {'task': task, 'candidate': self.head,
+                                     'freshness': {'published_at': '2026-01-01T00:00:00Z', 'revision': 7},
+                                     'history': [{'summary': 'PRIVATE_CARD_HISTORY_250'}]})
+                connector = Path(os.environ['FLIGHTCHECK_STATE_DIR']) / 'connections' / 'fixture-connection'
+                supervisor = self.runtime_generation(runtime, connector, 'supervisor', task, 19007, checkout=self.source)
+                forward = self.runtime_generation(runtime, connector, 'forward', task, 19008,
+                                                  checkout=self.source, port=59008)
+                runtime.write_record(connector / 'connection.json', {'task': task, 'supervisor_pid': 19007,
+                    'pid': 19008, 'local_port': 59008,
+                    'confirmation': {'context': {'repository': flight['repository']['git_common_dir'],
+                                                 'host': flight['checkout']['execution_host']}}})
+
+                neighbor_path = self.worktree(self.area / 'neighbor', 'neighbor-runtime')
+                neighbor = self.record(neighbor_path, flight='neighbor')
+                neighbor.update(issues=[82], pull_requests=[])
+                self.registry.save(neighbor, expected_revision=self.registry.read()['revision'])
+                neighbor_owner = self.registry.directory.parent / 'tasks' / neighbor['card']
+                neighbor_resource = self.runtime_generation(runtime, neighbor_owner, 'monitor', neighbor['card'],
+                                                            19009, checkout=neighbor_path)
+
+                # Retain a genuine fixture #253 reconciliation receipt for a
+                # closed flight whose prior checkout no longer exists.
+                retired = self.record(self.source, flight='retired-history')
+                retired.update(issues=[83], pull_requests=[], lifecycle={'state': 'closed', 'disposition': 'Retained fixture history'})
+                retired['checkout'].update(path=str(self.area / 'old-checkout'), branch='retired-topic', commit=self.head)
+                self.registry.save(retired, expected_revision=self.registry.read()['revision'])
+                retired_owner = self.registry.directory.parent / 'tasks' / retired['card']
+                retired_owner.mkdir(mode=0o700, parents=True)
+                launch = runtime.Launch('monitor', retired['card'], retired_owner)
+                launch.abandoned(None)
+                retired_binding_path = retired_owner / runtime.LOCAL_LEDGER_BINDING
+                previous_binding = runtime.read_record(retired_binding_path)
+                previous_binding['owner_identity']['device'] += 1
+                previous_binding['ledger_identity']['device'] += 1
+                runtime.write_record(retired_binding_path, previous_binding)
+                decision = {'schema': 1, 'authority': 'owner', 'reference': 'Fixture historical reconciliation approval',
+                            'flight': retired['flight'], 'repository': retired['repository'], 'candidate': self.head,
+                            'owner': str(retired_owner), 'original_binding_sha256': runtime.digest(previous_binding),
+                            'observed_identity': runtime.local_ledger_identity(retired_owner, retired_owner / 'runtime-resources')}
+                reconciliation = runtime.reconcile_local_ledger(retired_owner, decision, task=retired['card'],
+                                                                checkouts={retired['checkout']['path']})
+                retired_stages = {'Plan': 'completed', 'Interactive UI Approval': 'skipped', 'Implement': 'completed',
+                                  'Cheap Tests': 'completed', 'Independent Code Review': 'skipped',
+                                  'Authoritative Gates': 'completed', 'Skeptical Evidence Review': 'skipped',
+                                  'Final Verdict': 'completed', 'PR & Merge': 'completed'}
+                retired_policy = {'code_review': True, 'detailed_evidence': False, 'evidence_review': False}
+                runtime.write_record(retired_owner / 'status.json', {'task': retired['card'], 'candidate': self.head,
+                    'freshness': {'published_at': '2026-01-01T00:00:00Z', 'revision': 7}, 'history': [],
+                    'workflow_version': 'ui-after-plan-v1', 'stages': retired_stages, 'review_policy': retired_policy,
+                    'verdict': 'APPROVE', 'verdict_candidate': self.head})
+
+                observations = {19001: running.record['process'], 19002: None,
+                                19003: self.identity(19003, command='replacement fixture'),
+                                19004: self.identity(19004, command='different fixture process'),
+                                19006: self.identity(19006), 19007: supervisor.record['process'],
+                                19008: forward.record['process'], 19009: neighbor_resource.record['process']}
+                calls = []
+                def observe(pid):
+                    calls.append(pid)
+                    if pid in (19005, 19010):
+                        raise OSError('fixture process observation unavailable')
+                    self.assertIn(pid, observations, 'audit queried a process outside the fixture inventory')
+                    return observations[pid]
+
+                paths = [self.root, self.source, neighbor_path, self.remote, self.registry.directory,
+                         owner, neighbor_owner, retired_owner, connector, self.area / 'evidence']
+                report = self.assert_runtime_readonly(audit, runtime, paths, observe, lambda port: port == 59006)
+                selected = self.runtime_flight(report)
+                rows = {row['record']: row for row in selected['resources'] if row.get('record')}
+                for item, expected in ((running, 'running'), (absent, 'absent'), (historical, 'absent'),
+                                       (conflict, 'unresolved'), (unavailable, 'unresolved'),
+                                       (supervisor, 'running'), (forward, 'running')):
+                    with self.subTest(generation=item.record['id'], expected=expected):
+                        row = rows[str(item.path)]
+                        self.assertEqual(row['state'], expected, row)
+                        self.assertIs(row['cleanup_authorized'], False)
+                        self.assertTrue(row['cleanup_eligibility'])
+                        self.assertTrue(row['next_action'])
+                        if expected in ('running', 'absent'):
+                            self.assertEqual(row['kind'], item.record['kind'])
+                            self.assertEqual(row['host'], item.record['host'])
+                            self.assertEqual(row['generation'], item.record['id'])
+                            self.assertEqual(row['generation_sha256'], runtime.digest(item.record))
+                            self.assertEqual(row['ownership'], 'verified')
+                self.assertIn('recorded generation previously verified absent',
+                              rows[str(historical.path)]['reason'].lower())
+                self.assertEqual(rows[str(historical.path)]['observation'], 'historical')
+                self.assertEqual(rows[str(historical.path)]['observed_existence'], 'unknown')
+                self.assertEqual(rows[str(absent.path)]['observed_existence'], 'absent')
+                self.assertNotIn(19003, calls, 'historical absence must remain prior evidence, not a new process observation')
+                legacy, = [row for row in selected['resources'] if row.get('record') == str(owner / 'endpoint.json')]
+                self.assertTrue(legacy['orphan_candidate'], legacy)
+                self.assertEqual(legacy['ownership'], 'unverified')
+                self.assertIs(legacy['cleanup_authorized'], False)
+                unknown, = [row for row in selected['resources'] if row.get('record') == str(owner / 'monitor.json')]
+                self.assertEqual(unknown['ownership'], 'unverified')
+                self.assertFalse(unknown['orphan_candidate'], unknown)
+                self.assertEqual(unknown['observed_existence'], 'unknown')
+                self.assertIn('unavailable', unknown['reason'].lower())
+                neighbor_rows = self.runtime_flight(report, 'neighbor')['resources']
+                self.assertIn(neighbor_resource.record['id'], [row.get('generation') for row in neighbor_rows])
+                self.assertNotIn(str(neighbor_resource.path), rows)
+                historical_flight = self.runtime_flight(report, retired['flight'])
+                receipt, = [item for history in historical_flight['card_history']
+                            for item in history.get('reconciliation_history', [])
+                            if item.get('path') == reconciliation['history']]
+                self.assertEqual(receipt['state'], 'recorded')
+                self.assertEqual(receipt['observation'], 'historical')
+                self.assertEqual(receipt['original_binding_sha256'], reconciliation['original_binding_sha256'])
+                saved_card, = [row for row in historical_flight['card_history'] if row.get('candidate') == self.head]
+                self.assertIn('retained', saved_card['observation'])
+                self.assertEqual(saved_card['recorded_verdict'], 'APPROVE')
+                self.assertEqual(saved_card['verdict_candidate'], self.head)
+                self.assertEqual(saved_card['workflow_version'], 'ui-after-plan-v1')
+                self.assertEqual(saved_card['stages'], retired_stages)
+                self.assertEqual(saved_card['review_policy'], retired_policy)
+                retained_launch, = [row for row in historical_flight['resources'] if row.get('generation') == launch.generation]
+                self.assertEqual(retained_launch['state'], 'absent')
+                self.assertIs(retained_launch['cleanup_authorized'], False)
+                history = [row for row in selected['card_history'] if row.get('candidate') == self.head]
+                self.assertEqual(len(history), 1, selected['card_history'])
+                self.assertIn('2026-01-01T00:00:00Z', json.dumps(history[0]))
+                self.assertNotIn('PRIVATE_CARD_HISTORY_250', json.dumps(report))
+                self.assertIn('browser', json.dumps(report['runtime']['evidence_gaps']).lower())
+                self.assertIn(str(running.path), audit.render_html(report))
+
+                # The original indexed directory survives a reboot-like device
+                # discrepancy. Audit must surface the unresolved lease, never
+                # renew it, report an exact active generation, or stop a PID.
+                binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+                old = runtime.read_record(binding_path)
+                old['owner_identity']['device'] += 1
+                old['ledger_identity']['device'] += 1
+                runtime.write_record(binding_path, old)
+                report = self.assert_runtime_readonly(audit, runtime, paths, observe, lambda port: port == 59006)
+                selected = self.runtime_flight(report)
+                ledger = next(row for row in selected['resources'] if row.get('record') == str(binding_path))
+                self.assertEqual(ledger['state'], 'unresolved')
+                self.assertIn('identity', ledger['reason'].lower())
+                reboot, = [row['ledger_binding'] for row in selected['card_history']
+                           if row.get('path') == str(owner)]
+                self.assertTrue(reboot['device_only_change_observed'], reboot)
+                self.assertNotIn(running.record['id'], [row.get('generation') for row in selected['resources']
+                    if row['state'] == 'running'])
+                self.assertEqual(runtime.read_record(binding_path), old)
+
+    def test_runtime_qualification_preview_preserves_interrupted_attempts(self):
+        import importlib.util
+        from lifecycle_cases import PRODUCT
+
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime, patch.object(sys, 'path', [str(PRODUCT / 'tools'), *sys.path]):
+                spec = importlib.util.spec_from_file_location('audit_fixture_qualify', PRODUCT / 'tools/qualify.py')
+                qualification = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(qualification)
+                qualification.runtime_resources = runtime
+                evidence = Path(self.registry.get('fixture')['configuration']['values']['evidence_dir'])
+                evidence.mkdir(mode=0o700, exist_ok=True)
+                inputs = {'candidate': self.head, 'policy': qualification.POLICY}
+                controller = self.identity(19100)
+                interrupted = self.identity(19101)
+
+                def prepare(attempt):
+                    scratch = self.area / ('fc-q-' + attempt)
+                    scratch.mkdir(mode=0o700)
+                    output = evidence / ('check-' + attempt) / 'reports'
+                    output.mkdir(mode=0o700, parents=True)
+                    plan = qualification.RuntimePlan(self.source, output, scratch, attempt, inputs, controller)
+                    for name in ('c', '1', '2'):
+                        scope = scratch / name
+                        scope.mkdir(mode=0o700)
+                        plan.prepared(scope)
+                    return scratch, output, plan
+
+                scratch, output, plan = prepare('interrupted')
+                plan.data['workers']['1'] = {'state': 'running', 'process': interrupted}
+                plan.save()
+                ledger = output / 'runtime-resources' / '1'
+                env = {runtime.SCOPE: str(scratch / '1'), runtime.LEDGER: str(ledger),
+                       runtime.LEDGER_IDENTITY: json.dumps(runtime.owner_identity(ledger)),
+                       runtime.EXTERNAL_BINDING_REQUIRED: str(ledger)}
+                with patch.dict(os.environ, env):
+                    stopped = self.runtime_generation(runtime, scratch / '1' / 'card-owner', 'monitor',
+                                                      'qualification-fixture', 19102, checkout=self.source)
+                runtime.write_record(stopped.path.with_suffix('.outcome'),
+                                     {'record_sha256': runtime.digest(stopped.record), 'state': 'verified_absent'})
+                qualification.write_json(output / 'runtime-cleanup.json', {'schema': 1, 'attempt': 'interrupted',
+                    'scratch': str(scratch), 'scopes': [{'scope': str(scratch / '1'), 'resources': [
+                        {'resource': stopped.record, 'state': 'stopped', 'reason': 'Verified fixture stop'}]}],
+                    'local_scopes': [], 'workers': [], 'clean': False,
+                    'blockers': ['Native worker identity unavailable: 1'], 'scratch_disposition': 'retained'})
+                missing, missing_reports, _ = prepare('missing')
+                import shutil
+                shutil.rmtree(missing)
+                # The original private ledger is missing independently of its
+                # recorded plan. A failed preview cannot invent a clean retry.
+                shutil.rmtree(missing_reports / 'runtime-resources' / '1')
+                foreign, foreign_reports, foreign_plan = prepare('foreign-host')
+                foreign_plan.data['host'] = 'unobserved-browser-machine-250'
+                foreign_plan.save()
+                unowned, unowned_reports, unowned_plan = prepare('unowned-checkout')
+                unowned_plan.data['checkout'] = str(self.root)
+                unowned_plan.save()
+                paths = [self.root, self.source, self.remote, self.registry.directory, evidence, scratch, missing, foreign, unowned]
+
+                def observe(pid):
+                    self.assertIn(pid, (19100, 19101), 'preview queried a process outside the fixture inventory')
+                    return interrupted if pid == 19101 else None
+
+                previews = []
+                def preview(reader, root, reports, *identity):
+                    previews.append(Path(reports))
+                    return qualification.runtime_recovery(root, Path(reports))
+
+                with patch.object(audit, '_qualification_preview', side_effect=preview):
+                    report = self.assert_runtime_readonly(audit, runtime, paths, observe, lambda port: False)
+                selected = self.runtime_flight(report)
+                attempts = {row.get('attempt'): row for row in selected['qualification']}
+                retained = attempts['interrupted']
+                self.assertEqual(retained['scratch'], str(scratch))
+                self.assertIs(retained['cleanup_authorized'], False)
+                self.assertTrue(retained['cleanup_eligibility'])
+                self.assertIn('Native worker remains live', json.dumps(retained))
+                self.assertIn('Native worker identity unavailable', json.dumps(retained['cleanup_history']))
+                self.assertIn('stopped', json.dumps(retained['cleanup_history']).lower())
+                self.assertIn(stopped.record['id'], json.dumps(retained))
+                self.assertTrue(retained['next_action'])
+                missing_row = attempts['missing']
+                self.assertIn('absent', json.dumps(missing_row).lower())
+                self.assertIn('ledger', json.dumps(missing_row).lower())
+                self.assertIs(missing_row['cleanup_authorized'], False)
+                foreign_row = attempts['foreign-host']
+                self.assertIn('unavailable', json.dumps(foreign_row).lower())
+                self.assertIs(foreign_row['cleanup_authorized'], False)
+                self.assertEqual(foreign_row['scratch_state'], 'unknown')
+                orphan = attempts['unowned-checkout']
+                self.assertIn('unverified', json.dumps(orphan).lower())
+                self.assertIn('checkout', json.dumps(orphan).lower())
+                self.assertIs(orphan['cleanup_authorized'], False)
+                self.assertEqual(orphan['ownership'], 'unverified')
+                self.assertTrue(orphan['orphan_candidate'])
+                self.assertNotIn(unowned_reports, previews)
+                self.assertIn(str(scratch), report['excluded_output_roots'])
+                before = self.snapshot(paths)
+                with patch.dict(os.environ, TMPDIR=str(scratch)):
+                    with self.assertRaises(audit.AuditUnavailable):
+                        audit.save_reports(report)
+                self.assertEqual(self.snapshot(paths), before)
+
+                # An installed/copy route may lack the trusted native preview.
+                # Preserve the retained plan and cleanup history as evidence,
+                # without reporting verified current disposition.
+                with patch.object(audit, '_qualification_preview',
+                                  side_effect=audit.AuditUnavailable('Trusted qualification preview unavailable')):
+                    offline = self.assert_runtime_readonly(audit, runtime, paths, observe, lambda port: False)
+                retained, = [row for row in self.runtime_flight(offline)['qualification']
+                             if row.get('attempt') == 'interrupted']
+                self.assertIn('unavailable', json.dumps(retained).lower())
+                self.assertIn('Native worker identity unavailable', json.dumps(retained['cleanup_history']))
+                self.assertIs(retained['cleanup_authorized'], False)
+
+                # Explicit native metadata remains reportable when the Registry
+                # does not exist. It supplies no owner or proof of safe disposal.
+                receipt_scratch = self.area / 'fc-q-receipt-only'
+                receipt_scratch.mkdir(mode=0o700)
+                receipt_dir = self.area / 'retained-receipt'
+                receipt_dir.mkdir(mode=0o700)
+                receipt_path = receipt_dir / 'runtime-cleanup.json'
+                qualification.write_json(receipt_path, {'schema': 1, 'attempt': 'receipt-only',
+                    'scratch': str(receipt_scratch), 'scopes': [], 'local_scopes': [], 'workers': [],
+                    'clean': False, 'blockers': ['Required runtime ledger unavailable: 1'],
+                    'scratch_disposition': 'retained'})
+                absent_registry = self.associations.Registry(self.area / 'missing-runtime-registry')
+                explicit_inputs = [unowned_reports / 'runtime-plan.json', receipt_path]
+                with patch.object(audit, '_qualification_preview', side_effect=AssertionError('unowned preview dispatched')):
+                    explicit = self.assert_runtime_readonly(audit, runtime,
+                        [*paths, receipt_scratch, receipt_dir, absent_registry.directory], observe, lambda port: False,
+                        registry=absent_registry, known_context=explicit_inputs)
+                self.assertEqual(explicit['runtime']['flights'], [])
+                candidates = explicit['runtime']['explicit_qualification']
+                self.assertEqual(len(candidates), 2, candidates)
+                for row in candidates:
+                    self.assertEqual(row['ownership'], 'unverified')
+                    self.assertIs(row['cleanup_authorized'], False)
+                plan_row = next(row for row in candidates if row.get('attempt') == 'unowned-checkout')
+                self.assertTrue(plan_row['orphan_candidate'], plan_row)
+                receipt_row = next(row for row in candidates if row.get('scratch') == str(receipt_scratch))
+                self.assertIn(str(receipt_path), json.dumps(receipt_row['cleanup_history']))
+                self.assertIn(str(receipt_scratch), explicit['excluded_output_roots'])
+                self.assertFalse(absent_registry.directory.exists())
+
+    @contextlib.contextmanager
+    def qualification_fixture(self, runtime):
+        import importlib.util
+        from lifecycle_cases import PRODUCT
+        with patch.object(sys, 'path', [str(PRODUCT / 'tools'), *sys.path]):
+            spec = importlib.util.spec_from_file_location('audit_repair_qualify', PRODUCT / 'tools/qualify.py')
+            qualification = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(qualification)
+            qualification.runtime_resources = runtime
+            yield qualification
+
+    def prepare_runtime_plan(self, qualification, attempt, *, output=None):
+        scratch = self.area / ('fc-q-' + attempt)
+        scratch.mkdir(mode=0o700)
+        if output is None:
+            evidence = Path(self.registry.get('fixture')['configuration']['values']['evidence_dir'])
+            output = evidence / ('check-' + attempt) / 'reports'
+        output.mkdir(mode=0o700, parents=True)
+        plan = qualification.RuntimePlan(self.source, output, scratch, attempt,
+            {'candidate': self.head, 'policy': qualification.POLICY}, self.identity(19200))
+        for name in ('c', '1', '2'):
+            scope = scratch / name
+            scope.mkdir(mode=0o700)
+            plan.prepared(scope)
+        return scratch, output, plan
+
+    def qualification_receipt(self, attempt, scratch, *, resources=(), workers=()):
+        return {'schema': 1, 'attempt': attempt, 'scratch': str(scratch),
+                'scopes': [{'scope': str(scratch / '1'), 'resources': list(resources)}],
+                'local_scopes': [], 'workers': list(workers), 'clean': False,
+                'blockers': ['Required runtime ledger unavailable: 1'], 'scratch_disposition': 'retained'}
+
+    @contextlib.contextmanager
+    def metadata_open_observations(self):
+        """Track actual descriptor-relative opens through the existing loaders."""
+        original = os.open
+        opened, descriptors = [], {}
+        def observe(path, flags, mode=0o777, *, dir_fd=None):
+            exact = Path(os.fsdecode(path))
+            if not exact.is_absolute() and dir_fd in descriptors:
+                exact = descriptors[dir_fd] / exact
+            opened.append(exact)
+            fd = original(path, flags, mode, dir_fd=dir_fd)
+            descriptors[fd] = exact
+            return fd
+        with patch.object(os, 'open', side_effect=observe):
+            yield opened
+
+    def test_malformed_card_receipt_preserves_independent_qualification(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime, self.qualification_fixture(runtime) as qualification:
+                flight = self.registry.get('fixture')
+                owner = self.registry.directory.parent / 'tasks' / flight['card']
+                owner.mkdir(mode=0o700, parents=True)
+                launch = runtime.Launch('monitor', flight['card'], owner)
+                launch.abandoned(None)
+                binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+                original = runtime.read_record(binding_path)
+                original['owner_identity']['device'] += 1
+                original['ledger_identity']['device'] += 1
+                runtime.write_record(binding_path, original)
+                decision = {'schema': 1, 'authority': 'owner', 'reference': 'Fixture original reconciliation',
+                            'flight': flight['flight'], 'repository': flight['repository'], 'candidate': self.head,
+                            'owner': str(owner), 'original_binding_sha256': runtime.digest(original),
+                            'observed_identity': runtime.local_ledger_identity(owner, owner / 'runtime-resources')}
+                receipt = runtime.reconcile_local_ledger(owner, decision, task=flight['card'], checkouts={str(self.source)})
+                damaged = Path(receipt['history'])
+                retained = runtime.read_record(damaged)
+                retained['decision'] = None
+                runtime.write_record(damaged, retained)
+                runtime.write_record(owner / 'status.json', {'task': flight['card'], 'candidate': self.head,
+                    'freshness': {'published_at': '2026-01-01T00:00:00Z'}, 'verdict': 'Pending'})
+                scratch, reports, plan = self.prepare_runtime_plan(qualification, 'card-partial')
+                (scratch / 'retained-fixture-data').write_text('Preserve independent qualification scratch')
+                saved = reports / 'runtime-cleanup.json'
+                qualification.write_json(saved, self.qualification_receipt('card-partial', scratch))
+                paths = [self.root, self.source, self.remote, self.registry.directory, owner, reports, scratch]
+                def observe(pid):
+                    self.assertEqual(pid, 19200, 'Unexpected process outside the recorded qualification plan')
+                    return None
+                with patch.object(audit, '_qualification_preview', side_effect=lambda reader, root, path, *identity:
+                                  qualification.runtime_recovery(root, Path(path))):
+                    report = self.assert_runtime_readonly(audit, runtime, paths, observe, lambda port: False)
+                before = self.snapshot(paths)
+                attempted = []
+                original_open = os.open
+                def deny_directory(path, *args, **kwargs):
+                    attempted.append(('mkdir', path))
+                    self.fail('Audit attempted report directory creation inside retained scratch')
+                def guard_open(path, flags, mode=0o777, *, dir_fd=None):
+                    if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                        attempted.append(('write-open', path))
+                        self.fail('Audit attempted report file creation inside retained scratch')
+                    return original_open(path, flags, mode, dir_fd=dir_fd)
+                with patch.dict(os.environ, TMPDIR=str(scratch)), \
+                     patch.object(os, 'mkdir', side_effect=deny_directory), \
+                     patch.object(os, 'open', side_effect=guard_open):
+                    with self.assertRaises(audit.AuditUnavailable):
+                        audit.save_reports(report)
+                self.assertEqual(attempted, [])
+                self.assertEqual(self.snapshot(paths), before)
+                self.assertIn(str(scratch), report['excluded_output_roots'])
+                selected = self.runtime_flight(report)
+                saved_card, = [row for row in selected['card_history'] if row.get('path') == str(owner)]
+                self.assertEqual(saved_card['state'], 'recorded')
+                self.assertEqual(saved_card['candidate'], self.head)
+                history, = [row for row in saved_card['reconciliation_history'] if row.get('path') == str(damaged)]
+                self.assertEqual(history['state'], 'unresolved')
+                self.assertTrue(history['reason'])
+                self.assertIn(str(damaged), json.dumps(selected['evidence_gaps']))
+                attempt, = [row for row in selected['qualification'] if row.get('plan') == str(plan.path)]
+                self.assertEqual(attempt['scratch_state'], 'present')
+                self.assertIs(attempt['scratch_identity_match'], True)
+                self.assertEqual(attempt['preview']['state'], 'observed')
+                self.assertTrue(attempt['next_action'])
+                self.assertIs(attempt['cleanup_authorized'], False)
+                cleanup, = [row for row in attempt['cleanup_history'] if row.get('path') == str(saved)]
+                self.assertIs(cleanup['recorded_clean'], False)
+
+    def test_automatic_cleanup_history_requires_complete_outcome(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime, self.qualification_fixture(runtime) as qualification:
+                scratch, reports, _ = self.prepare_runtime_plan(qualification, 'automatic-outcome')
+                valid = reports / 'runtime-cleanup.json'
+                incomplete = reports / 'runtime-recovery-incomplete.json'
+                malformed = reports / 'runtime-recovery-malformed.json'
+                missing_collection = reports / 'runtime-recovery-missing-workers.json'
+                original = self.qualification_receipt('automatic-outcome', scratch,
+                    workers=[{'scope': '1', 'state': 'terminal', 'record': {'exit_code': 17}}])
+                qualification.write_json(valid, original)
+                qualification.write_json(incomplete, {'schema': 1, 'attempt': 'automatic-outcome', 'scratch': str(scratch)})
+                qualification.write_json(malformed, dict(original, clean='false'))
+                partial = dict(original)
+                partial.pop('workers')
+                qualification.write_json(missing_collection, partial)
+                def observe(pid):
+                    self.assertEqual(pid, 19200, 'Unexpected process outside the recorded qualification plan')
+                    return None
+                with patch.object(audit, '_qualification_preview', side_effect=lambda reader, root, path, *identity:
+                                  qualification.runtime_recovery(root, Path(path))):
+                    report = self.assert_runtime_readonly(audit, runtime,
+                        [self.root, self.source, self.remote, self.registry.directory, reports, scratch], observe, lambda port: False)
+                selected = self.runtime_flight(report)
+                attempt, = [row for row in selected['qualification'] if row.get('attempt') == 'automatic-outcome']
+                self.assertEqual(attempt['preview']['state'], 'observed')
+                self.assertEqual(attempt['scratch_state'], 'present')
+                self.assertTrue(attempt['next_action'])
+                self.assertIs(attempt['cleanup_authorized'], False)
+                history = {row['path']: row for row in attempt['cleanup_history']}
+                self.assertEqual(set(history), {str(valid), str(incomplete), str(malformed), str(missing_collection)})
+                actual = history[str(valid)]
+                self.assertEqual(actual['state'], 'recorded')
+                self.assertIs(actual['recorded_clean'], False)
+                self.assertTrue(actual['blockers'])
+                self.assertEqual(actual['workers'][0]['recorded_exit_code'], 17)
+                for path in (incomplete, malformed, missing_collection):
+                    with self.subTest(receipt=path.name):
+                        row = history[str(path)]
+                        self.assertEqual(row['state'], 'unresolved')
+                        self.assertNotIn('recorded_clean', row)
+                        self.assertTrue(row['reason'])
+                        self.assertIn(str(path), json.dumps(selected['evidence_gaps']))
+
+    def test_historical_receipt_never_reads_replacement(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime, self.qualification_fixture(runtime) as qualification:
+                replacement = self.runtime_generation(runtime, self.area / 'unrelated-current-owner',
+                    'monitor', 'unrelated-current-card', 19201, checkout=self.source)
+                outcome = replacement.path.with_suffix('.outcome')
+                runtime.write_record(outcome, {'record_sha256': runtime.digest(replacement.record), 'state': 'verified_absent'})
+                connection = replacement.path.parent / 'connection.json'
+                runtime.write_record(connection, {'supervisor_pid': 19202, 'pid': 19203})
+                embedded = self.runtime_generation(runtime, self.area / 'retained-embedded-owner',
+                    'monitor', 'historic-card', 19204, checkout=self.source)
+                reason = 'Runtime registration changed during inventory'
+                resources = [
+                    {'record': str(replacement.path), 'state': 'unresolved', 'reason': reason},
+                    {'artifact': {'identity': str(replacement.path), 'runtime_sha256': runtime.digest(replacement.record),
+                                  'runtime_kind': 'monitor'}, 'state': 'unresolved', 'reason': reason},
+                    {'record': str(connection), 'pid': 19202, 'state': 'unresolved',
+                     'reason': 'Legacy runtime has no verified creation-time generation; reconcile exact owner and scope'},
+                    {'record': str(embedded.path), 'resource': embedded.record, 'state': 'unresolved', 'reason': reason}]
+                scratch, reports, _ = self.prepare_runtime_plan(qualification, 'retained-current-replacement')
+                automatic = reports / 'runtime-cleanup.json'
+                qualification.write_json(automatic, self.qualification_receipt('retained-current-replacement', scratch, resources=resources))
+                outside = self.area / 'explicit-retained-receipt'; outside.mkdir(mode=0o700)
+                explicit = outside / 'runtime-cleanup.json'
+                qualification.write_json(explicit, self.qualification_receipt('retained-explicit', scratch, resources=resources))
+                paths = [self.root, self.source, self.remote, self.registry.directory, reports, scratch,
+                         replacement.path.parent.parent, embedded.path.parent.parent, outside]
+                calls = []
+                def observe(pid):
+                    calls.append(pid)
+                    self.assertEqual(pid, 19200, 'historical evidence caused a fresh unrelated process observation')
+                    return None
+                with self.metadata_open_observations() as opened, \
+                     patch.object(audit, '_qualification_preview', side_effect=lambda reader, root, path, *identity:
+                                  qualification.runtime_recovery(root, Path(path))):
+                    report = self.assert_runtime_readonly(audit, runtime, paths, observe, lambda port: False,
+                                                        known_context=[explicit])
+                self.assertEqual(calls, [19200], calls)
+                reads = set(opened)
+                self.assertIn(automatic, reads)
+                self.assertIn(explicit, reads)
+                self.assertFalse(reads & {replacement.path, outcome, connection, embedded.path}, reads)
+                observations = [self.runtime_flight(report)['qualification'], report['runtime']['explicit_qualification']]
+                for rows, receipt_path in zip(observations, (automatic, explicit)):
+                    with self.subTest(receipt=str(receipt_path)):
+                        history, = [entry for row in rows for entry in row.get('cleanup_history', [])
+                                    if entry.get('path') == str(receipt_path)]
+                        retained = history['scopes'][0]['resources']
+                        self.assertEqual(len(retained), 4)
+                        self.assertTrue(all(row['state'] == 'unresolved' and row['observation'] == 'historical'
+                                            and row['observed_existence'] == 'unknown' for row in retained))
+                        for row in retained[:3]:
+                            self.assertIsNone(row.get('generation'))
+                            self.assertNotIn('retained_outcome', row)
+                        self.assertIsNone(retained[0].get('generation_sha256'))
+                        self.assertIsNone(retained[0].get('pid'))
+                        self.assertEqual(retained[3]['generation'], embedded.record['id'])
+                        self.assertEqual(retained[3]['generation_sha256'], runtime.digest(embedded.record))
+
+    def test_qualification_preview_rejects_replaced_scopes(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime, self.qualification_fixture(runtime) as qualification:
+                valid, valid_reports, _ = self.prepare_runtime_plan(qualification, 'valid-scope')
+                missing, missing_reports, _ = self.prepare_runtime_plan(qualification, 'missing-original')
+                import shutil
+                shutil.rmtree(missing)
+                replacement, replacement_reports, _ = self.prepare_runtime_plan(qualification, 'replaced-scratch')
+                original_scratch = self.area / 'original-retained-scratch'
+                replacement.rename(original_scratch)
+                replacement.mkdir(mode=0o700)
+                replacement_resource = self.runtime_generation(runtime, replacement / '1' / 'other-owner',
+                    'monitor', 'replacement-scratch-card', 19211, checkout=self.source)
+                linked, linked_reports, _ = self.prepare_runtime_plan(qualification, 'linked-shard')
+                original_shard = self.area / 'original-retained-shard'
+                (linked / '1').rename(original_shard)
+                unrelated = self.area / 'unrelated-shard'
+                linked_resource = self.runtime_generation(runtime, unrelated / 'other-owner',
+                    'monitor', 'unrelated-symlink-card', 19212, checkout=self.source)
+                (linked / '1').symlink_to(unrelated, target_is_directory=True)
+                identities = {19200: None, 19211: replacement_resource.record['process'],
+                              19212: linked_resource.record['process']}
+                observations, dispatches = [], []
+                def observe(pid):
+                    observations.append(pid)
+                    return identities[pid]
+                def preview(reader, root, reports, *identity):
+                    dispatches.append(Path(reports))
+                    return qualification.runtime_recovery(root, Path(reports))
+                paths = [self.root, self.source, self.remote, self.registry.directory, valid, valid_reports,
+                         missing_reports, replacement, replacement_reports, original_scratch,
+                         linked, linked_reports, original_shard, unrelated]
+                with patch.object(runtime, 'read_record', wraps=runtime.read_record) as opened, \
+                     patch.object(audit, '_qualification_preview', side_effect=preview):
+                    report = self.assert_runtime_readonly(audit, runtime, paths, observe, lambda port: False)
+                self.assertEqual(set(dispatches), {valid_reports, missing_reports}, dispatches)
+                self.assertTrue(observations and set(observations) == {19200}, observations)
+                reads = {Path(call.args[0]) for call in opened.call_args_list}
+                self.assertFalse(reads & {replacement_resource.path, linked_resource.path}, reads)
+                attempts = {row['attempt']: row for row in self.runtime_flight(report)['qualification']}
+                self.assertEqual(attempts['valid-scope']['preview']['state'], 'observed')
+                self.assertEqual(attempts['missing-original']['scratch_state'], 'absent')
+                for name in ('replaced-scratch', 'linked-shard'):
+                    with self.subTest(attempt=name):
+                        row = attempts[name]
+                        self.assertEqual(row['ownership'], 'unverified')
+                        self.assertEqual(row['state'], 'unresolved')
+                        self.assertEqual(row['preview']['state'], 'unavailable')
+                        self.assertIs(row['cleanup_authorized'], False)
+
+    def test_runtime_named_owner_context_compatibility(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                owner = {'schema': 1, 'authority': 'owner', 'flight': 'fixture',
+                         'kind': 'explicit-post-setup-owner-retention', 'source': 'Fixture owner decision',
+                         'reason': 'Retain exact source and ref', 'responsible': 'Flight owner',
+                         'next_action': 'Owner later verifies separate disposal authority',
+                         'retained_artifacts': [
+                             {'id': 'held-source', 'kind': 'worktree', 'identity': str(self.source),
+                              'management': 'native', 'expected_source_head': self.head},
+                             {'id': 'held-ref', 'kind': 'local_branch', 'identity': 'refs/heads/' + self.topic,
+                              'expected_oid': self.head}],
+                         'deletion_authority': 'Withdraw remaining future cleanup authority',
+                         'represents_setup_retention_approval': False,
+                         'automatic_protocol_closed_status_claimed': False}
+                context_dir = self.area / 'owner-context'; context_dir.mkdir(mode=0o700)
+                native_dir = self.area / 'native-context'; native_dir.mkdir(mode=0o700)
+                scratch = self.area / 'fc-q-native-context'
+                receipt = native_dir / 'runtime-cleanup.json'
+                runtime.write_record(receipt, self.qualification_receipt('native-context', scratch))
+                projections = []
+                for name in ('owner-decision.json', 'runtime-recovery-owner.json', 'runtime-cleanup.json'):
+                    with self.subTest(filename=name):
+                        decision = context_dir / name
+                        runtime.write_record(decision, owner)
+                        self.assertEqual(decision.read_bytes(), (context_dir / 'owner-decision.json').read_bytes())
+                        report = self.assert_runtime_readonly(audit, runtime,
+                            [self.root, self.source, self.remote, self.registry.directory, context_dir, native_dir],
+                            {}, lambda port: False, known_context=[decision, receipt])
+                        selected, = [item for item in report['coverage']['explicit_context'] if item.get('path') == str(decision)]
+                        self.assertEqual(selected['qualification'], 'qualified')
+                        self.assertEqual(selected['recorded_semantics']['deletion_authority'], owner['deletion_authority'])
+                        native, = report['runtime']['explicit_qualification']
+                        self.assertEqual(native['ownership'], 'unverified')
+                        self.assertIs(native['cleanup_authorized'], False)
+                        self.assertIn(str(receipt), json.dumps(native['cleanup_history']))
+                        targets = [item for item in report['artifacts'] if
+                                   item['kind'] == 'worktree' and item['identity'].get('path') == str(self.source) or
+                                   item['kind'] == 'local_branch' and item['identity'].get('ref') == 'refs/heads/' + self.topic]
+                        self.assertEqual(len(targets), 2)
+                        projection = []
+                        for target in targets:
+                            self.assertEqual(target['recommendation_details']['category'], 'retain_explicit_purpose')
+                            self.assertEqual({item['kind'] for item in target['dependencies']}, {'owner_retention'})
+                            projection.append((target['kind'], target['recommendation_details']['category'],
+                                [{key: value for key, value in item.items() if key != 'source'} for item in target['dependencies']]))
+                        projections.append(projection)
+                self.assertEqual(projections[0], projections[1])
+                self.assertEqual(projections[0], projections[2])
+
+    def test_explicit_qualification_receipt_scope(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime, self.qualification_fixture(runtime) as qualification:
+                scratch, reports, plan = self.prepare_runtime_plan(qualification, 'siblings', output=self.area / 'explicit-sibling-reports')
+                selected = reports / 'runtime-cleanup.json'
+                unrelated = reports / 'runtime-recovery-other.json'
+                missing = reports / 'runtime-recovery-missing.json'
+                qualification.write_json(selected, self.qualification_receipt('siblings', scratch,
+                    workers=[{'scope': '1', 'state': 'terminal', 'record': {'exit_code': 31}}]))
+                qualification.write_json(unrelated, self.qualification_receipt('siblings', scratch,
+                    workers=[{'scope': '2', 'state': 'terminal', 'record': {'exit_code': 73}}]))
+                empty = self.associations.Registry(self.area / 'unavailable-registry')
+                paths = [self.root, self.source, self.remote, empty.directory, scratch, reports]
+                for supplied in (selected, missing):
+                    with self.subTest(receipt=str(supplied)), \
+                         self.metadata_open_observations() as opened, \
+                         patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unowned preview dispatched')):
+                        report = self.assert_runtime_readonly(audit, runtime, paths, {}, lambda port: False,
+                                                             registry=empty, known_context=[supplied])
+                        reads = set(opened)
+                        self.assertFalse(reads & {plan.path, unrelated}, reads)
+                        text = json.dumps(report)
+                        self.assertNotIn(str(unrelated), text)
+                        if supplied == selected:
+                            rows = report['runtime']['explicit_qualification']
+                            self.assertEqual(len(rows), 1)
+                            history, = rows[0]['cleanup_history']
+                            self.assertEqual(history['path'], str(selected))
+                            worker, = history['workers']
+                            self.assertEqual(worker['recorded_exit_code'], 31)
+                            self.assertIs(rows[0]['cleanup_authorized'], False)
+                        else:
+                            self.assertNotIn(selected, reads)
+                            self.assertNotIn(str(selected), text)
+                            self.assertIn(str(missing), text)
+                            uncertainty = json.dumps({'runtime': report['runtime']['evidence_gaps'],
+                                                      'coverage': report['coverage']['explicit_context']}).lower()
+                            self.assertTrue('missing' in uncertainty or 'unavailable' in uncertainty, uncertainty)
+                self.assertFalse(empty.directory.exists())
+
+    def test_reused_card_snapshot_is_ambiguous(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                active = self.registry.get('fixture')
+                retired = self.record(self.source, flight='retired-same-card')
+                retired.update(card=active['card'], issues=[83], pull_requests=[],
+                               lifecycle={'state': 'closed', 'disposition': 'Fixture closed original'})
+                retired['checkout'].update(path=str(self.area / 'original-gone'), branch='old-original', commit=self.base)
+                self.registry.save(retired, expected_revision=self.registry.read()['revision'])
+                owner = self.registry.directory.parent / 'tasks' / active['card']
+                owner.mkdir(mode=0o700, parents=True)
+                launch = runtime.Launch('monitor', active['card'], owner)
+                launch.abandoned(None)
+                binding_path = owner / runtime.LOCAL_LEDGER_BINDING
+                original = runtime.read_record(binding_path)
+                original['owner_identity']['device'] += 1
+                original['ledger_identity']['device'] += 1
+                runtime.write_record(binding_path, original)
+                decision = {'schema': 1, 'authority': 'owner', 'reference': 'Fixture original historical reconciliation',
+                            'flight': retired['flight'], 'repository': retired['repository'], 'candidate': self.base,
+                            'owner': str(owner), 'original_binding_sha256': runtime.digest(original),
+                            'observed_identity': runtime.local_ledger_identity(owner, owner / 'runtime-resources')}
+                receipt = runtime.reconcile_local_ledger(owner, decision, task=active['card'], checkouts={retired['checkout']['path']})
+                runtime.write_record(owner / 'status.json', {'task': active['card'], 'candidate': self.head,
+                    'freshness': {'published_at': '2026-01-01T00:00:00Z'}, 'stages': {'Final Verdict': 'completed'},
+                    'verdict': 'APPROVE', 'verdict_candidate': self.head})
+                self.assertNotEqual(self.base, self.head)
+                report = self.assert_runtime_readonly(audit, runtime,
+                    [self.root, self.source, self.remote, self.registry.directory, owner], {}, lambda port: False)
+                closed = self.runtime_flight(report, retired['flight'])
+                snapshot, = [row for row in closed['card_history'] if row.get('path') == str(owner)]
+                self.assertEqual(snapshot['ownership'], 'unverified')
+                self.assertNotEqual(snapshot.get('candidate'), self.head)
+                self.assertNotEqual(snapshot.get('recorded_verdict'), 'APPROVE')
+                self.assertNotEqual(snapshot.get('verdict_candidate'), self.head)
+                self.assertIn('ambig', json.dumps(closed).lower())
+                retained, = [row for row in snapshot['reconciliation_history'] if row.get('path') == receipt['history']]
+                self.assertEqual(retained['state'], 'recorded')
+                self.assertEqual(retained['candidate'], self.base)
+                self.assertEqual(retained['original_binding_sha256'], receipt['original_binding_sha256'])
+
+    def test_card_snapshot_ambiguous_across_explicit_registry_clones(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                active = self.registry.get('fixture')
+                other = self.record(self.source, flight='foreign-card')
+                other.update(card=active['card'], issues=[84], pull_requests=[],
+                             repository={'id': 'other/repo', 'git_common_dir': str(self.area / 'other-clone' / '.git')},
+                             lifecycle={'state': 'closed', 'disposition': 'Fixture foreign history'})
+                other['checkout'].update(path=str(self.area / 'other-clone'), branch='other-topic')
+                self.registry.save(other, expected_revision=self.registry.read()['revision'])
+                owner = self.registry.directory.parent / 'tasks' / active['card']
+                ambiguous = self.runtime_generation(runtime, owner, 'monitor', active['card'], 19250)
+                runtime.write_record(owner / 'status.json', {'task': active['card'], 'candidate': self.head,
+                    'verdict': 'APPROVE', 'verdict_candidate': self.head})
+                report = self.assert_runtime_readonly(audit, runtime,
+                    [self.root, self.source, self.remote, self.registry.directory, owner],
+                    lambda pid: ambiguous.record['process'] if pid == 19250 else None, lambda port: False)
+                selected = self.runtime_flight(report)
+                snapshot, = [row for row in selected['card_history'] if row.get('path') == str(owner)]
+                self.assertEqual(snapshot['ownership'], 'unverified')
+                self.assertIsNone(snapshot.get('candidate'))
+                self.assertIsNone(snapshot.get('recorded_verdict'))
+                resource, = [row for row in selected['resources'] if row.get('generation') == ambiguous.record['id']]
+                self.assertEqual(resource['ownership'], 'unverified')
+                self.assertEqual(resource['state'], 'running')
+                self.assertEqual(resource['observed_existence'], 'present')
+                self.assertIs(resource['cleanup_authorized'], False)
+
+    def test_explicit_qualification_partial_batch(self):
+        import hashlib
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                reports = self.area / 'mixed-explicit-receipts'
+                reports.mkdir(mode=0o700)
+                scratch = self.area / 'fc-q-mixed-explicit'
+                scratch.mkdir(mode=0o700)
+                current = self.runtime_generation(runtime, self.area / 'unrelated-mixed-owner',
+                    'monitor', 'unrelated-mixed-card', 19300, checkout=self.source)
+                resource = {'record': str(current.path), 'state': 'unresolved',
+                            'reason': 'Runtime registration changed during inventory'}
+                first = reports / 'runtime-recovery-first.json'
+                malformed = reports / 'runtime-recovery-malformed.json'
+                last = reports / 'runtime-recovery-last.json'
+                sibling = reports / 'runtime-recovery-unprovided.json'
+                for path, attempt, workers in (
+                    (first, 'first-retained', [{'scope': '1', 'state': 'terminal', 'record': {'exit_code': 31}}]),
+                    (malformed, 'malformed-retained', [None]),
+                    (last, 'last-retained', [{'scope': '2', 'state': 'terminal', 'record': {'exit_code': 73}}]),
+                    (sibling, 'unprovided-retained', [{'scope': 'c', 'state': 'terminal', 'record': {'exit_code': 99}}]),
+                ):
+                    runtime.write_record(path, self.qualification_receipt(attempt, scratch, resources=[resource], workers=workers))
+                expected = {str(path): (hashlib.sha256(path.read_bytes()).hexdigest(), code)
+                            for path, code in ((first, 31), (last, 73))}
+                empty = self.associations.Registry(self.area / 'absent-mixed-registry')
+                def observe(pid):
+                    self.fail('Explicit historical batch attempted a current process observation: ' + str(pid))
+                with self.metadata_open_observations() as opened, \
+                     patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unowned preview dispatched')):
+                    report = self.assert_runtime_readonly(audit, runtime,
+                        [self.root, self.source, self.remote, empty.directory, reports, scratch, current.path.parent.parent],
+                        observe, lambda port: self.fail('Unexpected current endpoint observation'), registry=empty,
+                        known_context=[first, malformed, last])
+                self.assertTrue({first, malformed, last} <= set(opened))
+                self.assertFalse(set(opened) & {sibling, current.path})
+                self.assertNotIn(str(sibling), json.dumps(report))
+                self.assertFalse(empty.directory.exists())
+                rows = report['runtime']['explicit_qualification']
+                history = {entry['path']: entry for row in rows for entry in row.get('cleanup_history', [])
+                           if entry.get('state') == 'recorded'}
+                self.assertEqual(set(history), set(expected), rows)
+                for path, (digest, code) in expected.items():
+                    with self.subTest(receipt=path):
+                        self.assertEqual(history[path]['receipt_sha256'], digest)
+                        worker, = history[path]['workers']
+                        self.assertEqual(worker['recorded_exit_code'], code)
+                        self.assertEqual(worker['observation'], 'historical')
+                sources = {entry['path']: entry for entry in report['coverage']['explicit_context']}
+                self.assertEqual(sources[str(first)]['qualification'], 'qualified')
+                self.assertEqual(sources[str(last)]['qualification'], 'qualified')
+                self.assertEqual(sources[str(malformed)]['qualification'], 'unqualified')
+                self.assertTrue(sources[str(malformed)].get('limit'))
+                self.assertTrue(any(str(malformed) in gap for gap in report['runtime']['evidence_gaps']))
+                self.assertTrue(all(row['cleanup_authorized'] is False for row in rows))
+
+    def test_automatic_scratch_exclusion_without_observations(self):
+        import tempfile
+        # Match comprehensive qualification's nested disposable source clone;
+        # its enclosing scratch name alone cannot establish a subject resource.
+        with tempfile.TemporaryDirectory(prefix='fc-q-enclosing-audit-fixture-') as enclosing, \
+             patch.object(tempfile, 'tempdir', enclosing), self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime, self.qualification_fixture(runtime) as qualification:
+                scratch, reports, plan = self.prepare_runtime_plan(qualification, 'automatic-protected-scratch')
+                (scratch / 'retained-fixture-data').write_text('Preserve original scratch data')
+                safe = self.area / 'safe-report-parent'
+                safe.mkdir(mode=0o700)
+                paths = [self.root, self.source, self.remote, self.registry.directory, reports, scratch]
+                def observe(pid):
+                    self.fail('Metadata-only qualification attempted a process observation: ' + str(pid))
+                for mode in ('helper-unavailable', 'runtime-budget-exhausted', 'metadata-budget-exhausted'):
+                    with self.subTest(mode=mode), contextlib.ExitStack() as stack:
+                        if mode == 'helper-unavailable':
+                            stack.enter_context(patch.object(self.life, '_runtime_module', side_effect=ImportError('fixture helper unavailable')))
+                        else:
+                            stack.enter_context(patch.object(audit, 'RUNTIME_AUDIT_SECONDS', 0))
+                        if mode == 'metadata-budget-exhausted':
+                            stack.enter_context(patch.object(audit, 'QUALIFICATION_METADATA_SECONDS', 0, create=True))
+                        stack.enter_context(patch.object(audit, '_runtime_inventory', side_effect=AssertionError('Unverified inventory dispatched')))
+                        stack.enter_context(patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unverified preview dispatched')))
+                        report = self.assert_runtime_readonly(audit, runtime, paths, observe,
+                            lambda port: self.fail('Unexpected endpoint observation'))
+                        before = self.snapshot(paths)
+                        attempted = []
+                        original_open = os.open
+                        def deny_directory(path, *args, **kwargs):
+                            attempted.append(('mkdir', path))
+                            self.fail('Audit attempted report directory creation inside retained scratch')
+                        def guard_open(path, flags, mode=0o777, *, dir_fd=None):
+                            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                                attempted.append(('write-open', path))
+                                self.fail('Audit attempted report file creation inside retained scratch')
+                            return original_open(path, flags, mode, dir_fd=dir_fd)
+                        with patch.dict(os.environ, TMPDIR=str(scratch / '1')), \
+                             patch.object(os, 'mkdir', side_effect=deny_directory), \
+                             patch.object(os, 'open', side_effect=guard_open):
+                            with self.assertRaises(audit.AuditUnavailable):
+                                audit.save_reports(report)
+                        self.assertEqual(attempted, [])
+                        self.assertEqual(self.snapshot(paths), before)
+                        selected = self.runtime_flight(report)
+                        gaps = json.dumps(report['runtime']).lower()
+                        if mode == 'metadata-budget-exhausted':
+                            self.assertIn('qualification metadata deadline exhausted', gaps)
+                            self.assertEqual(report['runtime']['qualification_metadata']['state'], 'partial')
+                        else:
+                            self.assertIn(str(scratch), report['excluded_output_roots'])
+                            attempt, = [row for row in selected['qualification'] if row.get('plan') == str(plan.path)]
+                            self.assertEqual(attempt['scratch_state'], 'present')
+                            self.assertIs(attempt['scratch_identity_match'], True)
+                            self.assertEqual(attempt['preview']['state'], 'unavailable')
+                            self.assertIs(attempt['cleanup_authorized'], False)
+                            self.assertTrue(attempt['next_action'])
+                            self.assertIn('helper unavailable' if mode == 'helper-unavailable' else 'deadline exhausted', gaps)
+                        with patch.dict(os.environ, TMPDIR=str(safe)):
+                            audit.save_reports(report)
+                        for name in ('html', 'json'):
+                            self.assertTrue(Path(report['report_files'][name]).is_file())
+                        self.assertEqual(self.snapshot(paths), before)
+
+    def test_explicit_scratch_exclusion_without_observations(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                reports = self.area / 'explicit-protected-receipt'
+                reports.mkdir(mode=0o700)
+                scratch = self.area / 'fc-q-explicit-protected-scratch'
+                scratch.mkdir(mode=0o700)
+                (scratch / 'retained-fixture-data').write_text('Preserve original scratch data')
+                receipt = reports / 'runtime-cleanup.json'
+                runtime.write_record(receipt, self.qualification_receipt('protected-scratch', scratch))
+                empty = self.associations.Registry(self.area / 'absent-scratch-registry')
+                paths = [self.root, self.source, self.remote, empty.directory, reports, scratch]
+                def observe(pid):
+                    self.fail('Explicit scope metadata attempted a current process observation: ' + str(pid))
+                for mode in ('helper-unavailable', 'budget-exhausted'):
+                    with self.subTest(mode=mode):
+                        unavailable = (patch.object(self.life, '_runtime_module', side_effect=ImportError('fixture helper unavailable'))
+                                       if mode == 'helper-unavailable' else patch.object(audit, 'RUNTIME_AUDIT_SECONDS', 0))
+                        with unavailable, patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unowned preview dispatched')):
+                            report = self.assert_runtime_readonly(audit, runtime, paths, observe,
+                                lambda port: self.fail('Unexpected current endpoint observation'), registry=empty,
+                                known_context=[receipt])
+                        before = self.snapshot(paths)
+                        attempts = []
+                        original_open = os.open
+                        def deny_directory(path, *args, **kwargs):
+                            attempts.append(('mkdir', path))
+                            self.fail('Audit attempted private output directory creation inside retained scratch')
+                        def guard_open(path, flags, mode=0o777, *, dir_fd=None):
+                            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                                attempts.append(('write-open', path))
+                                self.fail('Audit attempted private output file creation inside retained scratch')
+                            return original_open(path, flags, mode, dir_fd=dir_fd)
+                        with patch.dict(os.environ, TMPDIR=str(scratch)), \
+                             patch.object(os, 'mkdir', side_effect=deny_directory), \
+                             patch.object(os, 'open', side_effect=guard_open):
+                            with self.assertRaises(audit.AuditUnavailable):
+                                audit.save_reports(report)
+                        self.assertEqual(attempts, [])
+                        self.assertEqual(self.snapshot(paths), before)
+                        self.assertIn(str(scratch), report['excluded_output_roots'])
+                        self.assertFalse(empty.directory.exists())
+                        gaps = json.dumps(report['runtime']['evidence_gaps']).lower()
+                        self.assertIn('helper unavailable' if mode == 'helper-unavailable' else 'deadline exhausted', gaps)
+
+    def test_explicit_incomplete_scratch_exclusion(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                reports = self.area / 'independent-explicit-receipts'
+                reports.mkdir(mode=0o700)
+                scratch = self.area / 'fc-q-explicit-incomplete'
+                scratch.mkdir(mode=0o700)
+                child = scratch / 'retained-child'
+                child.mkdir(mode=0o700)
+                (child / 'data').write_text('Preserve original scratch data')
+                safe = self.area / 'safe-explicit-report-parent'
+                safe.mkdir(mode=0o700)
+                valid_scratch = self.area / 'fc-q-explicit-valid'
+                valid_scratch.mkdir(mode=0o700)
+                valid = reports / 'valid-cleanup.json'
+                runtime.write_record(valid, self.qualification_receipt('valid-retained', valid_scratch))
+                missing_workers = reports / 'missing-workers.json'
+                data = self.qualification_receipt('missing-workers', scratch)
+                del data['workers']
+                runtime.write_record(missing_workers, data)
+                invalid_clean = reports / 'invalid-clean.json'
+                data = self.qualification_receipt('invalid-clean', scratch)
+                data['clean'] = 'unknown'
+                runtime.write_record(invalid_clean, data)
+                oversized = reports / 'oversized-cleanup.json'
+                data = self.qualification_receipt('oversized', scratch)
+                data['blockers'] = ['x' * (1024 * 1024)]
+                runtime.write_record(oversized, data)
+                unavailable = reports / 'unavailable-cleanup.json'
+                paths = [self.root, self.source, self.remote, self.registry.directory, reports, scratch, valid_scratch]
+
+                def observe(pid):
+                    self.fail('Explicit historical evidence attempted a current process observation: ' + str(pid))
+
+                def audit_inputs(inputs):
+                    with patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unowned preview dispatched')):
+                        return self.assert_runtime_readonly(audit, runtime, paths, observe,
+                            lambda port: self.fail('Unexpected current endpoint observation'), known_context=inputs)
+
+                control = audit_inputs([valid])
+                self.assertEqual(control['runtime']['qualification_metadata']['state'], 'observed')
+                self.assertNotIn(str(scratch), control['excluded_output_roots'])
+                for receipt in (missing_workers, invalid_clean, oversized, unavailable):
+                    with self.subTest(receipt=receipt.name):
+                        report = audit_inputs([receipt, valid])
+                        before = self.snapshot(paths)
+                        attempts = []
+                        original_open = os.open
+
+                        def deny_directory(path, *args, **kwargs):
+                            attempts.append(('mkdir', path))
+                            self.fail('Audit attempted output directory creation inside retained scratch')
+
+                        def guard_open(path, flags, mode=0o777, *, dir_fd=None):
+                            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                                attempts.append(('write-open', path))
+                                self.fail('Audit attempted output file creation inside retained scratch')
+                            return original_open(path, flags, mode, dir_fd=dir_fd)
+
+                        with patch.dict(os.environ, TMPDIR=str(child)), \
+                             patch.object(os, 'mkdir', side_effect=deny_directory), \
+                             patch.object(os, 'open', side_effect=guard_open):
+                            with self.assertRaises(audit.AuditUnavailable):
+                                audit.save_reports(report)
+                        self.assertEqual(attempts, [])
+                        sources = {entry['path']: entry for entry in report['coverage']['explicit_context']}
+                        self.assertEqual(sources[str(receipt)]['qualification'], 'unqualified')
+                        self.assertTrue(sources[str(receipt)].get('limit'))
+                        history = {entry['path'] for row in report['runtime']['explicit_qualification']
+                                   for entry in row.get('cleanup_history', []) if entry.get('state') == 'recorded'}
+                        self.assertEqual(history, {str(valid)})
+                        self.assertEqual(report['runtime']['qualification_metadata']['state'], 'partial')
+                        self.assertTrue(any(str(receipt) in gap for gap in report['runtime']['evidence_gaps']))
+                        with patch.dict(os.environ, TMPDIR=str(safe)):
+                            audit.save_reports(report)
+                        for name in ('html', 'json'):
+                            self.assertTrue(Path(report['report_files'][name]).is_file())
+                        self.assertEqual(self.snapshot(paths), before)
+
+    def test_explicit_invalid_scratch_keeps_private_reports_available(self):
+        import hashlib
+        import stat
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                receipts = self.area / 'explicit-invalid-scratch-receipts'
+                receipts.mkdir(mode=0o700)
+                safe_parent = self.area / 'private-report-output'
+                safe_parent.mkdir(mode=0o700)
+                scratch = self.area / 'fc-q-valid-retained-scratch'
+                scratch.mkdir(mode=0o700)
+                (scratch / 'retained-data').write_text('Keep the fixture scratch private and unchanged')
+                invalid = receipts / 'runtime-recovery-invalid.json'
+                valid = receipts / 'runtime-recovery-valid.json'
+                damaged = self.qualification_receipt('invalid-scratch', scratch)
+                damaged['scratch'] = str(self.area / 'fc-q-invalid-scratch') + '\x00suffix'
+                runtime.write_record(invalid, damaged)
+                runtime.write_record(valid, self.qualification_receipt('valid-scratch', scratch,
+                    workers=[{'scope': '1', 'state': 'terminal', 'record': {'exit_code': 41}}]))
+                self.assertIn('\x00', json.loads(invalid.read_text())['scratch'])
+                digest = hashlib.sha256(valid.read_bytes()).hexdigest()
+                empty = self.associations.Registry(self.area / 'absent-invalid-scratch-registry')
+                paths = [self.root, self.source, self.remote, empty.directory, receipts, scratch]
+                with patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unowned preview dispatched')):
+                    report = self.assert_runtime_readonly(audit, runtime, paths,
+                        lambda pid: self.fail('Unexpected current process observation'),
+                        lambda port: self.fail('Unexpected current endpoint observation'), registry=empty,
+                        known_context=[invalid, valid])
+                before = self.snapshot(paths)
+                # Exercise the real publication consumer before asserting the
+                # model's invalid-path diagnostic; an invalid exclusion root
+                # must not prevent either independently useful report format.
+                with patch.dict(os.environ, TMPDIR=str(safe_parent)):
+                    audit.save_reports(report)
+                outputs = {kind: Path(path) for kind, path in report['report_files'].items()}
+                self.assertEqual(set(outputs), {'html', 'json'})
+                for path in outputs.values():
+                    self.assertEqual(path.parent.parent, safe_parent)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+                saved = json.loads(outputs['json'].read_text())
+                self.assertEqual(saved['runtime'], report['runtime'])
+                history, = [entry for row in saved['runtime']['explicit_qualification']
+                            for entry in row.get('cleanup_history', []) if entry.get('state') == 'recorded']
+                self.assertEqual(history['path'], str(valid))
+                self.assertEqual(history['receipt_sha256'], digest)
+                worker, = history['workers']
+                self.assertEqual(worker['recorded_exit_code'], 41)
+                self.assertEqual(worker['observation'], 'historical')
+                html = outputs['html'].read_text()
+                self.assertIn(str(valid), html)
+                self.assertIn(digest, html)
+                sources = {entry['path']: entry for entry in saved['coverage']['explicit_context']}
+                self.assertEqual(sources[str(valid)]['qualification'], 'qualified')
+                self.assertEqual(sources[str(invalid)]['qualification'], 'unqualified')
+                limitation = sources[str(invalid)].get('limit', '').lower()
+                self.assertIn('path', limitation)
+                self.assertIn('invalid', limitation)
+                self.assertTrue(any(str(invalid) in gap for gap in saved['runtime']['evidence_gaps']))
+                self.assertFalse(any('\x00' in root for root in saved['excluded_output_roots']))
+                self.assertIn(str(scratch), saved['excluded_output_roots'])
+                original_open = os.open
+                def guard_open(path, flags, mode=0o777, *, dir_fd=None):
+                    if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                        self.fail('Audit attempted an output write inside the valid retained scratch')
+                    return original_open(path, flags, mode, dir_fd=dir_fd)
+                with patch.dict(os.environ, TMPDIR=str(scratch)), \
+                     patch.object(os, 'mkdir', side_effect=AssertionError('Audit attempted output directory creation')), \
+                     patch.object(os, 'open', side_effect=guard_open):
+                    with self.assertRaises(audit.AuditUnavailable):
+                        audit.save_reports(report)
+                self.assertEqual(self.snapshot(paths), before)
+                self.assertFalse(empty.directory.exists())

@@ -337,3 +337,36 @@ def test_runtime_ledger_reconciliation_rejects_unverified_identity(rebooted_loca
     assert runtime.read_record(binding_path) == before
     assert not list(owner.glob("runtime-resources.reconciliation-*.json"))
     assert not list(ledger.glob("*.stop"))
+
+
+def test_ledger_observers_validate_existing_directories_without_creating_them(tmp_path, monkeypatch):
+    scope = tmp_path / "scratch"
+    scope.mkdir(mode=0o700)
+    ledger = tmp_path / "records"
+    ledger.mkdir(mode=0o700)
+    index = runtime.external_generation_index(ledger, scope, initialize=True)
+    monkeypatch.setenv(runtime.SCOPE, str(scope))
+    monkeypatch.setenv(runtime.LEDGER_IDENTITY, json.dumps(runtime.owner_identity(ledger)))
+    monkeypatch.setenv(runtime.EXTERNAL_BINDING_REQUIRED, str(ledger))
+
+    # A metadata observation must not attempt mkdir, even if the directory
+    # currently exists. The existing private ledger remains byte-identical.
+    original = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    def attempted_creation(*args, **kwargs):
+        pytest.fail("Read-only runtime observation attempted directory creation")
+    monkeypatch.setattr(Path, "mkdir", attempted_creation)
+    assert runtime.entries(ledger) == []
+    assert runtime.verify_external_ledger(ledger) == ledger
+    assert runtime.external_generation_index(ledger, scope, required=True) == index
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == original
+
+    # Loss of the original directory must be an explicit observation failure,
+    # without recreating it or changing its retained generation binding.
+    ledger.rmdir()
+    assert runtime.entries(ledger) == []
+    with pytest.raises(ValueError, match="ledger is unavailable"):
+        runtime.verify_external_ledger(ledger)
+    with pytest.raises(ValueError, match="ledger is unavailable"):
+        runtime.external_generation_index(ledger, scope, required=True)
+    assert not ledger.exists()
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == original
