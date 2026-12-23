@@ -90,3 +90,7 @@ The original flight ID is preserved. Because the checkout is dirty, the former c
 If a checkout or flight identity is incorrect, the CLI returns an error. Return to the verified original checkout and Registry. Do not adopt a divergent checkout or edit the record to force advancement. If original ownership cannot be verified, stop for authorized reconciliation.
 
 The example's synthetic repository and Registry are confined to `$next_area`. Retain it for resume practice or remove that exact disposable directory when finished. Do not use a live project's existing Registry or private records for this example.
+
+## 4. Recover the card and inspect landing
+
+The [Phase 5 guide](recovery.md) describes the two machine roles, fixed recovery route, separate viewing context, retained historical card and signed landing preparation. The source fixtures in [test_next_recovery.py](../../tests/test_next_recovery.py) exercise simulated transport and lifecycle recovery. The unsigned first-flight fixture above stops at PR & Merge; use the signed client example for candidate-bound lifecycle preparation.

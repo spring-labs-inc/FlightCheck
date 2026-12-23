@@ -136,6 +136,7 @@ def replace_session(controller, previous, client, session, reason, key):
     with locked(controller.lock):
         state = controller.load()
         controller.verify(state)
+        require(not state.get("lifecycle"), "Flight has a landing preparation; reconcile its lifecycle separately")
         sessions = engineering_sessions(state)
         require(sessions and sessions[-1]["session"] == previous, "Expected engineering session is no longer current")
         authority = state["contract"]["authority"]

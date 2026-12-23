@@ -363,6 +363,8 @@ class Controller:
         return state
 
     def ensure_engineer(self, state):
+        if state.get("lifecycle"):
+            raise EngineeringSessionBlocked("Flight has a landing preparation; reconcile its lifecycle separately")
         sessions = signed_review.engineering_sessions(state)
         if not sessions and self.engineer is not None:
             raise EngineeringSessionBlocked("Adapter requires a signed owner authority contract")

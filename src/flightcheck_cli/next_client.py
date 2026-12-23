@@ -102,6 +102,8 @@ class Adapter:
         self.authorize_session(raw.get("authority"))
         self.operations.append("start")
         state = self.controller.start(raw)
+        if not state["replayed"]:
+            self.publish()  # Establish independent availability before driving workflow observations.
         if plan_reference and state["stage"] == "PLAN":
             state = self.mutate(state, "progress", kind="plan", reference=plan_reference, surface=None)
         return self.drive(state)

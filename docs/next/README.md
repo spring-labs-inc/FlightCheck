@@ -16,10 +16,12 @@ This is the experimental local controller for the [approved architecture and pha
 - [Phase 4 authority assessment, first use and session replacement](authority-and-experience.md)
 - [Phase 4 implementation and verification record](phase4-record.md)
 - [Pre-Phase 5 local observation performance refinement](performance-refinement.md)
+- [Phase 5 foreground recovery and lifecycle](recovery.md)
+- [Phase 5 implementation and verification record](phase5-record.md)
 
 ## Isolated development
 
-The approved source is `spring-labs-inc/FlightCheck` at `b1b8f3785ff6436f2b193914cc8c4d490e1b1248` (merge PR #267). Work takes place at `/Volumes/exdsk/FlightCheck-Next` on `codex/flightcheck-next`. The owner granted ordinary Codex development for Phases 0, 1, 2, 3 and 4 in this clone, with Checkpoint D approved for the Phase 2 renderer. Phase 2 was accepted at `0274aca` and Phase 3 at `3f848f5`. Phase 5 requires separate approval. The original checkout, active flights, installation and services are separate. Do not use the source contributor activation route to develop this phase under that exception.
+The approved source is `spring-labs-inc/FlightCheck` at `b1b8f3785ff6436f2b193914cc8c4d490e1b1248` (merge PR #267). Work takes place at `/Volumes/exdsk/FlightCheck-Next` on `codex/flightcheck-next`. The owner granted ordinary Codex development for Phases 0, 1, 2, 3, 4 and 5 in this clone, with Checkpoint D approved for the Phase 2 renderer. Phase 2 was accepted at `0274aca` and Phase 3 at `3f848f5`. Phase 4 was accepted at `a0ed9f7`; the Python freshness refinement at `38e7142` is accepted, and the owner authorized Phase 5 source implementation and disposable local simulations. Real SSH qualification, persistent startup/installation/retention changes, additional material UI changes and disruptive experiments require their own checkpoints. Phase 6 requires separate approval. The original checkout, active flights, installation and services are separate. Do not use the source contributor activation route to develop this phase under that exception.
 
 The working directory was empty before cloning. It uses separate Git objects and configuration (`git clone --no-hardlinks --no-checkout` from the original clone, then set the canonical upstream URL and create the branch at the pinned commit). The clone has no alternates or linked workers. GitHub's compare endpoint initially reported `main` identical to the full baseline SHA. The original checkout's cached `origin/main` agreed. See the implementation record for the final observation.
 
@@ -44,6 +46,7 @@ Run these commands from the Next checkout using Python 3.9 or newer on POSIX.
 PYTHONPATH=src python3 -B -m flightcheck_cli.next_controller --help
 PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_next_controller.py -q
 python3 -B tools/next_controller_demo.py
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_next_recovery.py -q
 ```
 
 The demo creates a disposable synthetic Git checkout and a private Registry in a temporary directory, runs the actual CLI, reports the walked stages and latency samples, and removes only its own fixture when finished. Its recorded review and owner references are synthetic. It never contacts a provider or invokes the released controller. The focused tests need the native Git executable and no network, service or extra Python dependency. This scope is distinct from release qualification and the comparative benchmark.

@@ -65,3 +65,5 @@ High Assurance collection, when explicitly enabled, retains additional candidate
 ## Verification boundary
 
 The [Phase 4 record](phase4-record.md) describes source-level synthetic verification. Neither installed client discovery, fresh contributor sessions, actual separate reviewer work nor provider delivery is demonstrated by these fixtures. Distinct test signing keys and declared session IDs exercise provenance but do not prove real human or client independence. Installation, persistent client configuration, session/role isolation and end-to-end client qualification remain separately gated.
+
+For the Phase 5 foreground browser route and the separately authorized landing and cleanup boundaries, see [recovery and lifecycle](recovery.md). The initial adapter publishes before driving later workflow observations so the status route can become available independently.

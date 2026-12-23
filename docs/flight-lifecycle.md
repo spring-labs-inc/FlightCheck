@@ -1,5 +1,7 @@
 # Flight launch, closeout and repository audit
 
+For the experimental Next source controller, see [Phase 5 lifecycle and retained history](next/recovery.md#lifecycle-and-retained-history). The commands below govern the released lifecycle.
+
 FlightCheck uses the existing confirmed configuration and private flight Registry.
 Native clients select and manage their checkouts. Lifecycle operations reconcile
 explicit flight artifacts; the audit observes the whole discoverable repository

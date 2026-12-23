@@ -1,5 +1,7 @@
 # SSH status-card reliability and qualification
 
+The [Phase 5 Next source recovery guide](next/recovery.md) records the foreground implementation and synthetic controls under this contract. Real SSH qualification remains separately approved.
+
 This contract governs the journey from a registered flight to an owner-visible status card. It applies to contributor and configured-adopter projects, and to the installed and source helper combinations actually exercised. The initial environment is Codex Desktop on a browser Mac connected through an authorized SSH profile to a macOS worker. Other clients and platforms require their own measured results. A local client provides a control for the renderer and publication without the SSH boundary.
 
 ## Identity and authority

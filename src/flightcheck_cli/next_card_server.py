@@ -11,12 +11,13 @@ import re
 import tarfile
 import threading
 
-from .next_card import CardStore, PROTOCOL, credential, flight_id
+from .next_card import CardStore, PROTOCOL, credential, flight_id, validate_projection, valid_time, LEASE_SECONDS
 from .next_controller import Blocked, Controller, require
 
 
 ROUTE = re.compile(r"/card/([a-f0-9-]{36})/(status\.json)?")
 MAX_RESPONSE = 512 * 1024
+RECOVERY_PROTOCOL = "flightcheck-next-recovery-v1"
 ASSETS = {
     "/card.css": ("status-card/card.css", "text/css"),
     "/shared.css": ("status-card/shared.css", "text/css"),
@@ -73,8 +74,8 @@ class CardHandler(BaseHTTPRequestHandler):
             pass  # A disconnected observer never changes the producer record.
 
     def do_GET(self):
-        expected_host = f"127.0.0.1:{self.server.server_address[1]}"
-        if self.headers.get("Host") != expected_host or self.headers.get("Origin") not in (None, "http://" + expected_host):
+        expected_host = self.headers.get("Host")
+        if expected_host not in self.server.allowed_hosts or self.headers.get("Origin") not in (None, "http://" + expected_host):
             self.send_error(403, "Use the exact local card route")
             return
         if self.path in ASSETS:
@@ -94,7 +95,7 @@ class CardHandler(BaseHTTPRequestHandler):
                 self.send_asset(body, "text/html")
                 return
             payload = self.server.store.view(identity)
-            response = {**payload, "route_id": self.server.route_id}
+            response = {**payload, "route_id": self.server.route_id, "recovery_protocol": RECOVERY_PROTOCOL}
             body = json.dumps(response, allow_nan=False).encode("utf-8")
             require(len(body) <= MAX_RESPONSE, "Projection exceeds the local response limit")
         except FileNotFoundError:
@@ -110,14 +111,17 @@ class CardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, store, port):
+    def __init__(self, store, port, browser_port=None):
         self.store = store
         self.route_id = registry_route(store)
         self.assets = card_assets()
         super().__init__(("127.0.0.1", port), CardHandler)
+        self.allowed_hosts = {f"127.0.0.1:{self.server_address[1]}"}
+        if browser_port is not None:
+            self.allowed_hosts.add(f"127.0.0.1:{browser_port}")
 
 
-def probe(port, identity, route_id, timeout=2):
+def probe(port, identity, route_id, timeout=2, *, recovery=False):
     """An HTTP observation only. Neither a successful render nor a renewal."""
     connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
@@ -130,21 +134,55 @@ def probe(port, identity, route_id, timeout=2):
         data = json.loads(raw)
         require(data.get("protocol") == PROTOCOL and data.get("route_id") == route_id and data.get("flight_id") == identity,
                 "Incompatible or wrong-flight card endpoint")
+        if recovery:
+            require(data.get("recovery_protocol") == RECOVERY_PROTOCOL,
+                    "Incompatible worker recovery capability; use a matching verified Next helper")
         require(type(data.get("publication_revision")) is int and data["publication_revision"] > 0,
                 "Endpoint did not return a valid publication revision")
+        state = data.get("state")
+        require(state in ("current", "updating", "degraded", "paused"), "Invalid card state")
+        current = state == "current"
+        require((data.get("last_coherent") is None) if current else (data.get("current") is None), "Invalid historical attribution")
+        facts = validate_projection(data["current"] if current else data["last_coherent"])
+        require(facts["flight_id"] == identity, "Wrong-flight publication facts")
+        require(all(valid_time(data.get(key)) for key in ("published_at", "activity_at", "producer_expires_at", "server_time"))
+                and data["activity_at"] <= data["published_at"]
+                and data["producer_expires_at"] == data["published_at"] + LEASE_SECONDS
+                and (not current or data["published_at"] <= data["server_time"] < data["producer_expires_at"]),
+                "Invalid publication timestamps")
         route = card_url(port, identity)
-        return {"endpoint_available": True, "flight_id": identity, "publication_revision": data["publication_revision"],
+        return {"endpoint_available": True, "protocol": PROTOCOL, "recovery_protocol": data.get("recovery_protocol"), "route_id": route_id,
+                "flight_id": identity, "publication_revision": data["publication_revision"],
+                "published_at": data["published_at"], "candidate": facts["candidate"], "port": port,
                 "card_state": data["state"], "card_url": route, "endpoint_url": route + "status.json"}
+    finally:
+        connection.close()
+
+
+def probe_page(port, identity, route_id, timeout=2):
+    """Observe the matching HTML response independently of JSON or rendering."""
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("GET", f"/card/{flight_id(identity)}/")
+        response = connection.getresponse()
+        require(response.status == 200 and response.getheader("Content-Type", "").startswith("text/html"),
+                "Matching card page is unavailable")
+        body = response.read(MAX_RESPONSE + 1)
+        require(len(body) <= MAX_RESPONSE and f'data-flight="{identity}"'.encode() in body
+                and f'data-route="{route_id}"'.encode() in body, "Page belongs to another card route")
+        return True
     finally:
         connection.close()
 
 
 class LocalCardHost:
     """One bounded listener owner in a foreground process, with no daemon or remote operations."""
-    def __init__(self, store, port=0):
+    def __init__(self, store, port=0, browser_port=None):
         require(type(port) is int and 0 <= port <= 65535, "Invalid local card port")
+        require(browser_port is None or type(browser_port) is int and 0 < browser_port <= 65535, "Invalid forwarded browser port")
         self.store = store
         self.port = port
+        self.browser_port = browser_port
         self.server = None
         self.thread = None
         self.open_requests = set()
@@ -175,7 +213,7 @@ class LocalCardHost:
                 # A responding incompatible endpoint is a Blocked error and is never replaced.
             self._stop_listener()
             try:
-                self.server = CardServer(self.store, self.port)
+                self.server = CardServer(self.store, self.port, self.browser_port)
             except OSError as error:
                 raise Blocked("Local card port is occupied or unavailable; select an authorized unused port") from error
             self.port = self.server.server_address[1]
@@ -198,11 +236,17 @@ class LocalCardHost:
 
     def maintain(self, identity, stop, interval=1):
         """Recover a stopped owned listener; the caller bounds the foreground lifetime."""
-        while not stop.wait(interval):
+        delay = interval
+        while not stop.wait(delay):
             with self.lock:
                 listening = self.thread is not None and self.thread.is_alive()
             if not listening:
-                self.ensure(identity)
+                try:
+                    self.ensure(identity)
+                except (Blocked, OSError, HTTPException, ValueError):
+                    delay = min(delay * 2, 8)
+                    continue
+            delay = interval
 
     def close(self):
         self.stop_listener()
@@ -225,6 +269,7 @@ def main(argv=None):
     commands.add_parser("status", help="Read the card observation without publishing or renewing")
     serve = commands.add_parser("serve", help="Keep a disposable loopback listener available in the foreground")
     serve.add_argument("--port", type=int, required=True, help="Explicit local port; 0 selects an unused port")
+    serve.add_argument("--browser-port", type=int, help="Explicit authorized browser-machine loopback port")
     args = parser.parse_args(argv)
     try:
         identity = flight_id(args.flight)
@@ -234,7 +279,7 @@ def main(argv=None):
         elif args.command == "status":
             result = store.view(identity)
         else:
-            with LocalCardHost(store, args.port) as host:
+            with LocalCardHost(store, args.port, args.browser_port) as host:
                 print(json.dumps(host.ensure(identity), sort_keys=True), flush=True)
                 # Foreground lifetime; only probe again if the owned listener stops.
                 host.maintain(identity, threading.Event())

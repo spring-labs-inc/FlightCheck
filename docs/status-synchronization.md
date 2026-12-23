@@ -1,5 +1,7 @@
 # Project status synchronization
 
+For Next source publication, exact browser-route recovery and independent observation layers, see the [Phase 5 recovery guide](next/recovery.md). This document governs released synchronization.
+
 The synchronization policy lives in the existing private
 `.flightcheck/project.json` document. Setup and the configuration CLI use the
 common model's revision-safe read, preview, apply and recover operations. There

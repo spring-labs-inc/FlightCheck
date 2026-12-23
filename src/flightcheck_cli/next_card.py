@@ -309,7 +309,13 @@ class CardStore:
         parent_issue = None
         if parent_id:
             require(parent_id != state["flight_id"], "A flight cannot parent itself")
-            _, parent, _ = self.source(self.load(parent_id))
+            parent_record = self.load(parent_id)
+            try:
+                _, parent, _ = self.source(parent_record)
+            except (Blocked, OSError):
+                from .next_lifecycle import retained_state
+                parent, _ = retained_state(self, parent_record)
+                require(parent["lifecycle"]["confirmation"], "Parent checkout is unavailable before confirmed landing")
             require(repository_key(parent["checkout"]["origin"]) == repository_key(state["checkout"]["origin"]),
                     "Parent and helper repository identities differ")
             parent_context = parent["contract"].get("card_context", {})
@@ -388,16 +394,41 @@ class CardStore:
             if cached["watch"].matches():
                 watch = cached["watch"]
                 if self.monotonic() - cached["checked"] < interval and self.clock() >= cached["verified_at"]:
-                    return cached, "association-only" if expired else "metadata"
+                    return cached, "association-only" if expired or cached.get("retained") else "metadata"
         data = record["snapshot"]["data"]
         warning = record["diagnostic"]
         status = "degraded" if warning else "current"
         associated = False
         verified_at = None
         try:
-            source = Controller(record["checkout_root"], self.registry)
-            state_stamp = observation.stamp(source.path)
-            state = source.load()
+            # The normal observation path keeps its existing inexpensive hints.
+            # A landed flight may no longer have a disposable checkout.
+            from .next_lifecycle import retained_state
+            try:
+                source = Controller(record["checkout_root"], self.registry)
+                state_stamp = observation.stamp(source.path)
+                state = source.load()
+            except FileNotFoundError:
+                state, path = retained_state(self, record)
+                require(state["lifecycle"]["confirmation"], "Checkout unavailable before confirmed landing")
+                source = None
+                state_stamp = observation.stamp(path)
+            if state.get("lifecycle"):
+                state, path = retained_state(self, record)
+                lifecycle = state["lifecycle"]
+                status = "paused"
+                warning = ("Landing confirmed; retained historical status" if lifecycle["confirmation"] else
+                           "Landing prepared; awaiting confirmed delivery")
+                watch = observation.Watch()
+                watch.add(path)
+                watch.add(self.path(identity))
+                require(state_stamp == observation.stamp(path) and watch.matches()
+                        and record_stamp == observation.stamp(self.path(identity)), "Landing record changed during observation")
+                result = {"record_stamp": record_stamp, "expired": expired, "watch": watch,
+                          "checked": self.monotonic(), "verified_at": self.clock(), "state": status,
+                          "warning": warning, "associated": True, "retained": True}
+                self._remember(self._observations, identity, result)
+                return result, "association-only"
             if watch is None:
                 try:
                     watch = self._watch_source(record, source, state, expired)

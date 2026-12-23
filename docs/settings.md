@@ -1,5 +1,7 @@
 # Project Settings reference
 
+The [Next Phase 5 foreground recovery](next/recovery.md) uses separate viewing authorization with no Settings or persistent startup changes.
+
 For the proposed Next policy options and immutable signed scope, see the [Phase 4 policy table](next/client.md#capture-policy-and-authority-once). The Settings surface below describes the released product.
 
 Settings configures persistent FlightCheck behavior for this project, for current
