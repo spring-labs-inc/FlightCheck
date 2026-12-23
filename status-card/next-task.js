@@ -282,7 +282,6 @@ function render() {
     text("attention", isCurrent ? "" : `${states[status.state]} · ${status.message || "Current observation unavailable"}`);
     text("verdict", isCurrent && data?.result ? data.result : "Pending");
     byId("verdict").dataset.state = isCurrent && data?.result ? "recorded" : "pending";
-    text("qualification", isCurrent ? qualificationLabel(data) : "Current qualification unavailable");
     if (data) {
       text("title", data.title); text("scope", data.scope);
       document.title = `FlightCheck · ${data.title}`;
@@ -301,12 +300,15 @@ function render() {
   }
   byId("update-surface").dataset.attention = String(!isCurrent);
   byId("status-diagnostics").dataset.attention = String(!isCurrent);
+  const verified = observation?.source_verified_at;
+  const hasJudgment = data?.qualification === "CHECKS_PASSED" || data?.early_judgment || data?.final_judgment;
+  const lastVerified = isCurrent && hasJudgment && timeValue(verified) ? ` · Last verified ${dateLabel(verified)}` : "";
+  text("qualification", isCurrent ? qualificationLabel(data) + lastVerified : "Current qualification unavailable");
   const age = observation ? Math.max(0, Math.floor(serverTimeAtReceipt + (performance.now() - receiptMonotonic) / 1000 - observation.activity_at)) : null;
   const progress = age === null ? "Last progress unknown" : age < 60 ? `Last progress ${age}s ago` : `Last progress ${dateLabel(observation.activity_at)}`;
   text("progress-summary", (isCurrent ? progress : `${states[status.state]} · ${observation ? `Last coherent ${dateLabel(observation.published_at)}` : "No coherent observation"}`) + " · Details");
   text("connection-status", `Connection: ${failure?.state === "disconnected" || !observation ? "Unavailable" : "Local"} · Updates: ${states[status.state]}`);
-  const verified = observation?.source_verified_at;
-  const verification = timeValue(verified) ? ` · ${observation.source_observation === "association-only" ? "Source association checked" : isCurrent ? "Source verified" : "Source checked"} ${dateLabel(verified)}` : "";
+  const verification = timeValue(verified) ? ` · ${observation.source_observation === "association-only" ? "Source association checked" : observation.source_observation === "metadata" ? "Last source verification (metadata unchanged)" : "Source checked"} ${dateLabel(verified)}` : "";
   text("receipt-status", `Last received: ${receipt ? dateLabel(receipt) : "unknown"}${observation ? ` · Publication ${observation.publication_revision} · ${progress}` : ""}${verification}`);
 }
 

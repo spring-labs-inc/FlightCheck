@@ -209,6 +209,7 @@ class NextCardBrowserTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         offset = 0.0
         fixture.store.clock = lambda: time.time() + offset
+        fixture.store.monotonic = time.monotonic
         headed = os.environ.get("NEXT_CARD_HEADED") == "1"
         artifact_dir = Path(os.environ.get("NEXT_CARD_SCREENSHOTS", str(fixture.root / "screenshots")))
         artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -311,6 +312,10 @@ class NextCardBrowserTests(unittest.TestCase):
             approved_time = time.perf_counter(); approved = fixture.publish(parent, identity)
             healthy = capture("healthy", lambda state: state["revision"] == approved["publication_revision"] and state["verdict"] == "APPROVE", approved_time)
             self.assertTrue(healthy["checks_visible"])
+            self.assertIn("Last verified", healthy["qualification"])
+            cached = browser.wait(lambda state: state["state"] == "current" and state["verdict"] == "APPROVE" and
+                                  "metadata unchanged" in state["receipt"], "explicit cached verification attribution")
+            self.assertIn("Last verified", cached["qualification"])
             original_view = fixture.store.view
             altered_helper = copy.deepcopy(original_view(identity))
             altered_helper["related"][0]["activity_at"] += 1

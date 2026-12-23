@@ -61,6 +61,7 @@ def fixture(area, registry, name, parent=None):
     (root / "product.txt").write_text("fixture\n")
     (root / "dep.txt").write_bytes(b"dependency\n" * 2048)
     (root / "test.py").write_text("from pathlib import Path\nassert Path('product.txt').read_text()\nprint('synthetic pass')\n")
+    (root / "empty" / "nested").mkdir(parents=True)
     runtime = area / (name + ".runtime")
     runtime.write_bytes(b"runtime\n" * 2048)
     git(root, "add", ".")
@@ -187,6 +188,16 @@ def main():
                                               "peak_rss_bytes": after["peak_rss_bytes"]}
             result["single_cold"] = measure(port, [identity], 1, args.interval)
             result["single_unchanged"] = measure(port, [identity], args.waves, args.interval)
+            # Establish a fresh observation, then dirty an existing empty directory
+            # between full verification windows without changing a tracked file.
+            producer.publish(first, identity, token)
+            measure(port, [identity], 1, args.interval)
+            untracked = first.root / "empty" / "nested" / "new.txt"
+            untracked.write_text("synthetic untracked addition\n")
+            time.sleep(args.interval)
+            result["empty_directory_intermediate"] = measure(port, [identity], 2, args.interval)
+            untracked.unlink()
+            producer.publish(first, identity, token)
             # Actual candidate change, last-coherent observation, then native requalification.
             (first.root / "product.txt").write_text("changed fixture\n")
             git(first.root, "add", "product.txt")

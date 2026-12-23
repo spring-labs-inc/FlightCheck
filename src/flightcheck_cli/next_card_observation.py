@@ -13,6 +13,7 @@ from . import next_review as review
 
 
 MAX_WATCH_PATHS = 2048
+MAX_DIRECTORY_ENTRIES = 16384
 VERIFY_INTERVAL = 3.0
 PAUSED_VERIFY_INTERVAL = 30.0
 CACHE_LIMIT = 64
@@ -80,6 +81,54 @@ class Watch:
             return False
 
 
+def watch_worktree_directories(watch, root):
+    """Watch directory membership, including in pre-existing empty directories."""
+    pending = [root]
+    scanned = 0
+    while pending:
+        directory = pending.pop()
+        watch.add(directory)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if directory == root and entry.name == ".git":
+                    continue  # Git administration is observed separately.
+                scanned += 1
+                if scanned > MAX_DIRECTORY_ENTRIES:
+                    raise WatchUnavailable("Worktree discovery exceeds the local limit")
+                if entry.name == ".git":
+                    # An embedded repository or submodule has its own checkout
+                    # semantics; do not claim a complete metadata inventory.
+                    raise WatchUnavailable("Nested Git checkout requires full observation")
+                path = Path(entry.path)
+                if entry.name == ".gitignore":
+                    watch.add(path)
+                if entry.is_dir(follow_symlinks=False):
+                    watch.add(path)
+                    pending.append(path)
+
+
+def watch_git_configuration(watch, root):
+    """Use Git's effective configuration origins and watch configured ignore paths."""
+    records = controller.git(root, "config", "--includes", "--null", "--show-origin", "--list").split("\0")
+    if records[-1] or len(records) % 2 != 1:
+        raise WatchUnavailable("Uncertain Git configuration inventory")
+    for origin, setting in zip(records[:-1:2], records[1:-1:2]):
+        if not origin.startswith("file:"):
+            raise WatchUnavailable("Git configuration origin is not a local file")
+        path = root / origin.removeprefix("file:")
+        watch.add(path)
+        name, _, value = setting.partition("\n")
+        include = name == "include.path" or (name.startswith("includeif.") and name.endswith(".path"))
+        if include or name == "core.excludesfile":
+            if not value or value.startswith("%("):
+                raise WatchUnavailable("Git configuration path requires full observation")
+            try:
+                configured = Path(value).expanduser()
+            except RuntimeError:
+                raise WatchUnavailable("Git configuration path cannot be resolved") from None
+            watch.add((path.parent if include else root) / configured)
+
+
 def watch_checkout(watch, source, state, *, worktree):
     root = source.root
     identity = state["checkout"]
@@ -91,12 +140,17 @@ def watch_checkout(watch, source, state, *, worktree):
                  common / "refs", common / "refs" / "heads", common / "refs" / "heads" / identity["branch"]):
         watch.add(path)
     watch.add(Path.home() / ".gitconfig")
-    watch.add(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git" / "config")
+    user_git = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git"
+    watch.add(user_git / "config")
+    watch.add(user_git / "ignore")
+    watch.add(common / "info" / "exclude")
+    watch.add(admin / "info" / "exclude")
+    watch_git_configuration(watch, root)
     if not worktree:
         return
-    # Git supplies the tracked inventory on a miss, not at each browser refresh.
-    # Parent directory metadata catches additions in tracked directories and the
-    # periodic full check covers other untracked paths and Git configuration.
+    # Git supplies tracked content paths on a miss. Directory membership requires
+    # a separate bounded inventory so empty directories cannot hide new files.
+    watch_worktree_directories(watch, root)
     for name in controller.git(root, "ls-files", "-z").split("\0"):
         if not name:
             continue

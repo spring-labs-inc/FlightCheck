@@ -107,8 +107,8 @@ class CardTests(unittest.TestCase):
     def test_unchanged_observation_is_shared_and_full_verification_is_bounded(self):
         flight, identity = self.flight("observation")
         # An empty, untracked directory does not appear in Git's tracked inventory.
-        empty = flight.root / "empty"
-        empty.mkdir()
+        empty = flight.root / "empty" / "nested"
+        empty.mkdir(parents=True)
         self.complete(flight)
         self.publish(flight, identity)
         current = self.store.view(identity)
@@ -131,16 +131,45 @@ class CardTests(unittest.TestCase):
             results = list(pool.map(lambda _: self.store.view(identity), range(4)))
         self.assertEqual(full.call_count, 1)
         self.assertEqual(sum(result["source_observation"] == "full" for result in results), 1)
-        # A new file in an existing empty directory is covered by the bounded
-        # full Git observation even though no tracked path metadata changed.
+        # A new file in an existing empty directory must invalidate both
+        # intermediate observations before the periodic full check becomes due.
         (empty / "new.txt").write_text("untracked\n")
-        self.time += cards.observation.VERIFY_INTERVAL
-        outdated = self.store.view(identity)
-        self.assertEqual(outdated["state"], "updating")
-        self.assertIsNone(outdated["current"])
-        self.assertEqual(outdated["last_coherent"]["result"], "APPROVE")
+        for index in range(2):
+            self.time += 1.2
+            outdated = self.store.view(identity)
+            self.assertEqual(outdated["state"], "updating")
+            self.assertIsNone(outdated["current"])
+            self.assertEqual(outdated["last_coherent"]["result"], "APPROVE")
+            self.assertEqual(outdated["source_observation"], "full" if index == 0 else "metadata")
+            uncached = cards.CardStore(self.registry, clock=lambda: self.time, monotonic=lambda: self.time)
+            self.assertEqual(uncached.view(identity)["state"], outdated["state"])
         self.assertEqual(self.store.path(identity).read_bytes(), card_bytes)
         self.assertEqual(flight.path.read_bytes(), state_bytes)
+        invalidated = flight.status()
+        self.assertIsNone(invalidated["result"])
+        self.assertEqual(invalidated["stage"], "IMPLEMENT")
+
+    def test_ignore_inputs_are_part_of_the_observation_inventory(self):
+        flight, identity = self.flight("ignore-inputs")
+        rules = self.root / "external ignore"
+        rules.write_text("local-scratch.txt\n")
+        config = self.root / "included config"
+        config.write_text(f"[core]\n\texcludesFile = {rules}\n")
+        self.git(flight.root, "config", "include.path", str(config))
+        (flight.root / "local-scratch.txt").write_text("ignored fixture\n")
+        self.complete(flight)
+        self.publish(flight, identity)
+        self.assertEqual(self.store.view(identity)["current"]["result"], "APPROVE")
+        self.assertEqual(self.store.view(identity)["source_observation"], "metadata")
+        rules.write_text("different.txt\n")
+        self.time += 1.2
+        self.assertEqual(self.store.view(identity)["state"], "updating")
+        rules.write_text("local-scratch.txt\n")
+        self.assertEqual(self.store.view(identity)["current"]["result"], "APPROVE")
+        empty_rules = self.root / "empty-ignore"
+        empty_rules.touch()
+        config.write_text(f"[core]\n\texcludesFile = {empty_rules}\n")
+        self.assertEqual(self.store.view(identity)["state"], "updating")
 
     def test_observation_cache_invalidates_tracked_edits_and_bounded_overflow(self):
         flight, identity = self.flight("watched")
@@ -252,6 +281,8 @@ class CardTests(unittest.TestCase):
         parent, parent_id = self.flight("parent", {"issue": "https://github.com/example/demo/issues/184"})
         self.publish(parent, parent_id)
         helper, helper_id = self.flight("helper", {"parent_flight_id": parent_id})
+        helper_empty = helper.root / "empty"
+        helper_empty.mkdir()
         self.complete(helper)
         self.publish(helper, helper_id)
         parent_view = self.store.view(parent_id)
@@ -266,6 +297,14 @@ class CardTests(unittest.TestCase):
         self.assertEqual(helper_view["current"]["context"]["issue"]["number"], 184)
         self.assertEqual(helper_view["current"]["context"]["parent_flight_id"], parent_id)
         self.assertEqual(helper_view["current"]["result"], "APPROVE")
+        (helper_empty / "new.txt").write_text("helper untracked addition\n")
+        self.time += 1.2
+        parent_view = self.store.view(parent_id)
+        self.assertEqual(parent_view["state"], "current")
+        self.assertEqual(parent_view["related"][0]["state"], "updating")
+        helper_view = self.store.view(helper_id)
+        self.assertIsNone(helper_view["current"])
+        self.assertEqual(helper_view["last_coherent"]["result"], "APPROVE")
         unrelated, unrelated_id = self.flight("unrelated")
         self.publish(unrelated, unrelated_id)
         self.assertIsNone(self.store.view(unrelated_id)["current"]["context"]["issue"])
