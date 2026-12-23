@@ -2305,6 +2305,86 @@ class RuntimeAuditTests(LifecycleCases, unittest.TestCase):
                         gaps = json.dumps(report['runtime']['evidence_gaps']).lower()
                         self.assertIn('helper unavailable' if mode == 'helper-unavailable' else 'deadline exhausted', gaps)
 
+    def test_explicit_incomplete_scratch_exclusion(self):
+        with self.world(grant=False):
+            audit = self.feature('repository_audit')
+            with self.runtime_fixture(audit) as runtime:
+                reports = self.area / 'independent-explicit-receipts'
+                reports.mkdir(mode=0o700)
+                scratch = self.area / 'fc-q-explicit-incomplete'
+                scratch.mkdir(mode=0o700)
+                child = scratch / 'retained-child'
+                child.mkdir(mode=0o700)
+                (child / 'data').write_text('Preserve original scratch data')
+                safe = self.area / 'safe-explicit-report-parent'
+                safe.mkdir(mode=0o700)
+                valid_scratch = self.area / 'fc-q-explicit-valid'
+                valid_scratch.mkdir(mode=0o700)
+                valid = reports / 'valid-cleanup.json'
+                runtime.write_record(valid, self.qualification_receipt('valid-retained', valid_scratch))
+                missing_workers = reports / 'missing-workers.json'
+                data = self.qualification_receipt('missing-workers', scratch)
+                del data['workers']
+                runtime.write_record(missing_workers, data)
+                invalid_clean = reports / 'invalid-clean.json'
+                data = self.qualification_receipt('invalid-clean', scratch)
+                data['clean'] = 'unknown'
+                runtime.write_record(invalid_clean, data)
+                oversized = reports / 'oversized-cleanup.json'
+                data = self.qualification_receipt('oversized', scratch)
+                data['blockers'] = ['x' * (1024 * 1024)]
+                runtime.write_record(oversized, data)
+                unavailable = reports / 'unavailable-cleanup.json'
+                paths = [self.root, self.source, self.remote, self.registry.directory, reports, scratch, valid_scratch]
+
+                def observe(pid):
+                    self.fail('Explicit historical evidence attempted a current process observation: ' + str(pid))
+
+                def audit_inputs(inputs):
+                    with patch.object(audit, '_qualification_preview', side_effect=AssertionError('Unowned preview dispatched')):
+                        return self.assert_runtime_readonly(audit, runtime, paths, observe,
+                            lambda port: self.fail('Unexpected current endpoint observation'), known_context=inputs)
+
+                control = audit_inputs([valid])
+                self.assertEqual(control['runtime']['qualification_metadata']['state'], 'observed')
+                self.assertNotIn(str(scratch), control['excluded_output_roots'])
+                for receipt in (missing_workers, invalid_clean, oversized, unavailable):
+                    with self.subTest(receipt=receipt.name):
+                        report = audit_inputs([receipt, valid])
+                        before = self.snapshot(paths)
+                        attempts = []
+                        original_open = os.open
+
+                        def deny_directory(path, *args, **kwargs):
+                            attempts.append(('mkdir', path))
+                            self.fail('Audit attempted output directory creation inside retained scratch')
+
+                        def guard_open(path, flags, mode=0o777, *, dir_fd=None):
+                            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                                attempts.append(('write-open', path))
+                                self.fail('Audit attempted output file creation inside retained scratch')
+                            return original_open(path, flags, mode, dir_fd=dir_fd)
+
+                        with patch.dict(os.environ, TMPDIR=str(child)), \
+                             patch.object(os, 'mkdir', side_effect=deny_directory), \
+                             patch.object(os, 'open', side_effect=guard_open):
+                            with self.assertRaises(audit.AuditUnavailable):
+                                audit.save_reports(report)
+                        self.assertEqual(attempts, [])
+                        sources = {entry['path']: entry for entry in report['coverage']['explicit_context']}
+                        self.assertEqual(sources[str(receipt)]['qualification'], 'unqualified')
+                        self.assertTrue(sources[str(receipt)].get('limit'))
+                        history = {entry['path'] for row in report['runtime']['explicit_qualification']
+                                   for entry in row.get('cleanup_history', []) if entry.get('state') == 'recorded'}
+                        self.assertEqual(history, {str(valid)})
+                        self.assertEqual(report['runtime']['qualification_metadata']['state'], 'partial')
+                        self.assertTrue(any(str(receipt) in gap for gap in report['runtime']['evidence_gaps']))
+                        with patch.dict(os.environ, TMPDIR=str(safe)):
+                            audit.save_reports(report)
+                        for name in ('html', 'json'):
+                            self.assertTrue(Path(report['report_files'][name]).is_file())
+                        self.assertEqual(self.snapshot(paths), before)
+
     def test_explicit_invalid_scratch_keeps_private_reports_available(self):
         import hashlib
         import stat

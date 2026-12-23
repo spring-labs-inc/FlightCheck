@@ -837,9 +837,10 @@ Outputs stay outside audited current/historical checkouts, common Git,
 Registry/state, recorded runtime/evidence roots and explicitly supplied inputs.
 The audit reads bounded original qualification plans before optional runtime
 observation so that registered scratch stays excluded even when the observer is
-unavailable. If qualification containment metadata is partial, report parents
-inside separately located potential `fc-q-` scratch directories are also
-refused. A scratch-named ancestor containing the inspected Git clone alone does
+unavailable. If qualification containment metadata is partial, including
+unavailable, malformed or unqualified explicit inputs that could conceal a
+retained scratch root, report parents inside separately located potential
+`fc-q-` scratch directories are also refused. A scratch-named ancestor containing the inspected Git clone alone does
 not establish a subject scratch root; exact recorded roots remain excluded.
 This destination restriction supplies no runtime ownership or cleanup authority.
 Pure in-process `audit()` callers, including Settings, return the model without writing reports. No selected flight,

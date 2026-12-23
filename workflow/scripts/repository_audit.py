@@ -2376,8 +2376,15 @@ def audit(checkout, registry, repository_id, remote=True, policy=None, client_ob
                                   {'id': repository_id, 'git_common_dir': common}, runtime_documents, saved['records'])
     finally:
         reader.deadline += time.monotonic() - runtime_start
+    unqualified_context = [source for source in context[2] if source['qualification'] != 'qualified']
     runtime['evidence_gaps'].extend('Explicit context unavailable or unqualified: ' + source['path']
-                                    for source in context[2] if source['qualification'] != 'qualified')
+                                    for source in unqualified_context)
+    runtime['qualification_metadata']['scope'] += '; explicitly supplied context'
+    # Incomplete explicit context may conceal a separate retained scratch root
+    # even when the Registry's automatic plan enumeration is complete.
+    if unqualified_context or len(known_context or []) > len(context[2]):
+        runtime['qualification_metadata']['state'] = 'partial'
+        runtime['evidence_gaps'].append('Explicit qualification scratch containment is partial; unverified qualification scratch destinations are excluded from report publication')
     runtime['coverage'] = {'operation_timeout_seconds': RUNTIME_AUDIT_SECONDS, 'commands': runtime_reader.commands,
                            'limits': runtime_reader.limits, 'scope': 'Registry-associated and explicitly supplied metadata only'}
     try:
