@@ -1,6 +1,6 @@
 # Phase 2 · actual local renderer screenshots
 
-These are browser-rendered PNG captures of disposable synthetic FlightCheck-Next fixtures, using the approved shared card styling. They contain synthetic issue #184, flight IDs, timestamps and execution paths. The [observation record](screenshots/observations.json) identifies the exact publication revision, browser viewport and independent visibility observation for each capture. No real tracker work or real approval is represented.
+These are browser-rendered PNG captures of disposable synthetic FlightCheck-Next fixtures, using the approved shared card styling. They contain synthetic issue #184, flight IDs, timestamps and execution paths. The [original observation record](screenshots/observations.json) identifies the exact publication revision, browser viewport and independent visibility observation for the initial Phase 2 captures. The two parent/helper screenshots below are refreshed for the subsequent color-hierarchy refinement and have a [separate observation record](screenshots/related-colors/observations.json). The other images retain the original full-scenario observations. No real tracker work or real approval is represented.
 
 ## Healthy card
 
@@ -10,15 +10,15 @@ Current native checks and final recorded disposition. Policy-disabled EVIDENCE i
 
 ## Parent and helper
 
-The parent remains in Plan while the separately attributed helper is in Cheap Tests. Its own flight identity, publication time and progress time are shown.
+The parent remains in Plan while the separately attributed helper is in Cheap Tests. The title, flight identifier and helper progress use the primary white foreground; the timestamps remain muted grey and the section heading is cyan.
 
-![Parent and helper](screenshots/parent-helper.png)
+![Parent and helper](screenshots/related-colors/parent-helper.png)
 
 ### Expired helper with healthy parent
 
-The helper's last recorded stage remains readable. Its own producer lease has expired and it is no longer styled as active.
+The helper's last recorded stage remains white and readable. Its own producer lease has expired. Only the exceptional Paused label uses the attention color while the parent remains healthy.
 
-![Healthy parent and paused helper](screenshots/parent-helper-paused.png)
+![Healthy parent and paused helper](screenshots/related-colors/parent-helper-paused.png)
 
 ## Updating
 

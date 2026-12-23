@@ -195,7 +195,13 @@ function renderRelated(helpers) {
     link.dataset.state = helper.state;
     link.textContent = `${helper.title} · ${short(helper.flight_id)} ›`;
     link.setAttribute("aria-label", `Open related flight ${helper.title}, ${helper.flight_id}`);
-    stage.textContent = helper.state === "current" ? `[ ${stages[helper.stage]} ] · Helper flight` : `${states[helper.state]} · Last recorded: ${stages[helper.stage]}`;
+    if (helper.state === "current") {
+      stage.textContent = `[ ${stages[helper.stage]} ] · Helper flight`;
+    } else {
+      const exceptional = ["paused", "degraded", "disconnected"].includes(helper.state);
+      stage.replaceChildren(node("span", states[helper.state], exceptional ? "related-attention" : undefined),
+        document.createTextNode(` · Last recorded: ${stages[helper.stage]}`));
+    }
     time.textContent = `Published ${dateLabel(helper.published_at)} · Progress ${dateLabel(helper.activity_at)}`;
     existing.delete(helper.flight_id);
   });

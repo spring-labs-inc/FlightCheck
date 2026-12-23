@@ -115,6 +115,91 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
 
 
 class NextCardBrowserTests(unittest.TestCase):
+    def test_related_flight_color_hierarchy(self):
+        executable = os.environ.get("NEXT_CARD_CHROME") or (str(CHROME) if CHROME.is_file() else shutil.which("chromium") or shutil.which("google-chrome"))
+        if not executable or not shutil.which("node"):
+            self.skipTest("A local Chromium executable and Node with WebSocket support are required")
+        fixture = test_next_card.CardTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        offset = 0.0
+        fixture.store.clock = lambda: time.time() + offset
+        browser = Chromium(executable, fixture.root / "browser-profile", headed=False)
+        self.addCleanup(browser.close)
+        artifact_dir = Path(os.environ.get("NEXT_CARD_SCREENSHOTS", str(fixture.root / "screenshots")))
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        report = {"browser": browser.ready["version"], "browser_mode": "headless", "observations": []}
+        parent, identity = fixture.flight("Card reliability", {"issue": "https://github.com/example/demo/issues/184"})
+        first = fixture.publish(parent, identity)
+        helper, helper_id = fixture.flight("Publication repair", {"parent_flight_id": identity})
+        fixture.progress(helper, "plan"); fixture.mutate(helper, "next")
+        fixture.progress(helper, "implemented"); fixture.mutate(helper, "next")
+        fixture.publish(helper, helper_id)
+        colors = """(() => {
+          const row = document.querySelector('#related li');
+          const stage = row.querySelector('.related-stage'); const link = row.querySelector('a');
+          const attention = stage.querySelector('.related-attention');
+          const color = element => getComputedStyle(element).color;
+          return {title: color(link), stage: color(stage), time: color(row.querySelector('.related-time')),
+            heading: color(document.getElementById('related-title')),
+            parent_stage: color(document.querySelector('#stages [data-state="current"]')),
+            attention: attention ? color(attention) : null, attention_text: attention?.textContent || null,
+            underline: getComputedStyle(link).textDecorationLine, outline: getComputedStyle(link).outlineColor,
+            outline_style: getComputedStyle(link).outlineStyle, accessible_name: link.getAttribute('aria-label')};
+        })()"""
+
+        def check_palette(paused):
+            palette = browser.call("eval", expression=colors)
+            self.assertEqual(palette["title"], "rgb(217, 237, 242)")
+            self.assertEqual(palette["stage"], "rgb(217, 237, 242)")
+            self.assertEqual(palette["time"], "rgb(154, 172, 181)")
+            self.assertEqual(palette["heading"], "rgb(121, 236, 255)")
+            self.assertEqual(palette["parent_stage"], "rgb(241, 200, 133)")
+            self.assertEqual(palette["attention"], "rgb(241, 200, 133)" if paused else None)
+            self.assertEqual(palette["attention_text"], "Paused" if paused else None)
+            self.assertIn("underline", palette["underline"])
+            self.assertEqual(palette["accessible_name"], f"Open related flight Publication repair, {helper_id}")
+            return palette
+
+        def capture(name, revision, helper_state):
+            state = browser.wait(lambda value: value["state"] == "current" and value["revision"] == revision and
+                                 value["related"] and value["related"][0]["state"] == helper_state, name)
+            self.assertIn("Plan", state["stage"])
+            self.assertIn("Cheap Tests", state["related"][0]["text"])
+            self.assertEqual(state["related"][0]["href"], f"/card/{helper_id}/")
+            palette = check_palette(helper_state == "paused")
+            target = artifact_dir / (name + ".png")
+            dimensions = browser.call("screenshot", path=str(target))
+            after = browser.state()
+            self.assertEqual((after["flight_id"], after["revision"], after["related"][0]["state"]),
+                             (identity, revision, helper_state))
+            report["observations"].append({"screenshot": target.name, "flight_id": identity, "publication_revision": revision,
+                                           "parent_state": state["state"], "parent_stage": state["stage"], "helper": state["related"][0],
+                                           "colors": palette, **dimensions, "foreground_visibility": "unknown"})
+
+        with server.LocalCardHost(fixture.store) as host:
+            browser.call("width", width=900)
+            host.request_open(identity, lambda url: browser.call("open", url=url))
+            browser.wait(lambda state: state["state"] == "current" and state["related"], "healthy helper")
+            browser.call("eval", expression="document.getElementById('issue-link').focus(); true")
+            browser.call("key", key="Tab")
+            self.assertEqual(browser.state()["focus_id"], f"helper-{helper_id}")
+            focus = check_palette(False)
+            self.assertEqual(focus["outline"], "rgb(121, 236, 255)")
+            self.assertNotEqual(focus["outline_style"], "none")
+            browser.call("eval", expression="document.activeElement.blur(); true")
+            browser.call("width", width=320)
+            narrow = browser.wait(lambda state: state["width"] == 320, "narrow related flights")
+            self.assertLessEqual(narrow["scroll_width"], 320)
+            browser.call("width", width=900)
+            capture("parent-helper", first["publication_revision"], "current")
+            offset += 31
+            fresh = fixture.publish(parent, identity)
+            capture("parent-helper-paused", fresh["publication_revision"], "paused")
+        report["keyboard_focus"] = "cyan outline on the exact helper link; Tab navigation and underline verified"
+        report["narrow_320_no_horizontal_overflow"] = True
+        (artifact_dir / "observations.json").write_text(json.dumps(report, indent=2) + "\n")
+
     def test_renderer_recovery_and_attribution(self):
         executable = os.environ.get("NEXT_CARD_CHROME") or (str(CHROME) if CHROME.is_file() else shutil.which("chromium") or shutil.which("google-chrome"))
         if not executable or not shutil.which("node"):

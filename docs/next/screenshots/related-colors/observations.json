@@ -1,0 +1,66 @@
+{
+  "browser": "Chrome/159.0.8154.113",
+  "browser_mode": "headless",
+  "observations": [
+    {
+      "screenshot": "parent-helper.png",
+      "flight_id": "cdc60a93-4000-4c38-ab3d-cf4a1da92b69",
+      "publication_revision": 1,
+      "parent_state": "current",
+      "parent_stage": "Current stage: Plan",
+      "helper": {
+        "flight_id": "13839a83-d620-43b6-bee5-3626bc2df412",
+        "state": "current",
+        "text": "Publication repair \u00b7 13839a83 \u203a[ Cheap Tests ] \u00b7 Helper flightPublished Dec 23, 11:41:20 AM CST \u00b7 Progress Dec 23, 11:41:20 AM CST",
+        "href": "/card/13839a83-d620-43b6-bee5-3626bc2df412/"
+      },
+      "colors": {
+        "title": "rgb(217, 237, 242)",
+        "stage": "rgb(217, 237, 242)",
+        "time": "rgb(154, 172, 181)",
+        "heading": "rgb(121, 236, 255)",
+        "parent_stage": "rgb(241, 200, 133)",
+        "attention": null,
+        "attention_text": null,
+        "underline": "underline",
+        "outline": "rgb(217, 237, 242)",
+        "outline_style": "none",
+        "accessible_name": "Open related flight Publication repair, 13839a83-d620-43b6-bee5-3626bc2df412"
+      },
+      "width": 900,
+      "height": 694,
+      "foreground_visibility": "unknown"
+    },
+    {
+      "screenshot": "parent-helper-paused.png",
+      "flight_id": "cdc60a93-4000-4c38-ab3d-cf4a1da92b69",
+      "publication_revision": 2,
+      "parent_state": "current",
+      "parent_stage": "Current stage: Plan",
+      "helper": {
+        "flight_id": "13839a83-d620-43b6-bee5-3626bc2df412",
+        "state": "paused",
+        "text": "Publication repair \u00b7 13839a83 \u203aPaused \u00b7 Last recorded: Cheap TestsPublished Dec 23, 11:41:20 AM CST \u00b7 Progress Dec 23, 11:41:20 AM CST",
+        "href": "/card/13839a83-d620-43b6-bee5-3626bc2df412/"
+      },
+      "colors": {
+        "title": "rgb(217, 237, 242)",
+        "stage": "rgb(217, 237, 242)",
+        "time": "rgb(154, 172, 181)",
+        "heading": "rgb(121, 236, 255)",
+        "parent_stage": "rgb(241, 200, 133)",
+        "attention": "rgb(241, 200, 133)",
+        "attention_text": "Paused",
+        "underline": "underline",
+        "outline": "rgb(217, 237, 242)",
+        "outline_style": "none",
+        "accessible_name": "Open related flight Publication repair, 13839a83-d620-43b6-bee5-3626bc2df412"
+      },
+      "width": 900,
+      "height": 694,
+      "foreground_visibility": "unknown"
+    }
+  ],
+  "keyboard_focus": "cyan outline on the exact helper link; Tab navigation and underline verified",
+  "narrow_320_no_horizontal_overflow": true
+}

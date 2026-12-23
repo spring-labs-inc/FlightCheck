@@ -1,6 +1,6 @@
 # Status card presentation
 
-The owner approved the [FlightCheck-Next Checkpoint D presentation](next/phase2-card-proposal.md). The local Next renderer uses this guide's shared visual assets and retains the hero, nine-stage two-column layout, local check rows, execution identity group and Details surface. Its pinned scoped issue is a distinct link near the task heading. Its separately attributed helper rows carry a separate stage, publication and progress timestamp; a stale helper loses the active color and shows its last recorded stage. Skipped stages are explicitly labelled and optional EVIDENCE is disabled in Standard from the first display. Updating, Degraded, Paused and Disconnected use the attention color and labelled historical information, with current approval suppressed. Pending, historical and unavailable are distinct text states. Narrow widths allow longer stage and identity labels to wrap in the existing columns. See [actual local screenshots](next/screenshots.md). This guide continues to describe the released interface as well.
+The owner approved the [FlightCheck-Next Checkpoint D presentation](next/phase2-card-proposal.md). The local Next renderer uses this guide's shared visual assets and retains the hero, nine-stage two-column layout, local check rows, execution identity group and Details surface. Its pinned scoped issue is a distinct link near the task heading. Its separately attributed helper rows carry a separate stage, publication and progress timestamp. Routine helper progress uses the primary foreground; a stale helper shows its last recorded stage with a concise exceptional-state label. Skipped stages are explicitly labelled and optional EVIDENCE is disabled in Standard from the first display. Updating, Degraded, Paused and Disconnected use the attention color and labelled historical information on the governing card, with current approval suppressed. Pending, historical and unavailable are distinct text states. Narrow widths allow longer stage and identity labels to wrap in the existing columns. See [actual local screenshots](next/screenshots.md). This guide continues to describe the released interface as well.
 
 The task card is the canonical reference. It uses the existing CSS variables in
 `card.css`, with semantic aliases and shared component rules in `shared.css`.
@@ -18,6 +18,12 @@ second configuration system.
 | `--danger` → `--failed` | Red | Failed results |
 | `--selection` → `--ink` | Contrasting foreground | Selected item border |
 | `--focus` → `--cyan` | Cyan | Keyboard focus outline |
+
+### FlightCheck-Next color hierarchy
+
+Reserve yellow/amber (`--attention`) for exceptional conditions and actionable warnings. Use it sparingly and limit it to the affected status or warning text. The approved primary workflow current-stage treatment (`--active`) and green successful outcomes (`--success`) retain their existing semantic colors.
+
+Related flights use cyan section headings, primary white (`--primary`) for the helper title, identifier, stage and descriptive text, and muted grey (`--support`) for publication and progress timestamps. Routine helper activity, including an ordinary updating state, uses the primary foreground. For an exceptional Paused, Degraded or Disconnected helper, highlight only the concise status label with the attention color; preserve the white link and last recorded stage. Links retain their underline, cyan keyboard focus outline and verified accessible destination. Apply this hierarchy to future secondary progress surfaces so they support the governing workflow without introducing competing attention colors.
 
 Active, running and current item labels and status indicators use **700** weight.
 Every other displayed item state uses **400**, including completed, failed,

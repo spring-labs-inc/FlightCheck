@@ -11,11 +11,13 @@
 .next-card .stage-description { align-items: start; }
 .next-card .stage-closing-mark { align-self: end; }
 .next-card .related-flights li { display: block; }
-.next-card .related-flights a { display: inline; overflow-wrap: anywhere; }
-.next-card .related-flights a[data-state="current"] { color: var(--active); font-weight: 700; }
-.next-card .related-flights [data-state="current"] .related-stage { color: var(--active); font-weight: 700; }
-.next-card .related-flights .gate-detail { color: var(--support); }
-.next-card .related-flights .related-identity { display: inline; color: var(--support); font-family: var(--mono); font-weight: 400; }
+.next-card .related-flights a { display: inline; color: var(--primary); overflow-wrap: anywhere; }
+.next-card .related-flights a[data-state="current"] { font-weight: 700; }
+.next-card .related-flights [data-state="current"] .related-stage { font-weight: 700; }
+.next-card .related-flights .related-stage { color: var(--primary); }
+.next-card .related-flights .related-time { color: var(--support); }
+.next-card .related-flights .related-identity { display: inline; color: var(--primary); font-family: var(--mono); font-weight: 400; }
+.next-card .related-flights .related-attention { color: var(--attention); }
 .next-card .historical-observations { color: var(--support); font-size: var(--task-help-size); overflow-wrap: anywhere; }
 .next-card .historical-observations h3 { margin-top: 6px; color: var(--primary); }
 .next-card .historical-observations p { margin: 2px 0; }
