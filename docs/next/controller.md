@@ -1,4 +1,4 @@
-# Phase 1 controller contract and Phase 3 extension
+# Controller contract and Phase 3–4 extensions
 
 The on-demand POSIX Python controller is implemented in [next_controller.py](../../src/flightcheck_cli/next_controller.py) and can be invoked as `flightcheck-next` through the existing distribution's entry point. During source development use `PYTHONPATH=src python3 -B -m flightcheck_cli.next_controller`. The released CLI and legacy data formats continue to work through their original entry points. No installation or provider access is required by Next.
 
@@ -38,7 +38,7 @@ The frozen candidate is a clean Git commit. Every managed operation verifies its
 | Standard (default) | On | Required for declared material risk | CODE | Off | Off |
 | High Assurance | On | Required for declared material risk | CODE, or EVIDENCE when enabled | Optional, default off | Optional, default off; requires collection |
 
-Each mode retains declared native checks, applicable UI decisions, the recorded CODE judgments, and explicit owner decisions. `detailed_evidence` and `evidence_review` are captured policy options. Phase 1 does not dispatch reviewers or collect detailed evidence. A High Assurance EVIDENCE judgment is recordable only at its designated stage. The controller does not authenticate the external source of a review or owner reference in this phase. An adapter must submit the actual independent judgment or owner decision, including a durable reference. Synthetic fixtures exercise that boundary without conducting a review. Independent admission, native response integrity, unresolved findings and detailed collection are Phase 4 interfaces.
+Each mode retains declared native checks, applicable UI decisions, the recorded CODE judgments, and explicit owner decisions. `detailed_evidence` and `evidence_review` are captured policy options. Phase 1 does not dispatch reviewers or collect detailed evidence. A High Assurance EVIDENCE judgment is recordable only at its designated stage. The controller does not authenticate the external source of a review or owner reference in this phase. An adapter must submit the actual independent judgment or owner decision, including a durable reference. Synthetic fixtures exercise that boundary without conducting a review. For Phase 4 signed contracts, the [shared client](client.md) requires owner authorization and validates signed current independent/owner receipts, unresolved findings and the optional High Assurance manifest. The unsigned Phase 1/3 source prototype remains available for its existing fixture callers.
 
 ## Deterministic workflow order
 
@@ -68,5 +68,5 @@ New qualification contracts can explicitly capture a Phase 3 plan with required 
 
 - Phase 2 projects a validated small snapshot from these facts with stable `flight_id` and its own monotonically increasing publication revision. The controller never opens a browser, renews a producer lease or starts a listener. The separate [Phase 2 projection](card.md) consumes the record and optional captured card context. Adopt #258/#259 and #237 only after their design and acceptance review.
 - Phase 3 provides an opt-in exact local qualification plan, input declarations, native attempts, equivalence checks, coverage, log integrity and process recovery. Consume #250 at that interface. Keep historical attempts distinct and require current qualification.
-- Phase 4 adapts ordinary client sessions and independent review admission to the stage/receipt contract. It owns native review provenance, repair findings, optional evidence and authentic owner decisions.
+- Phase 4 implements the [common client adapter](client.md) and candidate-bound signed decision admission, incremental findings and optional detailed manifests. The private Registry remains the authority; brief files are derived, and signed receipts are retained and validated.
 - Phase 5 adds provider authority, existing Registry interoperability, remote connectors and lifecycle/retention. No local approval implies PR, merge, cleanup, lease renewal or external write permission. Legacy data remains under its captured policy. Phase 7 will supply compatibility readers and migration.

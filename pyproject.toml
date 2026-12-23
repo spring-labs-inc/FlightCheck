@@ -21,6 +21,7 @@ Issues = "https://github.com/spring-labs-inc/FlightCheck/issues"
 flightcheck = "flightcheck_cli.cli:main"
 flightcheck-next = "flightcheck_cli.next_controller:main"
 flightcheck-next-card = "flightcheck_cli.next_card_server:main"
+flightcheck-next-client = "flightcheck_cli.next_client:main"
 
 [tool.setuptools]
 packages = ["flightcheck_cli"]

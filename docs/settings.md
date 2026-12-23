@@ -1,5 +1,7 @@
 # Project Settings reference
 
+For the proposed Next policy options and immutable signed scope, see the [Phase 4 policy table](next/client.md#capture-policy-and-authority-once). The Settings surface below describes the released product.
+
 Settings configures persistent FlightCheck behavior for this project, for current
 and future flights. Configured projects use the same private
 `.flightcheck/project.json` as setup and `flightcheck config`. FlightCheck

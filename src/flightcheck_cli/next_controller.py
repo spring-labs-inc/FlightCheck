@@ -16,6 +16,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from . import next_qualification as qualification
+from . import next_review as signed_review
 
 
 SCHEMA = 1
@@ -99,7 +100,7 @@ def contract_from(raw):
     require(isinstance(raw, dict), "Contract must be a JSON object")
     allowed = {"title", "scope", "acceptance", "owner_reference", "policy", "independent_code", "detailed_evidence", "evidence_review",
                "ui", "material_risk", "risk_reason", "checks", "checkout_branch",
-               "cheap_skip_reason", "authoritative_skip_reason", "card_context", "qualification"}
+               "cheap_skip_reason", "authoritative_skip_reason", "card_context", "qualification", "authority"}
     require(not (set(raw) - allowed), "Unknown contract keys")
     policy = raw.get("policy", "standard")
     require(policy in POLICIES, "Unknown policy")
@@ -158,6 +159,8 @@ def contract_from(raw):
             raise Blocked("Cannot skip a stage with required checks")
     if "card_context" in raw:
         normalized_contract["card_context"] = card_context_from(raw["card_context"])
+    if "authority" in raw:
+        normalized_contract["authority"] = signed_review.normalize_authority(raw, normalized_contract)
     return normalized_contract
 
 
@@ -340,6 +343,9 @@ class Controller:
                  "plan", "prototype", "ui_surface", "ui_decision", "implementation", "candidate",
                  "attempts", "reviews", "result", "requests", "history"} <= state.keys()
                 and state["stage"] in STAGES, "Incomplete flight record; recover the private record before proceeding")
+        if "authority" in state["contract"]:
+            require(isinstance(state.get("decision_admissions"), list) and isinstance(state.get("findings"), dict),
+                    "Incomplete signed decision record")
         return state
 
     def verify(self, state, flight=None):
@@ -352,6 +358,9 @@ class Controller:
         candidate = state["candidate"]
         if candidate and (not observed["clean"] or candidate["commit"] != observed["commit"]):
             return "Checkout differs from frozen candidate"
+        problem = signed_review.authority_problem(state, self.directory)
+        if problem:
+            return problem
         if "qualification" in state["contract"]:
             return qualification.current_problem(state, self.directory, self.root)
         if candidate:
@@ -396,6 +405,12 @@ class Controller:
                 "reason": block, "replayed": replayed}
         if "qualification" in state["contract"]:
             result["qualification_plan"] = qualification.plan_summary(state)
+        if "authority" in state["contract"]:
+            result["review_provenance"] = {"early": early.get("provenance") if early else None,
+                                           "final": final.get("provenance") if final else None}
+            result["open_findings"] = sum(item["status"] == "open" for item in state["findings"].values())
+            result["open_finding_summaries"] = [{key: item[key] for key in ("id", "severity", "summary", "paths")}
+                                                 for item in state["findings"].values() if item["status"] == "open"]
         return result
 
     def start(self, raw):
@@ -418,6 +433,8 @@ class Controller:
                      "ui_surface": contract["ui"].get("surface"), "ui_decision": None,
                      "implementation": None, "candidate": None, "attempts": [], "reviews": [],
                      "result": None, "requests": {}, "history": []}
+            if "authority" in contract:
+                state.update(decision_admissions=[], findings={})
             event(state, "started", contract=contract)
             atomic_write(self.path, state)
             return self.summary(state, observed)
@@ -475,9 +492,11 @@ class Controller:
             atomic_write(self.path, state)
             return self.summary(state, observed)
 
-    def progress(self, state, kind, reference, surface):
+    def progress(self, state, kind, reference, surface, provenance=None):
         require(nonempty(reference), "A decision or progress reference is required")
         stage = state["stage"]
+        if "authority" in state["contract"] and kind in ("ui-approve", "ui-waive", "accept-observations"):
+            require(provenance and provenance.get("role") == "OWNER", "A signed current owner decision is required")
         if kind == "plan":
             require(stage == "PLAN", "Plan can only be completed in PLAN")
             state["plan"] = reference
@@ -489,6 +508,8 @@ class Controller:
             require(stage == "UI_APPROVAL" and surface == state["ui_surface"], "Decision needs current UI surface")
             require(state["prototype"] is not None, "Record working prototype and loading checks first")
             state["ui_decision"] = {"surface": surface, "kind": kind, "reference": reference}
+            if provenance:
+                state["ui_decision"]["provenance"] = provenance
         elif kind == "implemented":
             require(stage == "IMPLEMENT", "Implementation completion requires IMPLEMENT")
             state["implementation"] = reference
@@ -505,22 +526,28 @@ class Controller:
             review = current_review(state, "early" if stage == "EARLY_CODE" else "final")
             require(review and review["verdict"] == "APPROVE_WITH_OBSERVATIONS", "No current observations to accept")
             review["owner_decision"] = reference
+            if provenance:
+                review["owner_provenance"] = provenance
         elif kind != "note":
             raise Blocked("Unknown progress event")
-        event(state, "progress", action=kind, reference=reference, surface=surface)
+        event(state, "progress", action=kind, reference=reference, surface=surface, **({"provenance": provenance} if provenance else {}))
 
-    def record_review(self, state, role, verdict, reference):
+    def record_review(self, state, role, verdict, reference, provenance=None):
         stage = state["stage"]
         require(stage in ("EARLY_CODE", "EVIDENCE_REVIEW", "FINAL_VERDICT"), "Review is out of order")
         require(state["candidate"] is not None, "Review requires a frozen candidate")
         phase = "early" if stage == "EARLY_CODE" else "final"
         require(role == review_role(state, phase), "Wrong reviewer role for captured policy")
+        if "authority" in state["contract"]:
+            require(provenance and provenance.get("role") == role, "A signed current independent reviewer decision is required")
         require(not (stage == "FINAL_VERDICT" and role == "EVIDENCE"), "EVIDENCE judgment belongs in EVIDENCE_REVIEW")
         require(nonempty(reference), "Retain the independent native judgment reference")
         previous = current_review(state, phase)
         require(not previous or previous["verdict"] != "REVISE", "Repair the candidate before requesting a new judgment")
         review = {"phase": phase, "role": role, "verdict": verdict, "reference": reference,
                   "candidate": state["candidate"]}
+        if provenance:
+            review["provenance"] = provenance
         state["reviews"].append(review)
         event(state, "review_recorded", **review)
 
@@ -545,9 +572,9 @@ class Controller:
         state["stage"] = STAGES[index]
         event(state, "advanced", previous=stage, stage=state["stage"], result=state["result"])
 
-    def check(self, args):
+    def check(self, args, native_activity=None):
         if "qualification" in self.load()["contract"]:
-            return self.qualification_check(args)
+            return self.qualification_check(args, native_activity=native_activity)
         return self.legacy_check(args)
 
     def finish_qualification_attempt(self, state, attempt):
@@ -567,7 +594,7 @@ class Controller:
             attempt.update(outcome="UNAVAILABLE", native_reason="Native receipt could not be verified: " + str(error)[:240])
         event(state, "check_finished", **attempt)
 
-    def qualification_check(self, args):
+    def qualification_check(self, args, native_activity=None):
         with locked(self.run_lock, nonblocking=True) as lease:
             with locked(self.lock):
                 state = self.load()
@@ -627,7 +654,17 @@ class Controller:
                     event(state, "check_unavailable", **recorded)
                     atomic_write(self.path, state)
             else:
-                runner.wait()
+                if native_activity is None:
+                    runner.wait()
+                else:
+                    # Only the actual admitted foreground runner authorizes these producer observations.
+                    native_activity()
+                    while True:
+                        try:
+                            runner.wait(timeout=10)
+                            break
+                        except subprocess.TimeoutExpired:
+                            native_activity()
         # Reacquire an independent lease in resume. If a descendant still owns the
         # inherited lease, the attempt stays RUNNING even if the runner exited.
         return self.status(args.flight, resume=True)

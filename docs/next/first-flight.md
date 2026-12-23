@@ -1,5 +1,7 @@
 # First local Next flight
 
+For the proposed Phase 4 default, use the [ordinary client guide](client.md) and [Next adopter example](../../examples/next-project/README.md). The lower-level prototype walkthrough below remains a source controller demonstration.
+
 This tutorial uses an isolated synthetic repository. It demonstrates the experimental Phase 1 controller. It needs Python 3.9+, Git with absolute path-format support, and a POSIX filesystem. Run from the FlightCheck-Next source root. The full Standard UI and material-risk walkthrough with measured CLI timings is also available as `python3 -B tools/next_controller_demo.py`.
 
 ## 1. Prepare a disposable fixture

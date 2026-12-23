@@ -1,6 +1,6 @@
 # Skills and reviewers
 
-For the experimental FlightCheck-Next source contract, see the [Phase 3 reviewer qualification guidance](next/qualification.md#reviewer-guidance). It describes native receipt verification, exact coverage and historical reuse boundaries. The released reviewer and skill contracts described below retain their captured behavior.
+For the experimental FlightCheck-Next source contract, see the [Phase 4 client and reviewer protocol](next/client.md), [proposed skill](../workflow/next/skills/flightcheck-next/SKILL.md), and [reviewer qualification guidance](next/qualification.md#reviewer-guidance). These source prototypes document signed admissions, native receipts and incremental findings. The released reviewer and skill contracts described below retain their captured behavior.
 
 FlightCheck installs five skills for your selected coding tool starting in version 0.2.1. The [flightcheck skill](../workflow/skills/flightcheck/SKILL.md) coordinates planning, implementation, checks, evidence handoff, review, and delivery. Both clients' adapters render from that one canonical skill.
 

@@ -61,6 +61,10 @@ A fast pass is not an affected or comprehensive pass. An affected pass is not a 
 
 Freeze source, tests, configuration and required setup before governing captures. Use the existing recorder and configured fingerprints to bind runs to the actual product, test overlay, runtime and effective policy. Reuse an unchanged valid pass only through supported verification and a retained reuse decision. Changed dependencies, an altered command or scope, damaged proof, current failure, or unresolved obligations require affected renewal at existing gate granularity. Do not narrow fingerprints, discard failed attempts, or relabel a historical pass to manufacture freshness.
 
+## Experimental FlightCheck-Next Phase 4 client workflow
+
+For the owner-authorized independent Next clone, the [Phase 4 client guide](docs/next/client.md) describes the proposed shared ordinary Codex and Claude Code adapter, signed role decisions, native continuation and repair. The source-only [adopter example](examples/next-project/README.md) includes concise client instructions and points to the independent reviewer definitions. Use `PYTHONPATH=src:tests python3 -B -m unittest test_next_client -q` for the focused synthetic client and decision contract. Released contributor activation and installed discovery remain governed by their own instructions.
+
 ## Experimental FlightCheck-Next Phase 3 qualification
 
 In the owner-authorized independent Next development clone, use the [Phase 3 qualification contract](docs/next/qualification.md). Capture the full inventory, affected and project-mandatory checks, exact native test/assertion identities, declared dependencies and runtime, and isolation/ordering semantics. Broad, uncertain, transitive and release impact selects the full inventory. The controller runs required fast checks first and can satisfy an overlapping requirement from the intact, equivalently bound native receipt. Use an explicit native rerun when equivalence is unavailable, proof is damaged, scope differs or review/failure conditions remain unresolved. The private status plan reports complete required and comprehensive coverage separately.

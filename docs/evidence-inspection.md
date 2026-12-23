@@ -1,5 +1,7 @@
 # Evidence-inspection benchmark, version 1
 
+The proposed Next source [decision protocol](next/client.md#independent-decisions) retains native check receipts and signed judgments in all applicable modes. Detailed collection and EVIDENCE review are explicit High Assurance options only.
+
 This track measures whether reviewers identify specific defects in code and retained evidence while making repeated repair/resume decisions. It complements the [source-repair benchmark](benchmark.md) and its [qualification suite](../benchmarks/qualification-v2.md). It changes no production review policy and rewrites no historical result. Ordinary regression tests and the provider-free smoke establish harness behavior, not model behavior.
 
 ## Identities and comparison boundary
