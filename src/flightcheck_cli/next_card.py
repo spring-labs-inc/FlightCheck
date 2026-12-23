@@ -12,7 +12,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from .next_controller import (Blocked, Controller, POLICIES, STAGES, atomic_write,
+from .next_controller import (Blocked, Controller, EngineeringSessionBlocked, POLICIES, STAGES, atomic_write,
                               card_context_from, locked, require, stage_skips)
 
 
@@ -272,6 +272,7 @@ class CardStore:
             with locked(controller.lock):
                 try:
                     state = controller.load()
+                    controller.ensure_engineer(state)
                     observed = controller.verify(state, identity)
                     controller.reconcile(state, observed)
                     data = validate_projection(status_projection(controller, state, observed, self.context(state)))
@@ -289,6 +290,8 @@ class CardStore:
                     snapshot = {"publication_revision": revision, "published_at": now, "activity_at": activity, "data": data}
                     record = {"protocol": PROTOCOL, "flight_id": identity, "checkout_root": str(controller.root),
                               "producer_digest": digest, "snapshot": snapshot, "expires_at": now + LEASE_SECONDS, "diagnostic": None}
+                except EngineeringSessionBlocked:
+                    raise  # An outdated producer cannot even update the card diagnostic.
                 except (Blocked, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
                     # Keep the coherent snapshot, revision and lease. Never persist raw process errors.
                     reason = str(error)[:180] if isinstance(error, Blocked) else "Producer observation could not be validated"

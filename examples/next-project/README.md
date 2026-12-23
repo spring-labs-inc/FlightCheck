@@ -14,13 +14,13 @@ Begin with a complete [qualification contract](../../docs/next/qualification.md)
 }
 ```
 
-This is the Standard arrangement. Essential without CODE uses an empty reviewer object. High Assurance with EVIDENCE adds a distinct EVIDENCE identity and enables both detailed collection and evidence review. Each role's keys are separately provisioned and held outside the checkout. From the trusted owner context, sign the exact proposed complete contract once.
+This is the Standard arrangement. Essential without CODE uses an empty reviewer object. High Assurance with EVIDENCE adds a distinct EVIDENCE identity and enables both detailed collection and evidence review. Each role's keys are separately provisioned and held outside the checkout. The [first-use walkthrough](../../docs/next/authority-and-experience.md#executable-first-use-experience) shows one-time key setup, actual owner approval and independent reviewer invocation in this source prototype. From the trusted owner context, sign the exact proposed complete contract once.
 
 ```sh
 flightcheck-next-client authorize --contract proposed.json --key /private/owner.pem --output signed-contract.json
 ```
 
-The engineering session starts from the signed contract using the [ordinary workflow](../../docs/next/client.md#ordinary-engineering). The native adapter handles stage movement and prepares independent decision briefs, keeping the same flight identity over candidate changes. After a reviewer or owner signs, the session resumes. A local native wait can recover interrupted check execution; delivery requires later authorization and implementation.
+The engineering session starts from the signed contract using the [ordinary workflow](../../docs/next/client.md#ordinary-engineering). The native adapter handles stage movement and prepares independent decision briefs, keeping the same flight identity over candidate changes. After a reviewer or owner signs, the session resumes. A local native wait can recover interrupted check execution. An unavailable session is [replaced by the owner](../../docs/next/authority-and-experience.md#replacement-session-recovery) using the same flight; delivery requires later authorization and implementation.
 
 To observe the source example without provisioning actual clients or keys, run the disposable [Phase 4 fixture](../../tests/test_next_client.py) from the Next repository.
 

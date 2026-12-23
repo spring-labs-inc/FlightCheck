@@ -31,7 +31,7 @@ def session_identity(client, explicit=None):
 
 class Adapter:
     def __init__(self, controller, client, session, producer_key=None):
-        self.controller = controller
+        self.controller = Controller(controller.root, controller.directory, engineer={"client": client, "session": session})
         self.client = client
         self.session = session
         self.producer_key = producer_key
@@ -42,9 +42,6 @@ class Adapter:
         if not authority or authority.get("engineer") != {"client": self.client, "session": self.session}:
             raise Blocked("Adapter requires the captured owner-authorized engineering session")
 
-    def verify_session(self):
-        self.authorize_session(self.controller.load()["contract"].get("authority"))
-
     def request(self, state, **fields):
         return SimpleNamespace(flight=state["flight_id"], expected_revision=state["revision"], request_id=str(uuid.uuid4()), **fields)
 
@@ -53,7 +50,7 @@ class Adapter:
         self.operations.append("card.publish")
         try:
             state = self.controller.load()
-            self.authorize_session(state["contract"].get("authority"))
+            self.controller.ensure_engineer(state)
             identity = state["flight_id"]
             store = CardStore(self.controller.directory)
             path = self.producer_key or self.controller.directory / ("adapter-" + identity + ".producer-key")
@@ -72,7 +69,6 @@ class Adapter:
             self.card = {"warning": str(error)[:180]}
 
     def status(self, resume=False):
-        self.verify_session()
         self.operations.append("resume" if resume else "status")
         return self.controller.status(resume=resume)
 
@@ -95,7 +91,7 @@ class Adapter:
         return self.controller.mutate(self.request(state), operation, payload)
 
     def result(self, state, *, pending=None, error=None):
-        summary = {key: state[key] for key in ("flight_id", "revision", "work_revision", "stage", "policy", "candidate", "qualification",
+        summary = {key: state[key] for key in ("flight_id", "engineering_session", "revision", "work_revision", "stage", "policy", "candidate", "qualification",
                                               "early_judgment", "final_judgment", "result", "next_action", "reason", "open_findings", "review_provenance", "open_finding_summaries")}
         plan = state["qualification_plan"]
         summary["qualification_plan"] = {key: plan[key] for key in ("required_identities", "covered_identities", "required_complete", "comprehensive_complete", "reused_obligations", "native_attempts")}
@@ -218,9 +214,19 @@ def parser():
     authorize.add_argument("--contract", required=True, type=Path)
     authorize.add_argument("--key", required=True, type=Path)
     authorize.add_argument("--output", required=True, type=Path)
+    commands.add_parser("assignment", help="Read the current engineering assignment for owner recovery")
+    replace = commands.add_parser("replace-session", help="Owner-only replacement of the current engineering session")
+    replace.add_argument("--from-session", required=True, help="Expected current engineering session")
+    replace.add_argument("--new-client", choices=tuple(CLIENTS), required=True)
+    replace.add_argument("--new-session", required=True)
+    replace.add_argument("--reason", required=True)
+    replace.add_argument("--key", required=True, type=Path)
     reply = commands.add_parser("reply", help="Sign the decision against the exact private brief without manual IDs")
     reply.add_argument("--brief", required=True, type=Path)
-    reply.add_argument("--decision", required=True, type=Path)
+    response = reply.add_mutually_exclusive_group(required=True)
+    response.add_argument("--decision", type=Path)
+    response.add_argument("--action", choices=("ui-approve", "ui-waive", "accept-observations"), help="Explicit owner decision without a JSON file")
+    reply.add_argument("--reference", help="Actual owner decision reference (required with --action)")
     reply.add_argument("--key", required=True, type=Path)
     reply.add_argument("--session", help="Explicit signer session when no native client identity is available")
     return root
@@ -236,9 +242,27 @@ def main(argv=None):
                     raise Blocked("Signed contract already exists; do not replace it")
                 atomic_write(args.output, decisions.authorize_contract(raw, args.key))
             result = {"ok": True, "signed_contract": str(args.output)}
+        elif args.command in ("assignment", "replace-session"):
+            directory = args.state_dir or os.environ.get("FLIGHTCHECK_NEXT_STATE_DIR")
+            if not directory:
+                raise Blocked("Select the existing private Registry")
+            controller = Controller(args.checkout, directory)
+            if args.command == "assignment":
+                result = decisions.assignment(controller)
+            else:
+                result = decisions.replace_session(controller, args.from_session, args.new_client,
+                                                   args.new_session, args.reason, args.key)
         elif args.command == "reply":
             session = session_identity(args.client, args.session)
-            path = decisions.sign_response(args.brief, json.loads(args.decision.read_text()), args.key, session)
+            if args.action:
+                if not decisions.text(args.reference):
+                    raise Blocked("An explicit owner decision reference is required")
+                decision = {"action": args.action, "reference": args.reference}
+            else:
+                if args.reference is not None:
+                    raise Blocked("Use --reference with an owner --action")
+                decision = json.loads(args.decision.read_text())
+            path = decisions.sign_response(args.brief, decision, args.key, session)
             result = {"ok": True, "response": str(path)}
         else:
             directory = args.state_dir or os.environ.get("FLIGHTCHECK_NEXT_STATE_DIR")

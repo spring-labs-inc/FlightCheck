@@ -31,6 +31,10 @@ class Blocked(Exception):
     """An unsupported or unsafe controller operation."""
 
 
+class EngineeringSessionBlocked(Blocked):
+    """The caller lacks the current engineering assignment."""
+
+
 def require(condition, message):
     if not condition:
         raise Blocked(message)
@@ -320,9 +324,10 @@ def next_action(state, block):
 
 
 class Controller:
-    def __init__(self, checkout, directory):
+    def __init__(self, checkout, directory, engineer=None):
         self.root = Path(checkout).resolve(strict=True)
         self.directory = Path(directory).resolve()
+        self.engineer = engineer
         require(self.directory != self.root and self.root not in self.directory.parents,
                 "Use a private state directory outside the checkout")
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -347,6 +352,13 @@ class Controller:
             require(isinstance(state.get("decision_admissions"), list) and isinstance(state.get("findings"), dict),
                     "Incomplete signed decision record")
         return state
+
+    def ensure_engineer(self, state):
+        sessions = signed_review.engineering_sessions(state)
+        if not sessions and self.engineer is not None:
+            raise EngineeringSessionBlocked("Adapter requires a signed owner authority contract")
+        if sessions and self.engineer != sessions[-1]:
+            raise EngineeringSessionBlocked("Adapter requires the current owner-authorized engineering session")
 
     def verify(self, state, flight=None):
         require(flight is None or flight == state["flight_id"], "Wrong flight identity")
@@ -406,6 +418,7 @@ class Controller:
         if "qualification" in state["contract"]:
             result["qualification_plan"] = qualification.plan_summary(state)
         if "authority" in state["contract"]:
+            result["engineering_session"] = signed_review.engineering_sessions(state)[-1]
             result["review_provenance"] = {"early": early.get("provenance") if early else None,
                                            "final": final.get("provenance") if final else None}
             result["open_findings"] = sum(item["status"] == "open" for item in state["findings"].values())
@@ -418,6 +431,7 @@ class Controller:
         with locked(self.lock):
             if self.path.exists():
                 state = self.load()
+                self.ensure_engineer(state)
                 observed = self.verify(state)
                 require(state["contract"] == contract, "Checkout already has a flight with a different contract")
                 self.reconcile(state, observed)
@@ -435,6 +449,7 @@ class Controller:
                      "result": None, "requests": {}, "history": []}
             if "authority" in contract:
                 state.update(decision_admissions=[], findings={})
+            self.ensure_engineer(state)
             event(state, "started", contract=contract)
             atomic_write(self.path, state)
             return self.summary(state, observed)
@@ -442,6 +457,7 @@ class Controller:
     def status(self, flight=None, resume=False):
         with locked(self.lock):
             state = self.load()
+            self.ensure_engineer(state)
             observed = self.verify(state, flight)
             self.reconcile(state, observed)
             if resume:
@@ -477,6 +493,7 @@ class Controller:
     def mutate(self, args, operation, payload):
         with locked(self.lock):
             state = self.load()
+            self.ensure_engineer(state)
             observed = self.verify(state, args.flight)
             self.reconcile(state, observed)
             if not self.prepare(state, args.request_id, args.expected_revision, operation, payload):
@@ -598,6 +615,7 @@ class Controller:
         with locked(self.run_lock, nonblocking=True) as lease:
             with locked(self.lock):
                 state = self.load()
+                self.ensure_engineer(state)
                 observed = self.verify(state, args.flight)
                 self.reconcile(state, observed)
                 rerun = getattr(args, "rerun", False)
@@ -649,6 +667,7 @@ class Controller:
             except OSError as error:
                 with locked(self.lock):
                     state = self.load()
+                    self.ensure_engineer(state)
                     recorded = next(item for item in state["attempts"] if item["id"] == identity)
                     recorded.update(execution="unavailable", outcome="UNAVAILABLE", native_reason="Native runner could not start: " + str(error)[:240])
                     event(state, "check_unavailable", **recorded)
@@ -673,6 +692,8 @@ class Controller:
         with locked(self.run_lock, nonblocking=True):
             with locked(self.lock):
                 state = self.load()
+                self.ensure_engineer(state)
+                require("qualification" not in state["contract"], "Use the captured native qualification plan")
                 observed = self.verify(state, args.flight)
                 self.reconcile(state, observed)
                 payload = {"id": args.id}

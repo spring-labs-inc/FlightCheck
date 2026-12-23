@@ -110,6 +110,53 @@ def normalize_authority(raw, normalized):
     return copy.deepcopy(authority)
 
 
+def engineering_sessions(state):
+    """The original signed scope stays immutable across engineering handovers."""
+    authority = state["contract"].get("authority")
+    if not authority:
+        return []
+    return [authority["engineer"], *(entry["body"]["to"] for entry in state.get("session_replacements", []))]
+
+
+def assignment(controller):
+    from .next_controller import locked
+    with locked(controller.lock):
+        state = controller.load()
+        controller.verify(state)
+        sessions = engineering_sessions(state)
+        require(sessions, "No signed engineering assignment is captured")
+        return {"ok": True, "flight_id": state["flight_id"], "engineering_session": sessions[-1],
+                "generation": len(sessions) - 1, "revision": state["revision"]}
+
+
+def replace_session(controller, previous, client, session, reason, key):
+    """Owner-only compare-and-replace; native work and review authority are unchanged."""
+    from .next_controller import atomic_write, event, locked
+    require(client in ("codex", "claude") and text(session, 128) and text(reason), "Invalid replacement session or owner reason")
+    with locked(controller.lock):
+        state = controller.load()
+        controller.verify(state)
+        sessions = engineering_sessions(state)
+        require(sessions and sessions[-1]["session"] == previous, "Expected engineering session is no longer current")
+        authority = state["contract"]["authority"]
+        reserved = {item["session"] for item in sessions}
+        reserved.update(item["id"] for item in [authority["owner"], *authority["reviewers"].values()])
+        reserved.update(item["session"] for item in state["decision_admissions"] if item["status"] == "consumed")
+        require(session not in reserved, "Replacement session must be new and independent of decision signers")
+        body = {"protocol": PROTOCOL, "kind": "engineering-session-replacement", "flight_id": state["flight_id"],
+                "checkout": state["checkout"], "contract_digest": digest(state["contract"]),
+                "generation": len(sessions), "from": sessions[-1], "to": {"client": client, "session": session},
+                "owner": authority["owner"]["id"], "reason": reason}
+        signature = sign(body, key)
+        verify(body, signature, authority["owner"]["public_key"])
+        state.setdefault("session_replacements", []).append({"body": body, "signature": signature})
+        event(state, "engineering_session_replaced", previous=body["from"], current=body["to"],
+              generation=body["generation"], authorization_digest=digest({"body": body, "signature": signature}))
+        atomic_write(controller.path, state)
+        return {"ok": True, "flight_id": state["flight_id"], "engineering_session": body["to"],
+                "generation": body["generation"], "revision": state["revision"]}
+
+
 def paired_path(brief_path):
     require(brief_path.name.endswith(".brief.json"), "Use a native decision brief file")
     return brief_path.with_name(brief_path.name.removesuffix(".brief.json") + ".response.json")
@@ -289,6 +336,7 @@ def prepare(controller):
     from .next_controller import atomic_write, event, locked
     with locked(controller.lock):
         state = controller.load()
+        controller.ensure_engineer(state)
         observed = controller.verify(state)
         controller.reconcile(state, observed)
         context, evidence = decision_context(controller, state, observed)
@@ -395,6 +443,7 @@ def submit(controller, response_path):
     from .next_controller import Blocked, atomic_write, event, locked
     with locked(controller.lock):
         state = controller.load()
+        controller.ensure_engineer(state)
         observed = controller.verify(state)
         controller.reconcile(state, observed)
         response_path = Path(response_path).resolve(strict=True)
@@ -424,7 +473,8 @@ def submit(controller, response_path):
                     "Native decision identity or exact brief mismatch")
             authority = state["contract"]["authority"]
             role = brief["role"]
-            require(text(body["session"], 128) and body["session"] != authority["engineer"]["session"], "Decision must originate in a separate authorized session")
+            require(text(body["session"], 128) and body["session"] not in {item["session"] for item in engineering_sessions(state)},
+                    "Decision must originate in a separate authorized session")
             require(not any(entry["status"] == "consumed" and entry.get("session") == body["session"] and entry["brief"]["role"] != role
                             for entry in state["decision_admissions"]), "Independent roles must have distinct declared sessions")
             principal = authority["owner"] if role == "OWNER" else authority["reviewers"][role]

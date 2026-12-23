@@ -8,6 +8,8 @@ An adapter supplies the exact root of a prepared, dedicated Git checkout and an 
 
 Identity verification uses the canonical Git root, specific Git administrative directory, common directory, their filesystem identities, origin URL, branch and pinned-base ancestry. A different root cannot load another record by its flight ID. Branch-only and linked-worktree roots with named dedicated branches can use the contract. Detached checkout, restoration/move, provider protection discovery, cross-host ownership, existing-flight migration and checkout release are deferred. A local authorized branch is a Phase 1 input. Main/master are rejected and the caller must select a genuinely dedicated branch. The controller cannot enforce Git commands performed outside its managed interfaces. Future delivery must re-establish the provider policy and current owner grant.
 
+For signed contracts, the original engineering session remains in the signed scope. An owner-authorized [assignment replacement](authority-and-experience.md#replacement-session-recovery) appends the signed transfer in the existing flight record and fences the former assignment at all managed mutation and publication boundaries. Native execution leases and candidate-bound review authority remain independent.
+
 ## Registry and state
 
 Use a user-owned directory with mode `0700`. The directory contains a record named by the SHA-256 of the canonical checkout path, a persistent lock file and a check execution lease. These are local lookup keys, so clients need only the checkout and Registry location on resume. `flight_id` is an independently generated UUID, stable over candidate changes and exact startup retries. An optional `--flight` additionally asserts the expected UUID.

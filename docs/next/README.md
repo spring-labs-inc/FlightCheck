@@ -13,6 +13,7 @@ This is the experimental local controller for the [approved architecture and pha
 - [Phase 3 qualification and reuse contract](qualification.md)
 - [Phase 3 implementation and verification record](phase3-record.md)
 - [Phase 4 ordinary client and signed decisions](client.md)
+- [Phase 4 authority assessment, first use and session replacement](authority-and-experience.md)
 - [Phase 4 implementation and verification record](phase4-record.md)
 
 ## Isolated development

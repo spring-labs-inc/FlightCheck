@@ -1,5 +1,6 @@
 """Synthetic, independently signed local Phase 4 client and review scenarios."""
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ class Scenario:
         self.area = self.base.fixture.area
         self.client = client
         self.session = "synthetic-engineering-" + client
+        self.controller.engineer = {"client": client, "session": self.session}
         self.cli = cli
         self.keys = {}
         principals = {}
@@ -130,8 +132,12 @@ class Scenario:
         identity = session or "synthetic-signer-" + role.lower()
         if self.cli:
             body = self.area / "native-decision.json"
-            body.write_text(json.dumps(decision))
-            reply = self.run(self.command + ["reply", "--brief", str(brief_path), "--decision", str(body), "--key", str(key),
+            if role == "OWNER":
+                arguments = ["--action", decision["action"], "--reference", decision["reference"]]
+            else:
+                body.write_text(json.dumps(decision))
+                arguments = ["--decision", str(body)]
+            reply = self.run(self.command + ["reply", "--brief", str(brief_path), *arguments, "--key", str(key),
                                             "--session", identity], self.env)
             if not reply.get("ok"):
                 raise AssertionError(reply)
@@ -147,6 +153,18 @@ class Scenario:
                 "native_operations": sum(call["operations"] for call in self.calls), "owner_signing_actions": self.owner_actions,
                 "reviewer_signing_actions": self.reviewer_actions, "manual_flight_candidate_admission_id_transfers": 0,
                 "completed_cli_invocations": len(self.calls) + self.owner_actions + self.reviewer_actions if self.cli else None}
+
+    def replacement(self, previous, session, client="codex", key="OWNER"):
+        return self.run(self.command + ["--checkout", str(self.root), "--state-dir", str(self.registry),
+                                        "replace-session", "--from-session", previous, "--new-client", client,
+                                        "--new-session", session, "--reason", "Synthetic unavailable session",
+                                        "--key", str(self.keys[key])], self.env)
+
+    def select_replacement(self, client, session):
+        self.client, self.session = client, session
+        self.controller.engineer = {"client": client, "session": session}
+        self.client_command = self.command + ["--client", client, "--checkout", str(self.root), "--state-dir", str(self.registry)]
+        self.engineer_env = {**self.env, next_client.CLIENTS[client]: session}
 
 
 class ClientTests(unittest.TestCase):
@@ -354,6 +372,157 @@ class ClientTests(unittest.TestCase):
             self.assert_stage(fixture.engineer("resume"), "PR_MERGE")
             print(json.dumps({**fixture.metrics("interrupted native execution"), "interrupted_engineering_call": 1,
                               "native_attempts": 2, "native_wait_invocations": 2}, sort_keys=True))
+        finally:
+            if process.poll() is None:
+                process.terminate(); process.wait(timeout=3)
+
+    def test_replacement_preserves_current_qualification_and_decisions(self):
+        fixture = Scenario(self, ui=True, cli=True)
+        original = fixture.session
+        fixture.start()
+        ui = fixture.progress("prototype", "Synthetic UI surface")
+        fixture.reply(ui, "OWNER", {"action": "ui-approve", "reference": "Synthetic owner approval"})
+        self.assert_stage(fixture.engineer("resume"), "IMPLEMENT")
+        early = fixture.progress("implemented")
+        fixture.reply(early, "CODE", judgment())
+        final = fixture.engineer("resume")
+        self.assert_stage(final, "FINAL_VERDICT")
+        self.assertEqual(final["state"]["early_judgment"], "APPROVE")
+        self.assertEqual(final["state"]["qualification"], "CHECKS_PASSED")
+        pending = fixture.reply(final, "CODE", judgment())
+        before = fixture.controller.load()
+        card = CardStore(fixture.registry)
+        card_path = card.path(before["flight_id"])
+        card_bytes = card_path.read_bytes()
+        state_bytes = fixture.controller.path.read_bytes()
+        assignment = fixture.run(fixture.command + ["--checkout", str(fixture.root), "--state-dir",
+                                                    str(fixture.registry), "assignment"], fixture.env)
+        self.assertEqual(assignment["engineering_session"], {"client": "codex", "session": original})
+        self.assertEqual(assignment["generation"], 0)
+        self.assertEqual(fixture.controller.path.read_bytes(), state_bytes)
+        old = next_client.Adapter(fixture.controller, "codex", original)
+        prospective = next_client.Adapter(fixture.controller, "claude", "replacement")
+        with self.assertRaisesRegex(next_controller.Blocked, "current owner-authorized"):
+            prospective.resume()
+        self.assertFalse(fixture.replacement(original, "replacement", "claude", key="CODE")["ok"])
+        self.assertFalse(fixture.replacement(original, "synthetic-signer-code")["ok"])
+        self.assertEqual(fixture.controller.path.read_bytes(), state_bytes)
+        transfer = fixture.replacement(original, "replacement", "claude")
+        self.assertTrue(transfer["ok"], transfer)
+        self.assertEqual(transfer["flight_id"], before["flight_id"])
+        after = fixture.controller.load()
+        self.assertEqual(next_review.assignment(fixture.controller)["generation"], 1)
+        changed = {key for key in before if before[key] != after[key]}
+        self.assertEqual(changed, {"revision", "history"})
+        proof = after["session_replacements"][-1]
+        next_review.verify(proof["body"], proof["signature"], before["contract"]["authority"]["owner"]["public_key"])
+        self.assertEqual(proof["body"]["from"]["session"], original)
+        self.assertEqual(proof["body"]["to"], {"client": "claude", "session": "replacement"})
+        state_bytes = fixture.controller.path.read_bytes()
+        self.assertFalse(fixture.engineer("resume")["ok"])
+        with self.assertRaisesRegex(next_controller.Blocked, "current owner-authorized"):
+            old.controller.mutate(old.request(after), "progress", {"kind": "note", "reference": "stale", "surface": None})
+        with self.assertRaisesRegex(next_controller.Blocked, "current owner-authorized"):
+            old.controller.check(old.request(after, id="gate", rerun=True))
+        with self.assertRaisesRegex(next_controller.Blocked, "current owner-authorized"):
+            next_review.submit(old.controller, pending)
+        with self.assertRaisesRegex(next_controller.Blocked, "current owner-authorized"):
+            next_review.prepare(old.controller)
+        key_path = fixture.registry / ("adapter-" + before["flight_id"] + ".producer-key")
+        with self.assertRaisesRegex(next_controller.Blocked, "current owner-authorized"):
+            card.publish(old.controller, before["flight_id"], key_path.read_bytes())
+        bare = next_controller.Controller(fixture.root, fixture.registry)
+        with self.assertRaisesRegex(next_controller.Blocked, "current owner-authorized"):
+            bare.status(resume=True)
+        self.assertEqual(fixture.controller.path.read_bytes(), state_bytes)
+        self.assertEqual(card_path.read_bytes(), card_bytes)
+        unpublished = card.view(before["flight_id"])
+        self.assertEqual(unpublished["flight_id"], before["flight_id"])
+        self.assertEqual(unpublished["state"], "updating")
+        self.assertEqual(unpublished["last_coherent"]["candidate"], before["candidate"])
+        self.assertEqual(unpublished["last_coherent"]["early_judgment"], "APPROVE")
+        self.assertEqual(card_path.read_bytes(), card_bytes)
+
+        fixture.select_replacement("claude", "replacement")
+        result = fixture.engineer("resume")
+        self.assert_stage(result, "PR_MERGE")
+        self.assertEqual(result["state"]["flight_id"], before["flight_id"])
+        self.assertEqual(result["state"]["candidate"], before["candidate"])
+        self.assertEqual(result["state"]["work_revision"], before["work_revision"])
+        self.assertEqual(result["state"]["review_provenance"]["early"], final["state"]["review_provenance"]["early"])
+        self.assertEqual(fixture.controller.load()["attempts"], before["attempts"])
+        self.assertEqual(fixture.controller.load()["ui_decision"], before["ui_decision"])
+        self.assertEqual(card.view(before["flight_id"])["current"]["result"], "APPROVE")
+        self.assertEqual(result["state"]["result"], "APPROVE")
+
+        # A later owner-authorized handover retains the already-consumed final judgment, too.
+        approved = fixture.controller.load()
+        self.assertTrue(fixture.replacement("replacement", "third-session")["ok"])
+        fixture.select_replacement("codex", "third-session")
+        current = fixture.engineer("resume")
+        self.assert_stage(current, "PR_MERGE")
+        self.assertEqual(current["state"]["review_provenance"], result["state"]["review_provenance"])
+        self.assertEqual(fixture.controller.load()["reviews"], approved["reviews"])
+        self.assertEqual(fixture.controller.load()["attempts"], approved["attempts"])
+        self.assertEqual(card_path, card.path(current["state"]["flight_id"]))
+        fixture.base.commit("product.txt", "materially changed after handover\n")
+        changed = fixture.engineer("resume")
+        self.assert_stage(changed, "UI_APPROVAL")
+        self.assertIsNone(changed["state"]["result"])
+
+    def test_competing_replacements_and_retired_session_cannot_review(self):
+        fixture = Scenario(self, risk=False, cli=True)
+        original = fixture.session
+        fixture.start()
+        final = fixture.progress("implemented")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(fixture.replacement, original, "first-replacement")
+            second = executor.submit(fixture.replacement, original, "second-replacement")
+            results = [first.result(), second.result()]
+        self.assertEqual(sum(result["ok"] for result in results), 1)
+        current = next(result["engineering_session"]["session"] for result in results if result["ok"])
+        self.assertEqual(len(fixture.controller.load()["session_replacements"]), 1)
+        self.assertFalse(fixture.replacement(current, original)["ok"])
+        fixture.select_replacement("codex", current)
+        fixture.reply(final, "CODE", judgment(), session=original)
+        rejected = fixture.engineer("resume")
+        self.assertFalse(rejected["ok"])
+        self.assertIn("separate authorized session", rejected["decision_error"])
+        final = fixture.engineer("resume")
+        fixture.reply(final, "CODE", judgment())
+        self.assert_stage(fixture.engineer("resume"), "PR_MERGE")
+
+    def test_replacement_while_native_lease_is_running(self):
+        fixture = Scenario(self, cli=True, risk=False, slow=True)
+        original = fixture.session
+        fixture.start()
+        process = subprocess.Popen(fixture.client_command + ["progress", "--kind", "implemented", "--reference", "Synthetic candidate"],
+                                   env=fixture.engineer_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 8
+            while True:
+                attempts = fixture.controller.load()["attempts"]
+                if attempts and attempts[0]["outcome"] == "RUNNING":
+                    log = next_qualification.artifact_paths(fixture.registry, attempts[0]["id"])["log"]
+                    if log.exists() and b"Native unit slow" in log.read_bytes():
+                        break
+                self.assertLess(time.monotonic(), deadline, "Native check did not start")
+                time.sleep(0.05)
+            attempt_id = attempts[0]["id"]
+            transfer = fixture.replacement(original, "replacement-with-native-lease")
+            self.assertTrue(transfer["ok"], transfer)
+            fixture.select_replacement("codex", "replacement-with-native-lease")
+            result = fixture.engineer("wait", "--seconds", "10")
+            self.assert_stage(result, "FINAL_VERDICT")
+            output, error = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 1, error)
+            self.assertIn("current owner-authorized", json.loads(output)["reason"])
+            attempts = fixture.controller.load()["attempts"]
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0]["id"], attempt_id)
+            self.assertTrue(all(item["outcome"] == "PASSED" for item in attempts))
+            fixture.reply(result, "CODE", judgment())
+            self.assert_stage(fixture.engineer("resume"), "PR_MERGE")
         finally:
             if process.poll() is None:
                 process.terminate(); process.wait(timeout=3)
