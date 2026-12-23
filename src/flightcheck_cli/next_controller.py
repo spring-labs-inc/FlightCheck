@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
+from urllib.parse import urlsplit
 
 
 SCHEMA = 1
@@ -71,12 +72,32 @@ def nonempty(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def card_context_from(value):
+    require(isinstance(value, dict) and set(value) <= {"issue", "parent_flight_id"}, "Invalid card context")
+    issue = value.get("issue")
+    if issue is not None:
+        require(nonempty(issue), "Issue destination must be a URL")
+        parsed = urlsplit(issue)
+        parts = parsed.path.strip("/").split("/")
+        require(parsed.scheme == "https" and parsed.netloc == "github.com" and not parsed.query and not parsed.fragment
+                and len(parts) == 4 and all(parts[:2]) and parts[2] == "issues" and parts[3].isascii()
+                and parts[3].isdecimal() and int(parts[3]) > 0 and parts[3] == str(int(parts[3]))
+                and issue == "https://github.com/" + "/".join(parts), "Use a canonical credential-free GitHub issue URL")
+    parent = value.get("parent_flight_id")
+    if parent is not None:
+        try:
+            require(isinstance(parent, str) and str(uuid.UUID(parent)) == parent, "Invalid parent flight identity")
+        except (ValueError, AttributeError):
+            raise Blocked("Invalid parent flight identity") from None
+    return dict(value)
+
+
 def contract_from(raw):
     """Validate and normalize the explicitly captured owner/project contract."""
     require(isinstance(raw, dict), "Contract must be a JSON object")
     allowed = {"title", "scope", "acceptance", "owner_reference", "policy", "independent_code", "detailed_evidence", "evidence_review",
                "ui", "material_risk", "risk_reason", "checks", "checkout_branch",
-               "cheap_skip_reason", "authoritative_skip_reason"}
+               "cheap_skip_reason", "authoritative_skip_reason", "card_context"}
     require(not (set(raw) - allowed), "Unknown contract keys")
     policy = raw.get("policy", "standard")
     require(policy in POLICIES, "Unknown policy")
@@ -124,8 +145,11 @@ def contract_from(raw):
             require(nonempty(raw.get(key)), "Explain the inapplicable " + stage + " stage")
         elif key in raw:
             raise Blocked("Cannot skip a stage with required checks")
-    return dict(raw, policy=policy, independent_code=code, detailed_evidence=detailed,
-                evidence_review=evidence, checks=normalized)
+    normalized_contract = dict(raw, policy=policy, independent_code=code, detailed_evidence=detailed,
+                               evidence_review=evidence, checks=normalized)
+    if "card_context" in raw:
+        normalized_contract["card_context"] = card_context_from(raw["card_context"])
+    return normalized_contract
 
 
 @contextmanager
@@ -196,6 +220,15 @@ def review_role(state, phase):
     if state["contract"]["evidence_review"]:
         return "EVIDENCE"
     return "CODE" if state["contract"]["independent_code"] else None
+
+
+def stage_skips(contract):
+    return {"UI_APPROVAL": None if contract["ui"]["applicable"] else contract["ui"].get("reason"),
+            "CHEAP_TESTS": contract.get("cheap_skip_reason"),
+            "EARLY_CODE": None if contract["independent_code"] and contract["material_risk"] else
+            (contract["risk_reason"] if contract["independent_code"] else "Independent CODE optional and disabled"),
+            "AUTHORITATIVE_GATES": contract.get("authoritative_skip_reason"),
+            "EVIDENCE_REVIEW": None if contract["evidence_review"] else "EVIDENCE review disabled by captured policy"}
 
 
 def check_block(state):
@@ -304,18 +337,22 @@ class Controller:
         git(self.root, "merge-base", "--is-ancestor", state["base"], "HEAD")
         return observation(self.root)
 
-    def reconcile(self, state, observed):
+    def candidate_problem(self, state, observed):
         candidate = state["candidate"]
         if candidate and (not observed["clean"] or candidate["commit"] != observed["commit"]):
-            invalidate(state, "Checkout differs from frozen candidate")
-            atomic_write(self.path, state)
-        elif candidate:
+            return "Checkout differs from frozen candidate"
+        if candidate:
             for check in state["contract"]["checks"]:
                 attempt = current_attempt(state, check["id"])
                 if attempt and attempt["outcome"] == "PASSED" and not (self.directory / attempt["log"]).is_file():
-                    invalidate(state, "Current native check log is missing: " + check["id"])
-                    atomic_write(self.path, state)
-                    break
+                    return "Current native check log is missing: " + check["id"]
+        return None
+
+    def reconcile(self, state, observed):
+        problem = self.candidate_problem(state, observed)
+        if problem:
+            invalidate(state, problem)
+            atomic_write(self.path, state)
 
     def summary(self, state, observed, replayed=False):
         checks = []
@@ -478,13 +515,7 @@ class Controller:
         if stage == "FINAL_VERDICT":
             review = current_review(state, "final")
             state["result"] = review["verdict"] if review else "CHECKS_PASSED"
-        contract = state["contract"]
-        skips = {"UI_APPROVAL": None if contract["ui"]["applicable"] else contract["ui"].get("reason"),
-                 "CHEAP_TESTS": contract.get("cheap_skip_reason"),
-                 "EARLY_CODE": None if contract["independent_code"] and contract["material_risk"] else
-                 (contract["risk_reason"] if contract["independent_code"] else "Independent CODE optional and disabled"),
-                 "AUTHORITATIVE_GATES": contract.get("authoritative_skip_reason"),
-                 "EVIDENCE_REVIEW": None if contract["evidence_review"] else "EVIDENCE review disabled by captured policy"}
+        skips = stage_skips(state["contract"])
         index = STAGES.index(stage) + 1
         while skips.get(STAGES[index]):
             event(state, "stage_skipped", stage=STAGES[index], reason=skips[STAGES[index]])

@@ -1,4 +1,4 @@
-# FlightCheck-Next · Phase 0 and 1 development
+# FlightCheck-Next · development
 
 This is the experimental local controller for the [approved architecture and phased implementation plan](https://chatgpt.com/space/page_2ef0f888b8b08191b7df13c4a47758dc), dated 22 December 2026. The existing `flightcheck` command, contributor workflow, installed clients and legacy flights continue under their captured contracts. Next is a separate source-development entry point until the migration and release phase.
 
@@ -6,10 +6,13 @@ This is the experimental local controller for the [approved architecture and pha
 - [First flight and interruption recovery](first-flight.md)
 - [Documentation and component inventory](inventory.md)
 - [Implementation and measurement record](implementation-record.md)
+- [Phase 2 local status-card contract](card.md)
+- [Phase 2 presentation · Checkpoint D proposal](phase2-card-proposal.md)
+- [Phase 2 backend implementation and verification record](phase2-record.md)
 
 ## Isolated development
 
-The approved source is `spring-labs-inc/FlightCheck` at `b1b8f3785ff6436f2b193914cc8c4d490e1b1248` (merge PR #267). Work takes place at `/Volumes/exdsk/FlightCheck-Next` on `codex/flightcheck-next`. The owner granted ordinary Codex development for Phases 0 and 1 in this clone. The original checkout, active flights, installation and services are separate. Do not use the source contributor activation route to develop this phase under that exception.
+The approved source is `spring-labs-inc/FlightCheck` at `b1b8f3785ff6436f2b193914cc8c4d490e1b1248` (merge PR #267). Work takes place at `/Volumes/exdsk/FlightCheck-Next` on `codex/flightcheck-next`. The owner granted ordinary Codex development for Phases 0, 1 and 2 in this clone, with Checkpoint D for material presentation work and separate approval before Phase 3. The original checkout, active flights, installation and services are separate. Do not use the source contributor activation route to develop this phase under that exception.
 
 The working directory was empty before cloning. It uses separate Git objects and configuration (`git clone --no-hardlinks --no-checkout` from the original clone, then set the canonical upstream URL and create the branch at the pinned commit). The clone has no alternates or linked workers. GitHub's compare endpoint initially reported `main` identical to the full baseline SHA. The original checkout's cached `origin/main` agreed. See the implementation record for the final observation.
 

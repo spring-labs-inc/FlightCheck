@@ -62,7 +62,7 @@ Machine-readable responses include `flight_id`, `revision`, `work_revision`, `st
 
 ## Integration boundaries
 
-- Phase 2 projects a validated small snapshot from these facts with stable `flight_id` and its own monotonically increasing publication revision. The controller never opens a browser, renews a producer lease or starts a listener. Adopt #258/#259 and #237 only after their design and acceptance review.
+- Phase 2 projects a validated small snapshot from these facts with stable `flight_id` and its own monotonically increasing publication revision. The controller never opens a browser, renews a producer lease or starts a listener. The separate [Phase 2 projection](card.md) consumes the record and optional captured card context. Adopt #258/#259 and #237 only after their design and acceptance review.
 - Phase 3 replaces the coarse commit check contract with an exact qualification plan, input declarations, recorded attempts, equivalence checks, coverage, stronger log integrity and process recovery. Consume #250 at that interface. Keep historical attempts distinct and require current qualification.
 - Phase 4 adapts ordinary client sessions and independent review admission to the stage/receipt contract. It owns native review provenance, repair findings, optional evidence and authentic owner decisions.
 - Phase 5 adds provider authority, existing Registry interoperability, remote connectors and lifecycle/retention. No local approval implies PR, merge, cleanup, lease renewal or external write permission. Legacy data remains under its captured policy. Phase 7 will supply compatibility readers and migration.

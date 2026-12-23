@@ -1,0 +1,207 @@
+"""Read-only loopback route and bounded, foreground-owned Next card recovery."""
+import argparse
+import hashlib
+from http.client import HTTPConnection, HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import threading
+
+from .next_card import CardStore, PROTOCOL, credential, flight_id
+from .next_controller import Blocked, Controller, require
+
+
+ROUTE = re.compile(r"/card/([a-f0-9-]{36})/status\.json")
+MAX_RESPONSE = 512 * 1024
+
+
+def registry_route(store):
+    info = store.registry.stat()
+    return hashlib.sha256(os.fsencode(store.registry) + f":{info.st_dev}:{info.st_ino}".encode()).hexdigest()
+
+
+def card_url(port, identity):
+    return f"http://127.0.0.1:{port}/card/{flight_id(identity)}/"
+
+
+class CardHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        expected_host = f"127.0.0.1:{self.server.server_address[1]}"
+        if self.headers.get("Host") != expected_host or self.headers.get("Origin") not in (None, "http://" + expected_host):
+            self.send_error(403, "Use the exact local card route")
+            return
+        match = ROUTE.fullmatch(self.path)
+        if not match:
+            self.send_error(404)
+            return
+        try:
+            identity = flight_id(match.group(1))
+            payload = self.server.store.view(identity)
+            response = {**payload, "route_id": self.server.route_id}
+            body = json.dumps(response, allow_nan=False).encode("utf-8")
+            require(len(body) <= MAX_RESPONSE, "Projection exceeds the local response limit")
+        except FileNotFoundError:
+            self.send_error(404, "Unknown card identity")
+            return
+        except (Blocked, OSError, ValueError, TypeError, KeyError):
+            self.send_error(503, "Card observation unavailable")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # A disconnected observer never changes the producer record.
+
+
+class CardServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, store, port):
+        self.store = store
+        self.route_id = registry_route(store)
+        super().__init__(("127.0.0.1", port), CardHandler)
+
+
+def probe(port, identity, route_id, timeout=2):
+    """An HTTP observation only. Neither a successful render nor a renewal."""
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("GET", f"/card/{flight_id(identity)}/status.json")
+        response = connection.getresponse()
+        require(response.status == 200 and response.getheader("Content-Type", "").startswith("application/json"),
+                "Endpoint did not return the expected card protocol")
+        raw = response.read(MAX_RESPONSE + 1)
+        require(len(raw) <= MAX_RESPONSE, "Oversized card endpoint response")
+        data = json.loads(raw)
+        require(data.get("protocol") == PROTOCOL and data.get("route_id") == route_id and data.get("flight_id") == identity,
+                "Incompatible or wrong-flight card endpoint")
+        require(type(data.get("publication_revision")) is int and data["publication_revision"] > 0,
+                "Endpoint did not return a valid publication revision")
+        route = card_url(port, identity)
+        return {"endpoint_available": True, "flight_id": identity, "publication_revision": data["publication_revision"],
+                "card_state": data["state"], "card_url": route, "endpoint_url": route + "status.json"}
+    finally:
+        connection.close()
+
+
+class LocalCardHost:
+    """One bounded listener owner in a foreground process, with no daemon or remote operations."""
+    def __init__(self, store, port=0):
+        require(type(port) is int and 0 <= port <= 65535, "Invalid local card port")
+        self.store = store
+        self.port = port
+        self.server = None
+        self.thread = None
+        self.open_requests = set()
+        self.lock = threading.Lock()
+        self.route_id = registry_route(store)
+
+    def _stop_listener(self):
+        if self.server is not None:
+            if self.thread.is_alive():
+                self.server.shutdown()
+                self.thread.join(timeout=3)
+            self.server.server_close()
+            self.server = self.thread = None
+
+    def stop_listener(self):
+        with self.lock:
+            self._stop_listener()
+
+    def ensure(self, identity):
+        """Reuse only a verified compatible route; recover a stopped owned listener on the same port."""
+        self.store.load(identity)  # Invalid/unknown identities cannot authorize a listener.
+        with self.lock:
+            if self.port:
+                try:
+                    return probe(self.port, identity, self.route_id)
+                except (OSError, HTTPException):
+                    pass  # No usable response; attempt to bind only the selected local port.
+                # A responding incompatible endpoint is a Blocked error and is never replaced.
+            self._stop_listener()
+            try:
+                self.server = CardServer(self.store, self.port)
+            except OSError as error:
+                raise Blocked("Local card port is occupied or unavailable; select an authorized unused port") from error
+            self.port = self.server.server_address[1]
+            self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            self.thread.start()
+            try:
+                return probe(self.port, identity, self.route_id)
+            except (OSError, HTTPException, ValueError, Blocked):
+                self._stop_listener()
+                raise Blocked("Local card listener did not become available") from None
+
+    def request_open(self, identity, opener):
+        observation = self.ensure(identity)
+        with self.lock:
+            if identity in self.open_requests:
+                return {**observation, "opening_requested": False, "already_requested": True}
+            self.open_requests.add(identity)  # Retain an uncertain request; do not automatically repeat it.
+        opener(observation["card_url"])
+        return {**observation, "opening_requested": True, "already_requested": False}
+
+    def maintain(self, identity, stop, interval=1):
+        """Recover a stopped owned listener; the caller bounds the foreground lifetime."""
+        while not stop.wait(interval):
+            with self.lock:
+                listening = self.thread is not None and self.thread.is_alive()
+            if not listening:
+                self.ensure(identity)
+
+    def close(self):
+        self.stop_listener()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="FlightCheck-Next local card publisher and read-only route")
+    parser.add_argument("--state-dir", required=True, type=Path, help="Same private Registry as the Next controller")
+    parser.add_argument("--flight", required=True, help="Exact stable flight identity")
+    commands = parser.add_subparsers(dest="command", required=True)
+    publish = commands.add_parser("publish", help="Verify and publish using explicit producer authority")
+    publish.add_argument("--checkout", required=True, type=Path)
+    publish.add_argument("--producer-key", required=True, type=Path, help="Private producer credential file")
+    commands.add_parser("status", help="Read the card observation without publishing or renewing")
+    serve = commands.add_parser("serve", help="Keep a disposable loopback listener available in the foreground")
+    serve.add_argument("--port", type=int, required=True, help="Explicit local port; 0 selects an unused port")
+    args = parser.parse_args(argv)
+    try:
+        identity = flight_id(args.flight)
+        store = CardStore(args.state_dir)
+        if args.command == "publish":
+            result = store.publish(Controller(args.checkout, store.registry), identity, credential(args.producer_key))
+        elif args.command == "status":
+            result = store.view(identity)
+        else:
+            with LocalCardHost(store, args.port) as host:
+                print(json.dumps(host.ensure(identity), sort_keys=True), flush=True)
+                # Foreground lifetime; only probe again if the owned listener stops.
+                host.maintain(identity, threading.Event())
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except (Blocked, OSError, HTTPException, ValueError, TypeError, KeyError) as error:
+        print(json.dumps({"ok": False, "reason": str(error)[:180]}, sort_keys=True))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -159,7 +159,7 @@ Run `flightcheck --version` to confirm the CLI version.
 | [Benchmarks](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/benchmark.md) | Read results and reproduce the pinned trials. The `flightcheck benchmark` CLI is available starting in 0.2.1. |
 | [Contributing](https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md) | Read the contribution policy and FlightCheck's fast, affected and comprehensive contributor checks. |
 
-For the experimental FlightCheck-Next local controller in source development, see the [Phase 0 and 1 guide](docs/next/README.md).
+For the experimental FlightCheck-Next local controller and card development, see the [Next development guide](docs/next/README.md).
 
 ## License and commercial use
 

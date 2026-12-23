@@ -1,5 +1,7 @@
 # FlightCheck status cards
 
+FlightCheck-Next's experimental local card data and route have a separate [Phase 2 contract](next/card.md). The released card behavior described here remains applicable to existing flights and installations.
+
 For cross-machine measurement, target definitions, and contributor/adopter qualification, see the [SSH status-card reliability contract](ssh-status-card-reliability.md).
 
 ## Current task

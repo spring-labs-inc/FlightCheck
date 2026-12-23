@@ -1,5 +1,7 @@
 # Status card presentation
 
+The [FlightCheck-Next Checkpoint D proposal](next/phase2-card-proposal.md) identifies the material presentation additions for owner decision. This guide remains the released card's visual reference.
+
 The task card is the canonical reference. It uses the existing CSS variables in
 `card.css`, with semantic aliases and shared component rules in `shared.css`.
 Other palettes can map these roles without changing state meanings or adding a
