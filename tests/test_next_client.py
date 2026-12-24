@@ -653,6 +653,64 @@ class ClientTests(unittest.TestCase):
             if process.poll() is None:
                 process.terminate(); process.wait(timeout=3)
 
+    def test_signed_card_reader_drift_expiry_and_ordinary_resume(self):
+        fixture = Scenario(self, risk=False)
+        fixture.start()
+        pending = fixture.progress("implemented")
+        signed = fixture.reply(pending, "CODE", judgment())
+        result = fixture.engineer("resume")
+        identity = result["state"]["flight_id"]
+        reader = CardStore(fixture.registry)
+        record = reader.load(identity)
+        controller_bytes = fixture.controller.path.read_bytes()
+        original = signed.read_bytes()
+        with patch.dict(os.environ, {"PATH": os.environ["PATH"] + os.pathsep + "/usr/bin"}):
+            self.assertEqual(reader.view(identity)["current"]["result"], "APPROVE")
+            signed.unlink()
+            self.assertIsNone(reader.view(identity)["current"])
+            signed.write_bytes(b"{}")
+            self.assertIsNone(reader.view(identity)["current"])
+            signed.write_bytes(original)
+            self.assertEqual(reader.view(identity)["current"]["result"], "APPROVE")
+            with patch.object(reader, "clock", return_value=record["expires_at"]):
+                self.assertEqual(reader.view(identity)["state"], "paused")
+            self.assertEqual(reader.load(identity), record)
+            self.assertEqual(fixture.controller.path.read_bytes(), controller_bytes)
+        # Simulate lease passage on this disposable record for the ordinary adapter.
+        snapshot = record["snapshot"]
+        snapshot["published_at"] -= LEASE_SECONDS + 1
+        snapshot["activity_at"] -= LEASE_SECONDS + 1
+        record["expires_at"] = snapshot["published_at"] + LEASE_SECONDS
+        next_controller.atomic_write(reader.path(identity), record)
+        self.assertEqual(reader.view(identity)["state"], "paused")
+        self.assertEqual(fixture.engineer("resume")["state"]["result"], "APPROVE")
+        with patch.dict(os.environ, {"PATH": os.environ["PATH"] + os.pathsep + "/usr/bin"}):
+            resumed = reader.view(identity)
+            self.assertEqual(resumed["current"]["result"], "APPROVE")
+            self.assertEqual(resumed["publication_revision"], snapshot["publication_revision"] + 1)
+            self.assertEqual(resumed["activity_at"], snapshot["activity_at"])
+            self.assertEqual(fixture.controller.path.read_bytes(), controller_bytes)
+
+    def test_changed_engineering_environment_still_blocks_signed_review_and_publication(self):
+        fixture = Scenario(self, risk=False)
+        fixture.start()
+        pending = fixture.progress("implemented")
+        response = fixture.reply(pending, "CODE", judgment())
+        with patch.dict(os.environ, {"PATH": os.environ["PATH"] + os.pathsep + "/usr/bin"}):
+            with self.assertRaisesRegex((ValueError, next_controller.Blocked), "stale"):
+                next_review.submit(fixture.controller, response)
+            self.assertIsNone(fixture.controller.load()["candidate"])
+        other = Scenario(self, risk=False)
+        other.start()
+        pending = other.progress("implemented")
+        other.reply(pending, "CODE", judgment())
+        identity = other.engineer("resume")["state"]["flight_id"]
+        with patch.dict(os.environ, {"PATH": os.environ["PATH"] + os.pathsep + "/usr/bin"}):
+            self.assertEqual(CardStore(other.registry).view(identity)["current"]["result"], "APPROVE")
+            next_client.Adapter(other.controller, other.client, other.session).publish()
+            self.assertIsNone(other.controller.load()["candidate"])
+            self.assertIsNone(CardStore(other.registry).view(identity)["current"]["result"])
+
     def test_card_metadata_observation_detects_current_runtime_and_receipt_changes(self):
         fixture = Scenario(self, risk=False)
         fixture.start()

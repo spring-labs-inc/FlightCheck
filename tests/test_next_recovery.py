@@ -314,11 +314,19 @@ class RecoveryTests(unittest.TestCase):
         target = "synthetic repository target"
         with self.assertRaises(ValueError):
             lifecycle.prepare_landing(scenario.controller, identity, target, scenario.keys["CODE"])
+        changed_path = os.environ["PATH"] + os.pathsep + "/usr/bin"
+        with patch.dict(os.environ, {"PATH": changed_path}):
+            self.assertEqual(store.view(identity)["current"]["result"], "CHECKS_PASSED")
+            with self.assertRaises(next_controller.Blocked):
+                lifecycle.prepare_landing(scenario.controller, identity, target, scenario.keys["OWNER"])
         lifecycle.prepare_landing(scenario.controller, identity, target, scenario.keys["OWNER"])
         self.assertEqual(store.view(identity)["state"], "paused")
         self.assertIsNone(store.view(identity)["current"])
         self.assertEqual(lifecycle.status(store, identity)["landing"], "prepared")
         self.assertEqual(lifecycle.verify_delivery_basis(scenario.controller, identity)["candidate"], result["state"]["candidate"])
+        with patch.dict(os.environ, {"PATH": changed_path}):
+            with self.assertRaises(next_controller.Blocked):
+                lifecycle.verify_delivery_basis(scenario.controller, identity)
         edit = scenario.root / "late-edit.txt"
         edit.write_text("changed after preparation")
         with self.assertRaises(next_controller.Blocked):

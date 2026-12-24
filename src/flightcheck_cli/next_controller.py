@@ -378,6 +378,13 @@ class Controller:
         return observation(self.root, state["checkout"]["branch"])
 
     def candidate_problem(self, state, observed):
+        return self._candidate_problem(state, observed, qualification.current_problem)
+
+    def observation_problem(self, state, observed):
+        """Only for passive card reads. Never use to reconcile or authorize work."""
+        return self._candidate_problem(state, observed, qualification.observation_problem)
+
+    def _candidate_problem(self, state, observed, qualification_problem):
         candidate = state["candidate"]
         if candidate and (not observed["clean"] or candidate["commit"] != observed["commit"]):
             return "Checkout differs from frozen candidate"
@@ -385,7 +392,7 @@ class Controller:
         if problem:
             return problem
         if "qualification" in state["contract"]:
-            return qualification.current_problem(state, self.directory, self.root)
+            return qualification_problem(state, self.directory, self.root)
         if candidate:
             for check in state["contract"]["checks"]:
                 attempt = current_attempt(state, check["id"])

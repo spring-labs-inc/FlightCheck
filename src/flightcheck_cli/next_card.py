@@ -440,7 +440,7 @@ class CardStore:
             associated = (context == data["context"] and state["contract"]["title"] == data["title"]
                           and state["contract"]["scope"] == data["scope"])
             if not expired:
-                problem = source.candidate_problem(state, observed)
+                problem = source.observation_problem(state, observed)
                 actual = status_projection(source, state, observed, context)
                 if problem or actual != data:
                     status = "updating" if not warning else "degraded"

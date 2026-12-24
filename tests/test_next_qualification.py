@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -108,6 +109,139 @@ class QualificationTests(unittest.TestCase):
     def last(self):
         return self.controller.load()["attempts"][-1]
 
+    def approved_card(self, check):
+        initial = self.start(self.contract([check], policy="standard"))
+        self.check(check["id"])
+        self.fixture.advance()
+        self.fixture.review()
+        self.assertEqual(self.fixture.advance()["result"], "APPROVE")
+        identity = initial["flight_id"]
+        self.now = 1000.0
+        store = CardStore(self.registry, clock=lambda: self.now, monotonic=lambda: self.now)
+        store.publish(self.controller, identity, b"q" * 32)
+        return store, identity
+
+    def test_passive_card_uses_recorded_environment_on_cold_cached_and_full_reads(self):
+        path = os.environ["PATH"]
+        duplicated = path + os.pathsep + path.split(os.pathsep)[-1]
+        check = self.unit("affected", environment=["NEXT_TEST_FLAG"])
+        with patch.dict(os.environ, {"NEXT_TEST_FLAG": "producer"}):
+            store, identity = self.approved_card(check)
+            original = store.path(identity).read_bytes(), self.controller.path.read_bytes()
+            with patch.dict(os.environ, {"PATH": duplicated, "NEXT_TEST_FLAG": "reader"}), \
+                 patch.object(qualification, "execution_environment", side_effect=AssertionError("reader execution")):
+                for step, mode in ((0, "full"), (1, "metadata"), (3, "full")):
+                    self.now += step
+                    view = store.view(identity)
+                    self.assertEqual(view["source_observation"], mode)
+                    self.assertEqual(view["current"]["result"], "APPROVE")
+                    self.assertEqual(view["producer_expires_at"], 1030)
+                with patch.dict(os.environ, {"PATH": str(self.fixture.area / "no-tools")}):
+                    self.assertEqual(store.view(identity)["state"], "degraded")
+                self.now = 1030
+                paused = store.view(identity)
+                self.assertEqual(paused["state"], "paused")
+                self.assertIsNone(paused["current"])
+                self.assertEqual(paused["last_coherent"]["result"], "APPROVE")
+            self.assertEqual(original, (store.path(identity).read_bytes(), self.controller.path.read_bytes()))
+            # Each execution-environment change alone still prevents a new pass
+            # from being admitted or reused in that context.
+            state = self.controller.load()
+            observed = self.controller.verify(state)
+            current_check = state["contract"]["checks"][0]
+            for changed_env in ({"NEXT_TEST_FLAG": "reader"}, {"PATH": duplicated}):
+                with self.subTest(changed=list(changed_env)), patch.dict(os.environ, changed_env):
+                    self.assertEqual(CardStore(self.registry, clock=lambda: 1001).view(identity)["state"], "current")
+                    self.assertIsNotNone(self.controller.candidate_problem(state, observed))
+                    changed = qualification.binding(current_check, self.controller.root)
+                    self.assertIsNone(qualification.reuse_decision(state, self.registry, current_check, changed)[0])
+            with patch.dict(os.environ, {"PATH": duplicated}):
+                self.assertEqual(self.controller.status()["stage"], "IMPLEMENT")
+                self.fixture.progress("implemented")
+                self.fixture.advance()
+                self.check("affected")
+                self.assertEqual(self.last()["execution"], "native")
+                self.assertIn("environment changed", self.last()["decision"])
+
+    def test_bare_command_observes_only_the_receipted_executable(self):
+        producer, reader = self.fixture.area / "producer", self.fixture.area / "reader"
+        for directory in (producer, reader):
+            directory.mkdir()
+            tool = directory / "fixture-tool"
+            tool.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + ' "$@"\n')
+            tool.chmod(0o700)
+        check = self.unit("affected")
+        check["command"][0] = "fixture-tool"
+        original = os.environ["PATH"]
+        with patch.dict(os.environ, {"PATH": os.pathsep.join((str(producer), str(reader), original))}):
+            store, identity = self.approved_card(check)
+            self.assertEqual(self.last()["binding"]["executable"], str(producer / "fixture-tool"))
+        with patch.dict(os.environ, {"PATH": os.pathsep.join((str(reader), str(producer), original))}):
+            with patch.object(qualification.shutil, "which", side_effect=AssertionError("reader lookup")):
+                self.assertEqual(store.view(identity)["current"]["result"], "APPROVE")
+                (reader / "fixture-tool").unlink()
+                self.assertEqual(store.view(identity)["source_observation"], "metadata")
+            state = self.controller.load()
+            self.assertIsNotNone(self.controller.candidate_problem(state, self.controller.verify(state)))
+            original_bytes = (producer / "fixture-tool").read_bytes()
+            (producer / "fixture-tool").write_bytes(original_bytes + b"# changed\n")
+            self.assertEqual(store.view(identity)["state"], "updating")
+            (producer / "fixture-tool").write_bytes(original_bytes)
+            self.assertEqual(store.view(identity)["state"], "current")
+            (producer / "fixture-tool").unlink()
+            self.assertIsNone(store.view(identity)["current"])
+
+    def test_recorded_pass_requires_intact_evidence_runtime_and_exact_checkout(self):
+        store, identity = self.approved_card(self.unit("affected"))
+        attempt = self.last()
+        artifacts = qualification.artifact_paths(self.registry, attempt["id"])
+        with patch.dict(os.environ, {"PATH": os.environ["PATH"] + os.pathsep + "/usr/bin"}):
+            self.assertEqual(store.view(identity)["state"], "current")
+            for path in [*artifacts.values(), self.runtime]:
+                with self.subTest(path=path.name):
+                    saved = path.read_bytes()
+                    path.unlink()
+                    self.assertIsNone(store.view(identity)["current"])
+                    path.write_bytes(b"{}")
+                    self.assertIsNone(store.view(identity)["current"])
+                    path.write_bytes(saved)
+                    self.assertEqual(store.view(identity)["state"], "current")
+            with patch.object(qualification.platform, "machine", return_value="other-architecture"):
+                self.now += 3
+                self.assertEqual(store.view(identity)["state"], "updating")
+            self.now += 3
+            self.assertEqual(store.view(identity)["state"], "current")
+            runtime_bytes = self.runtime.read_bytes()
+            self.runtime.write_text("modified runtime\n")
+            self.assertEqual(store.view(identity)["state"], "updating")
+            self.runtime.write_bytes(runtime_bytes)
+            self.assertEqual(store.view(identity)["state"], "current")
+            (self.root / "product.txt").write_text("uncommitted change\n")
+            self.assertIsNone(store.view(identity)["current"])
+            self.commit("product.txt", "changed HEAD\n")
+            self.assertTrue(self.controller.verify(self.controller.load())["clean"])
+            self.assertIsNone(store.view(identity)["current"])
+            self.assertEqual(store.view(identity)["last_coherent"]["result"], "APPROVE")
+
+    def test_passive_native_source_rejects_superseding_attempts_and_altered_bindings(self):
+        store, identity = self.approved_card(self.unit("affected"))
+        state = self.controller.load()
+        original = state["attempts"][0]
+        problem = self.controller.observation_problem
+        observed = self.controller.verify(state)
+        for outcome in ("FAILED", "INTERRUPTED", "UNAVAILABLE"):
+            with self.subTest(outcome=outcome):
+                other = {**original, "id": "other-attempt", "outcome": outcome, "candidate": None}
+                altered = {**state, "attempts": [original, other]}
+                self.assertIn("supersedes", problem(altered, observed))
+        for field, invalid in (("environment", "a" * 64), ("key", "b" * 64),
+                               ("executable", "relative-tool"), ("executable", "/usr/bin/false")):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(state)
+                changed["attempts"][0]["binding"][field] = invalid
+                self.assertIsNotNone(problem(changed, observed))
+        self.assertEqual(store.view(identity)["state"], "current")
+
     def test_overlapping_affected_and_comprehensive_requirements(self):
         # Model the approved plan's #250 overlap (146 parent identities and 492 subtests)
         # using synthetic actual assertions rather than private or legacy qualification logs.
@@ -143,6 +277,14 @@ class QualificationTests(unittest.TestCase):
         self.fixture.advance(); self.fixture.review(); completed = self.fixture.advance()
         self.assertEqual(completed["result"], "APPROVE")
         self.assertEqual(completed["flight_id"], initial["flight_id"])
+        # Reused obligations must still lead to precise, intact native evidence.
+        reader = CardStore(self.registry)
+        identity = completed["flight_id"]
+        reader.publish(self.controller, identity, b"s" * 32)
+        with patch.dict(os.environ, {"PATH": os.environ["PATH"] + os.pathsep + "/usr/bin"}):
+            self.assertEqual(reader.view(identity)["current"]["result"], "APPROVE")
+            qualification.artifact_paths(self.registry, original["id"])["receipt"].unlink()
+            self.assertIsNone(reader.view(identity)["current"])
 
     def test_bounded_required_subset_never_claims_comprehensive(self):
         cheap = self.unit("affected")

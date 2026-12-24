@@ -1,6 +1,7 @@
 """Ordinary client through automatic viewing using locally separated disposable roles."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from http.client import HTTPConnection
 import io
 import json
 import os
@@ -15,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from flightcheck_cli import next_card, next_card_server, next_controller, next_recovery, next_viewing as viewing
-from test_next_client import Scenario
+from test_next_client import Scenario, judgment
 from test_next_recovery import SimulatedForward
 
 
@@ -43,6 +44,56 @@ def stop_worker(views):
 
 
 class ViewingTests(unittest.TestCase):
+    def test_shared_worker_reads_signed_neighbors_under_a_different_path(self):
+        first = Scenario(self, risk=False)
+        second = Scenario(self, risk=False)
+        # The ordinary projects share only the private Registry and listener.
+        second.registry = first.registry
+        second.controller = next_controller.Controller(second.root, first.registry, engineer=second.controller.engineer)
+        views = viewing.WorkerViews(first.registry)
+        views.configure(True)
+        self.addCleanup(stop_worker, views)
+        identities = []
+        for project in (first, second):
+            project.start()
+            pending = project.progress("implemented")
+            project.reply(pending, "CODE", judgment())
+            result = project.engineer("resume")
+            self.assertEqual(result["state"]["result"], "APPROVE")
+            identities.append(result["state"]["flight_id"])
+        store = next_card.CardStore(first.registry)
+        paths = [first.controller.path, second.controller.path, *(store.path(i) for i in identities)]
+        originals = {path: path.read_bytes() for path in paths}
+        connector_path = os.environ["PATH"] + os.pathsep + os.environ["PATH"].split(os.pathsep)[-1]
+        with patch.dict(os.environ, {"PATH": connector_path}):
+            port = views.ensure()
+
+        def read(identity):
+            connection = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                connection.request("GET", f"/card/{identity}/status.json")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                data = json.loads(response.read())
+                self.assertEqual(data["flight_id"], identity)
+                return data
+            finally:
+                connection.close()
+
+        for identity in identities:
+            observed = read(identity)
+            self.assertEqual(observed["current"]["result"], "APPROVE")
+            self.assertEqual(observed["source_observation"], "full")
+            self.assertEqual(read(identity)["source_observation"], "metadata")
+        (second.root / "product.txt").write_text("candidate change\n")
+        stale = read(identities[1])
+        self.assertEqual(stale["state"], "updating")
+        self.assertIsNone(stale["current"])
+        self.assertEqual(stale["last_coherent"]["result"], "APPROVE")
+        self.assertGreater(stale["producer_expires_at"], stale["server_time"])
+        self.assertEqual(read(identities[0])["current"]["result"], "APPROVE")
+        self.assertEqual(originals, {path: path.read_bytes() for path in paths})
+
     def test_engineering_intent_and_resume_without_listener(self):
         scenario = Scenario(self, policy="essential", risk=False, cli=True)
         views = viewing.WorkerViews(scenario.registry)

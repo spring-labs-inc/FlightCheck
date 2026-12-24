@@ -151,8 +151,33 @@ def execution_environment(check):
 
 def binding(check, root, *, env=None, cache=None):
     """Hash only declared effective inputs; the verified clean checkout is a separate guard."""
-    proof = check["proof"]
     env = execution_environment(check) if env is None else env
+    command = check["command"]
+    executable = command[0]
+    if "/" in executable:
+        executable = os.path.abspath(root / executable)
+    else:
+        search_path = os.pathsep.join(str(root / entry) for entry in env["PATH"].split(os.pathsep))
+        executable = shutil.which(executable, path=search_path)
+    require(executable is not None, "Declared native executable is unavailable")
+    return _binding(check, root, str(executable), digest_json(env), cache)
+
+
+def recorded_executable(check, root, recorded):
+    """Check invocation identity without searching the observer's command path."""
+    invoked = recorded["executable"]
+    command = check["command"][0]
+    require(text(invoked) and os.path.isabs(invoked), "Missing absolute native invocation")
+    if "/" in command:
+        require(invoked == os.path.abspath(root / command), "Native invocation differs from the declared path")
+    else:
+        require(os.path.basename(invoked) == command, "Native invocation differs from the declared command")
+    return invoked
+
+
+def _binding(check, root, invoked, environment_digest, cache):
+    """Shared measurement of checkout inputs, runtime and execution semantics."""
+    proof = check["proof"]
     cache = {} if cache is None else cache
     inputs = {}
     for declared in proof["inputs"]:
@@ -166,27 +191,19 @@ def binding(check, root, *, env=None, cache=None):
             if path not in cache:
                 cache[path] = directory_digest(path)
             inputs[declared] = cache[path]
-    command = check["command"]
-    executable = command[0]
-    if "/" in executable:
-        executable = os.path.abspath(root / executable)
-    else:
-        search_path = os.pathsep.join(str(root / entry) for entry in env["PATH"].split(os.pathsep))
-        executable = shutil.which(executable, path=search_path)
-    require(executable is not None and os.access(executable, os.X_OK), "Declared native executable is unavailable")
-    invoked = str(executable)
-    resolved = Path(executable).resolve(strict=True)
+    require(os.access(invoked, os.X_OK), "Declared native executable is unavailable")
+    resolved = Path(invoked).resolve(strict=True)
     runtime_inputs = {}
     for declared in [str(resolved), *proof["runtime_inputs"]]:
         path = Path(declared).resolve(strict=True)
         if path not in cache:
             cache[path] = directory_digest(path)
         runtime_inputs[declared] = {"resolved": str(path), "digest": cache[path]}
-    semantics = {"command": command, "timeout_seconds": check["timeout_seconds"], "proof": proof, "checkout": str(root)}
+    semantics = {"command": check["command"], "timeout_seconds": check["timeout_seconds"], "proof": proof, "checkout": str(root)}
     facts = {"semantics": digest_json(semantics), "inputs": inputs,
              "runtime": digest_json({"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
                                      "executable": invoked, "files": runtime_inputs}),
-             "environment": digest_json(env), "executable": invoked}
+             "environment": environment_digest, "executable": invoked}
     return {**facts, "key": digest_json(facts)}
 
 
@@ -299,7 +316,16 @@ def reuse_decision(state, directory, check, current):
 
 
 def current_problem(state, directory, root):
-    """Never claim current qualification from an altered binding or damaged native fact."""
+    """Authoritative operations require an equivalent effective execution environment."""
+    return _pass_problem(state, directory, root, observing=False)
+
+
+def observation_problem(state, directory, root):
+    """Check the producer's evidence without qualifying an execution in the reader."""
+    return _pass_problem(state, directory, root, observing=True)
+
+
+def _pass_problem(state, directory, root, *, observing):
     if not state["candidate"]:
         return None
     native = {attempt["id"]: attempt for attempt in state["attempts"] if attempt.get("execution") == "native"}
@@ -311,18 +337,28 @@ def current_problem(state, directory, root):
         if not attempt or attempt["outcome"] != "PASSED":
             continue
         try:
-            effective = binding(check, root, cache=cache)
-            require(attempt["binding"] == effective, "Effective qualification inputs or runtime changed")
             expected = check["proof"]["identities"]
             require(attempt.get("coverage_count") == len(expected) and attempt.get("coverage_digest") == digest_json(expected),
                     "Current qualification identities are incomplete")
             source = native[attempt.get("source_attempt", attempt["id"])]
-            require(source["outcome"] == "PASSED" and source.get("receipt_digest") and source["binding"] == effective,
+            require(source["outcome"] == "PASSED" and source.get("receipt_digest") and source["binding"] == attempt["binding"],
                     "Current result lacks a matching native pass")
             if source["id"] not in verified_sources:
                 require(not superseded(state, source, check), "A later failure or interruption supersedes the native pass")
                 verified_receipt(directory, source, check)
                 verified_sources.add(source["id"])
+            if observing:
+                # The receipt anchors the actual invocation and opaque environment
+                # digest. All observable inputs, including the platform, remain live.
+                recorded = source["binding"]
+                invoked = recorded_executable(check, root, recorded)
+                environment = recorded["environment"]
+                require(isinstance(environment, str) and re.fullmatch(r"[0-9a-f]{64}", environment),
+                        "Invalid recorded execution environment digest")
+                effective = _binding(check, root, invoked, environment, cache)
+            else:
+                effective = binding(check, root, cache=cache)
+            require(attempt["binding"] == effective, "Effective qualification inputs or runtime changed")
         except (ValueError, OSError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
             return "Current qualification requires renewal for " + check["id"] + ": " + str(error)
     return None

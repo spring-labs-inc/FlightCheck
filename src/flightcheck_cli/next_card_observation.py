@@ -134,6 +134,7 @@ def watch_checkout(watch, source, state, *, worktree):
     identity = state["checkout"]
     admin = Path(identity["git_dir"])
     common = Path(identity["common_dir"])
+    # The reader still invokes Git. Check commands use the recorded invocation.
     watch.env(("PATH", "HOME", "XDG_CONFIG_HOME"))
     for path in (source.path, root, root / ".git", admin, common, admin / "HEAD", admin / "index",
                  admin / "commondir", admin / "config.worktree", common / "config", common / "packed-refs",
@@ -178,18 +179,10 @@ def watch_qualification(watch, source, state):
             watch.add(source.directory / attempt["log"])
             continue
         proof = check["proof"]
-        watch.env(proof["environment"])
         for declared in proof["inputs"]:
             if declared != ".":
                 watch.tree(source.root / declared)
-        executable = Path(attempt["binding"]["executable"])
-        watch.tree(executable)
-        if "/" not in check["command"][0]:
-            for entry in os.environ.get("PATH", os.defpath).split(os.pathsep):
-                directory = source.root / entry
-                watch.add(directory)
-                if directory / check["command"][0] == executable:
-                    break
+        watch.tree(qualification.recorded_executable(check, source.root, attempt["binding"]))
         for declared in proof["runtime_inputs"]:
             watch.tree(declared)
         for path in qualification.artifact_paths(source.directory, attempt.get("source_attempt", attempt["id"])).values():
