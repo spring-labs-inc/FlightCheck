@@ -16,6 +16,8 @@ Current approval describes the engineering producer's verified candidate during 
 
 An observation cannot renew the producer. At the lease boundary the last result becomes historical even on a healthy endpoint. An authorized ordinary resume rechecks the effective engineering environment and can renew an unchanged coherent snapshot on the same route. It preserves the earlier activity time. Workflow and delivery operations independently verify qualification under their actual execution conditions.
 
+Read `source_observation` alongside `source_verified_at`. A `full` response directly reports source verification. A `metadata` response carries the timestamp of the last full verification. An advance on the same route, revision and candidate establishes intervening revalidation. Repeated identical timestamps only repeat that observation. Count direct samples and inferred refreshes separately. Neither measures a new native check run, producer renewal or visible rendering. [Installed observations](phase5-record.md#what-established-current-approval)
+
 ## Snapshot response / glossary
 
 | Field or state | Meaning |
