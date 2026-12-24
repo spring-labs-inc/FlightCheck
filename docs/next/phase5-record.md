@@ -148,4 +148,26 @@ The owner approved the bounded [#278](https://github.com/spring-labs-inc/FlightC
 
 The two-role offline rehearsal used the existing verified wheel environment and real external local Git commits. Both roles completed native checks, synthetic signed decisions, ordinary expiry and resume. It observed adopter Updating with the old approval historical and about 19.55 seconds on the original lease, with the contributor current and byte-identical. Git staging for rollover followed the observation dwell. Both roles retained their original flight identities. Separate negative controls refused denied or interrupted preflight, wrong session/project/role, unexpected staged paths or committed tree, wrong parent with the same tree, changed controller, expired or repeated continuation and a dirty checkout. A refused Git handoff left coherent publication bytes intact. Normal cleanup and observation readiness were exercised through the existing offline supervisor controls.
 
-The reduced C1-R2 proposal reuses the C1-R1 opening and early progress evidence. Actual ordinary Desktop SSH Git approval evidence is still pending in both roles. Installed foreground timing, the browser witness of precise approval withdrawal and the full normal shutdown path remain open. No new installation, live session, startup registration or provider action was performed. The private kit, checksum manifest and operator proposal are prepared for separate approval.
+The reduced C1-R2 proposal reuses the C1-R1 opening and early progress evidence. Installed foreground timing, the browser witness of precise approval withdrawal and the full normal shutdown path remain open.
+
+
+### C1-R2 installed preflight and startup disposition
+
+The owner accepted both actual ordinary Desktop SSH Git capability receipts for [#278](https://github.com/spring-labs-inc/FlightCheck/issues/278). Separate staging and commit succeeded with automatic approvals and zero manual interventions in each project. AirJoker independently verified distinct native sessions and both clean, committed HEADs.
+
+| Role | Staging | Commit | Approval | Manual interventions |
+| --- | ---: | ---: | --- | ---: |
+| Contributor | 4.408 s | 3.404 s | Automatic for both | 0 |
+| Adopter-source | 3.622 s | 2.289 s | Automatic for both | 0 |
+
+The first independent Chrome target inventory timed out after Chrome published its debugger descriptor. The product job never loaded. The idle baseline, arm, flights and remaining lifecycle observations were unreached. Both viewing opt-ins were disabled, both temporary jobs were removed and instrumentation stopped. The close handshake was unverified. AirJoker independently confirmed the dedicated Chrome process exited and its debugger endpoint closed. The failed measurement generation and the accepted Git receipts remain available as separate evidence.
+
+In three separate disposable browser diagnostic runs, Chrome acknowledged `Browser.close` in every run. Node then reported a WebSocket error and close code 1006. Chrome returned exit code 0 and the exact debug ports refused connections in all three cases. This reproduced how the old helper could report a close error despite a normal exit. The failed installed run did not retain the CDP reply. The diagnostics did not reproduce the cold inventory timeout, and the cause of its startup latency remains unisolated.
+
+### C1-R2 retry harness prepared offline
+
+The private retry requires two consecutive responsive target inventories for the exact Chrome debug endpoint and an initial inventory from the actual observer, all within the existing 20-second startup bound. The uninterrupted warmup starts after those checks. Startup attempts are recorded separately. Inventory loss or an excessive observation gap afterward fails the independent observer. Normal stop records CDP and WebSocket events separately from the exact Chrome child exit and debugger port refusal. An uncertain process or endpoint remains unresolved.
+
+The retry retains the original Git receipts and their approval outcomes. The same native session in each original project makes a fresh read-only check of the bound checkout, branch, candidate commit, parent and tree against the unchanged product wheel. This creates a separate 600-second readiness receipt. The arm revalidates both receipts and the actual checkout state. The retry uses a separate measurement directory and Registry, with the original failed generation preserved. Offline controls covered delayed and absent inventory, post-readiness inventory failure, the distinction between close transport and cleanup, premature instrumentation exits, stale readiness and mismatched Git or session identity. The byte-identical `bddde14` wheel and committed-candidate architecture are retained.
+
+The reduced retry awaits owner approval. It reuses the accepted C1-R1 opening and early progress evidence and the actual C1-R2 Git capability results. It targets native checks and signed decisions, approval withdrawal while the neighbor is current, same-route requalification, natural expiry, ordinary resume and normal cleanup. Actual foreground timing remains separately attributable. No installation, live SSH qualification, GUI job load, arm or activation was performed during the repair.

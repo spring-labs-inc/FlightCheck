@@ -90,7 +90,7 @@ The [pre-Phase 5 performance refinement](performance-refinement.md) reduces recu
 
 ### Disposable controls
 
-On mac-mini, two fresh standalone project roots with standard Git indexes exercised the Codex CLI 0.167.0 `:workspace` project-root sandbox and the existing managed Codex one-command approval path. The controls were local and model-free. They established equivalent protected-path behavior and one-command approval, with the actual Desktop SSH approval outcome for each role still to verify before a new timed attempt.
+On mac-mini, two fresh standalone project roots with standard Git indexes exercised the Codex CLI 0.167.0 `:workspace` project-root sandbox and the existing managed Codex one-command approval path. The controls were local and model-free. They established equivalent protected-path behavior and one-command approval, before the actual Desktop SSH capability exercise in C1-R2.
 
 | Operation | Contributor control | Adopter control |
 | --- | --- | --- |
@@ -108,7 +108,9 @@ Keep tracked edits and the ordinary Next client in the existing restricted conte
 
 The private C1-R2 kit pauses at an explicit Git handoff. The ordinary session stages and commits separately. Read-only staged and continuation checks bind the exact checkout and branch, native session, role, expected parent, tree, changed file and clean HEAD. The continuation checks the existing controller state, consumes the handoff once and invokes the ordinary client with its usual workflow gates. A refused admission leaves the retained publication and pending handoff available. An interruption after consumption is held for reconciliation. The product wheel, controller and earlier evidence remain preserved.
 
-The added untimed capability exercise changes only fresh disposable setup content in each actual project. It records the two Git outcomes, approval classifications, manual interventions, elapsed seconds and any redacted denial separately. The verified clean setup commit becomes the bound starting HEAD. The existing readiness gate refuses a failed, unknown, stale or missing prerequisite. No new approval rules, registration or network capability is required by the engineering driver. See the [offline verification record](phase5-record.md#c1-r2-private-harness-repair).
+The added untimed capability exercise changes only fresh disposable setup content in each actual project. It records the two Git outcomes, approval classifications, manual interventions, elapsed seconds and any redacted denial separately. The verified clean setup commit becomes the bound starting HEAD. The owner accepted successful actual Desktop SSH receipts for both roles, independently checked by AirJoker. Both operations in both roles received automatic approval with zero manual intervention. [C1-R2 installed disposition](phase5-record.md#c1-r2-installed-preflight-and-startup-disposition)
+
+The private retry keeps the capability receipts as historical records and uses a fresh 600-second readiness record for arming. In the same native session and original checkout, the verifier reads the exact project identity, branch, parent, tree, clean HEAD and candidate wheel and checks the new disposable Registry is empty. No Git mutation is part of the readiness check. An expired readiness record requires a fresh check of those facts. A changed session, checkout or candidate blocks reuse. A failed or missing original capability receipt blocks readiness. The original attempt stays closed. [Retry verification record](phase5-record.md#c1-r2-retry-harness-prepared-offline)
 
 ### Candidate architecture
 
