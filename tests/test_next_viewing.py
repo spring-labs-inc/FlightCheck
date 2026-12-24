@@ -43,12 +43,41 @@ def stop_worker(views):
 
 
 class ViewingTests(unittest.TestCase):
+    def test_engineering_intent_and_resume_without_listener(self):
+        scenario = Scenario(self, policy="essential", risk=False, cli=True)
+        views = viewing.WorkerViews(scenario.registry)
+        views.configure(True)
+        started = scenario.start()
+        identity = started["state"]["flight_id"]
+        self.assertEqual(started["viewing"], {"intent_registered": True})
+        self.assertEqual(views.active(), [{"flight_id": identity, "browser_port": None}])
+        self.assertFalse(views.listener.exists())
+        self.assertFalse(views.owner_lock.exists())
+        self.assertEqual(scenario.start()["viewing"], started["viewing"])
+        scenario.progress("implemented")
+        store = next_card.CardStore(scenario.registry)
+        expired = store.load(identity)
+        expired["snapshot"]["published_at"] -= 60
+        expired["snapshot"]["activity_at"] -= 60
+        expired["expires_at"] -= 60
+        next_controller.atomic_write(store.path(identity), expired)
+        resumed = scenario.engineer("resume")
+        self.assertTrue(resumed["ok"])
+        self.assertEqual(resumed["viewing"], {"intent_registered": True})
+        current = store.view(identity)
+        self.assertEqual(current["state"], "current")
+        self.assertEqual(current["activity_at"], expired["snapshot"]["activity_at"])
+        self.assertFalse(views.listener.exists())
+        self.assertFalse(views.owner_lock.exists())
+        views.revoke(identity)
+        self.assertNotIn("viewing", scenario.engineer("resume"))
+        self.assertEqual(views.active(), [])
+
     def test_automatic_cli_dispatch_with_disposable_ssh_and_native_opener(self):
         scenario = Scenario(self, policy="essential", risk=False, cli=True)
         views = viewing.WorkerViews(scenario.registry)
         views.configure(True)
         self.addCleanup(stop_worker, views)
-        identity = scenario.start()["state"]["flight_id"]
         runtime = scenario.area / "browser"
         runtime.mkdir(mode=0o700)
         tools = scenario.area / "fixture-tools"
@@ -108,6 +137,11 @@ with Path(os.environ["FIXTURE_OPEN_LOG"]).open("a") as stream: stream.write(sys.
             return json.loads(result.stdout)
         cli("browser-configure", "--config", str(cfg), "--runtime-dir", str(runtime), "--profile", "fixture",
             "--registry", str(scenario.registry), "--python", sys.executable)
+        self.assertFalse(views.listener.exists())
+        started = scenario.start()
+        identity = started["state"]["flight_id"]
+        self.assertEqual(started["viewing"], {"intent_registered": True})
+        self.assertFalse(views.listener.exists())
         lock = runtime / (identity + ".recovery.lock")
         self.addCleanup(lambda: (cli("browser-disable", "--config", str(cfg)), until(lambda: not viewing.held(lock))))
         result = cli("browser-reconcile", "--config", str(cfg))
@@ -143,14 +177,13 @@ with Path(os.environ["FIXTURE_OPEN_LOG"]).open("a") as stream: stream.write(sys.
             results = list(pool.map(lambda scenario: scenario.start(), (first, second)))
         identities = [result["state"]["flight_id"] for result in results]
         self.assertEqual(len(set(identities)), 2)
-        self.assertTrue(all(result.get("viewing", {}).get("endpoint_available") for result in results), [result.get("viewing") for result in results])
-        worker_port = views.port()
-        self.assertEqual({result["viewing"]["port"] for result in results}, {worker_port})
-        self.assertTrue(viewing.held(views.owner_lock))
-        # An allowed start retry must not mint another intent or listener.
+        self.assertTrue(all(result.get("viewing") == {"intent_registered": True} for result in results), results)
+        self.assertFalse(views.listener.exists())
+        self.assertFalse(views.owner_lock.exists())
+        # An allowed start retry must not mint another intent or initiate transport.
         repeated = first.start()
         self.assertEqual(repeated["state"]["flight_id"], identities[0])
-        self.assertEqual(repeated["viewing"]["port"], worker_port)
+        self.assertEqual(repeated["viewing"], {"intent_registered": True})
         self.assertEqual(len(views.active()), 2)
         runtime = first.area / "browser-runtime"
         runtime.mkdir(mode=0o700)
@@ -196,6 +229,8 @@ with Path(os.environ["FIXTURE_OPEN_LOG"]).open("a") as stream: stream.write(sys.
         before = {i: store.path(i).read_bytes() for i in identities}
         started = time.monotonic()
         result = viewing.reconcile(config, runtime, remote=remote, launch=launch)
+        worker_port = views.port()
+        self.assertTrue(worker_port and viewing.held(views.owner_lock))
         self.assertEqual(result["started"], [identities[1]])
         self.assertEqual([error["flight_id"] for error in result["errors"]], [identities[0]])
         result = viewing.reconcile(config, runtime, remote=remote, launch=launch)
@@ -286,7 +321,7 @@ with Path(os.environ["FIXTURE_OPEN_LOG"]).open("a") as stream: stream.write(sys.
         second.select_replacement("claude", "replacement")
         replaced = second.engineer("resume")
         self.assertEqual(replaced["state"]["flight_id"], neighbor.flight_id)
-        self.assertEqual(replaced["viewing"]["port"], worker_port)
+        self.assertEqual(replaced["viewing"], {"intent_registered": True})
         self.assertEqual(viewing.reconcile(config, runtime, remote=remote, launch=launch)["started"], [])
         self.assertEqual(len(opens), 2)
         self.assertEqual(views.active(), [{"flight_id": neighbor.flight_id, "browser_port": neighbor.browser_port}])

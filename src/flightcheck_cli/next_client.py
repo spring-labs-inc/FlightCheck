@@ -106,8 +106,8 @@ class Adapter:
             result["viewing"] = self.viewing
         return result
 
-    def ensure_view(self, state, *, initial=False):
-        # Worker listener recovery never participates in qualification or producer renewal.
+    def reconcile_viewing_intent(self, state, *, initial=False):
+        # Engineering commands register local intent. The configured connector owns network activity.
         from .next_viewing import activate_view, resume_view
         try:
             self.viewing = (activate_view if initial else resume_view)(self.controller, state["flight_id"])
@@ -120,12 +120,12 @@ class Adapter:
         state = self.controller.start(raw)
         if not state["replayed"]:
             self.publish()  # Establish independent availability before driving workflow observations.
-        self.ensure_view(state, initial=True)
+        self.reconcile_viewing_intent(state, initial=True)
         if plan_reference and state["stage"] == "PLAN":
             state = self.mutate(state, "progress", kind="plan", reference=plan_reference, surface=None)
         result = self.drive(state)
         if self.viewing is not None and self.viewing.get("warning") and self.card and not self.card.get("warning"):
-            self.ensure_view(state, initial=True)
+            self.reconcile_viewing_intent(state, initial=True)
             result["viewing"] = self.viewing
         return result
 
@@ -181,7 +181,7 @@ class Adapter:
 
     def resume(self, retry=False):
         state = self.status(resume=True)
-        self.ensure_view(state)
+        self.reconcile_viewing_intent(state)
         return self.drive(state, retry=retry, renew_expired=True)
 
     def wait(self, seconds):

@@ -248,7 +248,7 @@ class WorkerViews:
 
 
 def activate_view(controller, identity):
-    """A normal start/replayed start may register a view; no new authority for passive reads."""
+    """Register local viewing intent after authorized activation and publication."""
     views = WorkerViews(controller.directory)
     if views.enabled():
         with locked(controller.lock):
@@ -257,13 +257,13 @@ def activate_view(controller, identity):
             require(state["flight_id"] == identity, "Flight changed before viewing activation")
             if state.get("lifecycle"):
                 return None
-            registered = views.register(identity)
-        if registered:
-            return views.ensure(identity)
+            if views.register(identity):
+                return {"intent_registered": True}
     return None
 
 
 def resume_view(controller, identity):
+    """Recognize an existing local intent without touching the network."""
     views = WorkerViews(controller.directory)
     if views.enabled():
         with locked(controller.lock):
@@ -275,7 +275,7 @@ def resume_view(controller, identity):
             except FileNotFoundError:
                 return None
         if not intent["revoked"]:
-            return views.ensure(identity)
+            return {"intent_registered": True}
     return None
 
 
