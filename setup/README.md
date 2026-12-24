@@ -2,6 +2,8 @@
 
 For the source-only FlightCheck-Next worker and browser-machine setup, capability matching, foreground SSH recovery and pending installed-platform qualification, see the [Next Phase 5 guide](../docs/next/recovery.md).
 
+For the bounded Next automatic-viewing source interface and proposed setup, startup reconciliation, upgrades, disablement and removal, see the [Checkpoint C guide](../docs/next/viewing.md). Existing installed setup and startup commands below govern the released product. Next startup registration and installed qualification require separate approval.
+
 Use the complete installation flow below. It includes the shared workflow, all six evidence tools, the browser status card and the selected client adapter. A documentation-only installation is incomplete. Preserve existing project policy; record a concrete blocker or an explicit owner-approved exclusion rather than silently dropping a component.
 
 The installer uses only Python's standard library and Git. Receipt and card tools require **Python 3.9+ on POSIX**. They can support projects using other languages. No plugin, account, global configuration change or new CI service is needed. The source channel below remains available without using PyPI.

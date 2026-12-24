@@ -1,5 +1,6 @@
 """Thin common local adapter for ordinary Codex and Claude Code sessions."""
 import argparse
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,7 @@ class Adapter:
         self.producer_key = producer_key
         self.operations = []
         self.card = None
+        self.viewing = None
 
     def authorize_session(self, authority):
         if not authority or authority.get("engineer") != {"client": self.client, "session": self.session}:
@@ -98,8 +100,19 @@ class Adapter:
                                               "early_judgment", "final_judgment", "result", "next_action", "reason", "open_findings", "review_provenance", "open_finding_summaries")}
         plan = state["qualification_plan"]
         summary["qualification_plan"] = {key: plan[key] for key in ("required_identities", "covered_identities", "required_complete", "comprehensive_complete", "reused_obligations", "native_attempts")}
-        return {"ok": error is None, "client": self.client, "state": summary, "decision_request": pending, "decision_error": error,
-                "card": self.card, "native_operations": self.operations, "native_operation_count": len(self.operations)}
+        result = {"ok": error is None, "client": self.client, "state": summary, "decision_request": pending, "decision_error": error,
+                  "card": self.card, "native_operations": self.operations, "native_operation_count": len(self.operations)}
+        if self.viewing is not None:
+            result["viewing"] = self.viewing
+        return result
+
+    def ensure_view(self, state, *, initial=False):
+        # Worker listener recovery never participates in qualification or producer renewal.
+        from .next_viewing import activate_view, resume_view
+        try:
+            self.viewing = (activate_view if initial else resume_view)(self.controller, state["flight_id"])
+        except (Blocked, OSError, HTTPException, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            self.viewing = {"warning": str(error)[:180]}
 
     def start(self, raw, plan_reference=None):
         self.authorize_session(raw.get("authority"))
@@ -107,9 +120,14 @@ class Adapter:
         state = self.controller.start(raw)
         if not state["replayed"]:
             self.publish()  # Establish independent availability before driving workflow observations.
+        self.ensure_view(state, initial=True)
         if plan_reference and state["stage"] == "PLAN":
             state = self.mutate(state, "progress", kind="plan", reference=plan_reference, surface=None)
-        return self.drive(state)
+        result = self.drive(state)
+        if self.viewing is not None and self.viewing.get("warning") and self.card and not self.card.get("warning"):
+            self.ensure_view(state, initial=True)
+            result["viewing"] = self.viewing
+        return result
 
     def progress(self, kind, reference, surface=None):
         state = self.status(resume=True)
@@ -162,7 +180,9 @@ class Adapter:
         return self.result(self.status())
 
     def resume(self, retry=False):
-        return self.drive(self.status(resume=True), retry=retry, renew_expired=True)
+        state = self.status(resume=True)
+        self.ensure_view(state)
+        return self.drive(state, retry=retry, renew_expired=True)
 
     def wait(self, seconds):
         """One bounded native wait for an admitted check or paired decision response."""

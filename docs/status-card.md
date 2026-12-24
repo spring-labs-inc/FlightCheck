@@ -6,6 +6,8 @@ FlightCheck-Next's experimental local card and browser route have a separate [Ph
 
 For cross-machine measurement, target definitions, and contributor/adopter qualification, see the [SSH status-card reliability contract](ssh-status-card-reliability.md).
 
+For the Next source prototype's configured initial opening, independent viewing recovery and opt-in troubleshooting, see [Checkpoint C automatic viewing](next/viewing.md). The installed browser-machine startup path still needs separate qualification.
+
 ## Current task
 
 The task card publishes a short summary and the final disposition for the current candidate, including an independent review verdict when applicable. Each task has one stable loopback route. The card shows `Pending` until a verdict is recorded for that exact candidate. Returning to a stage before Final Verdict clears the recorded verdict, including when the candidate is unchanged. A new disposition must be recorded after the repair, required checks and applicable reviews. The README screenshot shows this view with synthetic task data. In this repository, follow the [maintainer instructions](#maintainer-implementation-replies). The complete installation includes the card for selected adopter workflows.

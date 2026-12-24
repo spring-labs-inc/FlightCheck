@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import tarfile
 import threading
+import time
 
 from .next_card import CardStore, PROTOCOL, credential, flight_id, validate_projection, valid_time, LEASE_SECONDS
 from .next_controller import Blocked, Controller, require
@@ -47,8 +48,12 @@ def card_assets():
 
 
 def registry_route(store):
-    info = store.registry.stat()
-    return hashlib.sha256(os.fsencode(store.registry) + f":{info.st_dev}:{info.st_ino}".encode()).hexdigest()
+    return registry_route_for(store.registry)
+
+
+def registry_route_for(registry):
+    info = registry.stat()
+    return hashlib.sha256(os.fsencode(registry) + f":{info.st_dev}:{info.st_ino}".encode()).hexdigest()
 
 
 def card_url(port, identity):
@@ -75,14 +80,14 @@ class CardHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         expected_host = self.headers.get("Host")
-        if expected_host not in self.server.allowed_hosts or self.headers.get("Origin") not in (None, "http://" + expected_host):
+        match = ROUTE.fullmatch(self.path)
+        if not self.server.admits(expected_host, match.group(1) if match else None) or self.headers.get("Origin") not in (None, "http://" + expected_host):
             self.send_error(403, "Use the exact local card route")
             return
         if self.path in ASSETS:
             filename, content_type = ASSETS[self.path]
             self.send_asset(self.server.assets[filename], content_type)
             return
-        match = ROUTE.fullmatch(self.path)
         if not match:
             self.send_error(404)
             return
@@ -111,14 +116,22 @@ class CardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, store, port, browser_port=None):
+    def __init__(self, store, port, browser_port=None, viewing=None):
         self.store = store
         self.route_id = registry_route(store)
         self.assets = card_assets()
+        self.viewing = viewing
+        self.last_request = time.monotonic()
         super().__init__(("127.0.0.1", port), CardHandler)
         self.allowed_hosts = {f"127.0.0.1:{self.server_address[1]}"}
         if browser_port is not None:
             self.allowed_hosts.add(f"127.0.0.1:{browser_port}")
+
+    def admits(self, host, identity):
+        permitted = host in self.allowed_hosts or (self.viewing is not None and self.viewing.admits(host, identity))
+        if permitted:
+            self.last_request = time.monotonic()
+        return permitted
 
 
 def probe(port, identity, route_id, timeout=2, *, recovery=False):

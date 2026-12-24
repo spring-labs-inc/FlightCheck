@@ -18,6 +18,7 @@ This is the experimental local controller for the [approved architecture and pha
 - [Pre-Phase 5 local observation performance refinement](performance-refinement.md)
 - [Phase 5 foreground recovery and lifecycle](recovery.md)
 - [Phase 5 implementation and verification record](phase5-record.md)
+- [Checkpoint C automatic configured SSH viewing](viewing.md)
 
 ## Isolated development
 
@@ -42,7 +43,7 @@ The local exception is recorded in ignored `AGENTS.override.md` and `CLAUDE.loca
 
 [Checkpoint B](phase5-record.md#checkpoint-b-acceptance-at-29a238e) is accepted for the bounded owner-assisted macOS source-mode scope. The recorded first and subsequent pairs verified stable routes, independent publication/forwarding/opening/rendering observations, meaningful progress, natural expiry, ordinary producer resume and normal resource disposition. The original B3 coordination failure and B3-R1 timed DOM sampling gap remain recorded. Owner-confirmed visible progress is separate from the unverified precise adopter approval withdrawal, simultaneous neighboring-card DOM and foreground timing carried into [#264](https://github.com/spring-labs-inc/FlightCheck/issues/264). No further B live runs are authorized.
 
-The next architectural decision is [#277](https://github.com/spring-labs-inc/FlightCheck/issues/277), Checkpoint C, covering automatic configured SSH card opening without Terminal setup. It is design-only pending explicit owner approval for implementation or installation, startup and retention changes. D/E, integrated qualification, Phase 6 and delivery remain separately gated. The [component inventory](inventory.md) records the qualified and deferred surfaces.
+The next architectural decision is [#277](https://github.com/spring-labs-inc/FlightCheck/issues/277), Checkpoint C, covering automatic configured SSH card opening without Terminal setup. The owner approved the architecture and bounded source implementation with offline verification. Installed operation, startup registration and retention changes need separate explicit approval. D/E, integrated qualification, Phase 6 and delivery remain separately gated. The [component inventory](inventory.md) records the qualified and deferred surfaces.
 
 ## Source checks and measurement
 

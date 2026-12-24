@@ -26,6 +26,14 @@ from .next_card_server import RECOVERY_PROTOCOL, card_url, probe, probe_page
 from .next_controller import Blocked, atomic_write, locked, require
 
 
+def validate_view_binding(route_id, profile, profile_digest):
+    require(isinstance(route_id, str) and re.fullmatch(r"[0-9a-f]{64}", route_id), "Invalid worker Registry route identity")
+    require(isinstance(profile, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", profile),
+            "Select an existing authorized SSH profile alias")
+    require(profile_digest == "" or isinstance(profile_digest, str) and re.fullmatch(r"[0-9a-f]{64}", profile_digest),
+            "Invalid authorized SSH profile fingerprint")
+
+
 @dataclass(frozen=True)
 class ViewingRoute:
     flight_id: str
@@ -39,12 +47,8 @@ class ViewingRoute:
 
     def __post_init__(self):
         flight_id(self.flight_id)
-        require(isinstance(self.route_id, str) and re.fullmatch(r"[0-9a-f]{64}", self.route_id), "Invalid worker Registry route identity")
-        require(isinstance(self.profile, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.profile),
-                "Select an existing authorized SSH profile alias")
+        validate_view_binding(self.route_id, self.profile, self.profile_digest)
         require(all(type(port) is int and 0 < port <= 65535 for port in (self.worker_port, self.browser_port)), "Use exact loopback ports")
-        require(self.profile_digest == "" or isinstance(self.profile_digest, str) and re.fullmatch(r"[0-9a-f]{64}", self.profile_digest),
-                "Invalid authorized SSH profile fingerprint")
         require(self.protocol == RECOVERY_PROTOCOL and self.card_protocol == PROTOCOL,
                 "Incompatible worker or browser recovery capability; use matching verified Next helpers")
 
@@ -59,6 +63,25 @@ class ViewingRoute:
     @property
     def url(self):
         return card_url(self.browser_port, self.flight_id)
+
+
+def viewing_journal(path, route, *, create=False):
+    """Read or reserve the existing opening journal while holding the flight lock."""
+    expected = asdict(route)
+    require(not path.is_symlink(), "Viewing journal must be a private regular file")
+    if path.exists():
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                "Viewing journal must be a private regular file")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        require(isinstance(record, dict) and record.get("route") == expected,
+                "Viewing authorization differs from the existing exact route")
+        require(record.get("opening") in ("none", "requested"), "Invalid opening journal")
+        return record
+    require(create, "Existing viewing journal unavailable; reconcile explicitly")
+    record = {"route": expected, "opening": "none", "opening_result": None}
+    atomic_write(path, record)
+    return record
 
 
 def profile_fingerprint(profile):
@@ -151,17 +174,7 @@ class RecoveryOwner:
                     stack.enter_context(locked(self.runtime / (name + ".recovery.lock"), nonblocking=True))
                 except Blocked:
                     raise Blocked("A recovery owner already holds this flight or browser port") from None
-            expected = asdict(self.route)
-            if self.path.exists():
-                info = self.path.lstat()
-                require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
-                        "Viewing journal must be a private regular file")
-                self.record = json.loads(self.path.read_text(encoding="utf-8"))
-                require(self.record.get("route") == expected, "Viewing authorization differs from the existing exact route")
-                require(self.record.get("opening") in ("none", "requested"), "Invalid opening journal")
-            else:
-                self.record = {"route": expected, "opening": "none", "opening_result": None}
-                atomic_write(self.path, self.record)
+            self.record = viewing_journal(self.path, self.route, create=True)
             self.stack = stack
             self.generation = str(uuid.uuid4())
             self.forward_generation = None
@@ -185,12 +198,12 @@ class RecoveryOwner:
     def _active(self):
         require(self.stack is not None, "Recovery owner no longer holds the viewing lease")
 
-    def tick(self, opener=None):
+    def tick(self, opener=None, *, authorized=None):
         """One bounded observation/recovery step. Publication is always read-only."""
         with self.guard:
-            return self._tick(opener)
+            return self._tick(opener, authorized)
 
-    def _tick(self, opener):
+    def _tick(self, opener, authorized=None):
         self._active()
         if self.monotonic() < self.retry_at:
             return {**self.last, "opening_requested": False, "retry_deferred": True}
@@ -228,7 +241,8 @@ class RecoveryOwner:
             self.retry_at = self.monotonic() + self.healthy_interval
             self.delay = 1
         attempted = False
-        if endpoint and page_available and opener is not None and self.record["opening"] == "none":
+        if (endpoint and page_available and opener is not None and self.record["opening"] == "none" and
+                (authorized is None or authorized())):
             # Journal before dispatch. A lost reply or queued opening is
             # uncertain and must survive an owner replacement in this context.
             self.record["opening"] = "requested"
@@ -262,11 +276,11 @@ class RecoveryOwner:
                      "rendered_revision": None, "foreground_visible": None, "warning": warning}
         return self.last
 
-    def maintain(self, stop, opener=None, report=None):
+    def maintain(self, stop, opener=None, report=None, *, authorized=None):
         """Caller owns the foreground lifetime; no startup or background registration."""
         previous = None
-        while not stop.is_set():
-            observation = self.tick(opener)
+        while not stop.is_set() and (authorized is None or authorized()):
+            observation = self.tick(opener, authorized=authorized)
             changed = {key: value for key, value in observation.items() if key != "observed_at"}
             if report is not None and changed != previous:
                 report(observation)

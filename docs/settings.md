@@ -2,6 +2,8 @@
 
 The [Next Phase 5 foreground recovery](next/recovery.md) uses separate viewing authorization with no Settings or persistent startup changes.
 
+The [Checkpoint C Next source viewing preference](next/viewing.md#settings-troubleshooting-and-upgrade) is an independent owner-controlled opt-in. Installed setup and any material Settings presentation changes require their respective approvals.
+
 For the proposed Next policy options and immutable signed scope, see the [Phase 4 policy table](next/client.md#capture-policy-and-authority-once). The Settings surface below describes the released product.
 
 Settings configures persistent FlightCheck behavior for this project, for current

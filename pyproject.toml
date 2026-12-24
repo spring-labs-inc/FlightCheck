@@ -23,6 +23,7 @@ flightcheck-next = "flightcheck_cli.next_controller:main"
 flightcheck-next-card = "flightcheck_cli.next_card_server:main"
 flightcheck-next-client = "flightcheck_cli.next_client:main"
 flightcheck-next-recover = "flightcheck_cli.next_recovery:main"
+flightcheck-next-view = "flightcheck_cli.next_viewing:main"
 flightcheck-next-lifecycle = "flightcheck_cli.next_lifecycle:main"
 
 [tool.setuptools]
