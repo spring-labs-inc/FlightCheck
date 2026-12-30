@@ -97,8 +97,10 @@ class GitHubAssetsTests(unittest.TestCase):
                            for n in sorted([*self.record["files"], "release.json"]))
         self.assertEqual((output / "SHA256SUMS").read_text(), expected)
         notes = (output / "release-notes.md").read_text()
-        for text in [self.record["version"], self.record["source"]["source_revision"], "FSL-1.1-MIT", "Python >=3.9", "POSIX", "manual prepare/check/footer", "project migration/removal is unsupported"]:
+        for text in [self.record["version"], self.record["source"]["source_revision"], "PolyForm Perimeter License 1.0.0", "Python >=3.9", "POSIX", "manual prepare/check/footer", "project migration/removal is unsupported"]:
             self.assertIn(text, notes)
+        source = self.record["source"]["source_revision"]
+        self.assertIn(f"{assets.WEB}/blob/{source}/LICENSE", notes)
         self.assertEqual({p: p.read_bytes() for p in before}, before)
         with self.assertRaises(ValueError):
             self.call(assets.prepare, self.artifacts, output)
@@ -272,7 +274,7 @@ class GitHubAssetsTests(unittest.TestCase):
         self.assertEqual(writes, [])
         self.assertFalse(output.exists())
         document = (ROOT / "release/github-assets.md").read_text()
-        for text in ["separate explicit owner grant", "same retained wheel and sdist", "skip-existing", "readback", "project migration/removal", "FSL-1.1-MIT"]:
+        for text in ["separate explicit owner grant", "same retained wheel and sdist", "skip-existing", "readback", "project migration/removal", "required notices"]:
             self.assertIn(text.lower(), document.lower())
         result = subprocess.run([sys.executable, "-B", str(ROOT / "release/github_assets.py"), "upload", "--artifacts", str(folder)], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)

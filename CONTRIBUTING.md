@@ -1,6 +1,6 @@
 # Contributing to FlightCheck
 
-Outside code contributions are currently deferred while the project establishes contribution terms suitable for FSL-1.1-MIT, its future MIT license, and any additional commercial licensing.
+Outside code contributions are currently deferred while the project establishes contribution terms for PolyForm Perimeter License 1.0.0 and any additional commercial licensing.
 
 Bug reports, feature requests, and questions are welcome in [GitHub issues](https://github.com/spring-labs-inc/FlightCheck/issues). Describe the problem, expected behavior, reproduction steps, and relevant environment. Please keep reports free of credentials and private or customer information.
 

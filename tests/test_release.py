@@ -699,7 +699,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('Development Status :: 5 - Production/Stable', metadata['classifiers'])
         self.assertEqual(metadata['description'], 'FlightCheck is a lightweight set of repository instructions that guides AI-assisted changes from request to landing.')
         self.assertEqual(metadata['name'], 'flightcheck')
-        self.assertEqual(metadata['license'], 'FSL-1.1-MIT')
+        self.assertEqual(metadata['license'], 'LicenseRef-PolyForm-Perimeter-1.0.0')
         workflow = self.workflow()
         self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['tag']['default'],
                          f"v{metadata['version']}")
