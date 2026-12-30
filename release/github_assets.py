@@ -55,7 +55,8 @@ Native client observations and the accepted manual prepare/check/footer scope:
 {WEB}/blob/main/docs/claude-trial-report.md#accepted-native-app-scope
 New package bytes need their own retained local/SSH card qualification.
 
-FSL-1.1-MIT: retain LICENSE and notices inside both distributions.
+PolyForm Perimeter License 1.0.0. Keep the license and required notice in both distributions.
+License for this source: {WEB}/blob/{source}/LICENSE
 Installation and explicit project setup: {WEB}/blob/main/setup/README.md
 Global CLI reinstall/upgrade/uninstall does not migrate or remove a configured
 project's pinned workflow/runtime; project migration/removal is unsupported.
