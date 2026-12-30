@@ -505,7 +505,7 @@ git -C /path/to/FlightCheck status --porcelain=v1 --untracked-files=all
 
 Expected: a full immutable commit ID, a detached checkout and no status output. Record that ID with the setup. The source must stay clean. The installer records the commit, Git tree, manifest digest and each component's source/installed digest. New releases are adopted deliberately; installation does not permanently pin future adoptions to that version.
 
-Read the license accompanying that revision. Current FlightCheck uses FSL-1.1-MIT, permitting ordinary internal organizational commercial use without paid seats. Each version gains additional MIT rights after two years. Keep the version's license and notices with copied material; retain the adopting project's own license. Historical versions keep their historical terms.
+Read the license accompanying that revision. Current FlightCheck uses the [PolyForm Perimeter License 1.0.0](../LICENSE), which permits internal commercial development and noncompeting integrations under its terms. Carry the version’s license and required notices when redistributing copied material, and retain the adopting project’s own license. Earlier versions retain their original grants.
 
 ### Install the CLI from a reviewed checkout
 

@@ -163,6 +163,12 @@ For the experimental FlightCheck-Next local controller and card development, see
 
 ## License and commercial use
 
-FlightCheck is available under the [Functional Source License 1.1, with MIT as its future license (FSL-1.1-MIT)](https://github.com/spring-labs-inc/FlightCheck/blob/main/LICENSE). Personal and internal organizational use—including commercial work—is free. No account, subscription, or license key is required. Competing commercial offerings require separate permission during the applicable two-year period. Each version becomes available under MIT two years after publication. For additional permissions, contact [jeff@springfinance.io](mailto:jeff@springfinance.io). Subscriptions remain deferred.
+Spring Labs, Inc. offers FlightCheck Community Edition under the [PolyForm Perimeter License 1.0.0](https://github.com/spring-labs-inc/FlightCheck/blob/main/LICENSE). Copyright © 2026 Spring Labs, Inc.
+
+Personal and educational use, internal commercial development, and consulting on client development projects are free under the license. You can modify FlightCheck for permitted purposes, make noncompeting integrations with AI coding tools, IDEs, CI/CD systems, and development platforms, and redistribute or white-label those integrations under the license terms. When redistributing, provide the license text and its required notice to recipients.
+
+The license restricts using FlightCheck to provide a competing product, including a fork or repackaging marketed as a substitute for FlightCheck, whether paid or free. PolyForm Perimeter has no automatic MIT conversion. Earlier versions retain the grants that came with them.
+
+Spring Labs anticipates a FlightCheck Pro upgrade path for Community Edition, including white-label integrations. A Community Edition notice and upgrade link are planned. Any requirement for integrators to preserve the upgrade capability would need separate terms. The PolyForm license governs use today.
 
 Before copying workflow files, read the [licensing and adoption guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/licensing.md). Outside code contributions are currently deferred; [bug reports and feature requests are welcome](https://github.com/spring-labs-inc/FlightCheck/blob/main/CONTRIBUTING.md).

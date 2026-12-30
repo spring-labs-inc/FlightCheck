@@ -110,7 +110,8 @@ without testing its complete dependency inputs.
 
 Global CLI upgrade/reinstall/uninstall must preserve already configured
 projects and their pinned workflow/runtime. Project migration/removal remains
-unsupported. Preserve FSL-1.1-MIT notices and historical terms; native Windows,
+unsupported. Preserve the reviewed source license and required notices in both
+distributions. Historical artifacts retain their original terms. Native Windows,
 cloud sessions and untested platform/client combinations remain unqualified.
 
 The helper follows GitHub's official

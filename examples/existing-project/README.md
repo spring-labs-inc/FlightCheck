@@ -4,11 +4,9 @@ This directory contains genuine adoption demonstrations. Canonical production as
 
 ## License when adopting
 
-These example files are covered by the repository's [Functional Source License 1.1, MIT Future License (FSL-1.1-MIT)](../../LICENSE). Internal organizational use, including commercial work, is free. Each version becomes available under MIT two years after it is first published under FSL; newer releases do not reset that version's clock.
+Spring Labs, Inc. offers these examples under the [PolyForm Perimeter License 1.0.0](../../LICENSE). You can use and adapt them for permitted purposes, including internal commercial development and noncompeting integrations.
 
-Before copying them, read the [licensing and adoption guide](../../docs/licensing.md). Carry the applicable license text or a link to it, preserve copyright notices, and identify the FlightCheck-derived files or portions separately. Keep your project's own license in place for independently created application code.
-
-Competing commercial offerings, as defined in the license, require separate permission during the applicable two-year period. Contact [jeff@springfinance.io](mailto:jeff@springfinance.io) for additional permissions. An inquiry does not grant permission. No account, subscription, or license key is required for FSL-permitted use.
+Before copying them, read the [licensing and adoption guide](../../docs/licensing.md). For redistribution, include the applicable license text or its specified URL and the required notices. Identify the FlightCheck-derived files or portions for clarity, and keep your project's own license for independently created application code. For an older copy, use the license and notices that came with that revision.
 
 ## Install and configure
 
