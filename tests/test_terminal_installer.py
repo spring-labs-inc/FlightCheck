@@ -1307,9 +1307,11 @@ print(json.dumps({'module':str(module),'entrypoint':entry.value,'sys_path':sys.p
         self.assert_installed_origin(self.tool)
         with zipfile.ZipFile(self.wheel) as archive:
             metadata = archive.read(next(n for n in archive.namelist() if n.endswith("/METADATA"))).decode()
-            self.assertIn("License-Expression: FSL-1.1-MIT", metadata)
+            self.assertIn("License-Expression: LicenseRef-PolyForm-Perimeter-1.0.0", metadata)
             self.assertNotIn("Requires-Dist:", metadata)
-            self.assertTrue(any(n.endswith("/LICENSE") for n in archive.namelist()))
+            license_text = archive.read(next(n for n in archive.namelist() if n.endswith("/licenses/LICENSE")))
+            self.assertEqual(license_text, (PRODUCT / "LICENSE").read_bytes())
+            self.assertIn("Required Notice: Copyright © 2026 Spring Labs, Inc.".encode(), license_text)
         unpacked = self.root / "sdist"
         unpacked.mkdir()
         with tarfile.open(self.sdist) as archive:
@@ -1317,6 +1319,7 @@ print(json.dumps({'module':str(module),'entrypoint':entry.value,'sys_path':sys.p
             archive.extractall(unpacked, filter="data")
         source = next(unpacked.iterdir())
         self.assertFalse((source / ".git").exists())
+        self.assertEqual((source / "LICENSE").read_bytes(), license_text)
         rebuilt = self.root / "offline-wheel"
         r = subprocess.run([sys.executable, "-B", "-m", "build", "--wheel", "--no-isolation", "--outdir", str(rebuilt), str(source)],
                            cwd=self.root, env={**self.environ, "PIP_NO_INDEX": "1"}, capture_output=True, text=True)

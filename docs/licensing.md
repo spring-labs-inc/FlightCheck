@@ -1,40 +1,42 @@
-# Licensing and adoption
+# FlightCheck licensing and adoption
 
-FlightCheck is source available under the [Functional Source License 1.1, MIT Future License (FSL-1.1-MIT)](../LICENSE), with future open-source availability under MIT. The license text defines the permissions and conditions; this guide explains how they apply when adopting the workflow.
+Spring Labs, Inc. offers FlightCheck Community Edition under the [PolyForm Perimeter License 1.0.0](../LICENSE) for material it owns or has authority to license. Copyright © 2026 Spring Labs, Inc. Third-party material retains its applicable terms and notices.
 
-## Free use and additional permissions
+This guide explains common uses and Spring Labs’ future plans. The license text governs. For additional permissions, contact [jeff@springfinance.io](mailto:jeff@springfinance.io).
 
-Personal and internal organizational use, including commercial work, is free under FSL. You can copy and adapt FlightCheck for your team's internal development workflow without buying seats or asking for commercial-use permission. No account, subscription, or license key is required for permitted use. Subscriptions remain deferred.
+## Use without a commercial agreement
 
-FSL permits purposes other than a Competing Use. Its definition covers making FlightCheck available to others in a commercial product or service that substitutes for FlightCheck, substitutes for another product or service the licensor offers using FlightCheck at the time that version is made available, or offers the same or substantially similar functionality. The license expressly permits professional services provided to a licensee using the software in accordance with its terms. Ordinary commercial work is not itself a Competing Use.
+Subject to the license terms, you may:
 
-For permission beyond FSL's grant during the applicable two-year period, contact [jeff@springfinance.io](mailto:jeff@springfinance.io) with your intended use. An inquiry does not grant a license. Any additional authorization and any fee must be expressly agreed, including its scope and term. Email inquiries do not require a subscription service or account.
+- Use FlightCheck for personal or educational purposes.
+- Use it internally at your organization, including for commercial software development.
+- Use it in consulting and other professional services on client development projects.
+- Modify or adapt it for permitted purposes.
+- Integrate it into AI coding tools, IDEs, CI/CD systems, and other development platforms when the integration does not compete with FlightCheck.
+- Redistribute it, including in noncompeting white-label integrations, subject to the distribution and notice terms.
 
-## Each version becomes available under MIT
+PolyForm Perimeter restricts using FlightCheck to provide a competing product to others. This includes forking, repackaging, or adapting it into a product or service marketed as a substitute for FlightCheck’s functionality or value. The restriction can apply to free and paid offerings and across different interfaces, platforms, and delivery models.
 
-FSL grants an irrevocable additional MIT license effective on the second anniversary of the date each version is first made available under FSL. The two years run separately for each version; publishing a newer version does not restart an older version's clock. On or after that anniversary, you may use that version under MIT, including for competing commercial offerings, while complying with MIT's notice requirements. A newly published FSL version is source available; it is not already licensed under MIT.
+## Copying and redistribution
 
-Use the version's public Git publication or release record to establish when it was first made available under FSL. A later package or release date does not postpone an earlier public Git publication date.
+The [adoption examples](../examples/existing-project/README.md) include instructions, templates, reviewer configuration, and scripts you can copy or adapt for permitted purposes.
 
-Previously published PolyForm versions remain available under their existing grants. This change does not rewrite history or retroactively withdraw those permissions. When copying an older version, check the license that accompanies that version.
+When you distribute any part of FlightCheck, including covered copies or changes, give every recipient the license text or the URL specified by the license and every plain-text required notice supplied with the material. Ship the version’s license text with its notice so recipients have both.
 
-## Copying workflow files into your project
+```text
+Required Notice: Copyright © 2026 Spring Labs, Inc.
+```
 
-The [adoption example](../examples/existing-project/README.md) includes instructions, templates, reviewer configuration, and supporting scripts you can copy and adapt for purposes permitted by their license.
+For clarity, identify the FlightCheck-derived files or portions. For example, put the applicable license and notices in `LICENSES/FlightCheck.txt` and link to that file from your project documentation. Keep your own license for independently created application code. Redistribution is subject to the license’s terms, including its limits on sublicensing.
 
-When copying or adapting FlightCheck material under FSL:
+## Earlier versions and public source
 
-1. Include the applicable license text or a link to it when redistributing copies, modifications or derivatives. A copy of the version's license is preferable to a link to a changing default branch.
-2. Preserve copyright notices provided in or with the material. The approved FlightCheck notice is `Copyright 2026 Jeff Maddocks`.
-3. For clarity, identify the copied files or FlightCheck-derived portions and where their terms can be found. For example, store that version's license at `LICENSES/FlightCheck.txt` and reference it from your project documentation. When merging instructions into an existing file, identify the derived portion and its terms there.
-4. Keep your project's own license in place for independently created application code. Do not replace the application's root license merely because you adopted the workflow.
+The migration applies prospectively. Copies already made available under the Functional Source License 1.1, MIT Future License (FSL-1.1-MIT), including published packages and public Git revisions of `main` and `codex/flightcheck-next`, retain their existing grants. The FSL’s additional MIT grant takes effect for each applicable version on the second anniversary of when that version was first made available under FSL. The version’s public Git or distribution record can establish an earlier date than a later package publication. See the [license shipped with FlightCheck 0.2.2](https://github.com/spring-labs-inc/FlightCheck/blob/v0.2.2/LICENSE) for an example.
 
-FSL applies to copies, modifications and derivatives until you choose the applicable future MIT license after its effective date. Private modifications may remain private; FSL does not require every change to be submitted upstream. Once using a version under MIT, preserve the MIT copyright and permission notice in copies or substantial portions as required by MIT.
+Licensing follows the terms under which material was made available. Use the license and notices accompanying the source revision or artifact you obtained. Earlier PolyForm Noncommercial grants also remain in effect under their terms. Releases under PolyForm Perimeter have no automatic MIT conversion.
 
-## Your application and outputs
+## Planned FlightCheck Pro integration
 
-Using FlightCheck does not place independently created application code or other work under FlightCheck's license or impose FlightCheck royalties on it. You may license and sell independently created work under your own terms. Copied or adapted FlightCheck material remains subject to its applicable terms; separately licensed third-party material retains its own terms. FSL does not grant general rights to the licensor's trademarks.
+Spring Labs anticipates introducing FlightCheck Pro and allowing broad distribution of Community Edition, including white-label integrations. The planned interface will display a Community Edition license notice and a link to upgrade to Pro.
 
-## Contributions
-
-Outside code contributions are currently deferred. Collaborator access does not establish contribution or commercial relicensing rights. See [CONTRIBUTING.md](../CONTRIBUTING.md) for the current bug-report and contribution policy.
+Preserving the upgrade capability is an intended future commercial integration policy. Any binding requirement to preserve it would need separate legal terms. The PolyForm Perimeter license requires distribution of its applicable notices and does not impose an upgrade-link requirement.

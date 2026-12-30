@@ -150,7 +150,7 @@ def metadata_check(raw, name, version, source):
         "Classifier": config["classifiers"],
         "Project-URL": [key + ", " + value for key, value in config["urls"].items()],
     }
-    if (config["license"] != "FSL-1.1-MIT"
+    if (config["license"] != "LicenseRef-PolyForm-Perimeter-1.0.0"
             or {key.lower() for key in metadata.keys()} != {key.lower() for key in expected}
             or any(metadata.get_all(key) != values for key, values in expected.items())):
         raise ValueError("Distribution metadata differs from reviewed packaging configuration")
