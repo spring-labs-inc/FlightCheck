@@ -27,4 +27,4 @@ This website task explicitly bypasses FlightCheck. Use command-scoped `git -c co
 
 Current FlightCheck software is available under the [PolyForm Perimeter License 1.0.0](https://github.com/spring-labs-inc/FlightCheck/blob/main/LICENSE). Copyright © 2026 Spring Labs, Inc. See the [product licensing guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/licensing.md) for the terms applicable to current and earlier versions.
 
-The existing website source notice is in [LICENSE](LICENSE). Copyright 2026 Jeff Maddocks.
+This site serves a [copy of the current software license](LICENSE). The [original website source notice](https://github.com/spring-labs-inc/FlightCheck/blob/996ee80d455ed9693121dc556e4ef2ef341d850e/LICENSE) remains in the site’s Git history. Copyright 2026 Jeff Maddocks.
