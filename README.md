@@ -23,4 +23,8 @@ GitHub Pages publishes `gh-pages` at `/` (root), using branch-based deployment. 
 
 This website task explicitly bypasses FlightCheck. Use command-scoped `git -c core.hooksPath=/dev/null` where necessary for authorized website commands; do not change shared Git configuration, main-branch policies, PM resources, or package-release holds. This bypass grants no package-release authority.
 
-Copyright 2026 Jeff Maddocks. See `LICENSE` for the FlightCheck license.
+## Licensing
+
+Current FlightCheck software is available under the [PolyForm Perimeter License 1.0.0](https://github.com/spring-labs-inc/FlightCheck/blob/main/LICENSE). Copyright © 2026 Spring Labs, Inc. See the [product licensing guide](https://github.com/spring-labs-inc/FlightCheck/blob/main/docs/licensing.md) for the terms applicable to current and earlier versions.
+
+The existing website source notice is in [LICENSE](LICENSE). Copyright 2026 Jeff Maddocks.
